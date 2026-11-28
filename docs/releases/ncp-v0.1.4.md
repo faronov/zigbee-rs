@@ -4,10 +4,27 @@ Changes since `ncp-v0.1.3`. ZRHP stays at protocol 1.0. Every new message,
 field or behaviour a host can see is announced by a capability bit, a
 capacity or a host opt-in, so hosts written for 0.1.3 keep working.
 
-`ncp-v0.1.4-rc.1` is a release candidate of this version: same content,
-published as a GitHub pre-release for hardware testing.
+The release candidates `ncp-v0.1.4-rc.1` and `ncp-v0.1.4-rc.2` were
+published as GitHub pre-releases for hardware testing. rc.2 adds the APS
+ACK fix below (#37), which the hub's hardware test of rc.1 found.
 
 ## Highlights
+
+- **Acknowledged sends are no longer dropped from tracking (#37, rc.2).**
+  The NCP advertised 16 requests in flight, but its APS ACK table tracked 8.
+  A burst of pipelined reads with APS ACKs then made the stack evict
+  transactions still waiting for their ACK. The host was told
+  `NOT_DELIVERED` for frames that could still arrive, and its retries came
+  out of order. In one hub test, 56 of 66 accepted reads to a sleepy child
+  failed that way.
+  - The coordinator NCPs now track 20 acknowledged transactions: 16 for the
+    host and 4 for the NCP's own frames. The compact CC2652P7 tier tracks
+    12: 8 for the host and 4 for the NCP.
+  - The NCP admits only what it can track. A request beyond the host's
+    share is answered `BUSY` at once and can be retried; an accepted one is
+    never evicted.
+  - `max_aps_inflight` now reports the host's share (16, compact 8), and
+    `SYS_GET_STATUS.free_aps_slots` includes the ACK entries left.
 
 - **Child poll events (#30).** On request, the NCP tells the host when a
   sleepy child polls (`EVT_CHILD_POLL`, `0x018C`). The event carries the
@@ -88,6 +105,12 @@ published as a GitHub pre-release for hardware testing.
   version word 0.1.4 in the `FW_*` update and the Gecko image. Both
   directions are therefore accepted as updates, rc to final and final to
   rc. The ZRHP version string tells them apart.
+- **Hosts and `BUSY`.** A host should cap its acknowledged requests at
+  `max_aps_inflight` (capacity 1) and retry a request answered `BUSY`.
+  Compact NCPs report 8.
+- **RAM.** The larger APS ACK table costs about 2 KiB of RAM on the full
+  NCPs (MG24 measured: +2,048 B). The compact tier uses 480 B less than
+  before, because its request queue is now 8 deep.
 - **Going back to 0.1.3.** No stored data format changed since 0.1.3.
 
 ## Not in the NCP images
