@@ -326,10 +326,10 @@ where
     }
 }
 
-/// Acknowledged sends awaiting their APS ACK outcome (`max_aps_inflight`).
-/// The APS layer tracks fewer (8 on a router build) and evicts the oldest,
-/// which then resolves as `NO_ACK`.
-pub const MAX_PENDING_ACKS: usize = 16;
+/// Acknowledged sends awaiting their APS ACK outcome (`max_aps_inflight`):
+/// the host's share of the APS ACK table, whose entries for host sends are
+/// pinned (never evicted).
+pub const MAX_PENDING_ACKS: usize = crate::ncp::MAX_APS_INFLIGHT;
 /// R22 Table 2-27 `NO_ACK` and `TABLE_FULL`.
 const APS_NO_ACK: u8 = ApsStatus::NoAck as u8;
 const APS_TABLE_FULL: u8 = ApsStatus::TableFull as u8;
@@ -1102,17 +1102,17 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         if !self.running {
             return Err(OpError::InvalidState);
         }
-        let unicast = match request.dst {
-            Destination::Nwk(nwk) => nwk < 0xFFF8,
-            Destination::Ieee(_) => true,
-            Destination::Group(_) | Destination::Broadcast(_) => false,
-        };
-        let track_ack = unicast && request.tx_options & 0x01 != 0;
-        if track_ack && self.pending_acks.is_full() {
+        let track_ack = request.needs_aps_ack();
+        if track_ack
+            && (self.pending_acks.is_full() || self.app.device().aps().ack_slots_free() == 0)
+        {
             // Make room: resolved outcomes are drained by the host loop,
             // but never dropped here.
             self.poll_acks();
-            if self.pending_acks.is_full() {
+            if self.pending_acks.is_full() || self.app.device().aps().ack_slots_free() == 0 {
+                // Never displace a transaction still waiting for its ACK
+                // (the NCP admits against `ack_slots_available`, so this
+                // only happens when the stack's own frames took the slots).
                 return Err(OpError::Zigbee(APS_TABLE_FULL));
             }
         }
@@ -1161,9 +1161,12 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         // the NCP always waits for its learned hold (zigbee-aps
         // `adaptive-indirect`).
         aps.set_extended_timeout(track_ack && request.tx_options & 0x20 != 0);
+        // The host waits for this outcome: no later transaction may evict it.
+        aps.set_pin_next_ack(track_ack);
         let confirm = aps.apsde_data_request(&aps_request).await;
         let aps = self.app.device_mut().aps_mut();
         aps.set_extended_timeout(false);
+        aps.set_pin_next_ack(false);
         let confirm = match confirm {
             Ok(confirm) => confirm,
             Err(status) => return Err(OpError::Zigbee(status as u8)),
@@ -1215,6 +1218,19 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         self.running = false;
         self.stored = None;
         Ok(())
+    }
+
+    fn ack_slots_available(&self) -> Option<usize> {
+        // The host's share: the APS ACK table less the stack's reserve, and
+        // the deferred-confirm table (resolved entries wait for the host
+        // loop to drain them).
+        let aps = self
+            .app
+            .device()
+            .aps()
+            .ack_slots_free()
+            .saturating_sub(zigbee_aps::APS_ACK_STACK_RESERVE);
+        Some(aps.min(MAX_PENDING_ACKS - self.pending_acks.len()))
     }
 
     fn take_data_confirm(&mut self) -> Option<DeferredConfirm> {

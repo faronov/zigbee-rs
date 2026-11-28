@@ -385,7 +385,15 @@ fn host_negotiates_forms_reads_counters_and_sends_data() {
     assert_eq!(negotiated.ncp_caps & caps::TX_POWER, 0, "NoPlatform");
     assert_eq!(negotiated.capacity(20), None, "tx_power_min_dbm");
     assert_eq!(negotiated.tx_power_range(), None);
-    assert_eq!(negotiated.capacity(1), Some(16), "max_aps_inflight");
+    // The host's share of the APS ACK table (20 less a stack reserve of 4;
+    // `compact` 12 less 4).
+    let inflight = if cfg!(feature = "compact") { 8 } else { 16 };
+    assert_eq!(ncp_coordinator_app::ncp::MAX_APS_INFLIGHT, inflight);
+    assert_eq!(
+        negotiated.capacity(1),
+        Some(inflight as u32),
+        "max_aps_inflight"
+    );
     assert_eq!(negotiated.capacity(7), Some(0x400), "fc_stride");
     // `ncp-capacity` table sizes (spec 8.9), halved by `compact`.
     let (keys, address_map, source_routes, neighbors) = if cfg!(feature = "compact") {

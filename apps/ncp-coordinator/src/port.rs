@@ -80,6 +80,19 @@ pub struct DataRequest {
     pub asdu: Vec<u8, MAX_ASDU>,
 }
 
+impl DataRequest {
+    /// A unicast asking for an APS ACK (`tx_options` bit0): it holds an APS
+    /// ACK-table entry until the ACK arrives or its retries run out.
+    pub fn needs_aps_ack(&self) -> bool {
+        self.tx_options & 0x01 != 0
+            && match self.dst {
+                Destination::Nwk(nwk) => nwk < 0xFFF8,
+                Destination::Ieee(_) => true,
+                Destination::Group(_) | Destination::Broadcast(_) => false,
+            }
+    }
+}
+
 /// Outcome of a transmission (`EVT_APS_DATA_CONFIRM`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataConfirm {
@@ -311,6 +324,13 @@ pub trait CoordinatorPort {
     async fn form(&mut self, params: FormParams) -> Result<(), OpError>;
     async fn permit_join(&mut self, duration_s: u8, target: u16) -> Result<(), OpError>;
     async fn send(&mut self, request: &DataRequest) -> Result<DataConfirm, OpError>;
+    /// How many more acknowledged unicasts ([`DataRequest::needs_aps_ack`])
+    /// [`Self::send`] can track to their APS ACK without displacing one
+    /// still waiting for it; `None` when the port has no such limit. The
+    /// NCP admits host requests against it (`BUSY` otherwise).
+    fn ack_slots_available(&self) -> Option<usize> {
+        None
+    }
     /// Wipe the network state (`NWK_LEAVE_RESET`). `announce_leave`:
     /// broadcast a NWK Leave first (flags bit2, an explicit host "leave
     /// network"); every other wipe (a restore, a formation over a stored
