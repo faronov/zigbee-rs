@@ -67,8 +67,13 @@ pub const WINDOW: usize = [16, 8][cfg!(feature = "compact") as usize];
 pub const MAX_COUNTERS: usize = 100;
 /// Bytes of queued outgoing messages per endpoint.
 pub const QUEUE_BYTES: usize = [1536, 1024][cfg!(feature = "compact") as usize];
-/// `max_aps_inflight`: accepted, not yet confirmed `APS_DATA_REQUEST`s.
-pub const MAX_APS_INFLIGHT: usize = 16;
+/// `max_aps_inflight`: accepted, not yet confirmed `APS_DATA_REQUEST`s,
+/// and the acknowledged unicasts that may await their APS ACK at once: the
+/// APS ACK table less the stack's reserve (16 of 20; 8 of 12 `compact`).
+pub const MAX_APS_INFLIGHT: usize = {
+    let host_share = zigbee_aps::APS_ACK_TABLE_CAPACITY - zigbee_aps::APS_ACK_STACK_RESERVE;
+    if host_share < 16 { host_share } else { 16 }
+};
 /// Outgoing-counter reservation stride (`FRAME_COUNTER_RESERVATION_SIZE`).
 pub const FC_STRIDE: u32 = 0x400;
 /// ZRHP major version spoken.
@@ -1126,9 +1131,13 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 let response = SysGetStatusRsp {
                     network_state: port.state() as u8,
                     uptime_s: (now_us.saturating_sub(state.boot_us) / 1_000_000) as u32,
+                    // The smaller of the queue's room and, for acknowledged
+                    // unicasts, the APS ACK tracking left.
                     free_aps_slots: (MAX_APS_INFLIGHT
                         - (*state.data_inflight).min(MAX_APS_INFLIGHT))
-                        as u16,
+                    .min(port.ack_slots_available().map_or(usize::MAX, |available| {
+                        available.saturating_sub(queued_acked(state.ops))
+                    })) as u16,
                     host_absent_queue: 0,
                     dirty_writebacks: 0,
                     restore_in_progress: u8::from(state.backup.restore_in_progress()),
@@ -1764,7 +1773,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         if port.state() != NetworkState::Up {
             return Status::InvalidState;
         }
-        if *state.data_inflight >= MAX_APS_INFLIGHT {
+        if *state.data_inflight >= MAX_APS_INFLIGHT || !ack_slot_free(state.ops, port, &data) {
             return Status::Busy;
         }
         if state.ops.push_back((Op::Data(data), now_us)).is_err() {
@@ -1829,6 +1838,12 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             radius: request.radius,
             asdu,
         };
+        // An acknowledged unicast needs an APS ACK-table entry until its
+        // outcome: never accept one the table cannot track (the stack would
+        // evict a transaction still waiting, and report it NOT_DELIVERED).
+        if !ack_slot_free(state.ops, port, &data) {
+            return Status::Busy;
+        }
         if state.ops.push_back((Op::Data(data), now_us)).is_err() {
             return Status::Busy;
         }
@@ -2873,4 +2888,26 @@ fn visit_counters<C: CoordinatorPort, P: NcpPlatform>(
 /// accepted request. Declared last: the lines above keep their numbers.
 fn coex_on<P: NcpPlatform>(requested: bool, platform: &P) -> bool {
     platform.pta_active().unwrap_or(requested)
+}
+
+/// Acknowledged unicasts accepted but not yet handed to the stack.
+fn queued_acked(ops: &Deque<(Op, u64), { MAX_APS_INFLIGHT + 4 }>) -> usize {
+    ops.iter()
+        .filter(|(op, _)| matches!(op, Op::Data(data) if data.needs_aps_ack()))
+        .count()
+}
+
+/// Whether `data` fits: anything but an acknowledged unicast always does;
+/// that one needs an APS ACK-table entry the port can still track, counting
+/// the acknowledged unicasts queued ahead of it.
+fn ack_slot_free<C: CoordinatorPort>(
+    ops: &Deque<(Op, u64), { MAX_APS_INFLIGHT + 4 }>,
+    port: &C,
+    data: &DataRequest,
+) -> bool {
+    if !data.needs_aps_ack() {
+        return true;
+    }
+    port.ack_slots_available()
+        .is_none_or(|available| queued_acked(ops) < available)
 }

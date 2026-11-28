@@ -7378,6 +7378,79 @@ mod tests {
         );
     }
 
+    /// A pinned entry (a host's acknowledged unicast) is never evicted: the
+    /// host would hear NOT_DELIVERED for a frame that may still arrive. With
+    /// every entry pinned, a further transaction is left untracked instead.
+    #[test]
+    #[cfg(feature = "router")]
+    fn pinned_entries_are_never_evicted() {
+        let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+        let capacity = crate::APS_ACK_TABLE_SIZE;
+        aps.set_pin_next_ack(true);
+        for slot in 0..capacity - 1 {
+            aps.register_ack_pending(slot as u8, 0x1000 + slot as u16, &[slot as u8])
+                .expect("room");
+            advance_aps_clock(&mut aps, 1_000);
+        }
+        aps.set_pin_next_ack(false);
+        // The last entry is the stack's own, and the newest.
+        aps.register_ack_pending(0xE0, 0x2000, &[0xE0])
+            .expect("room");
+        assert_eq!(aps.ack_slots_free(), 0);
+        // Full: the stack's own frame is evicted, although the pinned ones
+        // waited longer.
+        let reused = aps.register_ack_pending(0xE1, 0x2001, &[0xE1]).unwrap();
+        assert_eq!(reused, capacity - 1);
+        assert!(!aps.confirm_ack(0x2000, 0xE0), "the unpinned entry went");
+        // Every entry pinned: nothing is evicted, the newcomer is untracked.
+        aps.set_pin_next_ack(true);
+        assert!(
+            aps.confirm_ack(0x2001, 0xE1),
+            "acknowledged: its slot is free"
+        );
+        aps.register_ack_pending(0xE2, 0x2002, &[0xE2])
+            .expect("free slot");
+        aps.set_pin_next_ack(false);
+        assert_eq!(aps.register_ack_pending(0xE3, 0x2003, &[0xE3]), None);
+        aps.set_pin_next_ack(true);
+        assert_eq!(aps.register_ack_pending(0xE4, 0x2004, &[0xE4]), None);
+        aps.set_pin_next_ack(false);
+        for slot in 0..capacity - 1 {
+            assert!(
+                aps.confirm_ack(0x1000 + slot as u16, slot as u8),
+                "pinned entry {slot} kept"
+            );
+        }
+        assert!(aps.confirm_ack(0x2002, 0xE2));
+    }
+
+    /// `ack_slots_free` counts the transactions still waiting for an ACK; an
+    /// acknowledged one frees its slot at once, and reusing that slot keeps
+    /// its handle answerable.
+    #[test]
+    #[cfg(feature = "router")]
+    fn acknowledged_entries_free_their_slot_at_once() {
+        let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+        let capacity = crate::APS_ACK_TABLE_SIZE;
+        assert_eq!(aps.ack_slots_free(), capacity);
+        for slot in 0..capacity {
+            aps.register_ack_pending(slot as u8, 0x1000 + slot as u16, &[slot as u8])
+                .expect("room");
+        }
+        assert_eq!(aps.ack_slots_free(), 0);
+        let handle = aps.ack_handle(0x1000, 0).unwrap();
+        assert!(aps.confirm_ack(0x1000, 0));
+        assert_eq!(aps.ack_slots_free(), 1);
+        // The confirmed slot is reused before any maintenance pass, without
+        // evicting a waiting transaction.
+        assert_eq!(aps.register_ack_pending(0xEE, 0x2222, &[0xEE]), Some(0));
+        assert_eq!(aps.ack_status(handle), Some(crate::ApsAckStatus::Confirmed));
+        for slot in 1..capacity {
+            assert!(aps.confirm_ack(0x1000 + slot as u16, slot as u8));
+        }
+        assert!(aps.confirm_ack(0x2222, 0xEE));
+    }
+
     /// Router builds track eight acknowledged unicasts. If all eight become
     /// due in the same maintenance pass, every one must be returned without
     /// silently consuming retry budgets for entries beyond a smaller output

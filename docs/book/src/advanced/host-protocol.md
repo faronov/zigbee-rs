@@ -885,6 +885,28 @@ message-level status `BUSY` and advertised in advance as a capacity
 (`max_aps_inflight`, 6.6). This lets hosts size their semaphores so that
 `BUSY` is rare.
 
+**`max_aps_inflight` and APS ACKs.** An `APS_DATA_REQUEST` counts against
+`max_aps_inflight` from its acceptance until its `EVT_APS_DATA_CONFIRM`. For
+a unicast with `tx_options` bit0 (APS ACK) that is until the ACK arrives or
+the APS retries run out. Such a request also holds an entry of the NCP's APS
+ACK table for that whole time.
+
+- **Never more than the table can track.** The NCP accepts at most the
+  host's share of that table: 16 on the coordinator NCPs, 8 on the compact
+  tier. Each table also keeps 4 entries for the NCP's own acknowledged
+  frames. Requests beyond the share are answered `BUSY` at once, with no
+  state change.
+- **No eviction.** An accepted request's entry is never displaced by a later
+  transaction, so the NCP never reports `NOT_DELIVERED` for a frame that may
+  still be delivered.
+- **Before NCP 0.1.4-rc.2.** NCPs advertised 16 against an 8-entry table and
+  evicted the oldest pending ACK instead.
+- **Rare case.** If the NCP's own frames have taken entries in the meantime,
+  an accepted request can still end with `EVT_APS_DATA_CONFIRM` `TABLE_FULL`
+  (0xAE) without being sent.
+- **Free slots.** `SYS_GET_STATUS.free_aps_slots` is the smaller of the
+  request queue's room and the APS ACK entries left for the host.
+
 **Responses are never dropped (Z1).** Every request gets exactly one
 response (6.2), but a burst of small requests can ask for more response
 bytes than the NCP's per-endpoint transmit queue holds (a 64-byte
@@ -2452,6 +2474,7 @@ share it.
 | Source-route cache: 128 × 20 B | 2 560 | 8 relays |
 | Children 64 (see below): neighbor table 32 → 96 (+64 × 32 B), child records 64 × 24 B, source-match table 16 → 64 (+48 × 10 B), indirect queue 8 → 16 frames (+8 × 128 B) | 5 088 | — |
 | APS request queue: `max_aps_inflight` 16 × 160 B | 2 560 | — |
+| APS ACK table: 20 entries (16 for the host + 4 for the stack; compact 12 = 8 + 4), each ≈ 165 B (128-byte frame copy for retries, security context, timers) plus its completion handle | ≈ 3 400 | was 8 entries against 16 accepted requests; MG24 NCP measured `.bss` +2 048 B for the 12 added entries |
 | Host-absent queue 32 × 80 B + miss queue 8 × 128 B + retry cache 64 × 24 B | 5 120 | — |
 | GP Sink Table 8 → 16 entries (+8 × ~80 B) | 640 | Measured 2026-11-19 for the whole NCP GP combo (H2 Thread-BR image): device +4 928 B (Proxy 2 264 + Sink 2 480 + reply buffers), NCP report queue 916 B, `.data` +776 B; the 32 KiB `esp-alloc` heap moved to the reclaimed 2nd-stage bootloader RAM (`dram2_seg`), so the main stack grew by 25 860 B |
 | **Total static** | **≈ 130 000** | about 50 % of the region |

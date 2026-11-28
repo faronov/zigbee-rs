@@ -1374,6 +1374,105 @@ fn the_host_receives_the_deferred_confirm_after_the_aps_ack() {
     assert_eq!((confirm.req_tid, confirm.flags), (plain, 0));
 }
 
+/// More acknowledged unicasts to a sleepy child than the APS ACK table tracks
+/// for the host: the excess is answered `BUSY` at once (nothing is evicted,
+/// so no accepted request ends `NOT_DELIVERED` while its frame may still be
+/// delivered), the accepted ones go out in order, and once their ACKs are
+/// in the refused ones fit again. Before the fix the NCP accepted 16 against
+/// an 8-entry table and evicted the oldest (hub HIL, ncp-v0.1.4-rc.1).
+#[test]
+fn acked_unicasts_beyond_the_ack_table_are_busy_never_evicted() {
+    use ncp_coordinator_app::ncp::MAX_APS_INFLIGHT;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let key = network_key(&port);
+    let child = sleepy_child(&mut port, 0x12D2, PEER_IEEE);
+    let mut session = Session::negotiated(&mut port);
+    assert_eq!(port.ack_slots_available(), Some(MAX_APS_INFLIGHT));
+
+    let request = ApsDataRequest {
+        dst: ApsDst::Nwk(child.0),
+        dst_ep: 1,
+        src_ep: 1,
+        profile: PROFILE_HOME_AUTOMATION,
+        cluster: 0x0000,
+        tx_options: 0x01,
+        radius: 0,
+        non_member_radius: 0,
+        priority: 1,
+        relays: None,
+        alias: None,
+        asdu: &[0x00, 0x01, 0x00, 0x04, 0x00],
+    };
+    let total = MAX_APS_INFLIGHT + 4;
+    let tids: Vec<u16> = (0..total).map(|_| session.host.request(&request)).collect();
+    session.exchange(&mut port);
+    let statuses: Vec<u8> = tids.iter().map(|&tid| session.host.status(tid)).collect();
+    let mut expected = vec![Status::Success.to_u8(); MAX_APS_INFLIGHT];
+    expected.extend([Status::Busy.to_u8(); 4]);
+    assert_eq!(
+        statuses, expected,
+        "the first {MAX_APS_INFLIGHT} accepted, the rest BUSY"
+    );
+    assert!(
+        session.host.event(ids::EVT_APS_DATA_CONFIRM).is_none(),
+        "every accepted request still awaits its APS ACK"
+    );
+    assert_eq!(port.ack_slots_available(), Some(0));
+    assert_eq!(
+        port.app().device().aps().ack_slots_free(),
+        zigbee_aps::APS_ACK_STACK_RESERVE,
+        "the stack keeps its reserve"
+    );
+
+    // The child's APS ACKs, newest first: each is matched by its counter.
+    let last = port
+        .app()
+        .device()
+        .aps()
+        .last_ack_handle()
+        .expect("tracked")
+        .aps_counter();
+    let first = last.wrapping_sub(MAX_APS_INFLIGHT as u8 - 1);
+    for (index, offset) in (0..MAX_APS_INFLIGHT as u8).rev().enumerate() {
+        receive(
+            &mut port,
+            child,
+            -50,
+            secured_nwk_frame(
+                &key,
+                NwkFrameType::Data,
+                (child, PEER_IEEE),
+                ShortAddress(0),
+                0x40 + index as u32,
+                &aps_ack_frame(first.wrapping_add(offset)),
+            ),
+        );
+    }
+    session.exchange(&mut port);
+    let mut confirms = Vec::new();
+    while let Some(event) = session.host.event(ids::EVT_APS_DATA_CONFIRM) {
+        confirms.push(event.raw().decode::<EvtApsDataConfirm>().unwrap());
+    }
+    assert_eq!(confirms.len(), MAX_APS_INFLIGHT);
+    for confirm in &confirms {
+        let position = tids.iter().position(|&tid| tid == confirm.req_tid).unwrap();
+        assert_eq!(
+            (confirm.status, confirm.zb_status, confirm.flags),
+            (0, 0, 0x01),
+            "request {position} delivered, never NOT_DELIVERED"
+        );
+        // Sent in the order accepted: the APS counters follow the requests.
+        assert_eq!(confirm.aps_counter, first.wrapping_add(position as u8));
+    }
+
+    // The table is free again: the refused requests fit now.
+    assert_eq!(port.ack_slots_available(), Some(MAX_APS_INFLIGHT));
+    let retry = session.host.request(&request);
+    session.exchange(&mut port);
+    assert_eq!(session.host.status(retry), Status::Success.to_u8());
+}
+
 /// `EVT_PERMIT_JOIN_STATE` (7.2): opening, re-arming (here by the stack,
 /// as a `Mgmt_Permit_Joining_req` from the network does), expiry and every
 /// `NWK_PERMIT_JOIN` are reported; the per-second countdown is not.

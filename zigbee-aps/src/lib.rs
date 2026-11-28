@@ -396,11 +396,26 @@ const APS_DUP_TABLE_SIZE: usize = 16;
 #[cfg(not(feature = "router"))]
 const APS_DUP_TABLE_SIZE: usize = 4;
 
-/// Maximum entries in outbound APS ACK tracking table
-#[cfg(feature = "router")]
+/// Maximum entries in outbound APS ACK tracking table.
+///
+/// A coordinator NCP (`ncp-capacity`) tracks what its host may have in
+/// flight plus [`APS_ACK_STACK_RESERVE`] for the stack's own acknowledged
+/// frames (ZDO responses and the like): 20, or 12 on the compact tier.
+#[cfg(all(feature = "ncp-capacity", not(feature = "ncp-capacity-compact")))]
+const APS_ACK_TABLE_SIZE: usize = 20;
+#[cfg(feature = "ncp-capacity-compact")]
+const APS_ACK_TABLE_SIZE: usize = 12;
+#[cfg(all(feature = "router", not(feature = "ncp-capacity")))]
 const APS_ACK_TABLE_SIZE: usize = 8;
 #[cfg(not(feature = "router"))]
 const APS_ACK_TABLE_SIZE: usize = 4;
+
+/// Entries of the outbound APS ACK table ([`ApsLayer::ack_slots_free`]).
+pub const APS_ACK_TABLE_CAPACITY: usize = APS_ACK_TABLE_SIZE;
+/// ACK-table entries a host-facing admission check leaves to the stack's own
+/// acknowledged frames, so host traffic never forces the stack to evict.
+pub const APS_ACK_STACK_RESERVE: usize = 4;
+const _: () = assert!(APS_ACK_TABLE_SIZE >= APS_ACK_STACK_RESERVE);
 
 /// `apscAckWaitDuration` — how long a transmitter waits for an APS
 /// acknowledgement before retransmitting (R22 Table 2-24).
@@ -487,6 +502,9 @@ struct PendingApsAckEntry {
     dst_addr: u16,
     /// Whether an ACK has been received
     confirmed: bool,
+    /// Never evicted for another transaction ([`ApsLayer::set_pin_next_ack`]):
+    /// a host's acknowledged unicast, whose outcome the host is waiting for.
+    pinned: bool,
     /// Remaining retries (decremented each timeout tick)
     retries: u8,
     /// Monotonic microsecond timestamp of the transmission this entry is
@@ -633,6 +651,8 @@ pub struct ApsLayer<M: MacDriver> {
     /// `tx_options` bit5, `adaptive-indirect`).
     #[cfg(feature = "adaptive-indirect")]
     extended_timeout: bool,
+    /// The next acknowledged unicast is pinned in the ACK table.
+    pin_next_ack: bool,
     host_rx: HostRxSecurity,
     /// Fragment reassembly buffer for incoming fragmented frames
     fragment_rx: fragment::FragmentReassembly,
@@ -680,6 +700,7 @@ impl<M: MacDriver> ApsLayer<M> {
             consecutive_ack_failures: 0,
             #[cfg(feature = "adaptive-indirect")]
             extended_timeout: false,
+            pin_next_ack: false,
             host_rx: HostRxSecurity::new(),
             next_ack_generation: 1,
             fragment_rx: fragment::FragmentReassembly::new(),
@@ -732,6 +753,7 @@ impl<M: MacDriver> ApsLayer<M> {
             core::ptr::addr_of_mut!((*slot).next_ack_generation).write(1);
             #[cfg(feature = "adaptive-indirect")]
             core::ptr::addr_of_mut!((*slot).extended_timeout).write(false);
+            core::ptr::addr_of_mut!((*slot).pin_next_ack).write(false);
             core::ptr::addr_of_mut!((*slot).host_rx).write(HostRxSecurity::new());
             core::ptr::addr_of_mut!((*slot).fragment_rx).write(fragment::FragmentReassembly::new());
         }
@@ -1036,17 +1058,20 @@ impl<M: MacDriver> ApsLayer<M> {
             self.next_ack_generation = 1;
         }
         let now = self.nwk.mac().monotonic_micros();
+        let pinned = self.pin_next_ack;
         #[cfg(feature = "adaptive-indirect")]
         let wait_us = self.ack_wait_us(dst_addr);
-        // Try to find an inactive slot to reuse
+        // Reuse an inactive slot, or one whose transaction is acknowledged:
+        // its handle stays answerable through `ack_completions`.
         for (i, entry) in self.ack_table.iter_mut().enumerate() {
-            if !entry.active {
+            if !entry.active || entry.confirmed {
                 *entry = PendingApsAckEntry {
                     active: true,
                     generation,
                     aps_counter,
                     dst_addr,
                     confirmed: false,
+                    pinned,
                     retries: 3,
                     waiting_since_us: now,
                     original_frame: heapless::Vec::new(),
@@ -1066,6 +1091,7 @@ impl<M: MacDriver> ApsLayer<M> {
             aps_counter,
             dst_addr,
             confirmed: false,
+            pinned,
             retries: 3,
             waiting_since_us: now,
             original_frame: heapless::Vec::new(),
@@ -1087,9 +1113,18 @@ impl<M: MacDriver> ApsLayer<M> {
         // longest: it is the closest to timing out anyway, and dropping
         // tracking for the *newest* frame would silently disable retries for
         // exactly the traffic in flight.
+        //
+        // A pinned entry (a host's transaction) is never the victim: its
+        // host would be told NOT_DELIVERED for a frame that may still be
+        // delivered. Hosts are admitted against `ack_slots_free`, so this
+        // only leaves the stack's own frame untracked when every entry is
+        // pinned.
         let mut victim: Option<(usize, u32)> = None;
         #[cfg(not(feature = "adaptive-indirect"))]
         for (i, entry) in self.ack_table.iter().enumerate() {
+            if entry.pinned {
+                continue;
+            }
             let waited = now.wrapping_sub(entry.waiting_since_us);
             if victim.is_none_or(|(_, longest)| waited > longest) {
                 victim = Some((i, waited));
@@ -1102,6 +1137,9 @@ impl<M: MacDriver> ApsLayer<M> {
         {
             let mut closest = u32::MAX;
             for (i, entry) in self.ack_table.iter().enumerate() {
+                if entry.pinned {
+                    continue;
+                }
                 let waited = now.wrapping_sub(entry.waiting_since_us);
                 let remaining = entry.wait_us().saturating_sub(waited);
                 if victim.is_none() || remaining < closest {
@@ -1127,6 +1165,7 @@ impl<M: MacDriver> ApsLayer<M> {
             aps_counter,
             dst_addr,
             confirmed: false,
+            pinned,
             retries: 3,
             waiting_since_us: now,
             original_frame: heapless::Vec::new(),
@@ -1136,6 +1175,25 @@ impl<M: MacDriver> ApsLayer<M> {
         };
         let _ = entry.original_frame.extend_from_slice(frame_bytes);
         Some(idx)
+    }
+
+    /// Pin the next acknowledged unicast's ACK-table entry (`true`) so no
+    /// later transaction evicts it; the caller resets it after the
+    /// APSDE-DATA.request, as with [`Self::set_extended_timeout`]. A host
+    /// interface sets it for the host's own acknowledged unicasts.
+    pub fn set_pin_next_ack(&mut self, pin: bool) {
+        self.pin_next_ack = pin;
+    }
+
+    /// ACK-table entries a new acknowledged unicast can take without
+    /// evicting a transaction that still waits for its ACK.
+    pub fn ack_slots_free(&self) -> usize {
+        let waiting = self
+            .ack_table
+            .iter()
+            .filter(|entry| entry.active && !entry.confirmed)
+            .count();
+        APS_ACK_TABLE_SIZE - waiting
     }
 
     #[cfg(all(test, feature = "router"))]
