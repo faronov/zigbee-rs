@@ -2150,6 +2150,136 @@ fn a_legacy_device_behind_a_router_is_admitted_and_kept_by_default() {
     );
 }
 
+/// NWK command frames the NCP flooded beyond one hop (Route Requests; a
+/// Link Status has radius 1).
+fn route_discovery_broadcasts<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>) -> usize {
+    mac(port)
+        .tx_history()
+        .iter()
+        .filter(|record| {
+            let (header, _) = NwkHeader::parse(record.payload.as_slice()).expect("NWK frame");
+            header.frame_control.frame_type == NwkFrameType::Command as u8
+                && header.dst_addr.0 >= 0xFFFC
+                && header.radius > 1
+        })
+        .count()
+}
+
+/// The field capture (NCP 0.1.4): the host interviewed a device the moment
+/// `EVT_DEVICE_JOINED` arrived, and its `Node_Desc_req` became a Route
+/// Request that the device's parent may not answer while the device is an
+/// unauthenticated child (R22 §4.6.3.2.1). No reply came, and the request
+/// failed with ROUTE_DISCOVERY_FAILED. Now the parent's Update-Device routes
+/// the device through that parent: the request goes there at once, NWK
+/// addressed to the device, with no route discovery.
+#[test]
+fn the_first_unicast_to_a_device_behind_a_router_goes_through_its_parent() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let key = network_key(&port);
+    let router = admitted_router(&mut port);
+    let legacy = ShortAddress(0x23D9);
+    receive(
+        &mut port,
+        router,
+        -60,
+        update_device_join(&key, (router, ROUTER_IEEE), LEGACY_IEEE, legacy, 0x200),
+    );
+    assert!(matches!(
+        port.take_device_event(),
+        Some(DeviceEvent::Joined {
+            decision: joined::ADMITTED,
+            ..
+        })
+    ));
+    mac(&mut port).clear_tx_history();
+
+    let node_desc_req = DataRequest {
+        req_tid: 1,
+        dst: Destination::Nwk(legacy.0),
+        dst_ep: 0,
+        src_ep: 0,
+        profile: 0x0000,
+        cluster: 0x0002,
+        tx_options: 0,
+        radius: 0,
+        asdu: heapless::Vec::from_slice(&[0x01, 0xD9, 0x23]).unwrap(),
+    };
+    let confirm = pollster::block_on(port.send(&node_desc_req)).expect("sent");
+    assert_eq!(confirm.zb_status, 0, "not ROUTE_DISCOVERY_FAILED (0xD0)");
+    steps(&mut port, 2);
+
+    assert_eq!(route_discovery_broadcasts(&mut port), 0, "no Route Request");
+    let history = mac(&mut port).tx_history();
+    let to_router: Vec<_> = history
+        .iter()
+        .filter(|record| matches!(record.dst, MacAddress::Short(_, dst) if dst == router))
+        .collect();
+    assert_eq!(to_router.len(), 1, "the request, to the parent");
+    let (header, _) = NwkHeader::parse(to_router[0].payload.as_slice()).unwrap();
+    assert_eq!(header.dst_addr, legacy);
+    assert_eq!(header.src_addr, ShortAddress::COORDINATOR);
+}
+
+/// A destination without a route is still found by route discovery: the
+/// NCP floods one Route Request to 0xFFFC (R22 §3.4.1.2) and repeats it
+/// `nwkcInitialRREQRetries` times (§3.6.3.5.1), as the same frame. (Before,
+/// it went once, to 0xFFFF.) The request itself fails at once with
+/// ROUTE_DISCOVERY_FAILED; the host retries.
+#[test]
+fn a_unicast_without_a_route_floods_repeated_route_requests_to_0xfffc() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let device = ShortAddress(0x69F5);
+    mac(&mut port).clear_tx_history();
+    let request = DataRequest {
+        req_tid: 2,
+        dst: Destination::Nwk(device.0),
+        dst_ep: 0,
+        src_ep: 0,
+        profile: 0x0000,
+        cluster: 0x0002,
+        tx_options: 0,
+        radius: 0,
+        asdu: heapless::Vec::from_slice(&[0x01, 0xF5, 0x69]).unwrap(),
+    };
+    let status = match pollster::block_on(port.send(&request)) {
+        Ok(confirm) => confirm.zb_status,
+        Err(OpError::Zigbee(status)) => status,
+        Err(other) => panic!("not a Zigbee outcome: {other:?}"),
+    };
+    assert_eq!(status, 0xD0, "ROUTE_DISCOVERY_FAILED while the route forms");
+    // nwkcRREQRetryInterval is 254 ms: step the NCP more often than that.
+    for _ in 0..8 {
+        pollster::block_on(mac(&mut port).delay_micros(300_000));
+        steps(&mut port, 1);
+    }
+    let rreqs: Vec<_> = mac(&mut port)
+        .tx_history()
+        .iter()
+        .filter_map(|record| {
+            let (header, _) = NwkHeader::parse(record.payload.as_slice())?;
+            (header.frame_control.frame_type == NwkFrameType::Command as u8 && header.radius > 1)
+                .then(|| {
+                    (
+                        record.dst,
+                        header.dst_addr,
+                        record.payload.as_slice().to_vec(),
+                    )
+                })
+        })
+        .collect();
+    assert_eq!(rreqs.len(), 4, "nwkcInitialRREQRetries + 1 transmissions");
+    for (mac_dst, nwk_dst, payload) in &rreqs {
+        assert_eq!(
+            *mac_dst,
+            MacAddress::Short(pan(&port), ShortAddress::BROADCAST)
+        );
+        assert_eq!(*nwk_dst, ShortAddress(0xFFFC));
+        assert_eq!(payload, &rreqs[0].2, "the same frame");
+    }
+}
+
 /// `tc_require_key_exchange` 1 restores the BDB behaviour: a device that
 /// does not complete the exchange is removed through its parent. The
 /// setting survives a wipe and a new formation (until the NCP reboots),

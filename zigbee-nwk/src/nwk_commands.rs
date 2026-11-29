@@ -23,6 +23,14 @@ const LINK_STATUS_RADIUS: u8 = 1;
 /// `nwkcRREQRetries`.
 #[cfg(feature = "router")]
 const RREQ_RELAY_RETRIES: u8 = 2;
+/// `nwkcInitialRREQRetries`: repeats of a Route Request this device
+/// originates (R22 §3.6.3.5.1, Table 3-57).
+#[cfg(feature = "router")]
+pub(crate) const RREQ_INITIAL_RETRIES: u8 = 3;
+/// Radius of an originated unicast Route Request: `2 * nwkMaxDepth`, the
+/// default broadcast radius.
+#[cfg(feature = "router")]
+const RREQ_RADIUS: u8 = 30;
 /// `nwkcRREQRetryInterval`.
 #[cfg(feature = "router")]
 pub(crate) const RREQ_RETRY_INTERVAL_US: u32 = 254_000;
@@ -285,31 +293,141 @@ impl<M: MacDriver> NwkLayer<M> {
     }
 
     /// Send a Route Request (RREQ) broadcast with a caller-chosen request ID.
+    ///
+    /// The frame follows R22:
+    ///
+    /// - §3.4.1.2: the NWK destination is `0xFFFC`, the broadcast address
+    ///   for all routers and the coordinator, and the header carries the
+    ///   originator's IEEE address. (End devices drop a Route Request anyway,
+    ///   §3.6.3.5.2; an `0xFFFF` copy would only be buffered for sleepy
+    ///   children by their parents.)
+    /// - §3.4.1.3.1: the destination IEEE address is added when this device
+    ///   knows it ("should always be added if it is known").
+    /// - §3.6.3.5.1: a router or coordinator repeats the broadcast
+    ///   `nwkcInitialRREQRetries` (3) times, `nwkcRREQRetryInterval` (254 ms)
+    ///   apart. The first copy goes on air here, so a MAC failure is still
+    ///   reported to the caller; the repeats are the same frame and MAC
+    ///   handle, carried by [`Self::service_broadcast_tx`] while the receive
+    ///   loop keeps running.
     async fn send_route_request_with_id(
         &mut self,
         rreq_id: u8,
         dest: ShortAddress,
         path_cost: u8,
     ) -> Result<(), NwkStatus> {
-        let rreq = RouteRequest {
-            command_options: 0x00,
-            route_request_id: rreq_id,
-            dst_addr: dest,
-            path_cost,
-            dst_ieee: None,
-        };
+        // Only the serialized payload lives across the transmission below.
         let mut payload = [0u8; 16];
-        let len = rreq.serialize(&mut payload);
+        let len = {
+            let dst_ieee = if is_unicast_address(dest) {
+                self.find_ieee_by_short(dest)
+                    .filter(|ieee| *ieee != [0; 8] && *ieee != [0xFF; 8])
+            } else {
+                None
+            };
+            RouteRequest {
+                command_options: 0x00,
+                route_request_id: rreq_id,
+                dst_addr: dest,
+                path_cost,
+                dst_ieee,
+            }
+            .serialize(&mut payload)
+        };
 
         // Mark discovery in routing table
         self.routing.mark_discovery(dest);
 
+        #[cfg(feature = "router")]
+        {
+            self.originate_route_request(&payload[..len]).await
+        }
+        #[cfg(not(feature = "router"))]
         self.send_nwk_command(
-            ShortAddress::BROADCAST,
+            ALL_ROUTERS_AND_COORDINATOR,
             NwkCommandId::RouteRequest,
             &payload[..len],
         )
         .await
+    }
+
+    /// Put an originated Route Request on air and schedule its
+    /// `nwkcInitialRREQRetries` repeats (see
+    /// [`Self::send_route_request_with_id`]).
+    ///
+    /// A full broadcast schedule costs the repeats, not the request: the
+    /// first copy has already gone out and the discovery stands.
+    #[cfg(feature = "router")]
+    async fn originate_route_request(&mut self, rreq_payload: &[u8]) -> Result<(), NwkStatus> {
+        if !self.joined {
+            return Err(NwkStatus::InvalidRequest);
+        }
+        let seq = self.nib.next_seq();
+        // The header and the assembled command are dead once the frame is
+        // built; scoping them keeps them out of the state saved across the
+        // MAC transmission below (the same as the generic command path).
+        let mut buf = [0u8; crate::nlde::MAX_NWK_FRAME];
+        let total_len = {
+            let header = NwkHeader {
+                frame_control: NwkFrameControl {
+                    frame_type: NwkFrameType::Command as u8,
+                    protocol_version: 0x02,
+                    discover_route: 0,
+                    multicast: false,
+                    security: self.nib.security_enabled,
+                    source_route: false,
+                    dst_ieee_present: false,
+                    src_ieee_present: true,
+                    end_device_initiator: false,
+                },
+                dst_addr: ALL_ROUTERS_AND_COORDINATOR,
+                src_addr: self.nib.network_address,
+                radius: RREQ_RADIUS,
+                seq_number: seq,
+                dst_ieee: None,
+                src_ieee: Some(self.nib.ieee_address),
+                multicast_control: None,
+                source_route: None,
+            };
+            let mut cmd = [0u8; 16];
+            cmd[0] = NwkCommandId::RouteRequest as u8;
+            let cmd_len = 1 + rreq_payload.len();
+            if cmd_len > cmd.len() {
+                return Err(NwkStatus::FrameTooLong);
+            }
+            cmd[1..cmd_len].copy_from_slice(rreq_payload);
+            self.build_nwk_frame(&header, &cmd[..cmd_len], &mut buf)?
+        };
+
+        let request = self.hop_request(ShortAddress::BROADCAST, &buf[..total_len], seq);
+        self.mac
+            .mcps_data(request)
+            .await
+            .map_err(|_| NwkStatus::RouteError)?;
+
+        let deadline_us = self
+            .mac
+            .monotonic_micros()
+            .wrapping_add(RREQ_RETRY_INTERVAL_US);
+        if self
+            .schedule_broadcast(
+                crate::routing::PendingBroadcast {
+                    src: self.nib.network_address,
+                    seq,
+                    frame: heapless::Vec::new(),
+                    retries_left: RREQ_INITIAL_RETRIES,
+                    deadline_us,
+                    sent: true,
+                    rreq: true,
+                    handle: seq,
+                    heard: heapless::Vec::new(),
+                },
+                &buf[..total_len],
+            )
+            .is_err()
+        {
+            log::warn!("[NWK] Broadcast schedule full: Route Request sent without its repeats");
+        }
+        Ok(())
     }
 
     /// Start an AODV route discovery for `dest`.
