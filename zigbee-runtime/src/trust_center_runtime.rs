@@ -174,14 +174,18 @@ pub enum TrustCenterHostEvent {
         parent_address: IeeeAddress,
     },
     /// Key establishment progressed: the device proved it holds the
-    /// network key (its first Request-Key; `result` 0), or answered the
-    /// unique Trust Center link key's Verify-Key (`result` 1 verified, 2
-    /// failed).
+    /// network key (its first authenticated Device_annce or Request-Key,
+    /// whichever comes first; `result` 0), or answered the unique Trust
+    /// Center link key's Verify-Key (`result` 1 verified, 2 failed). A
+    /// legacy device that never starts the link-key exchange only gets
+    /// `result` 0.
     Authorized {
         device_address: IeeeAddress,
         short_address: ShortAddress,
         result: u8,
-        /// The unique TCLK (`true`) or the global default TCLK.
+        /// The device's key with the Trust Center is its own (`true`:
+        /// unique, install-code or provisioned TCLK) or the global default
+        /// TCLK.
         unique_link_key: bool,
     },
 }
@@ -899,7 +903,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         }
         let elapsed_secs = elapsed_total_secs.min(u64::from(u8::MAX)) as u8;
         if elapsed_secs != 0 {
-            let action = self.table.tick(elapsed_secs);
+            let policy = TrustCenterPolicy::from_attributes(device.bdb().attributes());
+            let action = self.table.tick(policy, elapsed_secs);
             self.execute_action(device, action).await?;
             self.discard_abandoned_link_keys()?;
             self.checkpoint_table(device)?;
@@ -1066,10 +1071,30 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             return Ok(());
         }
         let is_router = Some(capabilities & 0x02 != 0);
+        // An authenticated announcement is the device's first use of the
+        // network key it was sent: tell the host that it holds it (the
+        // device is admitted and can be interviewed). A legacy device that
+        // never starts the link-key exchange gives no other signal.
+        #[cfg(feature = "host-passthrough")]
+        let delivered = stored.network_key_pending.then(|| {
+            (
+                stored.device.short_address,
+                holds_unique_link_key(&stored.device),
+            )
+        });
         if stored.is_router != is_router || stored.network_key_pending {
             stored.is_router = is_router;
             stored.network_key_pending = false;
             self.commit()?;
+        }
+        #[cfg(feature = "host-passthrough")]
+        if let Some((short_address, unique_link_key)) = delivered {
+            self.host_events.push(TrustCenterHostEvent::Authorized {
+                device_address: address,
+                short_address,
+                result: 0,
+                unique_link_key,
+            });
         }
         self.initial_key_attempts
             .retain(|(peer, _)| *peer != address);
@@ -1933,14 +1958,17 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         {
             stored.network_key_pending = false;
             #[cfg(feature = "host-passthrough")]
-            let short_address = stored.device.short_address;
+            let (short_address, unique_link_key) = (
+                stored.device.short_address,
+                holds_unique_link_key(&stored.device),
+            );
             self.commit()?;
             #[cfg(feature = "host-passthrough")]
             self.host_events.push(TrustCenterHostEvent::Authorized {
                 device_address: address,
                 short_address,
                 result: 0,
-                unique_link_key: false,
+                unique_link_key,
             });
         }
         self.initial_key_attempts
@@ -2167,20 +2195,21 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         self.install_live_key(device, *address)
     }
 
-    /// `TrustCenterTable::tick` abandons an unfinished voluntary re-key of an
-    /// already verified device without removing the device. Drop the
-    /// persisted replacement as well so it is not resurrected on restore.
+    /// `TrustCenterTable::tick` abandons an unfinished replacement key
+    /// without removing the device: a voluntary re-key of an already
+    /// verified device, or any exchange while
+    /// `bdbTrustCenterRequireKeyExchange` is FALSE (the device keeps its
+    /// admission key). Drop the persisted replacement as well so it is not
+    /// resurrected on restore.
     fn discard_abandoned_link_keys(&mut self) -> Result<(), TrustCenterRuntimeError> {
         let Some(state) = live_mut(&mut self.state, self.live).ok() else {
             return Ok(());
         };
         let mut changed = false;
         for table_device in self.table.devices() {
-            if table_device.key_attributes
-                != zigbee_bdb::trust_center::TrustCenterKeyAttributes::Verified
-                || self
-                    .table
-                    .has_pending_link_key_for(&table_device.ieee_address)
+            if self
+                .table
+                .has_pending_link_key_for(&table_device.ieee_address)
             {
                 continue;
             }
@@ -2574,6 +2603,22 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             self.pending_device_replay_tombstone = Some(address);
             return Ok(());
         }
+        if live_ref(&self.state, self.live)
+            .and_then(|state| state.device(&stored.device.parent_address))
+            .is_none()
+        {
+            // Its parent was revoked first (removed, or reported gone): no
+            // Remove-Device can be addressed to it any more (no short
+            // address, no key). Revoke the device locally, as after a
+            // submitted Remove-Device, rather than fail every poll (which
+            // would stall the Trust Center's deadlines and retries behind
+            // this removal).
+            if self.pending_device_replay_tombstone.is_none() {
+                log::warn!("[TC] Removal without its parent: revoked locally");
+                self.pending_device_replay_tombstone = Some(address);
+            }
+            return Ok(());
+        }
         match self.delivery_progress(TrustCenterDeliveryKind::RemoveDevice, address) {
             DeliveryProgress::Busy => Ok(()),
             DeliveryProgress::Submitted => {
@@ -2863,6 +2908,14 @@ fn reserve_end(start: u32) -> Result<u32, TrustCenterRuntimeError> {
 /// in both directions.
 fn needs_private_key(entry: &zigbee_bdb::trust_center::TrustCenterDevice) -> bool {
     !entry.link_key_known() && (entry.link_key == [0; 16] || entry.link_key == DEFAULT_TC_LINK_KEY)
+}
+
+/// `EVT_DEVICE_AUTHORIZED.link_key_type`: the device was admitted under a
+/// key of its own (install code, provisioned, generated, derived), not the
+/// default global key.
+#[cfg(feature = "host-passthrough")]
+fn holds_unique_link_key(entry: &zigbee_bdb::trust_center::TrustCenterDevice) -> bool {
+    entry.key_origin != zigbee_bdb::trust_center::TrustCenterKeyOrigin::DefaultGlobal
 }
 
 /// A key for a device whose real key is unknown: random, held by nobody
@@ -3583,6 +3636,429 @@ mod tests {
         assert!(runtime.pending_delivery.is_some());
         block_on(runtime.poll(device)).unwrap();
         assert_security_commands_do_not_request_ack(device);
+    }
+
+    /// Run the Trust Center for `secs` seconds of radio time, one poll per
+    /// second.
+    fn run_seconds<S: TrustCenterDeviceStore>(
+        runtime: &mut TrustCenterRuntime<S>,
+        device: &mut ZigbeeDevice<MockMac>,
+        secs: u32,
+    ) {
+        for _ in 0..secs {
+            block_on(device.mac_mut().delay_micros(1_000_000));
+            block_on(runtime.poll(device)).unwrap();
+        }
+    }
+
+    fn lenient(device: &mut ZigbeeDevice<MockMac>) {
+        device
+            .bdb_mut()
+            .attributes_mut()
+            .trust_center_require_key_exchange = false;
+    }
+
+    /// `CHILD_B` joins through the router `CHILD_A` (Update-Device, then
+    /// the tunnelled network key) and announces itself; returns its
+    /// address. `CHILD_A` must already be admitted.
+    fn join_through_router<S: TrustCenterDeviceStore>(
+        runtime: &mut TrustCenterRuntime<S>,
+        device: &mut ZigbeeDevice<MockMac>,
+    ) -> ShortAddress {
+        let child = ShortAddress(0x23D9);
+        device.mac_mut().clear_tx_history();
+        block_on(runtime.handle_indication(
+            device,
+            ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                source_address: CHILD_A,
+                device_address: CHILD_B,
+                device_short_address: child,
+                status: ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
+            }),
+        ))
+        .unwrap();
+        assert_eq!(device.mac().tx_history().len(), 1, "the tunnelled key");
+        runtime
+            .handle_device_announce(device, CHILD_B, child, 0x80)
+            .unwrap();
+        device.mac_mut().clear_tx_history();
+        child
+    }
+
+    /// `address` is admitted at `(parent, short)` on the default global key,
+    /// with no exchange running, in the table, the APS key table and the
+    /// journal alike.
+    fn assert_admitted_on_the_global_key<S: TrustCenterDeviceStore>(
+        runtime: &mut TrustCenterRuntime<S>,
+        device: &ZigbeeDevice<MockMac>,
+        address: IeeeAddress,
+        (parent, short): (IeeeAddress, ShortAddress),
+    ) {
+        let entry = *runtime.table().device(&address).expect("still admitted");
+        assert_eq!(
+            (
+                entry.parent_address,
+                entry.short_address,
+                entry.link_key,
+                entry.key_origin,
+                entry.key_attributes,
+                entry.join_timeout_remaining_secs,
+            ),
+            (
+                parent,
+                short,
+                DEFAULT_TC_LINK_KEY,
+                TrustCenterKeyOrigin::DefaultGlobal,
+                TrustCenterKeyAttributes::Provisional,
+                0,
+            )
+        );
+        assert!(!runtime.table().has_pending_link_key_for(&address));
+        // APS secures what it sends to the device (a Transport-Key on a
+        // Trust Center rejoin) with the global key the device holds.
+        assert_eq!(
+            device
+                .aps()
+                .security()
+                .find_key(&address, ApsKeyType::TrustCenterLinkKey)
+                .unwrap()
+                .key,
+            DEFAULT_TC_LINK_KEY
+        );
+        let persisted = runtime.store_mut().load().unwrap().unwrap();
+        let stored = persisted.device(&address).expect("journaled");
+        assert_eq!(stored.device, entry);
+        assert!(stored.pending_link_key.is_none());
+        assert!(!stored.network_key_pending);
+        assert!(!stored.removal_pending);
+    }
+
+    /// The field failure (a SONOFF SNZB-01 on Z-Stack HA 1.2 behind a Tuya
+    /// router): a legacy device never requests a key. With
+    /// `bdbTrustCenterRequireKeyExchange` FALSE it stays admitted on the
+    /// global key past `bdbTrustCenterNodeJoinTimeout`, no Remove-Device
+    /// goes to its parent, and it survives a coordinator reboot.
+    #[test]
+    fn a_legacy_device_behind_a_router_stays_admitted_without_a_key_exchange() {
+        let (mut device, mut security_store) = coordinator_with_security_store();
+        lenient(&mut device);
+        let parent = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        join(&mut runtime, &mut device, CHILD_A, parent);
+        let child = join_through_router(&mut runtime, &mut device);
+        #[cfg(feature = "host-passthrough")]
+        while runtime.take_host_event().is_some() {}
+
+        run_seconds(&mut runtime, &mut device, 40);
+        assert!(
+            device.mac().tx_history().is_empty(),
+            "no Remove-Device to the parent"
+        );
+        #[cfg(feature = "host-passthrough")]
+        assert_eq!(runtime.take_host_event(), None, "not removed");
+        assert_admitted_on_the_global_key(&mut runtime, &device, CHILD_B, (CHILD_A, child));
+
+        // A coordinator reboot restores it as it was.
+        let mut reboot_store = RamTrustCenterDeviceStore::new();
+        reboot_store
+            .store(&runtime.store_mut().load().unwrap().unwrap())
+            .unwrap();
+        let mut rebooted = restored_coordinator(&mut security_store);
+        lenient(&mut rebooted);
+        restore_child_at(&mut rebooted, CHILD_A, parent);
+        let mut runtime = TrustCenterRuntime::new(reboot_store);
+        block_on(runtime.initialize_with_security_store(&mut rebooted, &mut security_store))
+            .unwrap();
+        run_seconds(&mut runtime, &mut rebooted, 40);
+        assert!(rebooted.mac().tx_history().is_empty());
+        assert_admitted_on_the_global_key(&mut runtime, &rebooted, CHILD_B, (CHILD_A, child));
+
+        // Having missed a network-key switch it Trust-Center-rejoins: it is
+        // admitted again and gets the network key (under the global key).
+        block_on(runtime.handle_indication(
+            &mut rebooted,
+            ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                source_address: CHILD_A,
+                device_address: CHILD_B,
+                device_short_address: child,
+                status: ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin,
+            }),
+        ))
+        .unwrap();
+        assert_eq!(rebooted.mac().tx_history().len(), 1, "the tunnelled key");
+        runtime
+            .handle_device_announce(&rebooted, CHILD_B, child, 0x80)
+            .unwrap();
+        rebooted.mac_mut().clear_tx_history();
+        run_seconds(&mut runtime, &mut rebooted, 20);
+        assert!(rebooted.mac().tx_history().is_empty());
+        assert_admitted_on_the_global_key(&mut runtime, &rebooted, CHILD_B, (CHILD_A, child));
+    }
+
+    /// The BDB default (`bdbTrustCenterRequireKeyExchange` TRUE) is
+    /// unchanged: the same device is removed through its parent.
+    #[test]
+    fn the_bdb_default_still_removes_a_device_that_skips_the_exchange() {
+        let (mut device, _) = coordinator_with_security_store();
+        assert!(device.bdb().attributes().trust_center_require_key_exchange);
+        let parent = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        join(&mut runtime, &mut device, CHILD_A, parent);
+        // The parent completes its own exchange.
+        block_on(runtime.handle_indication(
+            &mut device,
+            ApsmeSecurityIndication::RequestKey(ApsmeRequestKeyIndication {
+                source_address: CHILD_A,
+                key_type: ApsRequestKeyType::TrustCenterLink,
+                partner_address: None,
+            }),
+        ))
+        .unwrap();
+        let key = runtime
+            .live_state()
+            .unwrap()
+            .device(&CHILD_A)
+            .unwrap()
+            .pending_link_key
+            .unwrap()
+            .key;
+        block_on(runtime.handle_indication(
+            &mut device,
+            ApsmeSecurityIndication::VerifyKey(ApsmeVerifyKeyIndication {
+                source_address: CHILD_A,
+                key_type: 0x04,
+                hash: derive_verify_key_hash(&key),
+            }),
+        ))
+        .unwrap();
+        block_on(runtime.poll(&mut device)).unwrap();
+        complete_pending_submission(&mut runtime, &mut device);
+        join_through_router(&mut runtime, &mut device);
+        #[cfg(feature = "host-passthrough")]
+        while runtime.take_host_event().is_some() {}
+
+        run_seconds(&mut runtime, &mut device, 20);
+        assert_eq!(device.mac().tx_history().len(), 1, "Remove-Device");
+        assert!(runtime.table().device(&CHILD_B).is_none());
+        #[cfg(feature = "host-passthrough")]
+        assert!(matches!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Removed {
+                device_address: CHILD_B,
+                parent_address: CHILD_A,
+                ..
+            })
+        ));
+    }
+
+    /// Without a required exchange an R21 device still gets and verifies a
+    /// unique key, exactly as before.
+    #[test]
+    fn an_r21_device_still_completes_the_exchange_when_it_is_optional() {
+        let mut device = coordinator();
+        lenient(&mut device);
+        let short = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        join(&mut runtime, &mut device, CHILD_A, short);
+        #[cfg(feature = "host-passthrough")]
+        assert!(matches!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Joined { admitted: true, .. })
+        ));
+        // Its announcement proves it holds the network key.
+        #[cfg(feature = "host-passthrough")]
+        assert_eq!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Authorized {
+                device_address: CHILD_A,
+                short_address: short,
+                result: 0,
+                unique_link_key: false,
+            })
+        );
+        block_on(runtime.handle_indication(
+            &mut device,
+            ApsmeSecurityIndication::RequestKey(ApsmeRequestKeyIndication {
+                source_address: CHILD_A,
+                key_type: ApsRequestKeyType::TrustCenterLink,
+                partner_address: None,
+            }),
+        ))
+        .unwrap();
+        let pending = runtime
+            .live_state()
+            .unwrap()
+            .device(&CHILD_A)
+            .unwrap()
+            .pending_link_key
+            .unwrap();
+        assert!(pending.transported);
+        assert_ne!(pending.key, DEFAULT_TC_LINK_KEY);
+        // The exchange has its deadline.
+        assert_eq!(
+            runtime
+                .table()
+                .device(&CHILD_A)
+                .unwrap()
+                .join_timeout_remaining_secs,
+            15
+        );
+        run_seconds(&mut runtime, &mut device, 5);
+        block_on(runtime.handle_indication(
+            &mut device,
+            ApsmeSecurityIndication::VerifyKey(ApsmeVerifyKeyIndication {
+                source_address: CHILD_A,
+                key_type: 0x04,
+                hash: derive_verify_key_hash(&pending.key),
+            }),
+        ))
+        .unwrap();
+        block_on(runtime.poll(&mut device)).unwrap();
+        complete_pending_submission(&mut runtime, &mut device);
+        let entry = *runtime.table().device(&CHILD_A).unwrap();
+        assert_eq!(
+            (
+                entry.link_key,
+                entry.key_origin,
+                entry.key_attributes,
+                entry.join_timeout_remaining_secs
+            ),
+            (
+                pending.key,
+                TrustCenterKeyOrigin::GeneratedUnique,
+                TrustCenterKeyAttributes::Verified,
+                0
+            )
+        );
+        assert_eq!(
+            device
+                .aps()
+                .security()
+                .find_key(&CHILD_A, ApsKeyType::TrustCenterLinkKey)
+                .unwrap()
+                .key,
+            pending.key
+        );
+        #[cfg(feature = "host-passthrough")]
+        assert_eq!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Authorized {
+                device_address: CHILD_A,
+                short_address: short,
+                result: 1,
+                unique_link_key: true,
+            })
+        );
+        run_seconds(&mut runtime, &mut device, 30);
+        assert_eq!(runtime.table().device(&CHILD_A), Some(&entry));
+    }
+
+    /// A device that starts the exchange (Request-Key, the key goes out)
+    /// and never verifies it keeps the key it was admitted with: the
+    /// replacement is dropped (in the journal too), the device is not
+    /// removed, and a later exchange starts afresh.
+    #[test]
+    fn an_abandoned_exchange_keeps_the_device_on_its_admission_key() {
+        let mut device = coordinator();
+        lenient(&mut device);
+        let short = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        join(&mut runtime, &mut device, CHILD_A, short);
+        let request_key = ApsmeSecurityIndication::RequestKey(ApsmeRequestKeyIndication {
+            source_address: CHILD_A,
+            key_type: ApsRequestKeyType::TrustCenterLink,
+            partner_address: None,
+        });
+        block_on(runtime.handle_indication(&mut device, request_key)).unwrap();
+        let abandoned = runtime
+            .store_mut()
+            .load()
+            .unwrap()
+            .unwrap()
+            .device(&CHILD_A)
+            .unwrap()
+            .pending_link_key
+            .unwrap();
+        assert!(abandoned.transported);
+        assert!(runtime.table().has_pending_link_key_for(&CHILD_A));
+        #[cfg(feature = "host-passthrough")]
+        while runtime.take_host_event().is_some() {}
+        device.mac_mut().clear_tx_history();
+
+        run_seconds(&mut runtime, &mut device, 30);
+        assert!(device.mac().tx_history().is_empty(), "no Remove-Device");
+        #[cfg(feature = "host-passthrough")]
+        assert_eq!(runtime.take_host_event(), None, "not removed");
+        assert_admitted_on_the_global_key(&mut runtime, &device, CHILD_A, (TC, short));
+        // Its Verify-Key for the abandoned key proves nothing now.
+        block_on(runtime.handle_indication(
+            &mut device,
+            ApsmeSecurityIndication::VerifyKey(ApsmeVerifyKeyIndication {
+                source_address: CHILD_A,
+                key_type: 0x04,
+                hash: derive_verify_key_hash(&abandoned.key),
+            }),
+        ))
+        .unwrap();
+        assert_admitted_on_the_global_key(&mut runtime, &device, CHILD_A, (TC, short));
+
+        // A later Request-Key gets a fresh key, not the abandoned one.
+        block_on(runtime.handle_indication(&mut device, request_key)).unwrap();
+        let fresh = runtime
+            .live_state()
+            .unwrap()
+            .device(&CHILD_A)
+            .unwrap()
+            .pending_link_key
+            .unwrap();
+        assert!(fresh.transported);
+        assert_ne!(fresh.key, abandoned.key);
+    }
+
+    /// A durable removal whose parent was revoked first (power lost between
+    /// the two, or the parent's revocation completing while the
+    /// Remove-Device could not be sent) is completed locally. It used to
+    /// fail the Trust Center's start and every later poll.
+    #[test]
+    fn a_removal_whose_parent_is_gone_completes_locally() {
+        let (mut device, mut security_store) = coordinator_with_security_store();
+        lenient(&mut device);
+        let parent = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        join(&mut runtime, &mut device, CHILD_A, parent);
+        join_through_router(&mut runtime, &mut device);
+        let mut snapshot = runtime.store_mut().load().unwrap().unwrap();
+        snapshot.device_mut(&CHILD_B).unwrap().removal_pending = true;
+        assert!(snapshot.remove(&CHILD_A));
+        let mut reboot_store = RamTrustCenterDeviceStore::new();
+        reboot_store.store(&snapshot).unwrap();
+
+        let mut rebooted = restored_coordinator(&mut security_store);
+        lenient(&mut rebooted);
+        let mut runtime = TrustCenterRuntime::new(reboot_store);
+        block_on(runtime.initialize_with_security_store(&mut rebooted, &mut security_store))
+            .unwrap();
+        assert_eq!(runtime.pending_device_replay_tombstone(), Some(CHILD_B));
+        runtime
+            .complete_pending_device_revocation(&mut rebooted, CHILD_B)
+            .unwrap();
+        assert!(runtime.table().device(&CHILD_B).is_none());
+        assert!(
+            runtime
+                .store_mut()
+                .load()
+                .unwrap()
+                .unwrap()
+                .device(&CHILD_B)
+                .is_none()
+        );
+        assert!(rebooted.mac().tx_history().is_empty());
+        run_seconds(&mut runtime, &mut rebooted, 5);
     }
 
     fn assert_security_commands_do_not_request_ack(device: &ZigbeeDevice<MockMac>) {
@@ -5794,6 +6270,16 @@ mod tests {
                 parent_address: TC,
                 status: ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
                 admitted: true,
+            })
+        );
+        // Its authenticated announcement: it holds the network key.
+        assert_eq!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Authorized {
+                device_address: CHILD_A,
+                short_address: short_a,
+                result: 0,
+                unique_link_key: false,
             })
         );
         assert_eq!(runtime.take_host_event(), None);

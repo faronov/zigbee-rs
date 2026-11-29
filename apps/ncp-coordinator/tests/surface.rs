@@ -3509,3 +3509,120 @@ fn a_reloaded_child_ages_out_at_its_persisted_timeout() {
         "aged-out children leave the durable table"
     );
 }
+
+/// The `LinkBlock` of `ieee`'s `DEVICE` record in an export stream.
+fn exported_link(stream: &[u8], ieee: [u8; 8]) -> Option<(Vec<u8>, u8, u8)> {
+    RawRecords::new(stream).find_map(|item| {
+        let (_, tlv) = item.unwrap();
+        match zigbee_zrhp::codec::Reader::new(tlv)
+            .read::<Record<'_>>()
+            .unwrap()
+        {
+            Record::Device(device) if device.ieee.0 == ieee => device
+                .link
+                .map(|link| (link.key.to_vec(), link.origin, link.attrs)),
+            _ => None,
+        }
+    })
+}
+
+/// A legacy device (admitted on the global key, no link-key exchange) goes
+/// through a backup with its key: exported as origin 0 / provisional, and
+/// restored on the global key, also when a host relabelled it "imported,
+/// verified" (zigpy and herdsman import every OCB key that way), instead of
+/// with an unknown key. Origin 0 with another key is refused.
+#[test]
+fn a_legacy_device_keeps_the_global_key_through_backup_and_restore() {
+    use zigbee_bdb::trust_center::{TrustCenterKeyAttributes, TrustCenterKeyOrigin};
+    const GLOBAL: [u8; 16] = *b"ZigBeeAlliance09";
+    const LEGACY: [u8; 8] = [0xC7, 0x42, 0xEE, 0x22, 0x00, 0x4B, 0x12, 0x00];
+    const BOGUS: [u8; 8] = [0x31; 8];
+    setup!(ncp, host, port, platform, pipe, log, now, exchange);
+    let form = host.request(&form_request(0x5EA7, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let stream = export_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+    );
+    let device = |ieee: [u8; 8], key: [u8; 16], origin: u8, attrs: u8| {
+        tlv(&Record::Device(DeviceRecord {
+            ieee: Ieee(ieee),
+            nwk: 0x23D9,
+            flags: 0,
+            child: None,
+            link: Some(LinkBlock {
+                key,
+                key_seq: 0,
+                attrs,
+                origin,
+                tx_counter: 0,
+                rx_floor: 0,
+            }),
+        }))
+    };
+    let commit = restore_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+        &stream,
+        &[
+            device(LEGACY, GLOBAL, 3, 2),
+            device(BOGUS, [0x11; 16], 0, 0),
+        ],
+    );
+    assert_eq!(
+        (commit.link_keys_on_ncp, commit.link_keys_host_backed),
+        (1, 1)
+    );
+    let record = *port.app().tc_table().device(&LEGACY).expect("restored");
+    assert_eq!(
+        (record.link_key, record.key_origin, record.key_attributes),
+        (
+            GLOBAL,
+            TrustCenterKeyOrigin::DefaultGlobal,
+            TrustCenterKeyAttributes::Provisional
+        )
+    );
+    assert!(port.app().tc_table().device(&BOGUS).is_none());
+
+    // Exported with the global key, and restored the same way again.
+    let again = export_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+    );
+    assert_eq!(exported_link(&again, LEGACY), Some((GLOBAL.to_vec(), 0, 0)));
+    restore_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+        &again,
+        &[],
+    );
+    let record = *port.app().tc_table().device(&LEGACY).expect("restored");
+    assert_eq!(
+        (record.key_origin, record.key_attributes),
+        (
+            TrustCenterKeyOrigin::DefaultGlobal,
+            TrustCenterKeyAttributes::Provisional
+        )
+    );
+}

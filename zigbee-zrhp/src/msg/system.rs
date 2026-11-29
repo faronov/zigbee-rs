@@ -152,6 +152,12 @@ pub mod config {
     /// `child_poll_interval_ms` (`u16`, 250..=60000, default 2000): the
     /// shortest time between two `EVT_CHILD_POLL` of one child.
     pub const CHILD_POLL_INTERVAL_MS: u16 = 0x000B;
+    /// `tc_require_key_exchange` (`u8` 0/1, default 0, volatile):
+    /// `bdbTrustCenterRequireKeyExchange`. 1 removes a joined device that
+    /// does not complete the Trust Center link-key exchange within the join
+    /// timeout (BDB default, strict); 0 admits legacy devices that never
+    /// request a key on the global key.
+    pub const TC_REQUIRE_KEY_EXCHANGE: u16 = 0x000C;
 }
 
 /// `SYS_RESET` confirm word for factory reset ("FRES").
