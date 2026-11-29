@@ -565,7 +565,8 @@ pub struct BdbAttributes {
     /// TC join timeout in seconds (default: 15)
     pub trust_center_node_join_timeout: u8,
 
-    /// Whether TC requires link key exchange (default: true)
+    /// bdbTrustCenterRequireKeyExchange (BDB default: true; the ZRHP
+    /// coordinator NCP sets false so legacy devices are not removed)
     pub trust_center_require_key_exchange: bool,
 
     /// Steering retry budget (default: 5)

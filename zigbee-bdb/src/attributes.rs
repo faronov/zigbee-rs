@@ -264,8 +264,17 @@ pub struct BdbAttributes {
     /// Timeout (seconds) for a joining node to complete TC link key exchange.
     pub trust_center_node_join_timeout: u8,
 
-    /// Whether the Trust Center requires the joining device to complete
-    /// a Trust Center link key exchange before being fully admitted.
+    /// `bdbTrustCenterRequireKeyExchange` (BDB 3.0.1 Table 5, default TRUE):
+    /// whether the Trust Center requires a joining device to complete a
+    /// Trust Center link key exchange within
+    /// [`Self::trust_center_node_join_timeout`]. TRUE removes a device that
+    /// does not (the BDB behaviour certification tests expect, kept as the
+    /// default for every role). FALSE admits it on the key it joined with:
+    /// legacy (pre-R21, HA 1.2) devices never request a key, so a hub
+    /// coordinator must not require one. The ZRHP coordinator NCP sets FALSE
+    /// (host config `tc_require_key_exchange`), as EmberZNet and Z-Stack
+    /// coordinators under Zigbee2MQTT/ZHA do. A device that starts the
+    /// exchange still gets and verifies a unique key either way.
     pub trust_center_require_key_exchange: bool,
 
     /// Number of steering attempts remaining.
@@ -301,6 +310,7 @@ impl Default for BdbAttributes {
             tc_link_key_exchange_attempts_max: 3,
             tc_link_key_exchange_method: TcLinkKeyExchangeMethod::ApsRequestKey,
             trust_center_node_join_timeout: 15,
+            // BDB default; the coordinator NCP overrides it (see the field).
             trust_center_require_key_exchange: true,
             steering_attempts_remaining: 5,
         }

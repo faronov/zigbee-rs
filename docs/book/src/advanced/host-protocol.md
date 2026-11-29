@@ -1261,6 +1261,7 @@ Config IDs (v1):
 | `0x0009` | `coex_enable` (0/1; volatile, default 0; only when `PTA_COEX`; the embedded hub drives it from its Wi-Fi state, 11.5; reads 0 once the NCP has turned PTA off after an OS-adapter fault, and setting 1 then fails with `FAILURE` until the next boot) |
 | `0x000A` | `coex_tx_priority_mask` (bit0 MAC ACK frames, bit1 GP timed TX, bit2 TC/key transport, bit3 all) |
 | `0x000B` | `child_poll_interval_ms` (`u16`, 250..=60000, default 2000; volatile; only with `CHILD_POLL_EVENTS`, else `UNSUPPORTED_COMMAND`): the shortest time between two `EVT_CHILD_POLL` of one child (7.2) |
+| `0x000C` | `tc_require_key_exchange` (`u8` 0/1, default 0; volatile): `bdbTrustCenterRequireKeyExchange`. 0 admits a device that never starts the Trust Center link-key exchange (legacy, pre-R21 devices) on the global key; 1 removes a joined device that has not completed the exchange within the join timeout (15 s), the BDB default. Devices that start the exchange get and verify a unique key either way (7.5). Set it before `NWK_INIT`/`NWK_FORM` after every `EVT_NCP_READY`; it survives `NWK_LEAVE_RESET` and formations, not a reboot. `UNSUPPORTED_COMMAND` from an NCP without the setting (before NCP 0.1.5, which always required the exchange) |
 
 `reset_reason` values: 0 unknown, 1 power-on, 2 software, 3 watchdog, 4
 brown-out, 5 firmware update, 6 fatal, 7 host request, 8 host EN/BOOT line
@@ -1303,8 +1304,8 @@ has RTS/CTS wired (`UART_FLOW_CONTROL` capability semantics, 11.5).
 | `0x010D` | `NWK_GROUP_MEMBERSHIP` | `u8 op (1 add, 2 remove, 3 clear), u16 group, u8 ep` | — Needs the network up. `ep` 1..=240 or the GP endpoint 242, `group` ≤ `0xFFF7`. Remove is idempotent; clear removes `ep` from every group (`group` ignored). `NO_SPACE` when the table is full. Persisted with the APS tables. Hosts read the table with `TBL_READ` of table `0x0D` (`APS_GROUP` records, 8.5) and back it up with `BKP_EXPORT_BEGIN` flags bit3 (9.5). | E (APS group table, 16 groups × 8 endpoints, capacity 9 `group_table`; capability bit 17, reads and backup bit 24) |
 | `0x010E` | `NWK_REMOVE_DEVICE` | `u16 nwk, [8] ieee, u8 flags (bit0 rejoin, bit1 remove children, bit2 TC remove via parent)` | — | E (TC Remove-Device/leave journal) + P |
 | `0x0180` | `EVT_NETWORK_STATE` | `u8 state (0 down, 1 forming, 2 up, 3 leaving), u8 reason, u8 zb_status, u16 req_tid` | event | N |
-| `0x0181` | `EVT_DEVICE_JOINED` | `u16 nwk, [8] ieee, u16 parent_nwk, u8 join_type (0 association, 1 secured rejoin, 2 unsecured/TC rejoin, 3 direct), u8 capability, u8 decision (0 admitted, 1 denied)` | event | E (`TrustCenterHostEvent::Joined`: one event per Trust Center Update-Device join decision, through any parent including the NCP itself; `capability` is reconstructed from the neighbour entry for a child of the NCP and 0 for a device that joined through another parent; `parent_nwk` `0xFFFF` when unknown. `Device_annce` is forwarded as an indication, not as this event) |
-| `0x0182` | `EVT_DEVICE_AUTHORIZED` | `u16 nwk, [8] ieee, u8 result (0 key delivered, 1 TCLK verified, 2 failed), u8 link_key_type` | event | E (`TrustCenterHostEvent::Authorized`: result 0 when the device first uses the network key (its Request-Key) while no TCLK exchange already closed it, 1/2 at the Verify-Key decision; `link_key_type` 0 global default TCLK, 1 unique TCLK) |
+| `0x0181` | `EVT_DEVICE_JOINED` | `u16 nwk, [8] ieee, u16 parent_nwk, u8 join_type (0 association, 1 secured rejoin, 2 unsecured/TC rejoin, 3 direct), u8 capability, u8 decision (0 admitted, 1 denied)` | event | E (`TrustCenterHostEvent::Joined`: one event per Trust Center Update-Device join decision, through any parent including the NCP itself; `capability` is reconstructed from the neighbour entry for a child of the NCP and 0 for a device that joined through another parent; `parent_nwk` `0xFFFF` when unknown. Sent at once, never held back for a key exchange. `Device_annce` is forwarded as an indication, not as this event) |
+| `0x0182` | `EVT_DEVICE_AUTHORIZED` | `u16 nwk, [8] ieee, u8 result (0 key delivered, 1 TCLK verified, 2 failed), u8 link_key_type` | event | E (`TrustCenterHostEvent::Authorized`: result 0 when the device first uses the network key it was sent (its first authenticated `Device_annce`, also relayed through its parent, or its Request-Key, whichever comes first; NCP 0.1.5 and later, before only a Request-Key that came first), 1/2 at the Verify-Key decision; `link_key_type` 0 global default TCLK, 1 a key of the device's own (unique, install-code or provisioned TCLK). A legacy device that never starts the link-key exchange gets result 0 only. Hosts may interview a device at result 0; they should not wait for 1) |
 | `0x0183` | `EVT_DEVICE_LEFT` | `u16 nwk, [8] ieee, u8 flags (bit0 rejoin, bit1 removed by TC, bit2 reported by parent), u8 reason (0 unknown, 1 NWK Leave heard by the NCP, 2 parent's Update-Device "device left", 3 Trust Center removal, 4 child of the NCP aged out)` | event | E (NWK Leave indications of neighbours with the rejoin bit and aged-out children: `NwkLayer::take_host_departure`; parent reports and removals: `TrustCenterHostEvent`; `ieee` all zero when unknown. A child of the NCP is reported once, from its Leave) |
 | `0x0184` | `EVT_ADDRESS_CHANGED` | `[8] ieee, u16 old_nwk, u16 new_nwk, u8 cause (0 announce, 1 conflict)` | event | P |
 | `0x0185` | `EVT_ROUTE_RECORD` | `u16 src_nwk, [8] src_ieee (0 if unknown), u8 n, n×u16 relays` (Route Record order: entry 0 is nearest the originator) | event | P (route-record receive exists) |
@@ -1562,7 +1563,7 @@ Go hub's generic interviewer already do.
 | ID | Name | Request payload | Response after `status` | Map |
 |---|---|---|---|---|
 | `0x0401` | `SEC_GET_NETWORK_KEY` | `u8 which (0 active, 1 alternate)` | `[16] key, u8 seq, u32 nwk_fc_limit` (`ACCESS_DENIED` if export is locked) | P (`SecurityStateJournal` holds it; the read API is N) |
-| `0x0402` | `SEC_SET_TC_POLICY` | `u8 allow_join (0 deny, 1 global TCLK, 2 install code only), u8 require_tclk_update, u8 allow_tc_rejoin, u8 allow_app_link_keys, u16 join_timeout_s` | — | P (BDB TC fields, `allow/deny_application_key_request`) |
+| `0x0402` | `SEC_SET_TC_POLICY` | `u8 allow_join (0 deny, 1 global TCLK, 2 install code only), u8 require_tclk_update, u8 allow_tc_rejoin, u8 allow_app_link_keys, u16 join_timeout_s` | — | P (BDB TC fields, `allow/deny_application_key_request`). Not implemented by the NCPs (`UNSUPPORTED_COMMAND`); `require_tclk_update` is config `0x000C` (`tc_require_key_exchange`) |
 | `0x0403` | `SEC_ADD_INSTALL_CODE` | `[8] ieee, u8 len (8/10/14/18), code[]` (includes CRC, little-endian) | `[16] derived_key`; the host stores it (section 8). Needs the network up; a wrong length or CRC is `INVALID_PARAMETER`. Capability bit 3. | E (`provision_install_code`, `derive_install_code_key`) |
 | `0x0404` | `SEC_ADD_LINK_KEY` | `[8] ieee, [16] key, u8 key_type (1 TCLK unique, 3 application), u8 attrs, u32 rx_floor, u8 flags (bit0 temporary until join)` | — Needs the network up. The ESP32/CC26x2 NCP takes `key_type` 1 with `rx_floor` 0 (origin "imported"); type 3 or a floor is `UNSUPPORTED_COMMAND` (`TBL_PUSH` and restore carry them). It has no temporary keys: bit0 keeps the key like any provisioned one until `TBL_INVALIDATE` or a wipe. | E (`provision_link_key`) + N (floors/attributes import) |
 | `0x0405` | `SEC_REMOVE_LINK_KEY` | `[8] ieee` | — | P |
@@ -1628,6 +1629,41 @@ Go hub's generic interviewer already do.
 - **Not used for new networks** (decision N3). A network formed by
   zigbee-rs uses only random per-device TCLKs, never derived ones. Hashed
   mode exists only to keep EZSP-migrated devices working.
+
+**Devices that never exchange a link key** (`bdbTrustCenterRequireKeyExchange`,
+config `0x000C`). Zigbee 3.0 (R21+) joiners ask the Trust Center for a
+unique link key (Request-Key, then Verify-Key) after they join. Legacy
+devices (pre-R21, HA 1.2: older SONOFF, Xiaomi/Aqara, Osram, many Tuya
+devices) never do; they keep the default global key. EmberZNet and Z-Stack
+coordinators under Zigbee2MQTT and ZHA admit them.
+
+- **NCP default: not required** (`tc_require_key_exchange` 0, NCP 0.1.5).
+  A device admitted on the global key stays admitted without a deadline.
+  Firmware before 0.1.5 required the exchange (the BDB default) and
+  removed such a device with Remove-Device to its parent about 15 s after
+  it joined; the device then rejoined and was removed again.
+- **Devices that do exchange.** A Request-Key still gets a fresh unique
+  key, Verify-Key commits it, and the device continues on it (verified),
+  whatever the setting.
+- **An abandoned exchange.** If the device does not verify the key within
+  the join timeout (15 s), the Trust Center drops the replacement and keeps
+  the device on the key it was admitted with (provisional). With the
+  setting at 1 it removes the device. A device that installed the new key
+  but whose Verify-Key was lost would then disagree with the Trust Center
+  on APS-secured commands. BDB joiners treat an unconfirmed exchange as
+  failed and leave, so they rejoin on the global key.
+- **Later APS security.** The Trust Center uses the device's key for
+  everything it APS-secures to it; for a legacy device that is the global
+  key. A Trust Center rejoin (after a missed network-key switch) is
+  answered with the network key under it.
+- **Persistence.** The device's record (global key, provisional, location)
+  is journaled like any other and survives a reboot. A backup exports it
+  with a link block of origin 0 (global) and attributes 0 (provisional), so
+  a restore registers it on the global key again (9.3) instead of with an
+  unknown key.
+- **Setting it to 1** (strict) affects later admissions only: devices
+  already admitted keep their standing. A device whose deadline started
+  under 1 is kept if the setting is 0 when the deadline expires.
 
 **Secured rejoins of devices the Trust Center does not know.** A device
 that rejoins secured with the current network key has proved it holds that
@@ -2725,6 +2761,16 @@ Child info: `u8 capability, u8 timeout_exp`.
 Link block: `[16] key, u8 key_seq, u8 attrs (0 provisional, 1 unverified,
 2 verified), u8 origin (0 global, 1 install code, 2 TC generated, 3
 imported/host, 4 EZSP-hashed derived), u32 tx_counter, u32 rx_floor`.
+
+- **The global key.** Since NCP 0.1.5 a device admitted on the default
+  global key (a legacy device that never exchanged a link key, 7.5) is
+  exported with a link block: the global key, origin 0, attributes 0.
+  Before, such a device was listed without a link block.
+- **Import.** A link block whose key is the global TCLK registers the
+  device on the global key (origin 0, provisional), whatever origin and
+  attributes it carries, since hosts may relabel imported keys. Origin 0
+  with any other key is invalid (the record's key is not installed). A
+  `DEVICE` without a link block is registered with an unknown key (7.5).
 
 `tx_counter` is **informational**, because outgoing APS counters are global
 (8.4):
@@ -3829,7 +3875,7 @@ does today and a proposed change.
 | H1 | Extended PAN ID byte order in herdsman's `coordinator_backup.json` is adapter-specific, and 9.1 does not list it. The `ember` adapter writes the EZSP byte array, i.e. on-air order (its `getNetworkParameters` reverses it for display); `zstack` writes the reversed NIB value, i.e. big-endian as OCB requires. herdsman only compares `extended_pan_id` with `networkOptions.extendedPanID` byte for byte. | Treats the OCB hex as big-endian (OCB), and `extendedPanID` in the same order; on air it sends the reverse. | Add the quirk to the 9.1 table ("Z2M ember backups: EPID in on-air order") once a real ember-written file confirms it. A ZRHP host importing a herdsman file with `internal.ezspVersion` should then reverse the EPID, or ask. |
 | H2 | 12.3 needs a Zigbee2MQTT change too, not only herdsman: Z2M validates `serial.adapter` against an enum in `lib/util/settings.schema.json` and types it as a union in `lib/types/api.ts`, so stock Z2M neither accepts nor compiles `adapter: zrhp`. | `scripts/zrhp/build-z2m.sh` and `docker/zrhp-z2m` add `zrhp` to the enum and the union, and make the fork the only zigbee-herdsman of the tree (pnpm override, also for zigbee-herdsman-converters). | Mention the Z2M schema patch in 12.3 "Placement". |
 | H3 | USB discovery by VID/PID (12.3): `303a:1001` and the product string "USB JTAG/serial debug unit" are fixed by the ESP32 silicon for every USB-Serial-JTAG firmware, so they cannot identify a ZRHP NCP. | No USB fingerprint; `adapter: zrhp` and `port` are required. | Drop VID/PID discovery from 12.3, or define discovery as a ZRHP probe (`RESET_REQ` → `RESET_ACK`, 12.2) on Espressif ports only. |
-| H4 | `EVT_DEVICE_JOINED` is emitted at the Trust Center decision, before the key exchange, while herdsman starts the interview on `deviceJoined`. | Emits `deviceJoined` on `EVT_DEVICE_AUTHORIZED` (or 5 s after the join, or at once for a secured rejoin). | State in 7.2 that hosts should start device traffic after `EVT_DEVICE_AUTHORIZED`, and whether it is guaranteed for joins through a router and for TC rejoins. |
+| H4 | `EVT_DEVICE_JOINED` is emitted at the Trust Center decision, before the key exchange, while herdsman starts the interview on `deviceJoined`. | Emits `deviceJoined` on `EVT_DEVICE_AUTHORIZED` (or 5 s after the join, or at once for a secured rejoin). | Resolved in NCP 0.1.5: `EVT_DEVICE_AUTHORIZED` result 0 follows the device's first authenticated `Device_annce` (7.2), for joins through a router, for Trust Center rejoins and for legacy devices that never exchange a link key, which before got no `EVT_DEVICE_AUTHORIZED` at all. A host that waits for it should still keep a fallback timer, since an announcement can be lost. |
 | H5 | `HOST_SINK` (7.11): GP Notifications groupcast to `0x0B84` reach the host only if the GP endpoint is in that group, which the NCP does only for groups of its own Proxy Table; `NWK_GROUP_MEMBERSHIP` is `UNSUPPORTED_COMMAND`. Proxies paired by an earlier sink (or before the NCP's own proxy saw the Pairing) are not heard. | Sends `GP_SINK_CONFIG{mode 0, group 0x0B84}` and `NWK_GROUP_MEMBERSHIP{add, 0x0B84, 242}` (tolerating `UNSUPPORTED_COMMAND`). | In `HOST_SINK`, the NCP joins endpoint 242 to `GP_SINK_CONFIG.group` (and implement `NWK_GROUP_MEMBERSHIP`). |
 | H6 | Commands herdsman needs that the NCP answers `UNSUPPORTED_COMMAND`: `NWK_CHANGE_CHANNEL` (Z2M changes the channel when `channel` differs from the NCP at a `resumed` start), `DIAG_GET_NEIGHBORS`/`DIAG_GET_ROUTES` (the coordinator's Mgmt_Lqi/Mgmt_Rtg for the network map), `SEC_ADD_INSTALL_CODE`/`SEC_ADD_LINK_KEY`, `NWK_SET_TX_POWER`, `NWK_PERMIT_JOIN` with a router target. | Channel change fails with an explicit error; empty coordinator tables; install codes fall back to `TBL_PUSH` of a pinned `DEVICE` record with the derived key; permit join on one router is sent as ZDO Mgmt_Permit_Joining_req to it. | Implementation gaps (as Z10); `NWK_CHANGE_CHANNEL` first, since a Z2M configuration change triggers it. |
 | H7 | Restore when the backup's coordinator IEEE differs and the NCP lacks `IEEE_REWRITABLE` (the simulator; any product without the identity item): zigpy refuses (`CannotWriteNetworkSettings`), herdsman has no such step. | Restores under the NCP's own IEEE and moves `tc_address` with it (`NODE.flags` bit0 clear), with a warning; herdsman then updates the coordinator's IEEE in its database. | Say in 9.4 rule 7 what a host without a refusal path does. |

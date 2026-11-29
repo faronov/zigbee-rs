@@ -159,12 +159,14 @@ pub enum DeviceEvent {
         reason: u8,
     },
     /// `EVT_DEVICE_AUTHORIZED`: 0 network key delivered (the device used
-    /// it), 1 unique TCLK verified, 2 TCLK verification failed.
+    /// it: its first authenticated Device_annce or Request-Key), 1 unique
+    /// TCLK verified, 2 TCLK verification failed.
     Authorized {
         nwk: u16,
         ieee: [u8; 8],
         result: u8,
-        /// 0 global default TCLK, 1 unique TCLK.
+        /// 0 global default TCLK, 1 a key of the device's own (unique,
+        /// install-code or provisioned TCLK).
         link_key_type: u8,
     },
 }
@@ -315,6 +317,17 @@ pub trait CoordinatorPort {
     /// Polls the stack's bounded queue lost since the last call.
     fn take_child_polls_dropped(&mut self) -> u32 {
         0
+    }
+    /// `tc_require_key_exchange` (config `0x000C`,
+    /// `bdbTrustCenterRequireKeyExchange`): whether the Trust Center removes
+    /// a joined device that does not complete the TCLK exchange within the
+    /// join timeout. `None` when the port has no Trust Center policy.
+    fn key_exchange_required(&self) -> Option<bool> {
+        None
+    }
+    /// Set [`Self::key_exchange_required`] (volatile).
+    fn set_key_exchange_required(&mut self, _required: bool) -> Result<(), OpError> {
+        Err(OpError::Unsupported)
     }
 
     /// Resume the network from NV, then raise the outgoing counters to the
@@ -665,13 +678,15 @@ pub struct DeviceView {
     pub link: Option<LinkView>,
 }
 
-/// A device's unique Trust Center link key.
+/// A device's Trust Center link key: its own, or the default global key
+/// (origin 0) of a device admitted without a link-key exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkView {
     pub key: [u8; 16],
     /// 0 provisional, 1 unverified, 2 verified.
     pub attrs: u8,
-    /// 0 global, 1 install code, 2 TC generated, 3 imported/host.
+    /// 0 global, 1 install code, 2 TC generated, 3 imported/host, 4 EZSP
+    /// hashed.
     pub origin: u8,
     pub rx_floor: u32,
 }

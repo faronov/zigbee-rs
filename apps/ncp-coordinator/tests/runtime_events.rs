@@ -294,15 +294,27 @@ fn network_key<A: TcApp>(port: &TcPort<A>) -> [u8; 16] {
 
 /// Associate an rx-on end device with the NCP through the MAC.
 fn associate<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>, ieee: [u8; 8]) -> ShortAddress {
+    associate_as(
+        port,
+        ieee,
+        CapabilityInfo {
+            device_type_ffd: false,
+            mains_powered: true,
+            rx_on_when_idle: true,
+            security_capable: true,
+            allocate_address: true,
+        },
+    )
+}
+
+/// Associate a device with `capability` with the NCP through the MAC.
+fn associate_as<A: TcApp<Mac = MockMac>>(
+    port: &mut TcPort<A>,
+    ieee: [u8; 8],
+    capability: CapabilityInfo,
+) -> ShortAddress {
     pollster::block_on(port.permit_join(60, 0x0000)).unwrap();
     let pan = pan(port);
-    let capability = CapabilityInfo {
-        device_type_ffd: false,
-        mains_powered: true,
-        rx_on_when_idle: true,
-        security_capable: true,
-        allocate_address: true,
-    };
     mac(port).enqueue_command_event(MacCommandEvent::AssociationRequest(
         MlmeAssociateIndication {
             device_address: ieee,
@@ -1862,5 +1874,372 @@ fn child_polls_are_capped_globally() {
     assert_eq!(
         reported,
         late.iter().map(|&nwk| (nwk, 0, 1)).collect::<Vec<_>>()
+    );
+}
+
+// ── Legacy devices: no link-key exchange (config `tc_require_key_exchange`) ──
+
+/// A Tuya-style router (its EUI-64, on-air byte order).
+const ROUTER_IEEE: [u8; 8] = [0x5C, 0xB3, 0xFE, 0xDF, 0xAC, 0x38, 0xC1, 0xA4];
+/// A SONOFF SNZB-01 (Z-Stack HA 1.2): it never requests a link key.
+const LEGACY_IEEE: [u8; 8] = [0xC7, 0x42, 0xEE, 0x22, 0x00, 0x4B, 0x12, 0x00];
+
+/// An APS command from `router` to the NCP, APS-secured with `link_key`
+/// (data key, extended nonce) and NWK-secured with the network key.
+fn router_aps_command(
+    key: &[u8; 16],
+    router: (ShortAddress, [u8; 8]),
+    link_key: &[u8; 16],
+    counter: u32,
+    command: &[u8],
+) -> MacFrame {
+    let header = ApsHeader {
+        frame_control: ApsFrameControl {
+            frame_type: ApsFrameType::Command as u8,
+            delivery_mode: ApsDeliveryMode::Unicast as u8,
+            security: true,
+            ..Default::default()
+        },
+        aps_counter: counter as u8,
+        ..Default::default()
+    };
+    let security_header = ApsSecurityHeader {
+        security_control: (KEY_ID_DATA_KEY << 3) | (1 << 5),
+        frame_counter: counter,
+        source_address: Some(router.1),
+        key_seq_number: None,
+    };
+    let mut aps = [0u8; 96];
+    let header_len = header.serialize(&mut aps);
+    let security_len = security_header.serialize(&mut aps[header_len..]);
+    let aad_len = header_len + security_len;
+    let mut authenticated = [0u8; 32];
+    authenticated[..aad_len].copy_from_slice(&aps[..aad_len]);
+    authenticated[header_len] |= SEC_LEVEL_ENC_MIC_32;
+    let encrypted = ApsSecurity::new()
+        .encrypt(
+            &authenticated[..aad_len],
+            command,
+            link_key,
+            &security_header,
+        )
+        .unwrap();
+    aps[aad_len..aad_len + encrypted.len()].copy_from_slice(&encrypted);
+    secured_nwk_frame(
+        key,
+        NwkFrameType::Data,
+        router,
+        ShortAddress(0),
+        counter,
+        &aps[..aad_len + encrypted.len()],
+    )
+}
+
+/// The router's Update-Device "standard device unsecured join" for
+/// `device` at `short`, secured with the global key the router (itself a
+/// legacy-admitted device) holds.
+fn update_device_join(
+    key: &[u8; 16],
+    router: (ShortAddress, [u8; 8]),
+    device: [u8; 8],
+    short: ShortAddress,
+    counter: u32,
+) -> MacFrame {
+    let mut command = [0u8; 12];
+    command[0] = 0x06; // Update-Device
+    command[1..9].copy_from_slice(&device);
+    command[9..11].copy_from_slice(&short.0.to_le_bytes());
+    command[11] = 0x01; // standard device unsecured join
+    router_aps_command(key, router, &DEFAULT_TC_LINK_KEY, counter, &command)
+}
+
+/// The Device_annce of `device` (at `short`, behind `router`) as the
+/// router relays it: NWK source the device, re-secured by the router.
+fn relayed_device_annce(
+    key: &[u8; 16],
+    router: (ShortAddress, [u8; 8]),
+    device: [u8; 8],
+    short: ShortAddress,
+    counter: u32,
+) -> MacFrame {
+    let header = ApsHeader {
+        frame_control: ApsFrameControl {
+            frame_type: ApsFrameType::Data as u8,
+            delivery_mode: ApsDeliveryMode::Broadcast as u8,
+            ..Default::default()
+        },
+        dst_endpoint: Some(0),
+        cluster_id: Some(0x0013),
+        profile_id: Some(0),
+        src_endpoint: Some(0),
+        aps_counter: counter as u8,
+        ..Default::default()
+    };
+    let mut aps = [0u8; 64];
+    let len = header.serialize(&mut aps);
+    let mut payload = vec![0x21];
+    payload.extend_from_slice(&short.0.to_le_bytes());
+    payload.extend_from_slice(&device);
+    payload.push(0x80); // sleepy RFD
+    aps[len..len + payload.len()].copy_from_slice(&payload);
+    secured_nwk_frame(
+        key,
+        NwkFrameType::Data,
+        (short, router.1),
+        ShortAddress(0xFFFD),
+        counter,
+        &aps[..len + payload.len()],
+    )
+}
+
+/// Run the NCP for `secs` seconds of radio time, a step per second.
+fn run_seconds<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>, secs: u32) {
+    for _ in 0..secs {
+        pollster::block_on(mac(port).delay_micros(1_000_000));
+        steps(port, 1);
+    }
+}
+
+/// Unicast frames the NCP sent to `short` (a Remove-Device for a child of
+/// the router would be one).
+fn sent_to<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>, short: ShortAddress) -> usize {
+    mac(port)
+        .tx_history()
+        .iter()
+        .filter(|record| matches!(record.dst, MacAddress::Short(_, dst) if dst == short))
+        .count()
+}
+
+/// A router admitted by the NCP, with its own announcement processed.
+fn admitted_router<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>) -> ShortAddress {
+    let key = network_key(port);
+    let router = associate_as(
+        port,
+        ROUTER_IEEE,
+        CapabilityInfo {
+            device_type_ffd: true,
+            mains_powered: true,
+            rx_on_when_idle: true,
+            security_capable: true,
+            allocate_address: true,
+        },
+    );
+    let annce = device_annce_frame(&key, router, ROUTER_IEEE, 0x8E, 0x100);
+    receive(port, router, -40, annce);
+    steps(port, 4);
+    while port.take_device_event().is_some() {}
+    router
+}
+
+fn tc_require_key_exchange(session: &mut Session, port: &mut TcPort<impl TcApp>) -> Option<u8> {
+    let get = session.host.request(&SysGetConfig {
+        ids: List::new(&[config::TC_REQUIRE_KEY_EXCHANGE]),
+    });
+    session.exchange(port);
+    let response = session.host.response(get);
+    let read: SysGetConfigRsp = response
+        .raw()
+        .decode_response::<SysGetConfigRsp>()
+        .unwrap()
+        .body
+        .unwrap();
+    let item = read.items.iter().next().unwrap();
+    (item.status == Status::Success).then(|| item.value.0[0])
+}
+
+fn set_tc_require_key_exchange(
+    session: &mut Session,
+    port: &mut TcPort<impl TcApp>,
+    value: &[u8],
+) -> Status {
+    let set = session.host.request(&SysSetConfig {
+        values: List::new(&[ConfigValue {
+            id: config::TC_REQUIRE_KEY_EXCHANGE,
+            value: Bytes8(value),
+        }]),
+    });
+    session.exchange(port);
+    let response = session.host.response(set);
+    let response: SysSetConfigRsp = response
+        .raw()
+        .decode_response::<SysSetConfigRsp>()
+        .unwrap()
+        .body
+        .unwrap();
+    response.results.iter().next().unwrap().status
+}
+
+/// The field failure: a SONOFF SNZB-01 (Z-Stack HA 1.2) joins through a
+/// Tuya router, announces itself and then only polls its parent. By
+/// default the NCP reports it admitted at once and authorized at its
+/// announcement, keeps it past `bdbTrustCenterNodeJoinTimeout` without
+/// sending its parent anything (no Remove-Device), and exports it with
+/// the global key.
+#[test]
+fn a_legacy_device_behind_a_router_is_admitted_and_kept_by_default() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let mut session = Session::negotiated(&mut port);
+    assert_eq!(
+        tc_require_key_exchange(&mut session, &mut port),
+        Some(0),
+        "legacy devices are admitted by default"
+    );
+    let key = network_key(&port);
+    let router = admitted_router(&mut port);
+    let legacy = ShortAddress(0x23D9);
+
+    receive(
+        &mut port,
+        router,
+        -60,
+        update_device_join(&key, (router, ROUTER_IEEE), LEGACY_IEEE, legacy, 0x200),
+    );
+    assert_eq!(
+        port.take_device_event(),
+        Some(DeviceEvent::Joined {
+            nwk: legacy.0,
+            ieee: LEGACY_IEEE,
+            parent_nwk: router.0,
+            join_type: joined::JOIN_ASSOCIATION,
+            capability: 0,
+            decision: joined::ADMITTED,
+        }),
+        "reported at the Trust Center decision, not after a key exchange"
+    );
+    assert!(sent_to(&mut port, router) >= 1, "the tunnelled network key");
+    receive(
+        &mut port,
+        router,
+        -60,
+        relayed_device_annce(&key, (router, ROUTER_IEEE), LEGACY_IEEE, legacy, 0x201),
+    );
+    assert_eq!(
+        port.take_device_event(),
+        Some(DeviceEvent::Authorized {
+            nwk: legacy.0,
+            ieee: LEGACY_IEEE,
+            result: 0,
+            link_key_type: 0,
+        }),
+        "its announcement proves it holds the network key"
+    );
+
+    mac(&mut port).clear_tx_history();
+    run_seconds(&mut port, 40);
+    assert_eq!(port.take_device_event(), None, "not removed");
+    assert_eq!(sent_to(&mut port, router), 0, "no Remove-Device");
+    let record = *port
+        .app()
+        .tc_table()
+        .device(&LEGACY_IEEE)
+        .expect("admitted");
+    assert_eq!(record.link_key, DEFAULT_TC_LINK_KEY);
+    assert_eq!(record.join_timeout_remaining_secs, 0);
+
+    // A backup carries it with the global key (origin 0, provisional).
+    let view = (0..)
+        .map_while(|index| port.device(index))
+        .find(|view| view.ieee == LEGACY_IEEE)
+        .expect("exported");
+    assert_eq!(view.nwk, Some(legacy.0));
+    let link = view.link.expect("link block");
+    assert_eq!(
+        (link.key, link.origin, link.attrs),
+        (DEFAULT_TC_LINK_KEY, 0, 0)
+    );
+}
+
+/// `tc_require_key_exchange` 1 restores the BDB behaviour: a device that
+/// does not complete the exchange is removed through its parent. The
+/// setting survives a wipe and a new formation (until the NCP reboots),
+/// and devices admitted before stay.
+#[test]
+fn the_host_can_require_the_key_exchange() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let mut session = Session::negotiated(&mut port);
+    let key = network_key(&port);
+    let router = admitted_router(&mut port);
+    let legacy = ShortAddress(0x23D9);
+    receive(
+        &mut port,
+        router,
+        -60,
+        update_device_join(&key, (router, ROUTER_IEEE), LEGACY_IEEE, legacy, 0x200),
+    );
+    while port.take_device_event().is_some() {}
+
+    assert_eq!(
+        set_tc_require_key_exchange(&mut session, &mut port, &[2]),
+        Status::InvalidParameter
+    );
+    assert_eq!(
+        set_tc_require_key_exchange(&mut session, &mut port, &[1]),
+        Status::Success
+    );
+    assert_eq!(tc_require_key_exchange(&mut session, &mut port), Some(1));
+    while port.take_device_event().is_some() {}
+
+    let strict = ShortAddress(0x372A);
+    receive(
+        &mut port,
+        router,
+        -60,
+        update_device_join(&key, (router, ROUTER_IEEE), IEEE_B, strict, 0x210),
+    );
+    assert!(matches!(
+        port.take_device_event(),
+        Some(DeviceEvent::Joined {
+            decision: joined::ADMITTED,
+            ..
+        })
+    ));
+    mac(&mut port).clear_tx_history();
+    run_seconds(&mut port, 20);
+    assert_eq!(
+        port.take_device_event(),
+        Some(DeviceEvent::Left {
+            nwk: strict.0,
+            ieee: IEEE_B,
+            flags: left::FLAG_REMOVED_BY_TC,
+            reason: left::REASON_TC_REMOVAL,
+        })
+    );
+    assert!(
+        sent_to(&mut port, router) >= 1,
+        "Remove-Device to the parent"
+    );
+    assert!(port.app().tc_table().device(&IEEE_B).is_none());
+    assert!(
+        port.app().tc_table().device(&LEGACY_IEEE).is_some(),
+        "admitted before: kept"
+    );
+
+    // A wipe resets the BDB attributes; the NCP keeps the host's choice.
+    let leave = session.host.request(&NwkLeaveReset { flags: 0 });
+    session.exchange(&mut port);
+    assert_eq!(session.host.status(leave), 0);
+    pollster::block_on(port.form(ncp_chosen())).unwrap();
+    steps(&mut port, 1);
+    assert!(
+        port.app()
+            .device()
+            .bdb()
+            .attributes()
+            .trust_center_require_key_exchange
+    );
+    assert_eq!(
+        set_tc_require_key_exchange(&mut session, &mut port, &[0]),
+        Status::Success
+    );
+    steps(&mut port, 1);
+    assert!(
+        !port
+            .app()
+            .device()
+            .bdb()
+            .attributes()
+            .trust_center_require_key_exchange
     );
 }

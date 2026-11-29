@@ -627,7 +627,22 @@ impl TrustCenterTable {
         })
     }
 
-    pub fn tick(&mut self, elapsed_secs: u8) -> TrustCenterAction {
+    /// Advance the key-exchange deadlines by `elapsed_secs`.
+    ///
+    /// `bdbTrustCenterNodeJoinTimeout` bounds both an initial admission that
+    /// still has to start its link-key update and a generated replacement
+    /// key that is still waiting for Verify-Key. What expiry means depends
+    /// on `bdbTrustCenterRequireKeyExchange`
+    /// ([`TrustCenterPolicy::require_link_key_update`]):
+    ///
+    /// * required: a device that has not finished the exchange (and holds
+    ///   no verified unique key) is removed ([`TrustCenterAction::RemoveDevice`]);
+    /// * not required: only the unfinished replacement is abandoned. The
+    ///   device stays admitted on the key it was admitted with (the default
+    ///   global key of a legacy, pre-R21 device that never requests one, an
+    ///   install-code or provisioned key), exactly as a verified device that
+    ///   abandons a voluntary re-key keeps its verified key.
+    pub fn tick(&mut self, policy: TrustCenterPolicy, elapsed_secs: u8) -> TrustCenterAction {
         if elapsed_secs == 0 {
             return TrustCenterAction::None;
         }
@@ -645,10 +660,12 @@ impl TrustCenterTable {
                 .join_timeout_remaining_secs
                 .saturating_sub(elapsed_secs);
             if device.join_timeout_remaining_secs == 0 {
-                if device.has_verified_replacement_key() {
+                if device.has_verified_replacement_key() || !policy.require_link_key_update {
                     // A voluntary re-key of an already verified device that
                     // did not finish only abandons the replacement: the
                     // committed, verified key and the admission stay valid.
+                    // Without a required exchange the same holds for the
+                    // admission key of any device.
                     self.pending_link_keys[index] = [0u8; 16];
                     clear_pending_bit(&mut self.pending_link_key_mask, index);
                     continue;
@@ -1084,8 +1101,8 @@ mod tests {
             .provision_install_code(&mut SoftwareAesProvider::new(), DEVICE, &INSTALL_CODE)
             .unwrap();
 
-        assert_eq!(table.tick(1), TrustCenterAction::None);
-        assert_eq!(table.tick(u8::MAX), TrustCenterAction::None);
+        assert_eq!(table.tick(policy(), 1), TrustCenterAction::None);
+        assert_eq!(table.tick(policy(), u8::MAX), TrustCenterAction::None);
         let device = table.device(&DEVICE).unwrap();
         assert_eq!(device.link_key, INSTALL_CODE_KEY);
         assert_eq!(device.key_origin, TrustCenterKeyOrigin::InstallCode);
@@ -1280,7 +1297,7 @@ mod tests {
         // No key exchange is demanded, so no deadline removes it.
         assert_eq!(device.join_timeout_remaining_secs, 0);
         assert!(device.has_completed_admission());
-        assert_eq!(table.tick(60), TrustCenterAction::None);
+        assert_eq!(table.tick(policy(), 60), TrustCenterAction::None);
         assert!(table.device(&DEVICE).is_some());
         // Its next secured rejoin is that of an admitted device.
         assert_eq!(
@@ -1445,9 +1462,9 @@ mod tests {
                 update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin),
             )
             .unwrap();
-        assert_eq!(table.tick(1), TrustCenterAction::None);
+        assert_eq!(table.tick(policy, 1), TrustCenterAction::None);
         assert!(matches!(
-            table.tick(1),
+            table.tick(policy, 1),
             TrustCenterAction::RemoveDevice {
                 device_address: DEVICE,
                 ..
@@ -1469,15 +1486,164 @@ mod tests {
             .install_generated_trust_center_link_key(DEVICE, [0xA7; 16], 2)
             .unwrap();
 
-        assert_eq!(table.tick(1), TrustCenterAction::None);
+        assert_eq!(table.tick(policy(), 1), TrustCenterAction::None);
         assert!(matches!(
-            table.tick(1),
+            table.tick(policy(), 1),
             TrustCenterAction::RemoveDevice {
                 device_address: DEVICE,
                 ..
             }
         ));
         assert!(table.device(&DEVICE).is_none());
+    }
+
+    fn lenient() -> TrustCenterPolicy {
+        let mut lenient = policy();
+        lenient.require_link_key_update = false;
+        lenient
+    }
+
+    /// `bdbTrustCenterRequireKeyExchange` FALSE (the coordinator NCP): a
+    /// legacy (pre-R21) device that never starts the link-key exchange is
+    /// admitted on the default global key without a deadline, through a
+    /// router parent as well.
+    #[test]
+    fn a_legacy_join_without_a_required_exchange_has_no_deadline() {
+        let mut table = TrustCenterTable::new();
+        assert_eq!(
+            table
+                .handle_update_device(
+                    lenient(),
+                    update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin)
+                )
+                .unwrap(),
+            TrustCenterAction::TransportNetworkKey {
+                parent_address: PARENT,
+                device_address: DEVICE,
+                device_short_address: ShortAddress(0x1234),
+                link_key: DEFAULT_TC_LINK_KEY,
+                require_link_key_update: false,
+            }
+        );
+        let device = *table.device(&DEVICE).unwrap();
+        assert_eq!(device.join_timeout_remaining_secs, 0);
+        assert!(device.has_completed_admission());
+        for _ in 0..4 {
+            assert_eq!(table.tick(lenient(), u8::MAX), TrustCenterAction::None);
+        }
+        assert_eq!(table.device(&DEVICE), Some(&device));
+        assert_eq!(device.link_key, DEFAULT_TC_LINK_KEY);
+        assert_eq!(device.key_origin, TrustCenterKeyOrigin::DefaultGlobal);
+        assert_eq!(device.key_attributes, TrustCenterKeyAttributes::Provisional);
+
+        // A Trust Center rejoin (it missed a network-key switch) gets the
+        // network key under the global key it holds.
+        assert!(matches!(
+            table
+                .handle_update_device(
+                    lenient(),
+                    update(ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin)
+                )
+                .unwrap(),
+            TrustCenterAction::TransportNetworkKey {
+                link_key: DEFAULT_TC_LINK_KEY,
+                require_link_key_update: false,
+                ..
+            }
+        ));
+        // It may still ask for a unique key later.
+        assert_eq!(
+            table.handle_request_key(
+                lenient(),
+                ApsmeRequestKeyIndication {
+                    source_address: DEVICE,
+                    key_type: ApsRequestKeyType::TrustCenterLink,
+                    partner_address: None,
+                },
+                TC,
+            ),
+            Ok(TrustCenterAction::GenerateTrustCenterLinkKey {
+                device_address: DEVICE
+            })
+        );
+    }
+
+    /// A device that starts the exchange and abandons it keeps the key it
+    /// was admitted with; a later exchange still works.
+    #[test]
+    fn an_abandoned_exchange_without_a_required_update_keeps_the_device() {
+        let mut table = TrustCenterTable::new();
+        table
+            .handle_update_device(
+                lenient(),
+                update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin),
+            )
+            .unwrap();
+        table
+            .install_generated_trust_center_link_key(DEVICE, [0xA7; 16], 2)
+            .unwrap();
+        assert!(!table.device(&DEVICE).unwrap().has_completed_admission());
+        assert_eq!(table.tick(lenient(), 1), TrustCenterAction::None);
+        assert_eq!(table.tick(lenient(), 1), TrustCenterAction::None);
+        let device = *table.device(&DEVICE).expect("still admitted");
+        assert!(!table.has_pending_link_key_for(&DEVICE));
+        assert_eq!(device.link_key, DEFAULT_TC_LINK_KEY);
+        assert_eq!(device.key_origin, TrustCenterKeyOrigin::DefaultGlobal);
+        assert_eq!(device.key_attributes, TrustCenterKeyAttributes::Provisional);
+        assert!(device.has_completed_admission());
+        // The abandoned key verifies nothing.
+        assert_eq!(
+            table.handle_verify_key(
+                &mut SoftwareAesProvider::new(),
+                ApsmeVerifyKeyIndication {
+                    source_address: DEVICE,
+                    key_type: 0x04,
+                    hash: derive_verify_key_hash(&[0xA7; 16]),
+                },
+            ),
+            Err(TrustCenterError::RequestNotPermitted)
+        );
+
+        // A new exchange completes as usual.
+        let unique = [0xB8; 16];
+        table
+            .install_generated_trust_center_link_key(DEVICE, unique, 15)
+            .unwrap();
+        assert_eq!(
+            table
+                .handle_verify_key(
+                    &mut SoftwareAesProvider::new(),
+                    ApsmeVerifyKeyIndication {
+                        source_address: DEVICE,
+                        key_type: 0x04,
+                        hash: derive_verify_key_hash(&unique),
+                    },
+                )
+                .unwrap(),
+            TrustCenterAction::ConfirmKey {
+                device_address: DEVICE,
+                status: 0x00
+            }
+        );
+        let device = table.device(&DEVICE).unwrap();
+        assert_eq!(device.link_key, unique);
+        assert_eq!(device.key_origin, TrustCenterKeyOrigin::GeneratedUnique);
+        assert_eq!(device.key_attributes, TrustCenterKeyAttributes::Verified);
+    }
+
+    /// A deadline started under the strict policy (before a firmware update
+    /// or a host policy change) is not a removal once the policy is lenient.
+    #[test]
+    fn a_running_deadline_does_not_remove_once_the_exchange_is_optional() {
+        let mut table = TrustCenterTable::new();
+        let mut strict = policy();
+        strict.join_timeout_secs = 4;
+        join_with_default_key(&mut table, strict);
+        assert_eq!(table.tick(strict, 2), TrustCenterAction::None);
+        assert_eq!(table.tick(lenient(), 2), TrustCenterAction::None);
+        let device = table.device(&DEVICE).expect("kept");
+        assert_eq!(device.join_timeout_remaining_secs, 0);
+        assert!(device.has_completed_admission());
     }
 
     #[test]
@@ -1644,7 +1810,7 @@ mod tests {
         table
             .install_generated_trust_center_link_key(DEVICE, [0xA5; 16], 15)
             .unwrap();
-        assert_eq!(table.tick(5), TrustCenterAction::None);
+        assert_eq!(table.tick(policy, 5), TrustCenterAction::None);
 
         assert_eq!(
             table
@@ -1663,7 +1829,7 @@ mod tests {
 
         // The exchange still has to finish within bdbTrustCenterNodeJoinTimeout.
         assert!(matches!(
-            table.tick(10),
+            table.tick(policy, 10),
             TrustCenterAction::RemoveDevice {
                 device_address: DEVICE,
                 ..
@@ -1691,7 +1857,7 @@ mod tests {
         assert_eq!(device.join_timeout_remaining_secs, policy.join_timeout_secs);
         assert!(!device.has_completed_admission());
         assert!(matches!(
-            table.tick(policy.join_timeout_secs),
+            table.tick(policy, policy.join_timeout_secs),
             TrustCenterAction::RemoveDevice {
                 device_address: DEVICE,
                 ..
@@ -1732,7 +1898,7 @@ mod tests {
             table.device(&DEVICE).unwrap().join_timeout_remaining_secs,
             0
         );
-        assert_eq!(table.tick(u8::MAX), TrustCenterAction::None);
+        assert_eq!(table.tick(policy(), u8::MAX), TrustCenterAction::None);
     }
 
     #[test]
@@ -1761,7 +1927,7 @@ mod tests {
             .unwrap();
         assert!(table.has_pending_link_key_for(&DEVICE));
 
-        assert_eq!(table.tick(15), TrustCenterAction::None);
+        assert_eq!(table.tick(policy(), 15), TrustCenterAction::None);
         let device = table.device(&DEVICE).unwrap();
         assert_eq!(device.link_key, verified);
         assert_eq!(device.key_attributes, TrustCenterKeyAttributes::Verified);
@@ -1949,7 +2115,13 @@ mod ncp_capacity_tests {
             );
         }
         // Verified devices abandon an unfinished re-key without removal.
-        assert_eq!(table.tick(2), TrustCenterAction::None);
+        assert_eq!(
+            table.tick(
+                TrustCenterPolicy::from_attributes(&BdbAttributes::default()),
+                2
+            ),
+            TrustCenterAction::None
+        );
         assert!(!table.has_pending_link_key_for(&ieee(200)));
         assert!(table.device(&ieee(200)).is_some());
         assert_eq!(table.devices().count(), MAX_TRUST_CENTER_DEVICES);

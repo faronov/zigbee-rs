@@ -375,6 +375,11 @@ pub struct TcPort<A: TcApp> {
     retained_aps_bound: u32,
     /// Journal pre-erase in radio-quiet windows (see `service_pre_erase`).
     pre_erase: PreEraseSchedule,
+    /// `bdbTrustCenterRequireKeyExchange` for this coordinator (host config
+    /// `tc_require_key_exchange`, volatile). `false` by default: legacy
+    /// (pre-R21) devices never request a link key and are admitted on the
+    /// global key instead of being removed after the join timeout.
+    require_key_exchange: bool,
 }
 
 /// When the NCP may spend a flash erase (the ROM driver masks interrupts,
@@ -423,11 +428,26 @@ impl<A: TcApp> TcPort<A> {
                 armed: true,
                 ..PreEraseSchedule::default()
             },
+            require_key_exchange: false,
         };
+        port.apply_trust_center_policy();
         // Probed after construction so that the port is built in place in
         // the caller's frame (the boot chain).
         port.stored = stored_network(&mut port.app);
         port
+    }
+
+    /// Hold the BDB attributes to this coordinator's Trust Center policy.
+    /// A BDB factory reset (a host wipe, or the coordinator app resetting
+    /// and re-forming on its own inside a step) restores the BDB default
+    /// (`bdbTrustCenterRequireKeyExchange` TRUE), so this runs before every
+    /// step; the Trust Center reads the attributes at each decision.
+    fn apply_trust_center_policy(&mut self) {
+        self.app
+            .device_mut()
+            .bdb_mut()
+            .attributes_mut()
+            .trust_center_require_key_exchange = self.require_key_exchange;
     }
 
     pub fn app(&self) -> &A {
@@ -456,6 +476,7 @@ impl<A: TcApp> TcPort<A> {
         if !self.running {
             return Err(RouterAppError::NotInitialized);
         }
+        self.apply_trust_center_policy();
         self.app.step().await?;
         self.collect_device_events();
         self.poll_acks();
@@ -992,6 +1013,16 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
 
     fn child_polls_supported(&self) -> bool {
         true
+    }
+
+    fn key_exchange_required(&self) -> Option<bool> {
+        Some(self.require_key_exchange)
+    }
+
+    fn set_key_exchange_required(&mut self, required: bool) -> Result<(), OpError> {
+        self.require_key_exchange = required;
+        self.apply_trust_center_policy();
+        Ok(())
     }
 
     fn take_child_poll(&mut self) -> Option<ChildPoll> {
@@ -1643,24 +1674,23 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
                 )
                 .filter(|entry| entry.incoming_frame_counter_valid)
                 .map_or(0, |entry| entry.incoming_frame_counter);
-            // The global key and an unknown one (a restored device the
-            // backup listed without a key) carry no link block.
-            let link = (device.link_key_known()
-                && device.key_origin
-                    != zigbee_bdb::trust_center::TrustCenterKeyOrigin::DefaultGlobal)
-                .then_some(LinkView {
-                    key: device.link_key,
-                    attrs: device.key_attributes as u8,
-                    origin: match device.key_origin {
-                        zigbee_bdb::trust_center::TrustCenterKeyOrigin::DefaultGlobal
-                        | zigbee_bdb::trust_center::TrustCenterKeyOrigin::Unknown => 0,
-                        zigbee_bdb::trust_center::TrustCenterKeyOrigin::InstallCode => 1,
-                        zigbee_bdb::trust_center::TrustCenterKeyOrigin::GeneratedUnique => 2,
-                        zigbee_bdb::trust_center::TrustCenterKeyOrigin::ApplicationProvisioned => 3,
-                        zigbee_bdb::trust_center::TrustCenterKeyOrigin::EzspHashed => 4,
-                    },
-                    rx_floor,
-                });
+            // An unknown key (a restored device the backup listed without a
+            // key) carries no link block. The global key does (origin 0):
+            // a legacy device admitted without a link-key exchange keeps
+            // its standing through a backup and restore.
+            let link = device.link_key_known().then_some(LinkView {
+                key: device.link_key,
+                attrs: device.key_attributes as u8,
+                origin: match device.key_origin {
+                    zigbee_bdb::trust_center::TrustCenterKeyOrigin::DefaultGlobal
+                    | zigbee_bdb::trust_center::TrustCenterKeyOrigin::Unknown => 0,
+                    zigbee_bdb::trust_center::TrustCenterKeyOrigin::InstallCode => 1,
+                    zigbee_bdb::trust_center::TrustCenterKeyOrigin::GeneratedUnique => 2,
+                    zigbee_bdb::trust_center::TrustCenterKeyOrigin::ApplicationProvisioned => 3,
+                    zigbee_bdb::trust_center::TrustCenterKeyOrigin::EzspHashed => 4,
+                },
+                rx_floor,
+            });
             // A provisioned key has no address yet; a child's comes from the
             // neighbor table.
             let nwk = (device.short_address.0 < 0xFFF8)
@@ -1721,13 +1751,33 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         if !self.running {
             return Err(OpError::InvalidState);
         }
-        let origin = match key.origin {
-            1 => TrustCenterKeyOrigin::InstallCode,
-            2 => TrustCenterKeyOrigin::GeneratedUnique,
-            3 => TrustCenterKeyOrigin::ApplicationProvisioned,
-            4 => TrustCenterKeyOrigin::EzspHashed,
-            crate::port::RESTORED_KEY_UNKNOWN => TrustCenterKeyOrigin::Unknown,
-            _ => return Err(OpError::InvalidParameter),
+        let global = *self.app.device().aps().security().default_tc_link_key();
+        let (origin, attributes) = if key.key == global {
+            // The default global key (origin 0 in an export of this NCP, or
+            // relabelled "imported" by a host): a legacy device admitted
+            // without a link-key exchange. It stays one, provisional, so it
+            // may still request a unique key.
+            (
+                TrustCenterKeyOrigin::DefaultGlobal,
+                TrustCenterKeyAttributes::Provisional,
+            )
+        } else {
+            let origin = match key.origin {
+                1 => TrustCenterKeyOrigin::InstallCode,
+                2 => TrustCenterKeyOrigin::GeneratedUnique,
+                3 => TrustCenterKeyOrigin::ApplicationProvisioned,
+                4 => TrustCenterKeyOrigin::EzspHashed,
+                crate::port::RESTORED_KEY_UNKNOWN => TrustCenterKeyOrigin::Unknown,
+                // Origin 0 names the global key; any other key is malformed.
+                _ => return Err(OpError::InvalidParameter),
+            };
+            let attributes = match key.attrs {
+                0 => TrustCenterKeyAttributes::Provisional,
+                1 => TrustCenterKeyAttributes::Unverified,
+                2 => TrustCenterKeyAttributes::Verified,
+                _ => return Err(OpError::InvalidParameter),
+            };
+            (origin, attributes)
         };
         // An unknown key is not the caller's: the runtime draws a private
         // one (no APS standing, see `TrustCenterKeyOrigin::Unknown`).
@@ -1735,12 +1785,6 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
             [0; 16]
         } else {
             key.key
-        };
-        let attributes = match key.attrs {
-            0 => TrustCenterKeyAttributes::Provisional,
-            1 => TrustCenterKeyAttributes::Unverified,
-            2 => TrustCenterKeyAttributes::Verified,
-            _ => return Err(OpError::InvalidParameter),
         };
         // The parent of a non-child is not in the backup: its location
         // stays unknown until it is heard (its next Update-Device).

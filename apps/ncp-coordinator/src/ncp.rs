@@ -12,9 +12,9 @@
 //!
 //! | Group | Commands |
 //! |---|---|
-//! | SYSTEM | `SYS_NEGOTIATE`, `SYS_GET_INFO`, `SYS_RESET`, `SYS_GET_STATUS`, `SYS_SET_CONFIG`/`SYS_GET_CONFIG` (`log_level`, `child_poll_interval_ms`), `SYS_ECHO`, `SYS_SET_UART` |
+//! | SYSTEM | `SYS_NEGOTIATE`, `SYS_GET_INFO`, `SYS_RESET`, `SYS_GET_STATUS`, `SYS_SET_CONFIG`/`SYS_GET_CONFIG` (`log_level`, `child_poll_interval_ms`, `tc_require_key_exchange`), `SYS_ECHO`, `SYS_SET_UART` |
 //! | DIAG | `DIAG_GET_COUNTERS`/`DIAG_RESET_COUNTERS` (link and queue groups) |
-//! | NETWORK | `NWK_INIT`, `NWK_FORM` (NCP-chosen identity), `NWK_LEAVE_RESET`, `NWK_GET_INFO`, `NWK_PERMIT_JOIN` (NCP or all routers), `NWK_ADD_ENDPOINT`; `EVT_DEVICE_JOINED`, `EVT_DEVICE_LEFT`, `EVT_CHILD_POLL` (host opt-in, [`crate::child_poll`]) |
+//! | NETWORK | `NWK_INIT`, `NWK_FORM` (NCP-chosen identity), `NWK_LEAVE_RESET`, `NWK_GET_INFO`, `NWK_PERMIT_JOIN` (NCP or all routers), `NWK_ADD_ENDPOINT`; `EVT_DEVICE_JOINED`, `EVT_DEVICE_AUTHORIZED`, `EVT_DEVICE_LEFT`, `EVT_CHILD_POLL` (host opt-in, [`crate::child_poll`]) |
 //! | DATA | `APS_DATA_REQUEST` → `EVT_APS_DATA_CONFIRM` (after the APS ACK outcome with `ack_request`); `EVT_APS_DATA_INDICATION` |
 //! | SECURITY | `SEC_GET_NETWORK_KEY`, `SEC_GET_FRAME_COUNTERS`, `SEC_ADD_INSTALL_CODE`, `SEC_ADD_LINK_KEY`, `SEC_DERIVE_EZSP_KEY`, `SEC_LOCK_KEY_EXPORT`; `EVT_FC_CHECKPOINT` |
 //! | LOG | `LOG_CONFIG`; `EVT_LOG_RECORD`, `EVT_LOG_DROPPED` |
@@ -1199,6 +1199,17 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                             }
                             _ => Status::InvalidParameter,
                         },
+                        config::TC_REQUIRE_KEY_EXCHANGE
+                            if port.key_exchange_required().is_none() =>
+                        {
+                            Status::UnsupportedCommand
+                        }
+                        config::TC_REQUIRE_KEY_EXCHANGE => match item.value.0 {
+                            &[value @ (0 | 1)] => {
+                                op_status(port.set_key_exchange_required(value == 1))
+                            }
+                            _ => Status::InvalidParameter,
+                        },
                         _ => Status::UnsupportedCommand,
                     };
                     if results
@@ -1224,6 +1235,9 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 let pta = platform.pta_supported();
                 let child_poll_interval = state.child_polls.interval_ms().to_le_bytes();
                 let child_polls = port.child_polls_supported();
+                let key_exchange = port
+                    .key_exchange_required()
+                    .map(|required| [u8::from(required)]);
                 let mut items: Vec<ConfigReadItem<'_>, 16> = Vec::new();
                 for config_id in request.ids.iter() {
                     let value: Option<&[u8]> = match config_id {
@@ -1231,6 +1245,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                         config::COEX_ENABLE if pta => Some(&coex_enable),
                         config::COEX_TX_PRIORITY_MASK if pta => Some(&coex_mask),
                         config::CHILD_POLL_INTERVAL_MS if child_polls => Some(&child_poll_interval),
+                        config::TC_REQUIRE_KEY_EXCHANGE => key_exchange.as_ref().map(|v| &v[..]),
                         _ => None,
                     };
                     let item = if let Some(value) = value {
