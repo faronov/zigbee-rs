@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "efr32mg24-product"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "efr32mg24-brd4187",
  "efr32mg24-ek2703a",
