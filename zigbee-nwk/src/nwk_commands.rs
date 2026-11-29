@@ -315,21 +315,24 @@ impl<M: MacDriver> NwkLayer<M> {
         dest: ShortAddress,
         path_cost: u8,
     ) -> Result<(), NwkStatus> {
-        let dst_ieee = if is_unicast_address(dest) {
-            self.find_ieee_by_short(dest)
-                .filter(|ieee| *ieee != [0; 8] && *ieee != [0xFF; 8])
-        } else {
-            None
-        };
-        let rreq = RouteRequest {
-            command_options: 0x00,
-            route_request_id: rreq_id,
-            dst_addr: dest,
-            path_cost,
-            dst_ieee,
-        };
+        // Only the serialized payload lives across the transmission below.
         let mut payload = [0u8; 16];
-        let len = rreq.serialize(&mut payload);
+        let len = {
+            let dst_ieee = if is_unicast_address(dest) {
+                self.find_ieee_by_short(dest)
+                    .filter(|ieee| *ieee != [0; 8] && *ieee != [0xFF; 8])
+            } else {
+                None
+            };
+            RouteRequest {
+                command_options: 0x00,
+                route_request_id: rreq_id,
+                dst_addr: dest,
+                path_cost,
+                dst_ieee,
+            }
+            .serialize(&mut payload)
+        };
 
         // Mark discovery in routing table
         self.routing.mark_discovery(dest);
@@ -359,37 +362,41 @@ impl<M: MacDriver> NwkLayer<M> {
             return Err(NwkStatus::InvalidRequest);
         }
         let seq = self.nib.next_seq();
-        let header = NwkHeader {
-            frame_control: NwkFrameControl {
-                frame_type: NwkFrameType::Command as u8,
-                protocol_version: 0x02,
-                discover_route: 0,
-                multicast: false,
-                security: self.nib.security_enabled,
-                source_route: false,
-                dst_ieee_present: false,
-                src_ieee_present: true,
-                end_device_initiator: false,
-            },
-            dst_addr: ALL_ROUTERS_AND_COORDINATOR,
-            src_addr: self.nib.network_address,
-            radius: RREQ_RADIUS,
-            seq_number: seq,
-            dst_ieee: None,
-            src_ieee: Some(self.nib.ieee_address),
-            multicast_control: None,
-            source_route: None,
-        };
-        let mut cmd = [0u8; 16];
-        cmd[0] = NwkCommandId::RouteRequest as u8;
-        let cmd_len = 1 + rreq_payload.len();
-        if cmd_len > cmd.len() {
-            return Err(NwkStatus::FrameTooLong);
-        }
-        cmd[1..cmd_len].copy_from_slice(rreq_payload);
-
+        // The header and the assembled command are dead once the frame is
+        // built; scoping them keeps them out of the state saved across the
+        // MAC transmission below (the same as the generic command path).
         let mut buf = [0u8; crate::nlde::MAX_NWK_FRAME];
-        let total_len = self.build_nwk_frame(&header, &cmd[..cmd_len], &mut buf)?;
+        let total_len = {
+            let header = NwkHeader {
+                frame_control: NwkFrameControl {
+                    frame_type: NwkFrameType::Command as u8,
+                    protocol_version: 0x02,
+                    discover_route: 0,
+                    multicast: false,
+                    security: self.nib.security_enabled,
+                    source_route: false,
+                    dst_ieee_present: false,
+                    src_ieee_present: true,
+                    end_device_initiator: false,
+                },
+                dst_addr: ALL_ROUTERS_AND_COORDINATOR,
+                src_addr: self.nib.network_address,
+                radius: RREQ_RADIUS,
+                seq_number: seq,
+                dst_ieee: None,
+                src_ieee: Some(self.nib.ieee_address),
+                multicast_control: None,
+                source_route: None,
+            };
+            let mut cmd = [0u8; 16];
+            cmd[0] = NwkCommandId::RouteRequest as u8;
+            let cmd_len = 1 + rreq_payload.len();
+            if cmd_len > cmd.len() {
+                return Err(NwkStatus::FrameTooLong);
+            }
+            cmd[1..cmd_len].copy_from_slice(rreq_payload);
+            self.build_nwk_frame(&header, &cmd[..cmd_len], &mut buf)?
+        };
 
         let request = self.hop_request(ShortAddress::BROADCAST, &buf[..total_len], seq);
         self.mac
