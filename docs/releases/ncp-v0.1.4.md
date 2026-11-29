@@ -4,14 +4,26 @@ Changes since `ncp-v0.1.3`. ZRHP stays at protocol 1.0. Every new message,
 field or behaviour a host can see is announced by a capability bit, a
 capacity or a host opt-in, so hosts written for 0.1.3 keep working.
 
-The release candidates `ncp-v0.1.4-rc.1` and `ncp-v0.1.4-rc.2` were
-published as GitHub pre-releases for hardware testing. rc.2 adds the APS
-ACK fix below (#37), which the hub's hardware test of rc.1 found.
+## Hardware validation
+
+Tested on hardware with hub 0.4.3 on two coordinators: the lab ESP32-S3 +
+ESP32-H2 (H2 NCP) and a SONOFF Dongle Max (EFR32MG24 NCP). The runs used the
+release candidate whose firmware matches this release apart from the
+version string.
+
+- **Burst of reads to a sleepy device.** 30 pipelined ZCL reads to a sleepy
+  ESP32-C6 child all succeeded, in order, with none `NOT_DELIVERED` and no
+  ACK-table evictions.
+- **TX power.** The Dongle Max's +8 dBm default was kept across firmware
+  updates and a network restore.
+- **Child poll events.** They reach the hub.
+- **ESP32-H2 NCP.** Ran without problems on the S3 + H2 coordinator.
 
 ## Highlights
 
-- **Acknowledged sends are no longer dropped from tracking (#37, rc.2).**
-  The NCP advertised 16 requests in flight, but its APS ACK table tracked 8.
+- **Acknowledged sends are no longer dropped from tracking (#37).**
+  Before this fix the NCP advertised 16 requests in flight, but its APS ACK
+  table tracked 8.
   A burst of pipelined reads with APS ACKs then made the stack evict
   transactions still waiting for their ACK. The host was told
   `NOT_DELIVERED` for frames that could still arrive, and its retries came
@@ -101,10 +113,11 @@ ACK fix below (#37), which the hub's hardware test of rc.1 found.
 - **ESP32 NCPs.** A child poll whose ACK decision was lost is now dropped
   instead of answered, and the child polls again. This happens rarely: when
   the radio's poll log was overwritten, or with a retransmitted poll.
-- **Firmware version word.** `0.1.4-rc.1` and `0.1.4` share the firmware
-  version word 0.1.4 in the `FW_*` update and the Gecko image. Both
-  directions are therefore accepted as updates, rc to final and final to
-  rc. The ZRHP version string tells them apart.
+- **From a release candidate.** The pre-releases `0.1.4-rc.1` and
+  `0.1.4-rc.2` share the firmware version word 0.1.4 with this release, in
+  the `FW_*` update and in the Gecko image. An NCP that ran either one
+  therefore accepts 0.1.4 as an update. The ZRHP version string tells them
+  apart. rc.1 lacks the APS ACK fix (#37); replace it.
 - **Hosts and `BUSY`.** A host should cap its acknowledged requests at
   `max_aps_inflight` (capacity 1) and retry a request answered `BUSY`.
   Compact NCPs report 8.
