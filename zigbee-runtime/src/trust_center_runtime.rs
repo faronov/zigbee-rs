@@ -1279,6 +1279,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                     | TrustCenterAction::RevokeDevice { .. }
             ),
         );
+        self.follow_parent_route(device, &indication, &action);
         match action {
             TrustCenterAction::TransportNetworkKey { device_address, .. } => {
                 self.upsert_table_device(device, &device_address, true)?;
@@ -2771,6 +2772,43 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             .map(|stored| stored.device.short_address)
             .ok_or_else(|| TrustCenterError::DeviceNotFound.into())
     }
+
+    /// Keep the NWK route to a device in step with its parent's
+    /// Update-Device: an admitted join or rejoin is routed through the
+    /// reporting parent, which is where the Trust Center already sends the
+    /// device its network key ([`zigbee_nwk::NwkLayer::note_device_joined_through`]);
+    /// "device left" drops a route through that parent. A device that joined
+    /// through this node is its child and needs neither.
+    fn follow_parent_route<M: MacDriver>(
+        &self,
+        device: &mut ZigbeeDevice<M>,
+        indication: &ApsmeUpdateDeviceIndication,
+        action: &TrustCenterAction,
+    ) {
+        let nwk = device.aps().nwk();
+        if indication.source_address == nwk.nib().ieee_address {
+            return;
+        }
+        let Some(parent) = nwk
+            .find_short_by_ieee(&indication.source_address)
+            .or_else(|| self.device_short(&indication.source_address).ok())
+        else {
+            return;
+        };
+        let nwk = device.aps_mut().nwk_mut();
+        if indication.status == zigbee_aps::apsme::ApsUpdateDeviceStatus::DeviceLeft {
+            nwk.note_device_left_parent(indication.device_short_address, parent);
+        } else if matches!(
+            action,
+            TrustCenterAction::TransportNetworkKey { .. } | TrustCenterAction::None
+        ) {
+            nwk.note_device_joined_through(
+                indication.device_short_address,
+                indication.device_address,
+                parent,
+            );
+        }
+    }
 }
 
 /// How long the single pending application link key may wait for both
@@ -3794,6 +3832,63 @@ mod tests {
         run_seconds(&mut runtime, &mut rebooted, 20);
         assert!(rebooted.mac().tx_history().is_empty());
         assert_admitted_on_the_global_key(&mut runtime, &rebooted, CHILD_B, (CHILD_A, child));
+    }
+
+    /// The field capture: the host's first unicast to a device that just
+    /// joined behind a router went out as a Route Request, which the parent
+    /// may not answer while its child is unauthenticated (R22 §4.6.3.2.1).
+    /// The parent's Update-Device now routes the device through that parent
+    /// (where the network key was tunnelled), with its identity recorded;
+    /// the parent's "device left" drops the route.
+    #[test]
+    fn a_device_behind_a_router_is_routed_through_the_reporting_parent() {
+        let (mut device, _) = coordinator_with_security_store();
+        lenient(&mut device);
+        let parent = device
+            .aps_mut()
+            .nwk_mut()
+            .handle_child_association(
+                CHILD_A,
+                CapabilityInfo {
+                    device_type_ffd: true,
+                    mains_powered: true,
+                    rx_on_when_idle: true,
+                    security_capable: true,
+                    allocate_address: true,
+                }
+                .to_byte(),
+            )
+            .unwrap();
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        join(&mut runtime, &mut device, CHILD_A, parent);
+        let next_hop = |device: &ZigbeeDevice<MockMac>, short| {
+            device.aps().nwk().routing_table().next_hop(short)
+        };
+
+        let child = join_through_router(&mut runtime, &mut device);
+        assert_eq!(next_hop(&device, child), Some(parent));
+        assert_eq!(device.aps().nwk().find_ieee_by_short(child), Some(CHILD_B));
+
+        let report = |status| {
+            ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                source_address: CHILD_A,
+                device_address: CHILD_B,
+                device_short_address: child,
+                status,
+            })
+        };
+        block_on(runtime.handle_indication(&mut device, report(ApsUpdateDeviceStatus::DeviceLeft)))
+            .unwrap();
+        assert_eq!(next_hop(&device, child), None, "gone: no route");
+
+        // Its secured rejoin through the same parent routes it again.
+        block_on(runtime.handle_indication(
+            &mut device,
+            report(ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin),
+        ))
+        .unwrap();
+        assert_eq!(next_hop(&device, child), Some(parent));
     }
 
     /// The BDB default (`bdbTrustCenterRequireKeyExchange` TRUE) is

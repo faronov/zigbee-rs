@@ -14509,4 +14509,228 @@ mod tests {
         parent.clear_host_departures();
         assert_eq!(parent.take_host_poll(), None);
     }
+
+    // ── Route discovery toward devices behind another parent ──
+
+    /// A SONOFF SNZB-01 (the field device) behind the router `PEER`.
+    #[cfg(feature = "router")]
+    const BEHIND_PEER: ShortAddress = ShortAddress(0x23D9);
+    #[cfg(feature = "router")]
+    const BEHIND_PEER_IEEE: IeeeAddress = [0xC7, 0x42, 0xEE, 0x22, 0x00, 0x4B, 0x12, 0x00];
+
+    /// R22 §3.4.1.1/§3.4.1.2: a MAC broadcast to the NWK address of all
+    /// routers and the coordinator (0xFFFC), carrying the originator's IEEE
+    /// address; §3.4.1.3.1: the destination IEEE address the originator
+    /// knows; §3.6.3.5.1: path cost 0 and `nwkcInitialRREQRetries` (3)
+    /// repeats `nwkcRREQRetryInterval` apart, as the same frame and MAC
+    /// handle.
+    #[test]
+    #[cfg(feature = "router")]
+    fn an_originated_route_request_follows_r22() {
+        let mut tc = node(DeviceType::Coordinator, ShortAddress::COORDINATOR);
+        tc.nib.ieee_address = [0x39, 0xAB, 0xF7, 0xFE, 0xFF, 0xF9, 0x55, 0x60];
+        tc.update_address_map(BEHIND_PEER, BEHIND_PEER_IEEE);
+        let id = block_on(tc.discover_route(BEHIND_PEER)).expect("the discovery starts");
+
+        assert_eq!(
+            tc.mac.tx_history().len(),
+            1,
+            "the first copy goes out at once"
+        );
+        let record = &tc.mac.tx_history()[0];
+        assert_eq!(tx_short_dst(record), Some(ShortAddress::BROADCAST));
+        assert!(!record.ack_requested);
+        let handle = record.handle;
+        let first = recorded_frame(&tc, 0);
+        let (header, rreq) = parse_rreq(&first);
+        assert_eq!(header.dst_addr, ShortAddress(0xFFFC));
+        assert_eq!(header.src_addr, ShortAddress::COORDINATOR);
+        assert_eq!(header.src_ieee, Some(tc.nib.ieee_address));
+        assert_eq!(header.radius, 30);
+        assert_eq!(header.frame_control.discover_route, 0);
+        assert_eq!(rreq.route_request_id, id);
+        assert_eq!(rreq.dst_addr, BEHIND_PEER);
+        assert_eq!(rreq.path_cost, 0);
+        assert_eq!(
+            rreq.command_options, 0x20,
+            "unicast, not many-to-one, destination IEEE address present"
+        );
+        assert_eq!(rreq.dst_ieee, Some(BEHIND_PEER_IEEE));
+
+        let interval = crate::nwk_commands::RREQ_RETRY_INTERVAL_US;
+        for sent in 1..=3 {
+            pass_time(&mut tc, interval - 10_000);
+            block_on(tc.service_broadcast_tx());
+            assert_eq!(tc.mac.tx_history().len(), sent, "not before the interval");
+            pass_time(&mut tc, 20_000);
+            block_on(tc.service_broadcast_tx());
+            assert_eq!(tc.mac.tx_history().len(), sent + 1, "repeat {sent}");
+            let record = &tc.mac.tx_history()[sent];
+            assert_eq!(tx_short_dst(record), Some(ShortAddress::BROADCAST));
+            assert_eq!(record.handle, handle);
+            assert_eq!(recorded_frame(&tc, sent), first, "the same frame");
+        }
+        drain_scheduled_broadcasts(&mut tc);
+        assert_eq!(
+            tc.mac.tx_history().len(),
+            4,
+            "nwkcInitialRREQRetries + 1 transmissions"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "router")]
+    fn a_route_request_names_no_destination_ieee_it_does_not_know() {
+        let mut origin = node(DeviceType::Router, OUR_ADDR);
+        block_on(origin.discover_route(FAR)).expect("the discovery starts");
+        let (header, rreq) = parse_rreq(&recorded_frame(&origin, 0));
+        assert_eq!(header.dst_addr, ShortAddress(0xFFFC));
+        assert_eq!(rreq.command_options, 0x00);
+        assert_eq!(rreq.dst_ieee, None);
+    }
+
+    /// The field failure: the Trust Center's first unicast to a device that
+    /// just joined behind a router went out as a Route Request the parent
+    /// may not answer yet (R22 §4.6.3.2.1). With the parent's Update-Device
+    /// noted, it goes to the parent straight away.
+    #[test]
+    #[cfg(feature = "router")]
+    fn a_device_joined_through_a_neighbour_router_is_routed_through_it() {
+        let mut tc = node(DeviceType::Coordinator, ShortAddress::COORDINATOR);
+        neighbour_with_cost(&mut tc, PEER, 1);
+        assert!(
+            tc.neighbors
+                .find_by_short(PEER)
+                .unwrap()
+                .is_confirmed_direct_hop()
+        );
+        assert!(tc.note_device_joined_through(BEHIND_PEER, BEHIND_PEER_IEEE, PEER));
+        assert_eq!(tc.routing.next_hop(BEHIND_PEER), Some(PEER));
+        assert_eq!(tc.find_ieee_by_short(BEHIND_PEER), Some(BEHIND_PEER_IEEE));
+
+        block_on(tc.nlde_data_request(BEHIND_PEER, 30, &[0x00, 0x02], false, true))
+            .expect("sent through the parent");
+        drain_scheduled_broadcasts(&mut tc);
+        assert_eq!(sent_route_requests(&tc), 0, "no route discovery");
+        let history = tc.mac.tx_history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(tx_short_dst(&history[0]), Some(PEER));
+        assert!(history[0].ack_requested);
+        let (header, _) = tx_frame(&history[0]);
+        assert_eq!(header.dst_addr, BEHIND_PEER);
+        assert_eq!(header.frame_control.discover_route, 1);
+    }
+
+    /// A parent without a confirmed two-way link, or beyond one hop, is left
+    /// to route discovery; the Route Request then names the device's IEEE
+    /// address learned from the join.
+    #[test]
+    #[cfg(feature = "router")]
+    fn a_parent_without_a_confirmed_link_is_left_to_route_discovery() {
+        let mut tc = node(DeviceType::Coordinator, ShortAddress::COORDINATOR);
+        // Heard, but it has not reported hearing us (no outgoing cost).
+        neighbour_with_cost(&mut tc, PEER, 0);
+        assert!(!tc.note_device_joined_through(BEHIND_PEER, BEHIND_PEER_IEEE, PEER));
+        // Not a neighbour at all.
+        let far_child = ShortAddress(0x372A);
+        assert!(!tc.note_device_joined_through(far_child, [0x37; 8], NEXT_HOP));
+        assert_eq!(tc.routing.next_hop(BEHIND_PEER), None);
+        assert_eq!(tc.routing.next_hop(far_child), None);
+
+        assert_eq!(
+            block_on(tc.nlde_data_request(far_child, 30, &[0x00], false, true)).err(),
+            Some(NwkStatus::RouteDiscoveryFailed)
+        );
+        let (header, rreq) = parse_rreq(&recorded_frame(&tc, 0));
+        assert_eq!(header.dst_addr, ShortAddress(0xFFFC));
+        assert_eq!(rreq.dst_addr, far_child);
+        assert_eq!(rreq.dst_ieee, Some([0x37; 8]));
+    }
+
+    #[test]
+    #[cfg(feature = "router")]
+    fn a_join_report_leaves_own_children_many_to_one_routes_and_bad_input_alone() {
+        let mut tc = node(DeviceType::Coordinator, ShortAddress::COORDINATOR);
+        tc.nib.permit_joining = true;
+        neighbour_with_cost(&mut tc, PEER, 1);
+        let own_child = tc
+            .handle_child_association([0xE1; 8], 0x80)
+            .expect("a child of ours");
+        assert!(!tc.note_device_joined_through(own_child, [0xE1; 8], PEER));
+        assert_eq!(tc.routing.next_hop(own_child), None);
+
+        for (device, ieee, parent) in [
+            (ShortAddress::COORDINATOR, BEHIND_PEER_IEEE, PEER),
+            (BEHIND_PEER, BEHIND_PEER_IEEE, ShortAddress::COORDINATOR),
+            (BEHIND_PEER, BEHIND_PEER_IEEE, ShortAddress(0xFFFD)),
+            (ShortAddress(0xFFFF), BEHIND_PEER_IEEE, PEER),
+            (PEER, BEHIND_PEER_IEEE, PEER),
+            (BEHIND_PEER, [0; 8], PEER),
+            (BEHIND_PEER, [0xFF; 8], PEER),
+        ] {
+            assert!(
+                !tc.note_device_joined_through(device, ieee, parent),
+                "{device:?} through {parent:?}"
+            );
+        }
+        assert_eq!(tc.routing.next_hop(BEHIND_PEER), None);
+
+        tc.routing
+            .update_route_many_to_one(
+                BEHIND_PEER,
+                NEXT_HOP,
+                2,
+                crate::routing::ConcentratorType::HighRam,
+            )
+            .unwrap();
+        assert!(!tc.note_device_joined_through(BEHIND_PEER, BEHIND_PEER_IEEE, PEER));
+        assert_eq!(tc.routing.next_hop(BEHIND_PEER), Some(NEXT_HOP));
+
+        let mut end_device = node(DeviceType::EndDevice, OUR_ADDR);
+        neighbour_with_cost(&mut end_device, PEER, 1);
+        assert!(!end_device.note_device_joined_through(BEHIND_PEER, BEHIND_PEER_IEEE, PEER));
+    }
+
+    #[test]
+    #[cfg(feature = "router")]
+    fn a_departure_drops_only_the_route_through_the_reporting_parent() {
+        let mut tc = node(DeviceType::Coordinator, ShortAddress::COORDINATOR);
+        neighbour_with_cost(&mut tc, PEER, 1);
+        neighbour_with_cost(&mut tc, NEXT_HOP, 1);
+        assert!(tc.note_device_joined_through(BEHIND_PEER, BEHIND_PEER_IEEE, PEER));
+        assert!(
+            !tc.note_device_left_parent(BEHIND_PEER, NEXT_HOP),
+            "another router's report"
+        );
+        assert_eq!(tc.routing.next_hop(BEHIND_PEER), Some(PEER));
+
+        // It rejoins through NEXT_HOP: the new parent's report replaces the
+        // route, and the old parent's late departure report leaves it.
+        assert!(tc.note_device_joined_through(BEHIND_PEER, BEHIND_PEER_IEEE, NEXT_HOP));
+        assert_eq!(tc.routing.next_hop(BEHIND_PEER), Some(NEXT_HOP));
+        assert!(!tc.note_device_left_parent(BEHIND_PEER, PEER));
+        assert_eq!(tc.routing.next_hop(BEHIND_PEER), Some(NEXT_HOP));
+
+        assert!(tc.note_device_left_parent(BEHIND_PEER, NEXT_HOP));
+        assert_eq!(tc.routing.next_hop(BEHIND_PEER), None);
+    }
+
+    /// A route through the parent is an ordinary one: when the parent stops
+    /// acknowledging, it is dropped and the next frame starts a discovery.
+    #[test]
+    #[cfg(feature = "router")]
+    fn a_route_through_a_silent_parent_falls_back_to_discovery() {
+        let mut tc = node(DeviceType::Coordinator, ShortAddress::COORDINATOR);
+        neighbour_with_cost(&mut tc, PEER, 1);
+        assert!(tc.note_device_joined_through(BEHIND_PEER, BEHIND_PEER_IEEE, PEER));
+        tc.mac.set_tx_failures(1);
+        assert!(block_on(tc.nlde_data_request(BEHIND_PEER, 30, &[0x00], false, true)).is_err());
+        assert_eq!(tc.routing.next_hop(BEHIND_PEER), None);
+        tc.mac.clear_tx_history();
+        assert_eq!(
+            block_on(tc.nlde_data_request(BEHIND_PEER, 30, &[0x00], false, true)).err(),
+            Some(NwkStatus::RouteDiscoveryFailed)
+        );
+        assert_eq!(sent_route_requests(&tc), 1);
+    }
 }

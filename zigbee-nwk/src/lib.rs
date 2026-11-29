@@ -1394,6 +1394,113 @@ impl<M: MacDriver> NwkLayer<M> {
         true
     }
 
+    /// Record that `device` (`device_ieee`) has just joined or rejoined
+    /// through the router `parent`, as that parent's authenticated
+    /// Update-Device tells the Trust Center (R22 §4.6.3.2.1, §4.6.3.2.2),
+    /// and route to it through that parent.
+    ///
+    /// The Trust Center already reaches a new device through its parent:
+    /// the network key is tunnelled there. A Route Request for the new
+    /// address cannot be answered yet. Until the child proves the network
+    /// key (relationship 0x05, "unauthenticated child") its parent "shall
+    /// not forward messages to a child device, or respond to ZDO requests or
+    /// NWK command requests on that child's behalf" (§4.6.3.2.1), and a
+    /// parent that already relayed that discovery does not answer it later.
+    /// A host that interviews the device at the join decision would
+    /// otherwise lose its first unicasts to a discovery nobody answers (field
+    /// capture: a SONOFF SNZB-01 behind Tuya and other routers).
+    ///
+    /// The identity is recorded in the address map (so a later Route Request
+    /// can carry the destination IEEE address). The route is installed only
+    /// when `parent` is a router neighbour with a confirmed two-way link
+    /// ([`NeighborEntry::is_confirmed_direct_hop`]): the parent then delivers
+    /// to its own child (§3.6.3.3) as soon as it may. A parent further away
+    /// is left to route discovery, because a relay without a route of its
+    /// own would not discover one for a frame it did not originate
+    /// (§3.6.3.5.1). An existing many-to-one route is never replaced, and a
+    /// device this node holds as its own child is left alone.
+    ///
+    /// The route is an ordinary routing-table entry: a MAC failure toward
+    /// the parent, a Network Status from it, a Route Reply or a later
+    /// Update-Device replace it, and it ages out like a discovered one.
+    ///
+    /// Returns whether a route through `parent` was installed.
+    ///
+    /// [`NeighborEntry::is_confirmed_direct_hop`]: neighbor::NeighborEntry::is_confirmed_direct_hop
+    #[cfg(feature = "router")]
+    pub fn note_device_joined_through(
+        &mut self,
+        device: ShortAddress,
+        device_ieee: IeeeAddress,
+        parent: ShortAddress,
+    ) -> bool {
+        let own = self.nib.network_address;
+        if !self.can_route()
+            || !crate::nlde::is_unicast_address(device)
+            || !crate::nlde::is_unicast_address(parent)
+            || device == own
+            || parent == own
+            || device == parent
+            || device_ieee == [0; 8]
+            || device_ieee == [0xFF; 8]
+        {
+            return false;
+        }
+        self.update_address_map(device, device_ieee);
+        if self.neighbors.find_by_short(device).is_some_and(|entry| {
+            matches!(
+                entry.relationship,
+                neighbor::Relationship::Child | neighbor::Relationship::UnauthenticatedChild
+            )
+        }) {
+            return false;
+        }
+        let Some(link_cost) = self
+            .neighbors
+            .find_by_short(parent)
+            .filter(|entry| entry.is_router() && entry.is_confirmed_direct_hop())
+            .map(|entry| entry.incoming_cost.max(entry.outgoing_cost))
+        else {
+            return false;
+        };
+        if self
+            .routing
+            .get_entry(device)
+            .is_some_and(|route| route.many_to_one)
+        {
+            return false;
+        }
+        // The parent's link plus its own one hop to the child, whose cost
+        // this device cannot measure.
+        let installed = self
+            .routing
+            .update_route(device, parent, link_cost.saturating_add(1))
+            .is_ok();
+        if installed {
+            log::info!(
+                "[NWK] 0x{:04X} joined through 0x{:04X}: routed through its parent",
+                device.0,
+                parent.0,
+            );
+        }
+        installed
+    }
+
+    /// `parent` reported that `device` left (Update-Device "device left"):
+    /// drop a normal route to it through that parent. Returns whether one
+    /// was dropped.
+    #[cfg(feature = "router")]
+    pub fn note_device_left_parent(&mut self, device: ShortAddress, parent: ShortAddress) -> bool {
+        let through_parent = self
+            .routing
+            .get_entry(device)
+            .is_some_and(|route| route.next_hop == parent && !route.many_to_one);
+        if through_parent {
+            self.routing.remove(device);
+        }
+        through_parent
+    }
+
     /// Refresh the R22 End Device Timeout deadline of a directly-attached
     /// authenticated end-device child, keyed by short address.
     ///

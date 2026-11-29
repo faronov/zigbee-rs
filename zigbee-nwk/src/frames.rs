@@ -374,7 +374,7 @@ impl RouteRequest {
         let route_request_id = data[1];
         let dst_addr = ShortAddress(u16::from_le_bytes([data[2], data[3]]));
         let path_cost = data[4];
-        let dst_ieee = if command_options & (1 << 5) != 0 {
+        let dst_ieee = if command_options & Self::OPTION_DST_IEEE != 0 {
             Some(read_ieee(data, &mut 5)?)
         } else {
             None
@@ -388,9 +388,22 @@ impl RouteRequest {
         })
     }
 
+    /// Command options bit 5: the payload carries the destination IEEE
+    /// address (R22 §3.4.1.3.1).
+    pub const OPTION_DST_IEEE: u8 = 1 << 5;
+
     /// Serialize to buffer. Returns bytes written.
+    ///
+    /// The destination IEEE address bit follows `dst_ieee`: R22 §3.4.1.3.1
+    /// sets it "if, and only if" the address is present, so a caller cannot
+    /// put a payload on air whose option byte disagrees with its length.
     pub fn serialize(&self, buf: &mut [u8]) -> usize {
-        buf[0] = self.command_options;
+        buf[0] = (self.command_options & !Self::OPTION_DST_IEEE)
+            | if self.dst_ieee.is_some() {
+                Self::OPTION_DST_IEEE
+            } else {
+                0
+            };
         buf[1] = self.route_request_id;
         buf[2] = (self.dst_addr.0 & 0xFF) as u8;
         buf[3] = ((self.dst_addr.0 >> 8) & 0xFF) as u8;
@@ -1086,6 +1099,40 @@ mod tests {
         assert!(NwkHeader::parse(&[0x08, 0x00, 1, 0, 2, 0, 5, 1]).is_some());
         assert!(NwkHeader::parse(&[0x04, 0x00, 1, 0, 2, 0, 5, 1]).is_none());
         assert!(NwkHeader::parse(&[0x0C, 0x00, 1, 0, 2, 0, 5, 1]).is_none());
+    }
+
+    #[test]
+    fn route_request_destination_ieee_bit_follows_the_address() {
+        use super::RouteRequest;
+        use zigbee_types::ShortAddress;
+        // R22 §3.4.1.3.1: bit 5 is set if, and only if, the IEEE address is
+        // carried. Many-to-one bits (3-4) and the multicast bit (6) pass.
+        let with_ieee = RouteRequest {
+            command_options: 0x08,
+            route_request_id: 0x12,
+            dst_addr: ShortAddress(0x23D9),
+            path_cost: 0,
+            dst_ieee: Some([0xC7, 0x42, 0xEE, 0x22, 0x00, 0x4B, 0x12, 0x00]),
+        };
+        let mut buf = [0u8; 16];
+        let len = with_ieee.serialize(&mut buf);
+        assert_eq!(
+            &buf[..len],
+            &[
+                0x28, 0x12, 0xD9, 0x23, 0x00, 0xC7, 0x42, 0xEE, 0x22, 0x00, 0x4B, 0x12, 0x00
+            ]
+        );
+        let parsed = RouteRequest::parse(&buf[..len]).unwrap();
+        assert_eq!(parsed.dst_ieee, with_ieee.dst_ieee);
+
+        // A stale bit without an address is not put on air.
+        let without = RouteRequest {
+            command_options: 0x20,
+            dst_ieee: None,
+            ..with_ieee
+        };
+        let len = without.serialize(&mut buf);
+        assert_eq!(&buf[..len], &[0x00, 0x12, 0xD9, 0x23, 0x00]);
     }
 
     #[test]

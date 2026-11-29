@@ -263,9 +263,64 @@ destination with no known route.
 1. Router needs to send to destination `D` but has no route
 2. Broadcasts a **Route Request (RREQ)** with destination `D`
 3. Each receiving router re-broadcasts the RREQ, recording path cost
-4. When RREQ reaches `D` (or a router with a route to `D`), a **Route Reply
-   (RREP)** is unicast back along the best path
+4. When the RREQ reaches `D`, or the parent of an end-device `D`, a **Route
+   Reply (RREP)** is unicast back along the best path
 5. Each router along the path installs a route entry
+
+An originated Route Request follows R22:
+
+| Field | Value |
+|---|---|
+| MAC destination | `0xFFFF`, no ACK (§3.4.1.1) |
+| NWK destination | `0xFFFC`, all routers and the coordinator (§3.4.1.2); end devices drop a Route Request anyway |
+| NWK extended source | present (§3.4.1.2) |
+| Radius | 30 |
+| Command options | `0x20` when the destination IEEE address is known, else `0x00` (§3.4.1.3.1) |
+| Path cost | 0 (§3.6.3.5.1) |
+| Transmissions | 1 + `nwkcInitialRREQRetries` (3), `nwkcRREQRetryInterval` (254 ms) apart, the same frame and MAC handle (§3.6.3.5.1) |
+
+The first copy is sent by the caller, so a MAC failure is reported to it;
+the repeats run from the broadcast schedule below. A relayed Route Request
+keeps the NWK destination its originator chose (some stacks, and zigbee-rs
+up to NCP 0.1.5, originate with `0xFFFF`). The frame that needed the
+route is not buffered: it fails with `ROUTE_DISCOVERY_FAILED` and the
+caller retries once the route exists.
+
+A parent answers a Route Request for an end-device child only after the
+child has proved the network key. R22 §4.6.3.2.1: while the child is an
+*unauthenticated child* (neighbour relationship `0x05`), the parent "shall
+not forward messages to a child device, or respond to ZDO requests or NWK
+command requests on that child's behalf". zigbee-rs routers answer for
+unauthenticated children too; most other stacks do not.
+
+### Devices that joined through another router (Trust Center)
+
+A Trust Center learns where a new device is from its parent's
+Update-Device. `NwkLayer::note_device_joined_through(device, ieee, parent)`
+records the device's identity in the address map. If the parent is a
+router neighbour with a confirmed two-way link, it also installs an
+ordinary route to the device through that parent. The Trust Center runtime
+calls it for every admitted join or rejoin reported by another router.
+`note_device_left_parent` drops that route when the parent reports
+"device left".
+
+This matters because hosts interview a device as soon as it is admitted.
+At that moment the parent has not yet delivered the tunnelled network key
+to its child. A Route Request then reaches a parent that may not answer it
+(above), and the parent keeps relaying its copy instead of replying later.
+With the route installed, the first unicast goes to the parent at once. The
+parent delivers it once the child is authorized; a request it drops is
+recovered by the host's or the APS retry.
+
+A parent beyond one hop is left to route discovery. A relay without its own
+route to the device would not discover one for a frame it did not
+originate (§3.6.3.5.1); instead it would send a Network Status back. The
+installed route behaves like a discovered one:
+
+- a MAC failure toward the parent drops it;
+- a Network Status (no route, link failure) drops it;
+- a Route Reply or a later Update-Device replaces it;
+- it ages out after `ROUTE_EXPIRY_SECS` without traffic.
 
 ### Next-hop selection (router builds, R22 §3.6.3.3)
 
@@ -300,6 +355,7 @@ radio during the up to ~770 ms an RREQ relay used to block.
 |---|---|---|
 | Relayed broadcast | after `R[0, nwkcMaxBroadcastJitter)` (64 ms) | up to `nwkMaxBroadcastRetries` while a router neighbour has not been heard relaying it (passive ack), one `nwkPassiveAckTimeout` apart; none for radius 1 |
 | Own broadcast | sent by the caller | as for a relayed broadcast |
+| Originated Route Request | sent by the caller | `nwkcInitialRREQRetries` (3), `nwkcRREQRetryInterval` (254 ms) apart, same frame and MAC handle |
 | Route Request forward | after `2*R[2,128]` ms | `nwkcRREQRetries` (2), `nwkcRREQRetryInterval` (254 ms) apart, same frame and MAC handle |
 
 Deadlines are met to within one router loop slice (about 20 ms on TLSR8258)
