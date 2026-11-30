@@ -1,11 +1,55 @@
 # ZRHP NCP 0.1.6
 
 Changes since `ncp-v0.1.5`. ZRHP stays at protocol 1.0, and hosts written for
-0.1.5 keep working. Upgrade when devices that pair through third-party
-routers are not interviewed.
+0.1.5 keep working.
 
-`ncp-v0.1.6-rc.1` is a release candidate of this version: same content,
-published as a GitHub pre-release for hardware testing.
+**Recommended for networks with third-party routers** (Tuya and others): a
+device that joined through such a router could not be interviewed, and this
+release routes it through its parent instead (#42). That fix is host-tested
+against the field topology; the lab has no third-party router, so it has not
+been tested on hardware yet (see [Not tested on hardware](#not-tested-on-hardware)).
+
+## Hardware validation
+
+Tested with hub 0.4.4 on both lab coordinators. The runs used the release
+candidate `0.1.6-rc.1`, built from the same source as this release: the
+images differ only in the version string, the build ID and the build date.
+
+- **ESP32-S3 Thread BR + ESP32-H2** (H2 Thread BR NCP image):
+  - **Update and resume.** The update kept the network. The H2 was left in
+    its ROM loader after the update; the hub noticed within 10 s and reset
+    it, and the NCP resumed the network (PAN, channel and its sleepy child)
+    in 242 ms.
+  - **Radio temperature tracking.** A correction every 1 s, never deferred
+    (1,853 corrections in 38 min). The longest one took 434 µs; the largest
+    delay past its due time was about 9 ms.
+  - **Group broadcasts.** 30 of 30 delivered.
+  - **Route Requests on air** (packet capture): sent to `0xFFFC` with the
+    originator's IEEE address, 4 copies 254–264 ms apart, radius 30.
+  - **Stability.** 38 min without an NCP restart or host link error; the
+    hub's lowest free heap was 114.6 KB.
+- **SONOFF Dongle Max** (EFR32MG24 Dongle-M NCP image):
+  - **Update** through the hub's NCP update (`ncp/update`, Gecko
+    bootloader). The network, the sleepy ESP32-C6 child and the +8 dBm TX
+    power were kept.
+  - **Burst of reads to a sleepy device.** 30 pipelined ZCL reads to the
+    sleepy ESP32-C6 child: 30 of 30 succeeded, in order, none
+    `NOT_DELIVERED`.
+  - **Route Requests on air:** the same shape as on the H2.
+  - **Network restore.** Restoring a backup of the same network worked.
+  - **Stability.** 31 min without an NCP restart; the host link error
+    counters did not move.
+
+### Not tested on hardware
+
+- **The route through the parent (#42) with a third-party router.** The
+  lab has no such router. Host-tested with the field topology.
+- **The destination IEEE address in Route Requests (#42).** The NCP knew no
+  IEEE address for the test target, so the captured requests correctly
+  left it out. Host-tested.
+- **The CC2652P7 NCP (#43).** No hardware; it is not a release image.
+- **The ESP32-C6 and ESP32-H2 USJ NCP images** were not run in this round,
+  so the temperature tracking was measured on the ESP32-H2 only.
 
 ## Fix: interviews of devices that join through another router (#42)
 
@@ -44,8 +88,8 @@ after joining, so the hub's interview never got to it.
     many-to-one routes.
 - **Validation.** Host-tested: the field topology over the host link, where
   the interview request now goes to the parent with no Route Request (it
-  fails without this change). **Pending field validation with third-party
-  routers.**
+  fails without this change). **Not yet tested on hardware with a
+  third-party router.**
 
 ## Route Requests follow Zigbee R22 (#42)
 
@@ -71,8 +115,9 @@ after joining, so the hub's interview never got to it.
   `[RADIO] phy-track N deferred N last N us max N us late-max N us`
   (corrections, deferrals, the last and longest correction, and the largest
   delay past the due time).
-- **Not yet measured on hardware:** the time each correction takes, and the
-  frequency offset and TX power over temperature.
+- **Measured on the ESP32-H2:** at most 434 µs per correction, none deferred
+  in 38 min (see [Hardware validation](#hardware-validation)). **Not
+  measured:** the frequency offset and TX power over temperature.
 - The ESP32-H2, ESP32-C6 and ESP32-C5 sensor firmware gets the same
   tracking.
 
@@ -100,14 +145,12 @@ after joining, so the hub's interview never got to it.
     and the full NCP over the host link with the field topology.
   - The Route Request format, destination and three retries at 254 ms.
   - The temperature tracking schedule.
-- **Pending field validation:** the route through the parent, with a device
-  joining through a third-party router.
-- **Not yet run on hardware:** the temperature tracking (ESP32) and the
-  CC2652P7 NCP.
+- **On hardware:** see [Hardware validation](#hardware-validation) and
+  [Not tested on hardware](#not-tested-on-hardware).
 - **Images.** Every NCP image passes its CI layout and stack gates.
   Compared with 0.1.5:
   - **Flash.** ESP32-H2 USJ app +3,392 B, H2 Thread BR +3,152 B, ESP32-C6
-    +4,528 B; MG24 Dongle-M +1,584 B; CC2652P7 +944 B.
+    +4,512 B; MG24 Dongle-M +1,576 B; CC2652P7 +944 B.
   - **RAM.** +72 B on the ESP32-H2 USJ and ESP32-C6 images and +64 B on
     the H2 Thread BR (temperature tracking); CC2652P7 +4 B.
   - **Stack.** The static stack bound of the ESP NCPs fell by about 1.9 KB
@@ -120,8 +163,9 @@ after joining, so the hub's interview never got to it.
     reaches a device behind a router neighbour. Starting at
     `EVT_DEVICE_AUTHORIZED` (see 0.1.5) and retrying is still better: the
     parent may hold frames back until the device has announced itself.
-- **Firmware version word.** `0.1.6-rc.1` and `0.1.6` share the firmware
-  version word 0.1.6 in the `FW_*` update and the Gecko image. Both
-  directions are therefore accepted as updates, rc to final and final to
-  rc. The ZRHP version string tells them apart.
+- **From the release candidate.** The pre-release `0.1.6-rc.1` shares the
+  firmware version word 0.1.6 with this release, in the `FW_*` update and in
+  the Gecko image. An NCP that runs it therefore accepts 0.1.6 as an update
+  (and the other way round). Its firmware is the same apart from the version
+  string; the ZRHP version string tells them apart.
 - **Going back to 0.1.5.** No stored data format changed.
