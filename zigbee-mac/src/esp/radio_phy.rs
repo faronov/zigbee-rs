@@ -83,6 +83,7 @@ use zigbee_types::IeeeAddress;
 use super::{AesEngineError, EspAesEngine, EspHardwareAes128};
 #[cfg(feature = "esp-parent")]
 use crate::ack_pending::{AckPendingError, AckPendingTable, PollAckLog, data_request_source};
+use crate::esp_phy_track::{Decision, PhyTrackStats, Tracker};
 use crate::pib::{MacPib, PibAttribute, PibValue};
 use crate::{
     AckResult, AckWaitTx, EndDevice, MAX_PHY_FRAME_LEN, MacError, PhyAddressFilter,
@@ -338,6 +339,21 @@ fn gp_reply_trigger(frame: &[u8]) -> bool {
 /// TX completion flag — set by ISR callback, cleared before TX.
 static TX_COMPLETE: AtomicBool = AtomicBool::new(false);
 
+/// The PHY tracking counters of the radio, for diagnostics
+/// ([`phy_track_stats`]).
+static PHY_TRACK_STATS: esp_sync::NonReentrantMutex<PhyTrackStats> =
+    esp_sync::NonReentrantMutex::new(PhyTrackStats::new());
+
+fn publish_phy_track_stats(stats: PhyTrackStats) {
+    PHY_TRACK_STATS.with(|published| *published = stats);
+}
+
+/// PHY temperature tracking since boot: calls, deferrals (radio busy when
+/// due), last/longest call and the largest delay past the due time.
+pub fn phy_track_stats() -> PhyTrackStats {
+    PHY_TRACK_STATS.with(|stats| *stats)
+}
+
 /// TX-done callback — called from radio ISR when TX finishes.
 fn on_tx_done() {
     TX_COMPLETE.store(true, Ordering::Release);
@@ -419,6 +435,8 @@ pub struct EspRadioPhy<'a> {
     /// dB added to the radio's raw RSSI byte of every received frame
     /// ([`rssi_compensation_db`], `crate::esp_rssi`).
     rssi_compensation_db: i8,
+    /// ESP-IDF's periodic PHY temperature tracking (`crate::esp_phy_track`).
+    phy_track: Tracker,
 }
 
 /// The RSSI compensation ESP-IDF v5.5.1 applies on this chip
@@ -472,6 +490,8 @@ impl<'a> EspRadioPhy<'a> {
             gp_reply_outcome: None,
             // After `Ieee802154::new` enabled the radio (and libbtbb).
             rssi_compensation_db: rssi_compensation_db(),
+            // `Ieee802154::new` enabled and calibrated the PHY just now.
+            phy_track: Tracker::new(Instant::now().as_micros()),
         };
         this.rearm_receive();
         this
@@ -497,6 +517,57 @@ impl<'a> EspRadioPhy<'a> {
     pub fn with_poll_response_wait_us(mut self, wait_us: core::num::NonZeroU32) -> Self {
         self.poll_response_wait_us = wait_us.get();
         self
+    }
+
+    /// Turn ESP-IDF's periodic PHY temperature tracking off (`false`) or on
+    /// (the default). Only for lab A/B comparisons of frequency offset and
+    /// TX power over temperature; production images keep it on.
+    #[must_use]
+    pub fn with_phy_tracking(mut self, enabled: bool) -> Self {
+        self.phy_track.set_enabled(enabled);
+        self
+    }
+
+    /// Run ESP-IDF's PHY temperature tracking when it is due
+    /// (`crate::esp_phy_track`): PLL capacitor and TX gain corrected for the
+    /// die temperature, every [`crate::esp_phy_track::PERIOD_US`].
+    ///
+    /// Task context only, from the PHY owner: the same `&mut self` that
+    /// suspends and resumes the PHY, so tracking never overlaps a PHY enable
+    /// or disable (ESP-IDF holds its PHY access lock for that). It runs only
+    /// while the radio is receiving with nothing in flight
+    /// (`Ieee802154::can_transmit`: no TX or automatic ACK, no frame being
+    /// received, no pending interrupt work, no armed timed TX); a busy
+    /// radio defers it to the next call. Interrupts stay enabled: the PHY
+    /// library masks them itself around its register sequences
+    /// (`enter_critical_phy`), as under ESP-IDF.
+    #[inline(never)]
+    fn track_phy_if_due(&mut self) {
+        let now_us = Instant::now().as_micros();
+        match self
+            .phy_track
+            .decide(now_us, || self.driver.can_transmit().is_ok())
+        {
+            Decision::Idle => return,
+            Decision::Defer => self.phy_track.deferred(),
+            Decision::Track => {
+                unsafe extern "C" {
+                    /// `libphy.a` (`phy_track.o`), ESP-IDF v5.5.1
+                    /// `components/esp_phy/src/phy_common.c`.
+                    fn phy_param_track_tot(en_wifi: bool, en_ble_154: bool);
+                }
+                let started = esp_hal::time::Instant::now();
+                // SAFETY: the PHY is enabled (a suspended radio is not
+                // idle), this task is its only user and no 802.15.4
+                // operation is in flight. Wi-Fi is never enabled in these
+                // images: IEEE 802.15.4 is the PHY's only modem.
+                unsafe { phy_param_track_tot(false, true) };
+                let took = started.elapsed().as_micros();
+                self.phy_track
+                    .tracked(now_us, u32::try_from(took).unwrap_or(u32::MAX));
+            }
+        }
+        publish_phy_track_stats(self.phy_track.stats());
     }
 
     /// Install the exclusively-owned AES accelerator after two startup KATs.
@@ -1018,6 +1089,7 @@ impl RadioPhy for EspRadioPhy<'_> {
             if Instant::now() >= deadline {
                 return Ok(false);
             }
+            self.track_phy_if_due();
             Timer::after_micros(RX_POLL_INTERVAL_US).await;
         }
     }
@@ -1132,6 +1204,10 @@ impl RadioPhy for EspRadioPhy<'_> {
     fn wake(&mut self) -> Result<(), PhyError> {
         self.driver.resume();
         self.rx_armed = true;
+        // ESP-IDF's `esp_phy_enable` tracks at once when the last track is
+        // older than the period: a sleepy device is rarely awake when one
+        // falls due.
+        self.track_phy_if_due();
         Ok(())
     }
 }

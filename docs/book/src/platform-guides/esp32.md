@@ -191,6 +191,55 @@ reported received frames 10 dB too weak (LQI about 32 too low), which
 looked like a poor radio although the RF path was normal; see the Thread BR
 measurements below.
 
+**PHY temperature tracking.** ESP-IDF v5.5.1
+(`components/esp_phy/src/phy_common.c`, `phy_init.c`) corrects the RF PLL
+capacitor and the TX gain for the die temperature: `esp_phy_enable` starts
+a periodic `esp_timer` (`CONFIG_ESP_PHY_PLL_TRACK_PERIOD_MS`, 1000 ms) whose
+callback, in the `esp_timer` task and under the PHY access lock that
+`esp_phy_enable`/`esp_phy_disable` hold, calls
+`phy_param_track_tot(en_wifi, en_ble_154)` from `libphy`; every
+`esp_phy_enable` also tracks at once when the last track is older than the
+period, because a light-sleeping device releases the PHY before the timer
+fires. With `en_ble_154` the library reads the PHY temperature sensor and
+corrects the PLL capacitor (`bt_track_pll_cap`) and the TX gain
+(`bt_track_tx_power`). The 802.15.4 driver (`esp_ieee802154_dev.c`) never
+calls it and does not coordinate with it. esp-phy and esp-radio (0.17 and
+0.18) never call it at all, so every image kept the PLL capacitor and TX
+gain of its boot-time calibration however far the temperature moved.
+
+`EspRadioPhy` now makes the same call, `phy_param_track_tot(false, true)`
+(`zigbee-mac/src/esp_phy_track.rs` for the schedule, all images and roles):
+
+- one period after the radio is enabled and then every 1 s, from its
+  receive poll (`RadioPhy::receive`, between two 200 µs queue polls), and
+  after a wake from retained light sleep when the last track is at least a
+  period old (ESP-IDF's track on enable): a sleepy device tracks once per
+  wake, before its poll;
+- in task context, by the PHY owner: the same `&mut self` suspends and
+  resumes the PHY, so a track never overlaps a PHY enable or disable (the
+  job of ESP-IDF's PHY lock). Wi-Fi is never enabled in these images, so
+  `en_wifi` is false;
+- only while the radio is receiving with nothing in flight
+  (`Ieee802154::can_transmit`: no transmission or automatic ACK, no frame
+  being received, no pending interrupt work, no armed timed transmission).
+  ESP-IDF's timer tracks whatever the radio is doing; here a busy radio
+  defers the track to the next poll;
+- with interrupts enabled: the library masks them itself around its
+  register sequences (`enter_critical_phy`), as under ESP-IDF.
+
+The cost is one comparison per receive poll and one library call per
+second (per wake on a sleepy device). `zigbee_mac::esp::phy_track_stats()`
+counts the calls and deferrals and keeps the last and longest call duration
+and the largest delay past the due time; the NCP logs them 60 s after boot
+and then every 10 minutes (`[RADIO] phy-track N deferred D last L us max M
+us late-max T us`). `EspRadioPhy::with_phy_tracking(false)` turns tracking
+off for lab A/B comparisons only. Host-tested (schedule, deferral, wake);
+the H2/C6 NCP and H2/C6/C5 sensor images link and lint with it. The H2
+Thread BR NCP grows by 1,260 B of flash (the library's tracking code and
+the wrapper) and 56 B of RAM. **Not run on hardware yet**: the
+call duration, and the effect on frequency offset and TX power, are open
+hardware gates (see [Hardware validation](#phy-temperature-tracking-hardware-gate)).
+
 **Persistence.** The role images write a role tag (ROUTER `0x5201`,
 END_DEVICE `0x5202`) in the security journal. The SED image writes none, so
 its journal records are unchanged. The router keeps its child and APS tables
@@ -846,15 +895,42 @@ compensation) was programmed into `ota_0` in place through the S3 bridge
 `esprom-flash-esp32h2-744dbd641ece-4096K-70a8dd86b0c5` first); the hub
 resumed PAN `0x1C06` on channel 17 with its device record.
 
-Not done in ESP-IDF's way yet: ESP-IDF runs `phy_param_track_tot`
-(RF PLL capacitor and TX power tracking over temperature) every second
-while the 802.15.4 PHY is on (`phy_common.c`, `CONFIG_ESP_PHY_PLL_TRACK_PERIOD_MS`);
-esp-phy 0.1.1 / esp-radio 0.17 never call it. Room-temperature figures
-above are unaffected; behaviour over a temperature sweep is an open
-hardware gate. The H2's `register_chipv7_phy` ignores the init-data and
+These figures predate the PHY temperature tracking (they were taken at
+room temperature on an image that never tracked). The H2's
+`register_chipv7_phy` ignores the init-data and
 calibration-data pointers (ESP-IDF passes `NULL, NULL, PHY_RF_CAL_FULL`;
 esp-phy passes a buffer and the same full calibration), so there is no
 calibration data to store on the H2.
+
+#### PHY temperature tracking (hardware gate)
+
+Open. What a run has to show, in increasing cost:
+
+1. **Smoke and latency** (any H2/C6 NCP, 15 minutes): the
+   `[RADIO] phy-track` line counts about one call per second of uptime,
+   few deferrals and a late-max well under a second; `max` is the longest
+   call, which is time the task cannot poll the radio (review anything
+   above about 1 ms). The `[RADIO]` TX counters (`no-ack`, `tx-err`) and
+   `DIAG_GET_COUNTERS` should not differ from a run of the previous image.
+   On a sleepy H2/C6 device the hwlab power analyzer shows the extra awake
+   time per wake.
+2. **Warm-up A/B** (same board, same position, a fixed reference radio):
+   one image as built and one with `with_phy_tracking(false)`, each from a
+   cold start (unpowered for 30 minutes). Record for 30 minutes the RSSI and
+   LQI the reference reports for the device's frames (TX power drift) and,
+   with an SDR or a sniffer that reports it, the per-frame carrier frequency
+   offset (IEEE 802.15.4 allows ±40 ppm, about ±98 kHz at 2.45 GHz).
+3. **Temperature sweep** (heat gun or chamber on the device only, for
+   example 0–60 °C, with a thermocouple on the module shield): the same
+   quantities against temperature. With tracking, TX power and frequency
+   offset should stay near their room-temperature values; without it they
+   follow the temperature.
+
+The quickest non-disruptive run is step 1 on a C6 DevKit with the `c6-usj`
+NCP image (`cargo run -p zrhp-host -- --hwlab uart/<port> smoke --form`,
+then the LOG endpoint). The Thread BR board's H2 is the lab coordinator of
+PAN `0x1C06`; reflashing it interrupts that network, so it belongs to the
+release regression run, after the C6 smoke.
 
 ### ESP32-C6
 
