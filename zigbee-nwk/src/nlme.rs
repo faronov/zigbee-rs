@@ -1524,6 +1524,8 @@ impl<M: MacDriver> NwkLayer<M> {
         self.neighbors.reset();
         self.address_map.clear();
         self.routing = crate::routing::RoutingTable::new();
+        // Recorded paths name relays of the network being left.
+        self.source_route_table.clear();
         // Conflict work belongs to the network being left: an address-conflict
         // announcement names an address this device no longer holds, and a
         // deferred PAN identifier switch would retune the radio away from
@@ -1774,6 +1776,7 @@ impl<M: MacDriver> NwkLayer<M> {
             self.neighbors.reset();
             self.address_map.clear();
             self.routing = crate::routing::RoutingTable::new();
+            self.source_route_table.clear();
             self.security = crate::security::NwkSecurity::new();
             self.joined = false;
             self.pending_conflicts.clear();

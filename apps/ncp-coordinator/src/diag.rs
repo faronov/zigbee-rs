@@ -1,10 +1,14 @@
 //! `DIAG_GET_NEIGHBORS` / `DIAG_GET_ROUTES` / `DIAG_GET_CHILDREN` (spec
 //! 7.8): the coordinator's own neighbour, route and child tables, paged by
 //! `start`, for the hosts' Mgmt_Lqi / Mgmt_Rtg of the coordinator (zigpy
-//! topology scan, Zigbee2MQTT network map).
+//! topology scan, Zigbee2MQTT network map). `DIAG_GET_SOURCE_ROUTES`: the
+//! concentrator's source-route cache, relays in path order from the
+//! coordinator.
 
 use zigbee_zrhp::codec::Wire;
-use zigbee_zrhp::msg::diag::{DiagGetChildren, DiagGetNeighbors, DiagGetRoutes};
+use zigbee_zrhp::msg::diag::{
+    DiagGetChildren, DiagGetNeighbors, DiagGetRoutes, DiagGetSourceRoutes,
+};
 use zigbee_zrhp::msg::{Kind, RawMessage, ids};
 use zigbee_zrhp::queue::EndpointQueues;
 use zigbee_zrhp::types::{Endpoint, Status};
@@ -12,13 +16,17 @@ use zigbee_zrhp::types::{Endpoint, Status};
 use crate::ncp::QUEUE_BYTES;
 use crate::port::{CoordinatorPort, DiagTable};
 
-/// Entries per response page (18-byte neighbour/child entries: 288 B).
+/// Entries per response page (18-byte neighbour/child entries: 288 B;
+/// source routes at most 3 + 2 × 8 B: 304 B).
 pub const PAGE: usize = 16;
 
 pub fn is_diag_table_request(id: u16) -> bool {
     matches!(
         id,
-        ids::DIAG_GET_NEIGHBORS | ids::DIAG_GET_ROUTES | ids::DIAG_GET_CHILDREN
+        ids::DIAG_GET_NEIGHBORS
+            | ids::DIAG_GET_ROUTES
+            | ids::DIAG_GET_CHILDREN
+            | ids::DIAG_GET_SOURCE_ROUTES
     )
 }
 
@@ -41,6 +49,10 @@ pub fn dispatch_diag_table<C: CoordinatorPort>(
         ids::DIAG_GET_ROUTES => (
             DiagTable::Routes,
             message.decode::<DiagGetRoutes>().map(|r| r.start),
+        ),
+        ids::DIAG_GET_SOURCE_ROUTES => (
+            DiagTable::SourceRoutes,
+            message.decode::<DiagGetSourceRoutes>().map(|r| r.start),
         ),
         _ => (
             DiagTable::Children,
@@ -71,6 +83,21 @@ pub fn dispatch_diag_table<C: CoordinatorPort>(
                     DiagTable::Children => {
                         port.diag_child(index).unwrap_or(EMPTY_CHILD).write(w)?
                     }
+                    // `{u16 dst, u8 k, k×u16}`; an entry gone since the
+                    // count is `0xFFFF` with no relays.
+                    DiagTable::SourceRoutes => match port.diag_source_route(index) {
+                        Some(route) => {
+                            w.u16(route.dst)?;
+                            w.u8(route.relays.len() as u8)?;
+                            for relay in &route.relays {
+                                w.u16(*relay)?;
+                            }
+                        }
+                        None => {
+                            w.u16(0xFFFF)?;
+                            w.u8(0)?;
+                        }
+                    },
                 }
             }
             Ok(())

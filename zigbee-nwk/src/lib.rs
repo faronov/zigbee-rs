@@ -415,18 +415,9 @@ pub struct NwkLayer<M: MacDriver> {
     link_status_counter: u16,
     /// Flag: link status should be sent in next async context.
     link_status_due: bool,
-    /// Whether this device is operating as a concentrator (many-to-one).
-    concentrator_active: bool,
-    /// Concentrator type (LowRam or HighRam).
-    concentrator_type: routing::ConcentratorType,
-    /// Concentrator RREQ interval counter (seconds).
-    concentrator_counter: u16,
-    /// Concentrator RREQ interval (seconds, default 60).
-    concentrator_interval: u16,
-    /// Flag: concentrator RREQ should be sent in next async context.
-    concentrator_rreq_due: bool,
-    /// nwkConcentratorRadius — hop limit for MTOR RREQ (default 5).
-    concentrator_radius: u8,
+    /// Many-to-one concentrator: `nwkIsConcentrator`, the MTORR schedule
+    /// and its repair triggers (R22 §3.6.3.5.1).
+    concentrator: routing::Concentrator,
     /// Source route table — stores full relay paths from Route Records.
     source_route_table: routing::SourceRouteTable,
     /// Address-conflict broadcasts waiting out their R22 §3.6.1.9.3 jitter.
@@ -533,12 +524,7 @@ impl<M: MacDriver> NwkLayer<M> {
             poll_estimates: poll_estimate::PollEstimates::new(),
             link_status_counter: 0,
             link_status_due: false,
-            concentrator_active: false,
-            concentrator_type: routing::ConcentratorType::LowRam,
-            concentrator_counter: 0,
-            concentrator_interval: 60,
-            concentrator_rreq_due: false,
-            concentrator_radius: 5,
+            concentrator: routing::Concentrator::new(),
             source_route_table: routing::SourceRouteTable::new(),
             pending_conflicts: heapless::Vec::new(),
             pending_pan_id_update: None,
@@ -624,13 +610,7 @@ impl<M: MacDriver> NwkLayer<M> {
             );
             core::ptr::addr_of_mut!((*slot).link_status_counter).write(0);
             core::ptr::addr_of_mut!((*slot).link_status_due).write(false);
-            core::ptr::addr_of_mut!((*slot).concentrator_active).write(false);
-            core::ptr::addr_of_mut!((*slot).concentrator_type)
-                .write(routing::ConcentratorType::LowRam);
-            core::ptr::addr_of_mut!((*slot).concentrator_counter).write(0);
-            core::ptr::addr_of_mut!((*slot).concentrator_interval).write(60);
-            core::ptr::addr_of_mut!((*slot).concentrator_rreq_due).write(false);
-            core::ptr::addr_of_mut!((*slot).concentrator_radius).write(5);
+            core::ptr::addr_of_mut!((*slot).concentrator).write(routing::Concentrator::new());
             init_field(
                 core::ptr::addr_of_mut!((*slot).source_route_table),
                 routing::SourceRouteTable::new,
@@ -1160,14 +1140,9 @@ impl<M: MacDriver> NwkLayer<M> {
             }
         }
 
-        // Periodic many-to-one RREQ for concentrators
-        if self.concentrator_active && self.joined && self.concentrator_interval != 0 {
-            self.concentrator_counter = self.concentrator_counter.saturating_add(elapsed_secs);
-            if self.concentrator_counter >= self.concentrator_interval {
-                self.concentrator_counter = 0;
-                self.concentrator_rreq_due = true;
-            }
-        }
+        // Many-to-one Route Request schedule: the periodic and repair MTORRs
+        // fall due on elapsed seconds (`process_pending_routing` sends them).
+        self.concentrator.tick(elapsed_secs);
     }
 
     /// Whether a link status broadcast is due (set by tick, cleared after send).
@@ -1224,46 +1199,121 @@ impl<M: MacDriver> NwkLayer<M> {
         self.cancel_pending_indirect_kind(child, IndirectFrameKind::RejoinResponse)
     }
 
-    /// Enable concentrator mode (periodic many-to-one RREQ broadcasts).
+    /// Enable concentrator mode with a single interval (periodic many-to-one
+    /// RREQ broadcasts every `interval_secs`, `0` for startup/explicit only).
     ///
-    /// Only valid for coordinators and routers. The interval is in seconds
-    /// (default 60s per Zigbee spec recommendation).
+    /// Shorthand for [`Self::configure_concentrator`] with the default repair
+    /// policy; the minimum interval is the default or `interval_secs`,
+    /// whichever is shorter. A device that cannot be a concentrator (an end
+    /// device, a build without the `router` feature) logs and stays none.
     pub fn start_concentrator(
         &mut self,
         concentrator_type: routing::ConcentratorType,
         interval_secs: u16,
         radius: u8,
     ) {
-        if self.device_type == DeviceType::EndDevice {
-            log::warn!("[NWK] Cannot start concentrator on end device");
-            return;
+        let mut config = routing::ConcentratorConfig::new(concentrator_type);
+        config.max_interval_secs = interval_secs;
+        if interval_secs != 0 {
+            config.min_interval_secs = config.min_interval_secs.min(interval_secs);
         }
-        self.concentrator_active = true;
-        self.concentrator_type = concentrator_type;
-        self.concentrator_interval = interval_secs;
-        self.concentrator_counter = 0;
-        // `nwkConcentratorDiscoveryTime == 0` means startup/explicit
-        // discovery only, not "send on every maintenance tick".
-        self.concentrator_rreq_due = true;
-        self.concentrator_radius = radius;
-        log::info!(
-            "[NWK] Concentrator mode enabled ({:?}, interval={}s, radius={})",
-            concentrator_type,
-            interval_secs,
-            radius,
-        );
+        config.radius = radius;
+        if let Err(status) = self.configure_concentrator(Some(config)) {
+            log::warn!("[NWK] Cannot start a concentrator: {:?}", status);
+        }
+    }
+
+    /// Become a many-to-one concentrator with `config`, or stop being one
+    /// (`None`) (R22 §3.6.3.5.1, `nwkIsConcentrator`).
+    ///
+    /// Starting (or changing the configuration) schedules the startup MTORR
+    /// for the next routing pass once the device is joined. Stopping keeps the
+    /// source routes already learned until they age out, but no new unicast
+    /// is source-routed.
+    ///
+    /// `InvalidRequest` on an end device or a build without the `router`
+    /// feature; `InvalidParameter` for an inconsistent configuration
+    /// ([`routing::ConcentratorConfig::is_valid`]).
+    pub fn configure_concentrator(
+        &mut self,
+        config: Option<routing::ConcentratorConfig>,
+    ) -> Result<(), NwkStatus> {
+        #[cfg(feature = "router")]
+        {
+            let Some(config) = config else {
+                if self.concentrator.config().is_some() {
+                    log::info!("[NWK] Concentrator mode disabled");
+                }
+                self.concentrator.stop();
+                return Ok(());
+            };
+            if self.device_type == DeviceType::EndDevice {
+                return Err(NwkStatus::InvalidRequest);
+            }
+            if !config.is_valid() {
+                return Err(NwkStatus::InvalidParameter);
+            }
+            self.concentrator.start(config);
+            log::info!(
+                "[NWK] Concentrator mode enabled ({:?}, MTORR every {}..{} s, radius {})",
+                config.kind,
+                config.min_interval_secs,
+                config.max_interval_secs,
+                config.effective_radius(),
+            );
+            Ok(())
+        }
+        #[cfg(not(feature = "router"))]
+        match config {
+            None => Ok(()),
+            Some(_) => Err(NwkStatus::InvalidRequest),
+        }
     }
 
     /// Disable concentrator mode.
     pub fn stop_concentrator(&mut self) {
-        self.concentrator_active = false;
-        self.concentrator_rreq_due = false;
-        log::info!("[NWK] Concentrator mode disabled");
+        let _ = self.configure_concentrator(None);
     }
 
     /// Whether this device is operating as a concentrator.
     pub fn is_concentrator(&self) -> bool {
-        self.concentrator_active
+        self.concentrator.config().is_some()
+    }
+
+    /// The concentrator configuration in force, `None` when this device is
+    /// no concentrator.
+    pub fn concentrator_config(&self) -> Option<routing::ConcentratorConfig> {
+        self.concentrator.config()
+    }
+
+    /// Concentrator counters (MTORRs, Route Records, source-routed frames,
+    /// misses, route errors, delivery failures).
+    pub fn concentrator_stats(&self) -> routing::ConcentratorStats {
+        self.concentrator.stats()
+    }
+
+    /// Zero the concentrator counters.
+    pub fn reset_concentrator_stats(&mut self) {
+        self.concentrator.reset_stats();
+    }
+
+    /// Send a many-to-one Route Request at the next routing pass, regardless
+    /// of the minimum interval (NLME-ROUTE-DISCOVERY.request with
+    /// `DstAddrMode` 0x00, R22 §3.6.3.5.1). Used when the network (re)starts.
+    /// `InvalidRequest` when this device is no concentrator.
+    pub fn request_many_to_one_route_discovery(&mut self) -> Result<(), NwkStatus> {
+        #[cfg(feature = "router")]
+        if self.concentrator.config().is_some() {
+            self.concentrator.request(routing::MtorrReason::Requested);
+            return Ok(());
+        }
+        Err(NwkStatus::InvalidRequest)
+    }
+
+    /// The concentrator's source routes (R22 Table 3-59 route record table):
+    /// relays in wire order, closest to the destination first.
+    pub fn source_route_table(&self) -> &routing::SourceRouteTable {
+        &self.source_route_table
     }
 
     /// Return whether router and end-device child slots remain.
@@ -1449,6 +1499,14 @@ impl<M: MacDriver> NwkLayer<M> {
     /// the parent, a Network Status from it, a Route Reply or a later
     /// Update-Device replace it, and it ages out like a discovered one.
     ///
+    /// A concentrator's source route to `device` that does not end at
+    /// `parent` describes where the device was before this join, so it is
+    /// dropped whether or not the route is installed: the join report is the
+    /// newer evidence. The device's next Route Record, sent with its first
+    /// upstream frame through its new parent, records the new path, which
+    /// then takes precedence over this route again (see the precedence in
+    /// `NwkLayer::originated_source_route`).
+    ///
     /// Returns whether a route through `parent` was installed.
     ///
     /// [`NeighborEntry::is_confirmed_direct_hop`]: neighbor::NeighborEntry::is_confirmed_direct_hop
@@ -1472,6 +1530,13 @@ impl<M: MacDriver> NwkLayer<M> {
             return false;
         }
         self.update_address_map(device, device_ieee);
+        if self
+            .source_route_table
+            .lookup(device)
+            .is_some_and(|relays| relays.first() != Some(&parent))
+        {
+            self.source_route_table.remove(device);
+        }
         if self.neighbors.find_by_short(device).is_some_and(|entry| {
             matches!(
                 entry.relationship,
@@ -1512,10 +1577,17 @@ impl<M: MacDriver> NwkLayer<M> {
     }
 
     /// `parent` reported that `device` left (Update-Device "device left"):
-    /// drop a normal route to it through that parent. Returns whether one
-    /// was dropped.
+    /// drop a normal route to it through that parent, and a source route
+    /// whose last relay is that parent. Returns whether a route was dropped.
     #[cfg(feature = "router")]
     pub fn note_device_left_parent(&mut self, device: ShortAddress, parent: ShortAddress) -> bool {
+        if self
+            .source_route_table
+            .lookup(device)
+            .is_some_and(|relays| relays.first() == Some(&parent))
+        {
+            self.source_route_table.remove(device);
+        }
         let through_parent = self
             .routing
             .get_entry(device)

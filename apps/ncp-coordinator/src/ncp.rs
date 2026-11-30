@@ -12,9 +12,9 @@
 //!
 //! | Group | Commands |
 //! |---|---|
-//! | SYSTEM | `SYS_NEGOTIATE`, `SYS_GET_INFO`, `SYS_RESET`, `SYS_GET_STATUS`, `SYS_SET_CONFIG`/`SYS_GET_CONFIG` (`log_level`, `child_poll_interval_ms`, `tc_require_key_exchange`), `SYS_ECHO`, `SYS_SET_UART` |
+//! | SYSTEM | `SYS_NEGOTIATE`, `SYS_GET_INFO`, `SYS_RESET`, `SYS_GET_STATUS`, `SYS_SET_CONFIG`/`SYS_GET_CONFIG` (`log_level`, `child_poll_interval_ms`, `tc_require_key_exchange`, `concentrator`), `SYS_ECHO`, `SYS_SET_UART` |
 //! | DIAG | `DIAG_GET_COUNTERS`/`DIAG_RESET_COUNTERS` (link and queue groups) |
-//! | NETWORK | `NWK_INIT`, `NWK_FORM` (NCP-chosen identity), `NWK_LEAVE_RESET`, `NWK_GET_INFO`, `NWK_PERMIT_JOIN` (NCP or all routers), `NWK_ADD_ENDPOINT`; `EVT_DEVICE_JOINED`, `EVT_DEVICE_AUTHORIZED`, `EVT_DEVICE_LEFT`, `EVT_CHILD_POLL` (host opt-in, [`crate::child_poll`]) |
+//! | NETWORK | `NWK_INIT`, `NWK_FORM` (NCP-chosen identity), `NWK_LEAVE_RESET`, `NWK_GET_INFO`, `NWK_PERMIT_JOIN` (NCP or all routers), `NWK_ADD_ENDPOINT`, `NWK_CONCENTRATOR` ([`crate::concentrator`]); `EVT_DEVICE_JOINED`, `EVT_DEVICE_AUTHORIZED`, `EVT_DEVICE_LEFT`, `EVT_CHILD_POLL` (host opt-in, [`crate::child_poll`]) |
 //! | DATA | `APS_DATA_REQUEST` → `EVT_APS_DATA_CONFIRM` (after the APS ACK outcome with `ack_request`); `EVT_APS_DATA_INDICATION` |
 //! | SECURITY | `SEC_GET_NETWORK_KEY`, `SEC_GET_FRAME_COUNTERS`, `SEC_ADD_INSTALL_CODE`, `SEC_ADD_LINK_KEY`, `SEC_DERIVE_EZSP_KEY`, `SEC_LOCK_KEY_EXPORT`; `EVT_FC_CHECKPOINT` |
 //! | LOG | `LOG_CONFIG`; `EVT_LOG_RECORD`, `EVT_LOG_DROPPED` |
@@ -63,7 +63,7 @@ use zigbee_zrhp::msg::tables::EvtTblEpochChanged;
 pub const WINDOW: usize = [16, 8][cfg!(feature = "compact") as usize];
 /// Counters one `DIAG_GET_COUNTERS` response carries: 6 B each, so that
 /// the response fits a frame (spec 7.8). Every group of this NCP fits (all
-/// groups with PTA: 75).
+/// groups with PTA: 81).
 pub const MAX_COUNTERS: usize = 100;
 /// Bytes of queued outgoing messages per endpoint.
 pub const QUEUE_BYTES: usize = [1536, 1024][cfg!(feature = "compact") as usize];
@@ -150,6 +150,7 @@ fn response_bound(id: u16, request_len: usize) -> usize {
         | ids::NWK_GROUP_MEMBERSHIP
         | ids::NWK_CHANGE_CHANNEL
         | ids::NWK_REMOVE_DEVICE
+        | ids::NWK_CONCENTRATOR
         | ids::SYS_RESET
         | ids::SYS_SET_UART
         | ids::SYS_SET_IEEE
@@ -972,6 +973,9 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 if child_polls {
                     ncp_caps |= caps::CHILD_POLL_EVENTS;
                 }
+                if port.concentrator().is_some() {
+                    ncp_caps |= caps::CONCENTRATOR;
+                }
                 *state.host_caps = request.host_caps;
                 state.child_polls.restart(
                     child_polls && request.host_caps & host_caps::CHILD_POLL_EVENTS != 0,
@@ -1210,6 +1214,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                             }
                             _ => Status::InvalidParameter,
                         },
+                        config::CONCENTRATOR => crate::concentrator::set_config(port, item.value.0),
                         _ => Status::UnsupportedCommand,
                     };
                     if results
@@ -1238,6 +1243,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 let key_exchange = port
                     .key_exchange_required()
                     .map(|required| [u8::from(required)]);
+                let concentrator = crate::concentrator::config_value(port);
                 let mut items: Vec<ConfigReadItem<'_>, 16> = Vec::new();
                 for config_id in request.ids.iter() {
                     let value: Option<&[u8]> = match config_id {
@@ -1246,6 +1252,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                         config::COEX_TX_PRIORITY_MASK if pta => Some(&coex_mask),
                         config::CHILD_POLL_INTERVAL_MS if child_polls => Some(&child_poll_interval),
                         config::TC_REQUIRE_KEY_EXCHANGE => key_exchange.as_ref().map(|v| &v[..]),
+                        config::CONCENTRATOR => concentrator.as_ref().map(|v| &v[..]),
                         _ => None,
                     };
                     let item = if let Some(value) = value {
@@ -1691,6 +1698,9 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             }
             _ if crate::diag::is_diag_table_request(id) => {
                 crate::diag::dispatch_diag_table(queues, endpoint, message, port);
+            }
+            _ if crate::concentrator::is_concentrator_request(id) => {
+                crate::concentrator::dispatch_concentrator(queues, endpoint, message, port);
             }
             _ if crate::firmware::is_fw_request(id) => crate::firmware::dispatch_fw(
                 queues,
@@ -2680,7 +2690,7 @@ fn host_endpoint(request: &NwkAddEndpoint<'_>) -> Option<HostEndpoint> {
     Some(endpoint)
 }
 
-fn op_status(result: Result<(), OpError>) -> Status {
+pub(crate) fn op_status(result: Result<(), OpError>) -> Status {
     match result {
         Ok(()) => Status::Success,
         Err(OpError::InvalidState) => Status::InvalidState,

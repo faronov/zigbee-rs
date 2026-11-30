@@ -215,12 +215,366 @@ impl SourceRouteTable {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Active entries, in table order. Relay lists are in source-route wire
+    /// order (R22 §3.3.1.9.3): the relay closest to the destination first.
+    pub fn iter(&self) -> impl Iterator<Item = &SourceRouteEntry> {
+        self.entries.iter().filter(|entry| entry.active)
+    }
+
+    /// Forget every source route (the network they describe is gone).
+    pub fn clear(&mut self) {
+        for entry in self.entries.iter_mut() {
+            entry.active = false;
+        }
+    }
 }
 
 impl Default for SourceRouteTable {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// ── Concentrator (many-to-one route discovery originator) ─────
+
+/// Default shortest time between two many-to-one Route Requests (MTORRs),
+/// seconds. A repair MTORR (route errors, a delivery failure, a Route Record
+/// miss) waits at least this long after the previous one. EmberZNet
+/// `minTime` as zigpy-bellows sets it.
+pub const CONCENTRATOR_MIN_INTERVAL_SECS: u16 = 10;
+/// Default `nwkConcentratorDiscoveryTime` (R22 Table 3-58), seconds:
+/// EmberZNet `maxTime` as zigpy-bellows and zigbee-herdsman set it.
+pub const CONCENTRATOR_MAX_INTERVAL_SECS: u16 = 60;
+/// MTORR radius used for `nwkConcentratorRadius` 0: `2 * nwkMaxDepth`, the
+/// radius of every other Route Request this stack originates (EmberZNet
+/// converts `maxHops` 0 to its maximum the same way).
+pub const CONCENTRATOR_DEFAULT_RADIUS: u8 = 30;
+/// Network Status 0x0B/0x0C reports that trigger a repair MTORR (EmberZNet
+/// `routeErrorThreshold` as bellows and herdsman set it).
+pub const CONCENTRATOR_ROUTE_ERROR_THRESHOLD: u8 = 3;
+/// Failed source-routed transmissions that trigger a repair MTORR
+/// (EmberZNet `deliveryFailureThreshold`).
+pub const CONCENTRATOR_DELIVERY_FAILURE_THRESHOLD: u8 = 1;
+/// Destinations whose Route Record miss already triggered a repair MTORR and
+/// that have not recorded a path since. A miss for one of them does not
+/// trigger again, so a device that never records (gone, or a router that
+/// ignores many-to-one routing) costs at most one extra MTORR.
+pub const CONCENTRATOR_MISS_MEMORY: usize = 8;
+/// A failed many-to-one route is kept as a tombstone, which blocks route
+/// discovery toward its concentrator (R22 §3.6.3.7.1: many-to-one routes are
+/// not rediscovered on route errors), for this long. A concentrator that has
+/// not re-announced itself in this time (five default discovery periods) has
+/// most likely stopped being one; the destination is then an ordinary one
+/// again instead of unreachable until this router restarts.
+pub const MANY_TO_ONE_TOMBSTONE_SECS: u16 = 300;
+
+/// Many-to-one concentrator configuration: R22 `nwkIsConcentrator`,
+/// `nwkConcentratorRadius` and `nwkConcentratorDiscoveryTime` (Table 3-58),
+/// plus the repair policy EmberZNet concentrators use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConcentratorConfig {
+    /// High-RAM (keeps a Route Record table) or low-RAM.
+    pub kind: ConcentratorType,
+    /// Shortest time between two MTORRs; the earliest a repair MTORR goes
+    /// out after the previous MTORR.
+    pub min_interval_secs: u16,
+    /// `nwkConcentratorDiscoveryTime`: the longest time between two MTORRs.
+    /// `0`: MTORRs at startup, on repairs and on request only.
+    pub max_interval_secs: u16,
+    /// `nwkConcentratorRadius`; `0` selects [`CONCENTRATOR_DEFAULT_RADIUS`].
+    pub radius: u8,
+    /// Network Status 0x0B/0x0C reports that trigger a repair MTORR.
+    pub route_error_threshold: u8,
+    /// Failed source-routed transmissions that trigger a repair MTORR.
+    pub delivery_failure_threshold: u8,
+}
+
+impl ConcentratorConfig {
+    /// The EmberZNet-equivalent defaults for `kind`: 10 s minimum, 60 s
+    /// maximum, default radius, three route errors, one delivery failure.
+    pub const fn new(kind: ConcentratorType) -> Self {
+        Self {
+            kind,
+            min_interval_secs: CONCENTRATOR_MIN_INTERVAL_SECS,
+            max_interval_secs: CONCENTRATOR_MAX_INTERVAL_SECS,
+            radius: 0,
+            route_error_threshold: CONCENTRATOR_ROUTE_ERROR_THRESHOLD,
+            delivery_failure_threshold: CONCENTRATOR_DELIVERY_FAILURE_THRESHOLD,
+        }
+    }
+
+    /// The radius an MTORR is sent with.
+    pub const fn effective_radius(&self) -> u8 {
+        if self.radius == 0 {
+            CONCENTRATOR_DEFAULT_RADIUS
+        } else {
+            self.radius
+        }
+    }
+
+    /// A minimum of at least one second, a maximum of zero (no periodic
+    /// MTORR) or not below the minimum, and non-zero thresholds.
+    pub const fn is_valid(&self) -> bool {
+        self.min_interval_secs != 0
+            && (self.max_interval_secs == 0 || self.max_interval_secs >= self.min_interval_secs)
+            && self.route_error_threshold != 0
+            && self.delivery_failure_threshold != 0
+    }
+}
+
+/// Why a many-to-one Route Request goes out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtorrReason {
+    /// Concentrator start or (re)start of the network (R22 §3.6.3.5.1:
+    /// "discoveries are done at start up").
+    Startup,
+    /// `nwkConcentratorDiscoveryTime` elapsed.
+    Periodic,
+    /// Network Status 0x0B/0x0C reports reached the threshold.
+    RouteErrors,
+    /// Source-routed transmissions failed at the first relay.
+    DeliveryFailure,
+    /// A unicast to a multi-hop destination found neither a source route nor
+    /// a route.
+    RouteRecordMiss,
+    /// The next higher layer asked for one.
+    Requested,
+}
+
+/// Concentrator counters (`u32`, wrapping), for diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConcentratorStats {
+    /// Many-to-one Route Requests transmitted.
+    pub mtorr_sent: u32,
+    /// Route Records received and stored.
+    pub route_records: u32,
+    /// Unicasts originated with a source-route subframe.
+    pub source_routed_tx: u32,
+    /// Unicasts to a multi-hop destination without a source route or route.
+    pub route_record_misses: u32,
+    /// Network Status 0x0B (source route failure) / 0x0C (many-to-one route
+    /// failure) received.
+    pub route_errors: u32,
+    /// Source-routed transmissions the first relay did not acknowledge.
+    pub delivery_failures: u32,
+}
+
+/// Concentrator state of the NWK layer: configuration, the MTORR schedule
+/// and its repair triggers.
+#[cfg(feature = "router")]
+#[derive(Debug, Clone)]
+pub struct Concentrator {
+    config: Option<ConcentratorConfig>,
+    /// Seconds since the last MTORR (or since the concentrator started).
+    since_last_secs: u16,
+    /// An MTORR that ignores the minimum interval (startup, request).
+    immediate: Option<MtorrReason>,
+    /// A repair MTORR, sent once the minimum interval has passed.
+    repair: Option<MtorrReason>,
+    route_errors: u8,
+    delivery_failures: u8,
+    missed: heapless::Vec<ShortAddress, CONCENTRATOR_MISS_MEMORY>,
+    stats: ConcentratorStats,
+}
+
+#[cfg(feature = "router")]
+impl Concentrator {
+    pub const fn new() -> Self {
+        Self {
+            config: None,
+            since_last_secs: 0,
+            immediate: None,
+            repair: None,
+            route_errors: 0,
+            delivery_failures: 0,
+            missed: heapless::Vec::new(),
+            stats: ConcentratorStats {
+                mtorr_sent: 0,
+                route_records: 0,
+                source_routed_tx: 0,
+                route_record_misses: 0,
+                route_errors: 0,
+                delivery_failures: 0,
+            },
+        }
+    }
+
+    /// The active configuration; `None` when this device is no concentrator.
+    pub const fn config(&self) -> Option<ConcentratorConfig> {
+        self.config
+    }
+
+    pub const fn stats(&self) -> ConcentratorStats {
+        self.stats
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.stats = ConcentratorStats::default();
+    }
+
+    /// Become a concentrator (or change its configuration) and schedule the
+    /// startup MTORR.
+    pub fn start(&mut self, config: ConcentratorConfig) {
+        self.config = Some(config);
+        self.since_last_secs = 0;
+        self.immediate = Some(MtorrReason::Startup);
+        self.repair = None;
+        self.route_errors = 0;
+        self.delivery_failures = 0;
+        self.missed.clear();
+    }
+
+    pub fn stop(&mut self) {
+        self.config = None;
+        self.immediate = None;
+        self.repair = None;
+    }
+
+    /// Send an MTORR at the next routing pass, minimum interval or not.
+    pub fn request(&mut self, reason: MtorrReason) {
+        if self.config.is_some() {
+            self.immediate.get_or_insert(reason);
+        }
+    }
+
+    pub fn tick(&mut self, elapsed_secs: u16) {
+        if self.config.is_some() {
+            self.since_last_secs = self.since_last_secs.saturating_add(elapsed_secs);
+        }
+    }
+
+    /// The MTORR due now, if any.
+    pub fn due(&self) -> Option<MtorrReason> {
+        let config = self.config?;
+        if let Some(reason) = self.immediate {
+            return Some(reason);
+        }
+        if let Some(reason) = self.repair
+            && self.since_last_secs >= config.min_interval_secs
+        {
+            return Some(reason);
+        }
+        (config.max_interval_secs != 0 && self.since_last_secs >= config.max_interval_secs)
+            .then_some(MtorrReason::Periodic)
+    }
+
+    /// An MTORR went out: restart both intervals and the repair counters.
+    pub fn note_sent(&mut self) {
+        self.since_last_secs = 0;
+        self.immediate = None;
+        self.repair = None;
+        self.route_errors = 0;
+        self.delivery_failures = 0;
+        self.stats.mtorr_sent = self.stats.mtorr_sent.wrapping_add(1);
+    }
+
+    /// An MTORR could not be sent (no key, no counter space, MAC error):
+    /// retry as a repair one minimum interval later, never in a tight loop.
+    pub fn note_send_failed(&mut self, reason: MtorrReason) {
+        self.since_last_secs = 0;
+        self.immediate = None;
+        self.repair.get_or_insert(reason);
+    }
+
+    /// A Network Status 0x0B/0x0C reached this concentrator.
+    pub fn note_route_error(&mut self) {
+        let Some(config) = self.config else {
+            return;
+        };
+        self.stats.route_errors = self.stats.route_errors.wrapping_add(1);
+        self.route_errors = self.route_errors.saturating_add(1);
+        if self.route_errors >= config.route_error_threshold {
+            self.repair.get_or_insert(MtorrReason::RouteErrors);
+        }
+    }
+
+    /// The first relay of a source-routed transmission did not acknowledge it.
+    pub fn note_delivery_failure(&mut self) {
+        let Some(config) = self.config else {
+            return;
+        };
+        self.stats.delivery_failures = self.stats.delivery_failures.wrapping_add(1);
+        self.delivery_failures = self.delivery_failures.saturating_add(1);
+        if self.delivery_failures >= config.delivery_failure_threshold {
+            self.repair.get_or_insert(MtorrReason::DeliveryFailure);
+        }
+    }
+
+    /// A unicast to `destination`, several hops away, found neither a source
+    /// route nor a route. The first miss for a destination schedules a
+    /// repair MTORR (so its next upstream frame records its path); later ones
+    /// do not until it has recorded a path ([`CONCENTRATOR_MISS_MEMORY`]).
+    pub fn note_route_record_miss(&mut self, destination: ShortAddress) {
+        if self.config.is_none() {
+            return;
+        }
+        self.stats.route_record_misses = self.stats.route_record_misses.wrapping_add(1);
+        if self.missed.contains(&destination) {
+            return;
+        }
+        if self.missed.is_full() {
+            self.missed.remove(0);
+        }
+        let _ = self.missed.push(destination);
+        self.repair.get_or_insert(MtorrReason::RouteRecordMiss);
+    }
+
+    /// Whether a Route Record miss for `destination` already triggered a
+    /// repair MTORR that it has not answered with a Route Record yet.
+    pub fn miss_suppressed(&self, destination: ShortAddress) -> bool {
+        self.missed.contains(&destination)
+    }
+
+    /// A Route Record from `source` was stored.
+    pub fn note_route_record(&mut self, source: ShortAddress) {
+        self.stats.route_records = self.stats.route_records.wrapping_add(1);
+        self.missed.retain(|missed| *missed != source);
+    }
+
+    /// A unicast went out with a source-route subframe.
+    pub fn note_source_routed(&mut self) {
+        self.stats.source_routed_tx = self.stats.source_routed_tx.wrapping_add(1);
+    }
+}
+
+#[cfg(feature = "router")]
+impl Default for Concentrator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A build without the `router` feature cannot originate or relay routing
+/// traffic, so it is never a concentrator.
+#[cfg(not(feature = "router"))]
+#[derive(Debug, Clone, Default)]
+pub struct Concentrator;
+
+#[cfg(not(feature = "router"))]
+impl Concentrator {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    pub const fn config(&self) -> Option<ConcentratorConfig> {
+        None
+    }
+
+    pub const fn stats(&self) -> ConcentratorStats {
+        ConcentratorStats {
+            mtorr_sent: 0,
+            route_records: 0,
+            source_routed_tx: 0,
+            route_record_misses: 0,
+            route_errors: 0,
+            delivery_failures: 0,
+        }
+    }
+
+    pub fn reset_stats(&mut self) {}
+
+    pub fn tick(&mut self, _elapsed_secs: u16) {}
 }
 
 /// Maximum routing table entries
@@ -468,6 +822,10 @@ impl RoutingTable {
     }
 
     /// Remove a route.
+    ///
+    /// A removed many-to-one route stays behind as a tombstone (see
+    /// [`Self::has_failed_many_to_one`]); its age restarts so that
+    /// [`Self::expire_stale`] retires it [`MANY_TO_ONE_TOMBSTONE_SECS`] later.
     pub fn remove(&mut self, destination: ShortAddress) {
         if let Some(entry) = self
             .routes
@@ -476,6 +834,7 @@ impl RoutingTable {
         {
             entry.active = false;
             entry.status = RouteStatus::Inactive;
+            entry.age = 0;
         }
     }
 
@@ -657,9 +1016,10 @@ impl RoutingTable {
         }
     }
 
-    /// Age all route entries by elapsed seconds.
+    /// Age all route entries, and failed many-to-one tombstones, by elapsed
+    /// seconds.
     pub fn age_by(&mut self, elapsed_secs: u16) {
-        for route in self.routes.iter_mut().filter(|r| r.active) {
+        for route in self.routes.iter_mut().filter(|r| r.active || r.many_to_one) {
             route.age = route.age.saturating_add(elapsed_secs);
         }
     }
@@ -698,9 +1058,16 @@ impl RoutingTable {
 
     /// Add or update a route to a many-to-one concentrator.
     ///
-    /// `concentrator_type` controls the Route Record cadence:
-    /// - `LowRam`: always set because the concentrator has no route cache.
-    /// - `HighRam`: set on a new path or when the next hop changes.
+    /// Every accepted many-to-one Route Request arms the Route Record
+    /// requirement: R22 §3.6.3.5.2 sets "the route record required field
+    /// ... to TRUE" (CCB 1487), and the R23 text drops the older "otherwise
+    /// it remains unchanged". A concentrator that lost its source routes (a
+    /// restart, an evicted entry) relearns a stable path with its next MTORR
+    /// instead of never. `concentrator_type` controls what happens after the
+    /// record went out:
+    /// - `LowRam`: the requirement stays armed (a record before every frame).
+    /// - `HighRam`: it is cleared once the record went out
+    ///   ([`Self::clear_route_record_required`]), until the next MTORR.
     #[allow(clippy::result_unit_err)]
     pub fn update_route_many_to_one(
         &mut self,
@@ -719,15 +1086,12 @@ impl RoutingTable {
             .iter_mut()
             .find(|route| route.destination == destination)
         {
-            let new_or_changed_path = !entry.active || entry.next_hop != next_hop;
             entry.next_hop = next_hop;
             entry.path_cost = cost;
             entry.status = RouteStatus::Active;
             entry.many_to_one = true;
             entry.route_record_every_frame = no_route_cache;
-            if no_route_cache || new_or_changed_path {
-                entry.route_record_required = true;
-            }
+            entry.route_record_required = true;
             entry.age = 0;
             entry.active = true;
             return Ok(());
@@ -780,6 +1144,11 @@ impl RoutingTable {
     /// Many-to-one routes are kept: they are refreshed by the concentrator's
     /// periodic MTOR and must not be rediscovered on demand. A route whose
     /// discovery is underway is left to [`Self::expire_discoveries`].
+    ///
+    /// A failed many-to-one tombstone older than
+    /// [`MANY_TO_ONE_TOMBSTONE_SECS`] is retired as well: its concentrator
+    /// sent no new MTORR in that time, so the destination may be reached by
+    /// ordinary route discovery again.
     pub fn expire_stale(&mut self, max_age: u16) {
         for route in self
             .routes
@@ -795,6 +1164,18 @@ impl RoutingTable {
                     route.age,
                 );
             }
+        }
+        for tombstone in self
+            .routes
+            .iter_mut()
+            .filter(|r| !r.active && r.many_to_one && r.age > MANY_TO_ONE_TOMBSTONE_SECS)
+        {
+            tombstone.many_to_one = false;
+            log::info!(
+                "[NWK] No MTORR from concentrator 0x{:04X} since its route failed: \
+                 it is an ordinary destination again",
+                tombstone.destination.0,
+            );
         }
     }
 

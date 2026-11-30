@@ -47,9 +47,12 @@ use zigbee_zrhp::codec::{Bytes8, List};
 use zigbee_zrhp::frame::TX_BUFFER_LEN;
 use zigbee_zrhp::link::{Link, LinkConfig, LinkEvent};
 use zigbee_zrhp::msg::data::{ApsDataRequest, ApsDst, EvtApsDataConfirm};
-use zigbee_zrhp::msg::diag::{DiagGetCounters, DiagGetCountersRsp};
+use zigbee_zrhp::msg::diag::{
+    DiagGetCounters, DiagGetCountersRsp, DiagGetSourceRoutes, DiagGetSourceRoutesRsp,
+};
 use zigbee_zrhp::msg::network::{
-    AckFramePending, EvtChildPoll, EvtPermitJoinState, NwkAddEndpoint, NwkLeaveReset, NwkPermitJoin,
+    AckFramePending, EvtChildPoll, EvtPermitJoinState, NwkAddEndpoint, NwkConcentrator,
+    NwkLeaveReset, NwkPermitJoin,
 };
 use zigbee_zrhp::msg::system::{
     ConfigValue, SysGetConfig, SysGetConfigRsp, SysNegotiateReq, SysNegotiateRsp, SysSetConfig,
@@ -2269,14 +2272,29 @@ fn a_unicast_without_a_route_floods_repeated_route_requests_to_0xfffc() {
                 })
         })
         .collect();
-    assert_eq!(rreqs.len(), 4, "nwkcInitialRREQRetries + 1 transmissions");
-    for (mac_dst, nwk_dst, payload) in &rreqs {
+    // A concentrator image also announces itself at its first step: one
+    // many-to-one Route Request, a frame of its own.
+    let discovery = &rreqs[0].2;
+    assert_eq!(
+        rreqs
+            .iter()
+            .filter(|(_, _, payload)| payload == discovery)
+            .count(),
+        4,
+        "nwkcInitialRREQRetries + 1 transmissions of the same frame"
+    );
+    let concentrator = port.concentrator().expect("setting").mode != 0;
+    assert_eq!(
+        rreqs.len(),
+        4 + usize::from(concentrator),
+        "and the startup MTORR of a concentrator"
+    );
+    for (mac_dst, nwk_dst, _) in &rreqs {
         assert_eq!(
             *mac_dst,
             MacAddress::Short(pan(&port), ShortAddress::BROADCAST)
         );
         assert_eq!(*nwk_dst, ShortAddress(0xFFFC));
-        assert_eq!(payload, &rreqs[0].2, "the same frame");
     }
 }
 
@@ -2371,5 +2389,362 @@ fn the_host_can_require_the_key_exchange() {
             .bdb()
             .attributes()
             .trust_center_require_key_exchange
+    );
+}
+
+// ── Concentrator: MTORR, Route Records, source routing (spec 7.1 0x000D) ──
+
+/// Router R2 behind the router the NCP admitted (R1), and R2's end-device
+/// child.
+const R2: ShortAddress = ShortAddress(0x5D11);
+const ED: ShortAddress = ShortAddress(0x6A2E);
+
+/// A NWK-secured frame the NCP transmitted: its header and plaintext.
+fn decrypt_sent(key: &[u8; 16], bytes: &[u8]) -> (NwkHeader, Vec<u8>) {
+    let (header, header_len) = NwkHeader::parse(bytes).expect("NWK frame");
+    let (aux, aux_len) = NwkSecurityHeader::parse(&bytes[header_len..]).expect("secured");
+    let aad_len = header_len + aux_len;
+    let mut aad = bytes[..aad_len].to_vec();
+    aad[header_len] = (aad[header_len] & !0x07) | 0x05;
+    let plain = NwkSecurity::new()
+        .decrypt(&aad, &bytes[aad_len..], key, &aux)
+        .expect("decrypts with the network key");
+    (header, plain.to_vec())
+}
+
+/// The NCP's many-to-one Route Requests in its MAC history.
+fn sent_mtorrs<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>, key: &[u8; 16]) -> Vec<Vec<u8>> {
+    mac(port)
+        .tx_history()
+        .iter()
+        .filter_map(|record| {
+            let (header, _) = NwkHeader::parse(record.payload.as_slice())?;
+            if header.frame_control.frame_type != NwkFrameType::Command as u8 {
+                return None;
+            }
+            let (_, plain) = decrypt_sent(key, record.payload.as_slice());
+            (plain[0] == NwkCommandId::RouteRequest as u8 && (plain[1] >> 3) & 0x03 != 0)
+                .then_some(plain)
+        })
+        .collect()
+}
+
+fn concentrator_config(session: &mut Session, port: &mut TcPort<impl TcApp>) -> Vec<u8> {
+    let get = session.host.request(&SysGetConfig {
+        ids: List::new(&[config::CONCENTRATOR]),
+    });
+    session.exchange(port);
+    let response = session.host.response(get);
+    let read: SysGetConfigRsp = response
+        .raw()
+        .decode_response::<SysGetConfigRsp>()
+        .unwrap()
+        .body
+        .unwrap();
+    let item = read.items.iter().next().unwrap();
+    assert_eq!(item.status, Status::Success);
+    item.value.0.to_vec()
+}
+
+fn set_concentrator_config(
+    session: &mut Session,
+    port: &mut TcPort<impl TcApp>,
+    value: &[u8],
+) -> Status {
+    let set = session.host.request(&SysSetConfig {
+        values: List::new(&[ConfigValue {
+            id: config::CONCENTRATOR,
+            value: Bytes8(value),
+        }]),
+    });
+    session.exchange(port);
+    let response = session.host.response(set);
+    let response: SysSetConfigRsp = response
+        .raw()
+        .decode_response::<SysSetConfigRsp>()
+        .unwrap()
+        .body
+        .unwrap();
+    response.results.iter().next().unwrap().status
+}
+
+fn nwk_counter(session: &mut Session, port: &mut TcPort<impl TcApp>, id: u16) -> u32 {
+    let tid = session.host.request(&DiagGetCounters { group_mask: 0x04 });
+    session.exchange(port);
+    let response = session.host.response(tid);
+    let counters: DiagGetCountersRsp = response
+        .raw()
+        .decode_response::<DiagGetCountersRsp>()
+        .unwrap()
+        .body
+        .unwrap();
+    counters
+        .counters
+        .iter()
+        .find(|counter| counter.id == id)
+        .map(|counter| counter.value)
+        .unwrap_or_else(|| panic!("counter {id:#06x}"))
+}
+
+/// A host request to the end device (no relays from the host), confirmed
+/// on transmission.
+fn on_off_to(dst: ShortAddress) -> ApsDataRequest<'static> {
+    ApsDataRequest {
+        dst: ApsDst::Nwk(dst.0),
+        dst_ep: 1,
+        src_ep: 1,
+        profile: PROFILE_HOME_AUTOMATION,
+        cluster: 0x0006,
+        tx_options: 0,
+        radius: 0,
+        non_member_radius: 0,
+        priority: 1,
+        relays: None,
+        alias: None,
+        asdu: &[0x01, 0x21, 0x02],
+    }
+}
+
+/// Coordinator (NCP) → R1 → R2 → end device, over the host link. The NCP
+/// announces itself as a high-RAM concentrator at its first step (an MTORR
+/// to 0xFFFC, R22 §3.6.3.5.1). R2 relays its end device's report to the NCP
+/// over its many-to-one route and sends a Route Record on the child's
+/// behalf first, which R1 extends (§3.6.3.5.4). The host's next unicast to
+/// the end device then leaves the NCP once, source-routed (relay count 2,
+/// index 1, R2 then R1, MAC destination R1, §3.6.3.3.1), with no Route
+/// Request; `DIAG_GET_SOURCE_ROUTES` shows the paths and the NWK counters
+/// count it. Config `concentrator` (0x000D) turns it off and on again, and
+/// `NWK_CONCENTRATOR` sets the same.
+#[test]
+fn a_recorded_two_relay_path_carries_the_hosts_unicast_without_route_discovery() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let key = network_key(&port);
+    let (mut session, ncp_caps) = Session::negotiated_with(&mut port, 0);
+    assert_ne!(ncp_caps & caps::CONCENTRATOR, 0, "MTORR origination");
+    let default = concentrator_config(&mut session, &mut port);
+    if cfg!(feature = "compact") {
+        assert_eq!(default, [0, 10, 0, 60, 0, 0], "off on the compact tier");
+        assert_eq!(
+            set_concentrator_config(&mut session, &mut port, &[2]),
+            Status::Success
+        );
+    } else {
+        assert_eq!(default, [2, 10, 0, 60, 0, 0], "high-RAM, 10 s / 60 s");
+    }
+    let r1 = admitted_router(&mut port);
+    steps(&mut port, 2);
+
+    // One startup MTORR: high-RAM (many-to-one 1), to 0xFFFC, radius 30.
+    let mtorrs = sent_mtorrs(&mut port, &key);
+    assert_eq!(mtorrs.len(), 1, "the startup MTORR, sent once");
+    assert_eq!(&mtorrs[0][..2], &[0x01, 0x08]);
+    assert_eq!(&mtorrs[0][3..], &[0xFC, 0xFF, 0x00]);
+    let pan_id = pan(&port);
+    let (mac_dst, bytes) = mac(&mut port)
+        .tx_history()
+        .iter()
+        .find(|record| {
+            NwkHeader::parse(record.payload.as_slice()).is_some_and(|(header, _)| {
+                header.frame_control.frame_type == NwkFrameType::Command as u8
+            }) && decrypt_sent(&key, record.payload.as_slice()).1 == mtorrs[0]
+        })
+        .map(|record| (record.dst, record.payload.as_slice().to_vec()))
+        .unwrap();
+    assert_eq!(mac_dst, MacAddress::Short(pan_id, ShortAddress::BROADCAST));
+    let (header, _) = NwkHeader::parse(&bytes).unwrap();
+    assert_eq!((header.dst_addr, header.radius), (ShortAddress(0xFFFC), 30));
+
+    // R2's Route Record for its child (relays R2, then R1 appended), then
+    // the child's report, both as R1 relays them.
+    let mut route_record = vec![NwkCommandId::RouteRecord as u8, 2];
+    route_record.extend_from_slice(&R2.0.to_le_bytes());
+    route_record.extend_from_slice(&r1.0.to_le_bytes());
+    receive(
+        &mut port,
+        r1,
+        -55,
+        secured_nwk_frame(
+            &key,
+            NwkFrameType::Command,
+            (ED, ROUTER_IEEE),
+            ShortAddress::COORDINATOR,
+            0x300,
+            &route_record,
+        ),
+    );
+    receive(
+        &mut port,
+        r1,
+        -55,
+        secured_nwk_frame(
+            &key,
+            NwkFrameType::Data,
+            (ED, ROUTER_IEEE),
+            ShortAddress::COORDINATOR,
+            0x301,
+            &aps_data_frame(0x41, None, &[0x18, 0x01, 0x0A, 0x00, 0x00, 0x10, 0x01]),
+        ),
+    );
+    session.exchange(&mut port);
+    assert!(
+        session.host.event(ids::EVT_APS_DATA_INDICATION).is_some(),
+        "the report reached the host"
+    );
+
+    // The host's unicast to the end device: one frame, source-routed.
+    mac(&mut port).clear_tx_history();
+    let tid = session.host.request(&on_off_to(ED));
+    session.exchange(&mut port);
+    assert_eq!(session.host.status(tid), Status::Success.to_u8());
+    let confirm: EvtApsDataConfirm = session
+        .host
+        .event(ids::EVT_APS_DATA_CONFIRM)
+        .expect("EVT_APS_DATA_CONFIRM")
+        .raw()
+        .decode()
+        .unwrap();
+    assert_eq!((confirm.req_tid, confirm.status), (tid, 0));
+    assert_eq!(route_discovery_broadcasts(&mut port), 0, "no Route Request");
+    let to_ed: Vec<(MacAddress, Vec<u8>)> = mac(&mut port)
+        .tx_history()
+        .iter()
+        .filter(|record| {
+            NwkHeader::parse(record.payload.as_slice())
+                .is_some_and(|(header, _)| header.dst_addr == ED)
+        })
+        .map(|record| (record.dst, record.payload.as_slice().to_vec()))
+        .collect();
+    assert_eq!(to_ed.len(), 1);
+    assert_eq!(to_ed[0].0, MacAddress::Short(pan_id, r1), "first hop R1");
+    let (header, _) = NwkHeader::parse(&to_ed[0].1).unwrap();
+    assert!(header.frame_control.source_route);
+    let path = header.source_route.expect("source-route subframe");
+    assert_eq!((path.relay_count, path.relay_index), (2, 1));
+    assert_eq!(path.relay_list.as_slice(), [R2, r1].as_slice());
+
+    // DIAG_GET_SOURCE_ROUTES: path order from the coordinator.
+    let tid = session.host.request(&DiagGetSourceRoutes { start: 0 });
+    session.exchange(&mut port);
+    let response = session.host.response(tid);
+    let routes: DiagGetSourceRoutesRsp = response
+        .raw()
+        .decode_response::<DiagGetSourceRoutesRsp>()
+        .unwrap()
+        .body
+        .unwrap();
+    let routes: Vec<(u16, Vec<u16>)> = routes
+        .entries
+        .iter()
+        .map(|route| (route.dst, route.relays.iter().collect()))
+        .collect();
+    assert_eq!(
+        routes,
+        [(ED.0, vec![r1.0, R2.0]), (R2.0, vec![r1.0]), (r1.0, vec![])]
+    );
+    assert_eq!(nwk_counter(&mut session, &mut port, 0x0307), 1, "MTORRs");
+    assert_eq!(
+        nwk_counter(&mut session, &mut port, 0x0308),
+        1,
+        "Route Records"
+    );
+    assert_eq!(
+        nwk_counter(&mut session, &mut port, 0x0309),
+        1,
+        "source-routed"
+    );
+    assert_eq!(nwk_counter(&mut session, &mut port, 0x030A), 0, "no miss");
+
+    // Off (config 0x000D, mode only): the next unicast is routed by next
+    // hop, still without discovery; the intervals are kept.
+    assert_eq!(
+        set_concentrator_config(&mut session, &mut port, &[0]),
+        Status::Success
+    );
+    assert_eq!(
+        concentrator_config(&mut session, &mut port),
+        [0, 10, 0, 60, 0, 0]
+    );
+    mac(&mut port).clear_tx_history();
+    let tid = session.host.request(&on_off_to(ED));
+    session.exchange(&mut port);
+    assert_eq!(session.host.status(tid), Status::Success.to_u8());
+    let (header, _) = NwkHeader::parse(
+        mac(&mut port)
+            .tx_history()
+            .iter()
+            .find(|record| {
+                NwkHeader::parse(record.payload.as_slice())
+                    .is_some_and(|(header, _)| header.dst_addr == ED)
+            })
+            .expect("sent")
+            .payload
+            .as_slice(),
+    )
+    .unwrap();
+    assert!(header.source_route.is_none(), "no source routing when off");
+    assert!(sent_mtorrs(&mut port, &key).is_empty());
+
+    // Invalid settings are refused and change nothing.
+    for value in [
+        &[3][..],
+        &[2, 1, 0, 60, 0, 0],
+        &[2, 10, 0, 5, 0, 0],
+        &[2, 10],
+    ] {
+        assert_eq!(
+            set_concentrator_config(&mut session, &mut port, value),
+            Status::InvalidParameter,
+            "{value:02X?}"
+        );
+    }
+    assert_eq!(concentrator_config(&mut session, &mut port)[0], 0);
+
+    // NWK_CONCENTRATOR: low-RAM, 15 s / 120 s, radius 10. Turning it on
+    // announces the concentrator at once.
+    let tid = session.host.request(&NwkConcentrator {
+        mode: 1,
+        min_s: 15,
+        max_s: 120,
+        radius: 10,
+    });
+    session.exchange(&mut port);
+    assert_eq!(session.host.status(tid), Status::Success.to_u8());
+    assert_eq!(
+        concentrator_config(&mut session, &mut port),
+        [1, 15, 0, 120, 0, 10]
+    );
+    let mtorrs = sent_mtorrs(&mut port, &key);
+    assert_eq!(mtorrs.len(), 1);
+    assert_eq!(mtorrs[0][1], 0x10, "many-to-one 2: no route record table");
+}
+
+/// Every (re)start of a network announces the concentrator: a wipe and a
+/// new formation send a new startup MTORR at the first step, without
+/// waiting for the 60 s period.
+#[test]
+fn a_new_network_announces_the_concentrator_again() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    port.set_concentrator(ncp_coordinator_app::port::ConcentratorSetting {
+        mode: 2,
+        min_s: 10,
+        max_s: 60,
+        radius: 0,
+    })
+    .unwrap();
+    steps(&mut port, 2);
+    let key = network_key(&port);
+    assert_eq!(sent_mtorrs(&mut port, &key).len(), 1);
+
+    pollster::block_on(port.leave_reset(false)).unwrap();
+    pollster::block_on(port.form(ncp_chosen())).unwrap();
+    mac(&mut port).clear_tx_history();
+    steps(&mut port, 2);
+    let key = network_key(&port);
+    assert_eq!(
+        sent_mtorrs(&mut port, &key).len(),
+        1,
+        "the new network's MTORR"
     );
 }

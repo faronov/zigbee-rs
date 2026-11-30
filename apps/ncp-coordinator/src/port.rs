@@ -329,6 +329,19 @@ pub trait CoordinatorPort {
     fn set_key_exchange_required(&mut self, _required: bool) -> Result<(), OpError> {
         Err(OpError::Unsupported)
     }
+    /// The many-to-one concentrator setting (config `0x000D`,
+    /// `NWK_CONCENTRATOR`); `None` when the port cannot be a concentrator
+    /// (no `CONCENTRATOR` capability).
+    fn concentrator(&self) -> Option<ConcentratorSetting> {
+        None
+    }
+    /// Apply [`Self::concentrator`] (volatile: a reboot restores the image
+    /// default). Turning it on, or changing it, sends an MTORR at once when
+    /// the network is up. The caller validated `setting`.
+    fn set_concentrator(&mut self, setting: ConcentratorSetting) -> Result<(), OpError> {
+        let _ = setting;
+        Err(OpError::Unsupported)
+    }
 
     /// Resume the network from NV, then raise the outgoing counters to the
     /// host floors before the first transmission.
@@ -457,6 +470,11 @@ pub trait CoordinatorPort {
 
     /// Child `index`.
     fn diag_child(&self, _index: usize) -> Option<zigbee_zrhp::msg::diag::Child> {
+        None
+    }
+
+    /// Cached source route `index` (`DIAG_GET_SOURCE_ROUTES`).
+    fn diag_source_route(&self, _index: usize) -> Option<SourceRouteView> {
         None
     }
 
@@ -661,12 +679,120 @@ pub struct NetworkImage {
     pub aps_fc_start: u32,
 }
 
-/// The tables `DIAG_GET_NEIGHBORS` / `_ROUTES` / `_CHILDREN` read.
+/// The tables `DIAG_GET_NEIGHBORS` / `_ROUTES` / `_CHILDREN` /
+/// `_SOURCE_ROUTES` read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagTable {
     Neighbors,
     Routes,
     Children,
+    SourceRoutes,
+}
+
+/// Most relays of one source route (`max_source_route_relays`).
+pub const MAX_SOURCE_ROUTE_RELAYS: usize = zigbee_nwk::routing::MAX_SOURCE_ROUTE_RELAYS;
+
+/// One cached source route (`DIAG_GET_SOURCE_ROUTES`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRouteView {
+    pub dst: u16,
+    /// Path order from the coordinator: entry 0 is the first hop (the
+    /// `SOURCE_ROUTE` record order, spec 9.3).
+    pub relays: Vec<u16, MAX_SOURCE_ROUTE_RELAYS>,
+}
+
+/// The many-to-one concentrator setting (config `concentrator`, 0x000D, and
+/// `NWK_CONCENTRATOR`, spec 7.1/7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConcentratorSetting {
+    /// 0 off, 1 low-RAM, 2 high-RAM.
+    pub mode: u8,
+    /// Shortest time between two MTORRs (a repair MTORR waits for it).
+    pub min_s: u16,
+    /// Longest time between two MTORRs (`nwkConcentratorDiscoveryTime`);
+    /// 0: at startup and on repairs only.
+    pub max_s: u16,
+    /// `nwkConcentratorRadius`; 0: the default (30).
+    pub radius: u8,
+}
+
+impl ConcentratorSetting {
+    pub const OFF: u8 = 0;
+    pub const LOW_RAM: u8 = 1;
+    pub const HIGH_RAM: u8 = 2;
+    /// Lowest `min_s`: at most one repair MTORR per 5 s (EmberZNet hosts
+    /// use 5–10 s).
+    pub const MIN_MIN_S: u16 = 5;
+    /// Lowest non-zero `max_s`.
+    pub const MIN_MAX_S: u16 = 30;
+    /// Highest `min_s` / `max_s`.
+    pub const MAX_S: u16 = 3600;
+    /// Wire size (the `NWK_CONCENTRATOR` layout).
+    pub const LEN: usize = 6;
+
+    /// The default for this image: high-RAM, 10 s / 60 s, default radius
+    /// (the EmberZNet settings of zigpy-bellows); off on the `compact` tier,
+    /// whose 64-entry source-route cache cannot hold its 128-device network.
+    pub const fn image_default() -> Self {
+        Self {
+            mode: if cfg!(feature = "compact") {
+                Self::OFF
+            } else {
+                Self::HIGH_RAM
+            },
+            min_s: zigbee_nwk::routing::CONCENTRATOR_MIN_INTERVAL_SECS,
+            max_s: zigbee_nwk::routing::CONCENTRATOR_MAX_INTERVAL_SECS,
+            radius: 0,
+        }
+    }
+
+    /// Mode 0..=2; `5 <= min_s <= 3600`; `max_s` 0, or `30..=3600` and not
+    /// below `min_s`. The intervals are checked in every mode, so an "off"
+    /// setting keeps values that are valid to turn on again.
+    pub const fn is_valid(&self) -> bool {
+        self.mode <= Self::HIGH_RAM
+            && self.min_s >= Self::MIN_MIN_S
+            && self.min_s <= Self::MAX_S
+            && (self.max_s == 0
+                || (self.max_s >= self.min_s
+                    && self.max_s >= Self::MIN_MAX_S
+                    && self.max_s <= Self::MAX_S))
+    }
+
+    pub const fn encode(&self) -> [u8; Self::LEN] {
+        let min = self.min_s.to_le_bytes();
+        let max = self.max_s.to_le_bytes();
+        [self.mode, min[0], min[1], max[0], max[1], self.radius]
+    }
+
+    /// A 6-byte value, or a 1-byte mode that keeps `self`'s other fields.
+    pub fn decode(&self, value: &[u8]) -> Option<Self> {
+        match *value {
+            [mode] => Some(Self { mode, ..*self }),
+            [mode, min0, min1, max0, max1, radius] => Some(Self {
+                mode,
+                min_s: u16::from_le_bytes([min0, min1]),
+                max_s: u16::from_le_bytes([max0, max1]),
+                radius,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The NWK configuration it selects; `None` when off.
+    pub fn nwk_config(&self) -> Option<zigbee_nwk::routing::ConcentratorConfig> {
+        use zigbee_nwk::routing::{ConcentratorConfig, ConcentratorType};
+        let kind = match self.mode {
+            Self::LOW_RAM => ConcentratorType::LowRam,
+            Self::HIGH_RAM => ConcentratorType::HighRam,
+            _ => return None,
+        };
+        let mut config = ConcentratorConfig::new(kind);
+        config.min_interval_secs = self.min_s;
+        config.max_interval_secs = self.max_s;
+        config.radius = self.radius;
+        Some(config)
+    }
 }
 
 /// A device known to the Trust Center or the child table.

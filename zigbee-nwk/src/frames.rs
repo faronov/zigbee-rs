@@ -1052,6 +1052,53 @@ mod tests {
         }
     }
 
+    /// R22 §3.3.1.9 golden vector: a concentrator (0x0000) source-routes a
+    /// secured data frame to 0x23D9 over two relays. Frame control 0x0608
+    /// (data, protocol 2, security, source route); relay count 2, relay
+    /// index 1 (= count − 1, §3.3.1.9.2), relay list closest to the
+    /// destination first (§3.3.1.9.3): 0x4D2E next to 0x23D9, 0x1A7C next to
+    /// the concentrator, which is also the first MAC hop.
+    #[test]
+    fn source_route_subframe_golden_vector() {
+        const ON_AIR: [u8; 14] = [
+            0x08, 0x06, 0xD9, 0x23, 0x00, 0x00, 0x1E, 0x42, 0x02, 0x01, 0x2E, 0x4D, 0x7C, 0x1A,
+        ];
+        let (header, consumed) = NwkHeader::parse(&ON_AIR).unwrap();
+        assert_eq!(consumed, ON_AIR.len());
+        assert!(header.frame_control.security);
+        assert!(header.frame_control.source_route);
+        assert_eq!(header.dst_addr, ShortAddress(0x23D9));
+        assert_eq!(header.src_addr, ShortAddress(0x0000));
+        assert_eq!((header.radius, header.seq_number), (0x1E, 0x42));
+        let sr = header.source_route.as_ref().unwrap();
+        assert_eq!((sr.relay_count, sr.relay_index), (2, 1));
+        assert_eq!(
+            sr.relay_list.as_slice(),
+            [ShortAddress(0x4D2E), ShortAddress(0x1A7C)].as_slice()
+        );
+        assert_eq!(
+            sr.relay_list[sr.relay_index as usize],
+            ShortAddress(0x1A7C),
+            "the relay index names the first hop"
+        );
+
+        let mut out = [0u8; 32];
+        let n = header.serialize(&mut out);
+        assert_eq!(&out[..n], &ON_AIR);
+
+        // The first relay decrements the index and nothing else.
+        let mut relayed = header.clone();
+        relayed.source_route.as_mut().unwrap().relay_index = 0;
+        relayed.radius -= 1;
+        let n = relayed.serialize(&mut out);
+        assert_eq!(
+            &out[..n],
+            &[
+                0x08, 0x06, 0xD9, 0x23, 0x00, 0x00, 0x1D, 0x42, 0x02, 0x00, 0x2E, 0x4D, 0x7C, 0x1A,
+            ]
+        );
+    }
+
     #[test]
     fn accepts_an_empty_source_route_as_direct_delivery() {
         // Telink zb_sdk gateway: source-route flag, relay count 0, index 0,
