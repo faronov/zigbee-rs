@@ -15247,37 +15247,60 @@ mod tests {
     }
 
     /// A unicast to a destination several hops away with neither a source
-    /// route nor a route is a Route Record miss: it schedules one repair
-    /// MTORR, and further misses for the same destination do not until it
-    /// has recorded a path. A destination with a route is no miss.
+    /// route nor a route is a Route Record miss. After a quiet period (only
+    /// periodic MTORRs, no miss) it gets its repair MTORR a minimum interval
+    /// later; for the next discovery period no miss, for that destination or
+    /// any other, schedules another. A destination that already triggered a
+    /// repair does not trigger again until it records a path. A destination
+    /// with a route is no miss.
     #[test]
     #[cfg(feature = "concentrator")]
-    fn a_route_record_miss_schedules_one_repair_mtorr_per_destination() {
+    fn a_route_record_miss_after_a_quiet_period_gets_one_repair_mtorr() {
         let mut concentrator = running_concentrator();
-        concentrator.tick_router_maintenance(10);
-
         let miss = |concentrator: &mut NwkLayer<MockMac>, destination| {
             assert_eq!(
                 block_on(concentrator.nlde_data_request(destination, 30, &[1], false, false)).err(),
                 Some(NwkStatus::RouteError)
             );
         };
-        miss(&mut concentrator, FAR);
-        assert_eq!(concentrator.concentrator_stats().route_record_misses, 1);
-        block_on(concentrator.process_pending_routing());
-        assert_eq!(mtorrs(&concentrator), 1, "the first miss for FAR");
-
-        concentrator_pass(&mut concentrator, 10);
-        miss(&mut concentrator, FAR);
-        concentrator_pass(&mut concentrator, 10);
+        concentrator_pass(&mut concentrator, 60);
         assert_eq!(
             mtorrs(&concentrator),
             1,
-            "FAR did not record a path after the last MTORR: no MTORR storm"
+            "the periodic MTORR, no miss before it"
         );
-        assert_eq!(concentrator.concentrator_stats().route_record_misses, 2);
+        concentrator.mac.clear_tx_history();
 
-        // Its Route Record clears the suppression (and ends the misses).
+        concentrator_pass(&mut concentrator, 5);
+        miss(&mut concentrator, FAR);
+        assert_eq!(concentrator.concentrator_stats().route_record_misses, 1);
+        block_on(concentrator.process_pending_routing());
+        assert_eq!(mtorrs(&concentrator), 0, "5 s after the last MTORR");
+        concentrator_pass(&mut concentrator, 5);
+        assert_eq!(mtorrs(&concentrator), 1, "the miss's repair, 10 s after it");
+        let stats = concentrator.concentrator_stats();
+        assert_eq!(stats.mtorr_sent, 3, "startup, periodic, repair");
+
+        // For the next discovery period no miss schedules a repair, for FAR
+        // (remembered) or for another destination (the miss window).
+        for _ in 0..5 {
+            concentrator_pass(&mut concentrator, 10);
+            miss(&mut concentrator, FAR);
+            miss(&mut concentrator, ORIGIN);
+        }
+        concentrator_pass(&mut concentrator, 9);
+        assert_eq!(mtorrs(&concentrator), 1, "no MTORR storm");
+        concentrator_pass(&mut concentrator, 1);
+        assert_eq!(
+            mtorrs(&concentrator),
+            2,
+            "the periodic one, 60 s after the repair"
+        );
+        assert_eq!(concentrator.concentrator_stats().route_record_misses, 11);
+        assert!(concentrator.concentrator.miss_suppressed(FAR));
+        assert!(!concentrator.concentrator.miss_suppressed(ORIGIN));
+
+        // FAR's Route Record clears its suppression (and ends its misses).
         let record = route_record_on_air(FAR, &[PEER]);
         assert!(
             block_on(concentrator.process_incoming_nwk_frame_from(&record, 200, Some(PEER)))
@@ -15290,9 +15313,110 @@ mod tests {
         // reported its join) is no miss.
         concentrator.routing.update_route(ORIGIN, PEER, 2).unwrap();
         block_on(concentrator.nlde_data_request(ORIGIN, 30, &[1], false, false)).unwrap();
-        assert_eq!(concentrator.concentrator_stats().route_record_misses, 2);
-        concentrator_pass(&mut concentrator, 10);
-        assert_eq!(mtorrs(&concentrator), 1);
+        assert_eq!(concentrator.concentrator_stats().route_record_misses, 11);
+    }
+
+    /// Send one unicast that misses (no source route, no route) to
+    /// `destination`, then run a one-second routing pass. Returns whether an
+    /// MTORR went out in that pass.
+    #[cfg(feature = "concentrator")]
+    fn miss_then_pass(concentrator: &mut NwkLayer<MockMac>, destination: ShortAddress) -> bool {
+        let before = concentrator.concentrator_stats().mtorr_sent;
+        assert_eq!(
+            block_on(concentrator.nlde_data_request(destination, 30, &[1], false, false)).err(),
+            Some(NwkStatus::RouteError)
+        );
+        concentrator_pass(concentrator, 1);
+        // The mock MAC keeps 16 frames; only the counters matter here.
+        concentrator.mac.clear_tx_history();
+        concentrator.concentrator_stats().mtorr_sent != before
+    }
+
+    /// Review finding on #44: with more destinations missing in rotation than
+    /// the miss memory holds, every eviction re-armed a repair, so the
+    /// minimum interval alone paced MTORRs (one every 10 s, and a Route
+    /// Record from every router after each). As a class, misses now never
+    /// add to the periodic rate: rotating through
+    /// `CONCENTRATOR_MISS_MEMORY + 1` and 30 destinations for 20 minutes
+    /// leaves MTORRs at least `max_interval_secs` apart after the startup one.
+    #[test]
+    #[cfg(feature = "concentrator")]
+    fn misses_in_rotation_never_add_mtorrs_to_the_periodic_rate() {
+        for destinations in [crate::routing::CONCENTRATOR_MISS_MEMORY as u16 + 1, 30] {
+            let mut concentrator = running_concentrator();
+            let max = concentrator
+                .concentrator_config()
+                .unwrap()
+                .max_interval_secs;
+            let mut sent_at = std::vec::Vec::new();
+            for second in 1..=1200u16 {
+                let destination = ShortAddress(0x2000 + second % destinations);
+                if miss_then_pass(&mut concentrator, destination) {
+                    sent_at.push(second);
+                }
+            }
+            assert!(
+                concentrator.concentrator_stats().route_record_misses >= 1200,
+                "every unicast missed"
+            );
+            assert!(!sent_at.is_empty());
+            assert!(sent_at[0] >= max, "{destinations}: {sent_at:?}");
+            for pair in sent_at.windows(2) {
+                assert!(
+                    pair[1] - pair[0] >= max,
+                    "{destinations} destinations: MTORRs at {sent_at:?}"
+                );
+            }
+            assert!(sent_at.len() <= usize::from(1200 / max), "{sent_at:?}");
+        }
+    }
+
+    /// A host's startup burst right after the network starts (every device
+    /// missing at once) adds no MTORR to the startup one: that MTORR already
+    /// re-armed every router's Route Record. The next MTORR is the periodic
+    /// one; with periodic MTORRs off, one repair at most per 60 s.
+    #[test]
+    #[cfg(feature = "concentrator")]
+    fn a_startup_burst_of_misses_adds_no_mtorr_to_the_startup_one() {
+        let mut concentrator = running_concentrator();
+        for index in 0..40 {
+            assert!(!miss_then_pass(
+                &mut concentrator,
+                ShortAddress(0x3000 + index)
+            ));
+        }
+        for _ in 40..59 {
+            assert!(!miss_then_pass(&mut concentrator, ShortAddress(0x3001)));
+        }
+        assert!(
+            miss_then_pass(&mut concentrator, ShortAddress(0x3002)),
+            "the periodic one"
+        );
+        assert_eq!(concentrator.concentrator_stats().mtorr_sent, 2);
+
+        let mut startup_only = node(DeviceType::Coordinator, CONCENTRATOR);
+        startup_only.nib.parent_address = ShortAddress::BROADCAST;
+        let mut config =
+            crate::routing::ConcentratorConfig::new(crate::routing::ConcentratorType::HighRam);
+        config.max_interval_secs = 0;
+        startup_only.configure_concentrator(Some(config)).unwrap();
+        block_on(startup_only.process_pending_routing());
+        let mut sent_at = std::vec::Vec::new();
+        for second in 1..=600u16 {
+            if miss_then_pass(&mut startup_only, ShortAddress(0x3000 + second % 30)) {
+                sent_at.push(second);
+            }
+        }
+        // Discovery time 0: misses still get repairs, one per default
+        // period at most.
+        assert!(sent_at.len() >= 9, "{sent_at:?}");
+        assert!(sent_at[0] >= crate::routing::CONCENTRATOR_MAX_INTERVAL_SECS);
+        for pair in sent_at.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= crate::routing::CONCENTRATOR_MAX_INTERVAL_SECS,
+                "{sent_at:?}"
+            );
+        }
     }
 
     /// The Route Record a concentrator receives (R22 §3.6.3.5.4) becomes the

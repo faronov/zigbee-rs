@@ -46,7 +46,8 @@ composition; this crate has no board, product or vendor dependency.
   high-RAM, 10 s / 60 s, radius 30 (the EmberZNet settings of
   zigpy-bellows) on the full-capacity images; off on `compact`. The NWK
   layer sends the MTORRs (network start, period, repairs on route errors,
-  delivery failures and Route Record misses), stores Route Records and
+  delivery failures and Route Record misses, the latter at most one per
+  maximum interval), stores Route Records and
   source-routes the unicasts the NCP originates. Host-tested over the link
   (coordinator → router → router → end device); not yet soaked on
   hardware.

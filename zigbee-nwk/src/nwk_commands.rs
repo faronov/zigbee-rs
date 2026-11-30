@@ -947,7 +947,9 @@ impl<M: MacDriver> NwkLayer<M> {
         {
             let result = self.transmit_many_to_one_rreq().await;
             match result {
-                Ok(()) => self.concentrator.note_sent(),
+                Ok(()) => self
+                    .concentrator
+                    .note_sent(crate::routing::MtorrReason::Requested),
                 Err(_) => self
                     .concentrator
                     .note_send_failed(crate::routing::MtorrReason::Requested),
@@ -1192,7 +1194,7 @@ impl<M: MacDriver> NwkLayer<M> {
             match zigbee_types::await_out_of_line!(self.transmit_many_to_one_rreq()) {
                 Ok(()) => {
                     log::debug!("[NWK] MTORR sent ({:?})", reason);
-                    self.concentrator.note_sent();
+                    self.concentrator.note_sent(reason);
                 }
                 Err(e) => {
                     log::warn!("[NWK] Failed to send concentrator RREQ: {:?}", e);

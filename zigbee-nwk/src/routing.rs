@@ -264,7 +264,10 @@ pub const CONCENTRATOR_DELIVERY_FAILURE_THRESHOLD: u8 = 1;
 /// Destinations whose Route Record miss already triggered a repair MTORR and
 /// that have not recorded a path since. A miss for one of them does not
 /// trigger again, so a device that never records (gone, or a router that
-/// ignores many-to-one routing) costs at most one extra MTORR.
+/// ignores many-to-one routing) does not keep pulling MTORRs forward on its
+/// own. This memory is not what bounds the MTORR rate: Route Record misses
+/// as a class schedule at most one repair per discovery period (see
+/// `Concentrator::note_route_record_miss`), however many destinations miss.
 pub const CONCENTRATOR_MISS_MEMORY: usize = 8;
 /// A failed many-to-one route is kept as a tombstone, which blocks route
 /// discovery toward its concentrator (R22 §3.6.3.7.1: many-to-one routes are
@@ -380,6 +383,12 @@ pub struct Concentrator {
     route_errors: u8,
     delivery_failures: u8,
     missed: heapless::Vec<ShortAddress, CONCENTRATOR_MISS_MEMORY>,
+    /// A Route Record miss happened since the last MTORR: the next MTORR,
+    /// whatever its reason, also serves it.
+    misses_since_mtorr: bool,
+    /// Seconds before a Route Record miss may schedule a repair again
+    /// ([`Self::note_route_record_miss`]).
+    miss_holdoff_secs: u16,
     stats: ConcentratorStats,
 }
 
@@ -394,6 +403,8 @@ impl Concentrator {
             route_errors: 0,
             delivery_failures: 0,
             missed: heapless::Vec::new(),
+            misses_since_mtorr: false,
+            miss_holdoff_secs: 0,
             stats: ConcentratorStats {
                 mtorr_sent: 0,
                 route_records: 0,
@@ -428,6 +439,8 @@ impl Concentrator {
         self.route_errors = 0;
         self.delivery_failures = 0;
         self.missed.clear();
+        self.misses_since_mtorr = false;
+        self.miss_holdoff_secs = 0;
     }
 
     pub fn stop(&mut self) {
@@ -446,6 +459,17 @@ impl Concentrator {
     pub fn tick(&mut self, elapsed_secs: u16) {
         if self.config.is_some() {
             self.since_last_secs = self.since_last_secs.saturating_add(elapsed_secs);
+            self.miss_holdoff_secs = self.miss_holdoff_secs.saturating_sub(elapsed_secs);
+        }
+    }
+
+    /// The window of the Route Record miss class: the discovery period, or
+    /// the default one when periodic MTORRs are off.
+    fn miss_window_secs(config: ConcentratorConfig) -> u16 {
+        if config.max_interval_secs != 0 {
+            config.max_interval_secs
+        } else {
+            CONCENTRATOR_MAX_INTERVAL_SECS
         }
     }
 
@@ -464,8 +488,24 @@ impl Concentrator {
             .then_some(MtorrReason::Periodic)
     }
 
-    /// An MTORR went out: restart both intervals and the repair counters.
-    pub fn note_sent(&mut self) {
+    /// An MTORR for `reason` went out: restart both intervals and the repair
+    /// counters.
+    ///
+    /// An MTORR at startup or on request, one sent for a Route Record miss,
+    /// and any MTORR that went out after a miss (it re-arms the Route Record
+    /// of every router just the same) opens a new miss window: no miss
+    /// schedules a repair for the next discovery period.
+    pub fn note_sent(&mut self, reason: MtorrReason) {
+        if let Some(config) = self.config
+            && (self.misses_since_mtorr
+                || matches!(
+                    reason,
+                    MtorrReason::Startup | MtorrReason::Requested | MtorrReason::RouteRecordMiss
+                ))
+        {
+            self.miss_holdoff_secs = Self::miss_window_secs(config);
+        }
+        self.misses_since_mtorr = false;
         self.since_last_secs = 0;
         self.immediate = None;
         self.repair = None;
@@ -507,15 +547,26 @@ impl Concentrator {
     }
 
     /// A unicast to `destination`, several hops away, found neither a source
-    /// route nor a route. The first miss for a destination schedules a
-    /// repair MTORR (so its next upstream frame records its path); later ones
-    /// do not until it has recorded a path ([`CONCENTRATOR_MISS_MEMORY`]).
+    /// route nor a route, so a repair MTORR may make its next upstream frame
+    /// record its path.
+    ///
+    /// Misses as a class schedule at most one repair per discovery period
+    /// (`max_interval_secs`, or the 60 s default when periodic MTORRs are
+    /// off): a miss schedules one only when no MTORR at startup, on request,
+    /// for a miss or after a miss went out within that period. Any number
+    /// of destinations missing in rotation (devices gone, routers that send
+    /// no Route Record, a host's startup burst) therefore never adds more
+    /// than the periodic MTORR rate; a miss after a quiet period still gets
+    /// its repair a minimum interval later. Beyond that, a destination that
+    /// already triggered a repair does not trigger another until it has
+    /// recorded a path ([`CONCENTRATOR_MISS_MEMORY`]).
     pub fn note_route_record_miss(&mut self, destination: ShortAddress) {
         if self.config.is_none() {
             return;
         }
         self.stats.route_record_misses = self.stats.route_record_misses.wrapping_add(1);
-        if self.missed.contains(&destination) {
+        self.misses_since_mtorr = true;
+        if self.miss_holdoff_secs != 0 || self.missed.contains(&destination) {
             return;
         }
         if self.missed.is_full() {

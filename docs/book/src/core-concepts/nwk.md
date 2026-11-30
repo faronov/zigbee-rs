@@ -522,10 +522,18 @@ each time the NCP starts a network), every `max_interval_secs`, on request
 - `delivery_failure_threshold` source-routed frames failed at their first
   relay; or
 - a unicast to a destination several hops away found neither a source route
-  nor a route (a Route Record miss). A destination that already caused such a
-  repair does not cause another one until it has recorded a path (the last 8
-  are remembered), so a device that is gone, or a router that ignores
-  many-to-one routing, costs at most one extra MTORR.
+  nor a route (a Route Record miss). Misses as a class cause at most one
+  repair per discovery period (`max_interval_secs`, or 60 s when periodic
+  MTORRs are off): an MTORR at startup, on request, for a miss, or any MTORR
+  sent after a miss opens a window in which no miss schedules another, since
+  that MTORR already made every router record its path again. Any number of
+  destinations missing in rotation (devices that are gone, routers that
+  ignore many-to-one routing, the host's burst after a reboot) therefore adds
+  nothing to the periodic rate, and a reboot burst adds nothing to the
+  startup MTORR; a miss after a quiet period still gets its repair one
+  minimum interval later. A destination that already caused a repair does
+  not cause another one until it has recorded a path (the last 8 are
+  remembered).
 
 A send that fails (no key, MAC error) is retried one minimum interval later.
 
