@@ -276,6 +276,15 @@ over ZRHP; flashing over USB is not affected.
              "mode_conf": "0xF1BBFFFF"},
     "files": {"hex": {"name": "….hex", "size": …, "sha256": "…"},
               "bin": {"name": "….bin", "offset": 0, "size": 720896, "sha256": "…"}}
+  }],
+  "nrf_images": [{                        // NCP only, from 0.1.7; the page ignores it
+    "id": "nrf52840-pca10059-ncp", "board": "pca10059", "title": "…", "chip_family": "nRF52840",
+    "transport": "USB CDC-ACM", "bootloader": "nRF5 SDK open USB bootloader (stock, 0xE0000)",
+    "install": "…", "app_version": "0.1.7", "build_id": "<16 hex>",
+    "program": [{"start": "0x00001000", "end": "0x00074e40"}],
+    "nv": {"start": "0x000b8000", "end": "0x000e0000"},   // kept by every update path
+    "files": {"hex": {"name": "….hex", "size": …, "sha256": "…"},
+              "dfu_zip": {…}}                             // "uf2" for the UF2 boards
   }]
 }
 ```
@@ -284,7 +293,12 @@ over ZRHP; flashing over USB is not affected.
 overlap. `gecko_images` lists EFR32 GBL files (plain, unsigned GBL v3). A
 browser cannot reach a chip that only its Gecko bootloader can install, so
 they are kept out of `boards`, and the page neither lists nor installs
-them. Hosts and the hub's NCP update use them. The release tooling refuses
+them. `nrf_images` lists the nRF52840 images for the same reason (the
+page flashes ESP chips only): an Intel HEX for J-Link on the DK, a UF2 for
+the boards with a UF2 bootloader and an nRF5 SDK DFU zip for the
+PCA10059's stock bootloader (`tools/ncp-release/nrf_release.py`, which
+refuses an image that reaches the NV journals or a kept bootloader region,
+or whose identity record names another board or version). Hosts and the hub's NCP update use them. The release tooling refuses
 a GBL with a bad CRC, any signature, encryption or bootloader record, or a
 write below `0x08006000`. For application images it also checks the
 versions against the release. The ZRHP record's firmware version must

@@ -1,0 +1,84 @@
+[package]
+name = "nrf52840-ncp"
+version = "0.1.6"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+autobins = false
+
+# zigbee-rs ZRHP v1 network co-processor (coordinator + Trust Center + GP
+# combo) for nRF52840 boards. One board feature per build:
+#   cargo build --release                                     # DK, J-Link VCOM UART
+#   cargo build --release --no-default-features --features dk-usb   --target-dir target/dk-usb
+#   cargo build --release --no-default-features --features pca10059 --target-dir target/pca10059
+#   cargo build --release --no-default-features --features mdk-dongle --target-dir target/mdk-dongle
+#   cargo build --release --no-default-features --features promicro --target-dir target/promicro
+# `tools/ncp-release/nrf_release.py` packages the ELF (Intel HEX, UF2, DFU zip).
+[[bin]]
+name = "nrf52840-ncp"
+path = "src/main.rs"
+
+[features]
+default = ["dk"]
+# nRF52840 DK, ZRHP on the J-Link OB virtual COM port (UARTE0).
+dk = ["nrf52840-ncp-product/dk", "nrf52840-ncp-product/transport-uart"]
+# nRF52840 DK, ZRHP on the "nRF USB" connector (USB CDC-ACM).
+dk-usb = ["nrf52840-ncp-product/dk", "usb"]
+# Nordic nRF52840 Dongle (PCA10059), stock open USB bootloader.
+pca10059 = ["nrf52840-ncp-product/pca10059", "usb"]
+# Makerdiary nRF52840 MDK USB Dongle, UF2 bootloader.
+mdk-dongle = ["nrf52840-ncp-product/mdk-dongle", "usb"]
+# nice!nano-compatible ProMicro / SuperMini, Adafruit UF2 + S140.
+promicro = ["nrf52840-ncp-product/promicro", "usb"]
+usb = ["nrf52840-ncp-product/transport-usb", "dep:embassy-usb"]
+# AT2401C RF front end on the DK header (PA/LNA switched by RADIO events
+# through PPI 16..=19 + GPIOTE 6/7). Hardware-unverified.
+fem-at2401c = ["zigbee-mac/nrf-fem", "nrf52840-ncp-product/fem-at2401c"]
+
+[dependencies]
+cortex-m = { version = "0.7", features = ["inline-asm", "critical-section-single-core"] }
+# `paint-stack`: the reset handler fills the main stack with 0xCCCCCCCC, so
+# the NCP reports its high-water mark to the host (DIAG counters 0x0709/0x070A).
+cortex-m-rt = { version = "0.7", features = ["paint-stack"] }
+embassy-executor = { version = "0.7", features = ["arch-cortex-m", "executor-thread", "nightly"] }
+embassy-nrf = { version = "0.3", features = ["nrf52840", "time-driver-rtc1"] }
+embassy-time = "0.4"
+embassy-usb = { version = "0.4", optional = true }
+log = { version = "0.4", features = ["max_level_info", "release_max_level_info"] }
+static_cell = "2"
+
+nrf52840-ncp-product = { path = "../../products/nrf52840-ncp", default-features = false }
+# Full NCP capacity (256 Trust Center devices, 16-frame link window): the
+# 256 KiB SRAM holds it (size report in the platform guide).
+ncp-coordinator-app = { path = "../../apps/ncp-coordinator" }
+# GP combo without the TempMaster: `green-power-bidirectional` needs a MAC
+# with timed transmission (`zigbee-mac/timed-tx`), which the nRF backend
+# does not implement.
+router-app = { path = "../../apps/router", default-features = false, features = ["centralized-tclk", "global-aps-counter", "ncp-capacity", "green-power-sink"] }
+zigbee-runtime = { path = "../../zigbee-runtime", default-features = false, features = [
+    "centralized-tclk",
+    "trust-center",
+    "global-aps-counter",
+    "host-passthrough",
+    "ncp-capacity",
+    "green-power-ncp",
+] }
+# `nrf-isr-phy`: the interrupt-driven PHY (Imm-Ack from the RADIO handler,
+# hardware Frame Pending table); `pan-coordinator`: MLME-START with short
+# address 0x0000.
+zigbee-mac = { path = "../../zigbee-mac", features = ["nrf52840", "nrf-isr-phy", "pan-coordinator", "ncp-capacity"] }
+zigbee-aps = { path = "../../zigbee-aps" }
+zigbee-bdb = { path = "../../zigbee-bdb", default-features = false }
+zigbee-types = { path = "../../zigbee-types" }
+zigbee-zcl = { path = "../../zigbee-zcl", default-features = false }
+
+[profile.dev]
+opt-level = "s"
+debug = true
+
+[profile.release]
+opt-level = "z"
+codegen-units = 1
+lto = true
+debug = true
+panic = "abort"

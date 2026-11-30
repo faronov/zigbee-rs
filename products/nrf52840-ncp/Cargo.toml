@@ -1,0 +1,56 @@
+[package]
+name = "nrf52840-ncp-product"
+version = "0.1.6"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "zigbee-rs ZRHP network co-processor products for nRF52840 boards (DK over the J-Link VCOM, USB dongles over CDC-ACM)"
+repository = "https://github.com/faronov/zigbee-rs"
+publish = false
+
+# Standalone: `embassy-nrf` must not unify into the root workspace build.
+[workspace]
+
+[features]
+default = ["dk", "transport-uart"]
+# Board variant (memory map, bootloader contract, identity); exactly one.
+# Nordic nRF52840 DK (PCA10056): no resident bootloader, J-Link flashing.
+dk = ["dep:nrf52840-dk"]
+# Nordic nRF52840 Dongle (PCA10059) with its stock nRF5 SDK open USB
+# bootloader (MBR + bootloader at 0xE0000, DFU zip through nrfutil).
+pca10059 = ["dep:nrf52840-pca10059"]
+# Makerdiary nRF52840 MDK USB Dongle with its UF2 bootloader (MBR +
+# Adafruit-style bootloader at 0xF4000).
+mdk-dongle = ["dep:nrf52840-mdk-usb-dongle"]
+# nice!nano-compatible ProMicro / SuperMini boards with the Adafruit UF2
+# bootloader and S140 below 0x26000.
+promicro = ["dep:nrf52840-promicro"]
+# Host transport; exactly one. UARTE0 on the DK's J-Link VCOM (DK only).
+transport-uart = []
+# Native USB CDC-ACM (every board; on the DK the "nRF USB" connector).
+transport-usb = ["dep:embassy-usb", "dep:embassy-sync"]
+# AT2401C RF front end on the DK header (`nrf52840-dk/fem-at2401c`): the
+# product's antenna-referred output cap. Hardware-unverified.
+fem-at2401c = ["nrf52840-dk?/fem-at2401c"]
+
+[dependencies]
+embedded-storage = "0.3"
+ncp-coordinator-app = { path = "../../apps/ncp-coordinator" }
+router-app = { path = "../../apps/router", default-features = false, features = ["centralized-tclk", "global-aps-counter", "ncp-capacity", "green-power-sink"] }
+zigbee-runtime = { path = "../../zigbee-runtime", default-features = false, features = [
+    "centralized-tclk",
+    "trust-center",
+    "global-aps-counter",
+    "host-passthrough",
+    "ncp-capacity",
+    "green-power-ncp",
+] }
+
+[target.'cfg(target_os = "none")'.dependencies]
+cortex-m = "0.7"
+embassy-nrf = { version = "0.3", features = ["nrf52840"] }
+embassy-usb = { version = "0.4", optional = true }
+embassy-sync = { version = "0.7", optional = true }
+nrf52840-dk = { path = "../../boards/nrf52840-dk", optional = true }
+nrf52840-pca10059 = { path = "../../boards/nrf52840-pca10059", optional = true }
+nrf52840-mdk-usb-dongle = { path = "../../boards/nrf52840-mdk-usb-dongle", optional = true }
+nrf52840-promicro = { path = "../../boards/nrf52840-promicro", optional = true }

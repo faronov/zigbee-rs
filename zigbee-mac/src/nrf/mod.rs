@@ -50,7 +50,7 @@ pub use crate::nrf_ack::{NRF_ACK_PENDING_CAPACITY, NrfRadioCounters};
 #[cfg(feature = "nrf-isr-phy")]
 pub use isr_phy::{
     NRF_ISR_RX_SLOTS, NRF_ROUTER_PENDING_RX, NrfIsrRadioPhy, NrfIsrSoftMac, NrfRadioIrq,
-    NrfRouterMac, NrfRouterRole,
+    NrfRouterMac, NrfRouterRole, radio_counters,
 };
 pub use radio_phy::{NRF_PENDING_RX, NrfRadioPhy, NrfSoftMac};
 

@@ -25,6 +25,7 @@ def load(name, path):
 
 REL = load("esp_release", "tools/ncp-release/esp_release.py")
 SITE = load("flasher_site", "tools/flasher_site.py")
+NRF = load("nrf_release", "tools/ncp-release/nrf_release.py")
 
 APP_START = 0x0800_6000
 NV_WINDOW = (0x0815_8000, 0x0818_0000)
@@ -360,9 +361,25 @@ class ManifestTest(unittest.TestCase):
             REL.cmd_gecko(gecko_args(clear, out, "maintenance", expect=None, ident="efr32mg24-nv-clear"))
         return out
 
-    def manifest(self, dirs, gecko, version="0.1.3"):
+    def nrf_dir(self, version="0.1.3"):
+        """A directory as `nrf_release.py package` leaves it (PCA10059)."""
+        out = self.dir / "nrf"
+        out.mkdir()
+        stem = f"zrhp-ncp-nrf52840-pca10059-{version}"
+        files = {}
+        for role, suffix in (("hex", "hex"), ("dfu_zip", "zip")):
+            path = out / f"{stem}.{suffix}"
+            path.write_bytes(role.encode() * 8)
+            files[role] = NRF.file_entry(path)
+        entry = {"id": "nrf52840-pca10059-ncp", "board": "pca10059", "chip_family": "nRF52840",
+                 "app_version": version, "build_id": "00" * 8, "files": files}
+        (out / "nrf.json").write_text(json.dumps([entry]))
+        return out
+
+    def manifest(self, dirs, gecko, version="0.1.3", nrf=None):
         args = argparse.Namespace(
             dirs=[str(d) for d in dirs], gecko=[str(g) for g in gecko] if gecko else None,
+            nrf=[str(n) for n in nrf] if nrf else None,
             out=str(self.dir / "dist"), tag=f"ncp-v{version}", version=version, commit="c" * 40,
             repository="faronov/zigbee-rs", date="2026-11-30T00:00:00Z", toolchain=None)
         with mock.patch("builtins.print"):
@@ -387,6 +404,27 @@ class ManifestTest(unittest.TestCase):
     def test_without_gecko_images_the_manifest_is_unchanged(self):
         manifest = self.manifest([self.esp_board("0.1.3")], None)
         self.assertNotIn("gecko_images", manifest)
+        self.assertNotIn("nrf_images", manifest)
+
+    def test_nrf_images_are_assets_but_not_boards(self):
+        manifest = self.manifest([self.esp_board("0.1.3")], None, nrf=[self.nrf_dir()])
+        self.assertEqual([b["id"] for b in manifest["boards"]], ["esp32h2-devkit-ncp"])
+        self.assertEqual([n["id"] for n in manifest["nrf_images"]], ["nrf52840-pca10059-ncp"])
+        SITE.validate_manifest(manifest, "ncp-v0.1.3")
+        dist = self.dir / "dist"
+        sums = dict(reversed(line.split("  ")) for line in (dist / "SHA256SUMS").read_text().splitlines())
+        for item in manifest["nrf_images"][0]["files"].values():
+            self.assertEqual(sums[item["name"]], item["sha256"])
+
+    def test_nrf_image_of_another_version_is_refused(self):
+        with self.assertRaises(REL.ReleaseError):
+            self.manifest([self.esp_board("0.1.3")], None, nrf=[self.nrf_dir("0.1.2")])
+
+    def test_nrf_image_changed_after_packaging_is_refused(self):
+        nrf = self.nrf_dir()
+        (nrf / "zrhp-ncp-nrf52840-pca10059-0.1.3.zip").write_bytes(b"other")
+        with self.assertRaises(REL.ReleaseError):
+            self.manifest([self.esp_board("0.1.3")], None, nrf=[nrf])
 
     def test_gecko_image_of_another_version_is_refused(self):
         with self.assertRaises(REL.ReleaseError):
