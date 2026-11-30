@@ -197,6 +197,7 @@ not boot; the release notes list the commands for that release.
 | `efr32mg24-ncp-sonoff-dongle-m.gbl` (NCP, 0.1.3 on) | ZRHP NCP for the SONOFF Dongle Max's EFR32MG24, for its Gecko bootloader (UART XMODEM, e.g. the hub's NCP update); not on this page |
 | `efr32mg24-nv-clear.gbl` (NCP, 0.1.3 on) | erases the NCP's NV window `0x08158000..0x08180000` (no application record): installed before the stock EmberZNet GBL on the way back |
 | `release-manifest.json` | machine-readable description (below) |
+| `release-manifest.json.sig` (when the release is signed) | Ed25519 signature of the manifest (below) |
 | `SHA256SUMS` | SHA-256 of every asset |
 
 The version in the tag must equal the firmware's version. For the NCP,
@@ -233,6 +234,16 @@ images. The release signs them when the repository secret
 Without the secret, the update file is the plain app image and the manifest
 says `"signed": false`: only development builds (`dev-unsigned-fw`) accept it
 over ZRHP; flashing over USB is not affected.
+
+**Manifest signature.** With the repository secret
+`RELEASE_MANIFEST_SIGNING_KEY` (a PEM Ed25519 private key, `openssl genpkey
+-algorithm ed25519`) the release carries `release-manifest.json.sig`: `{"alg":
+"ed25519", "key_id": "<SHA-256 of the raw public key, first 8 bytes, hex>",
+"signature": "<base64>"}` over the manifest's exact bytes, which name every
+file's SHA-256 (`esp_release.py sign-manifest`; zigbee-rs-hub's releases use
+the same format). zigbee-rs-hub's online update check verifies it with the
+public key compiled into the hub; without the secret the release is
+unsigned and the hub says so.
 
 ### `release-manifest.json`
 
