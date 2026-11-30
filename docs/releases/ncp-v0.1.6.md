@@ -105,6 +105,13 @@ after joining, so the hub's interview never got to it.
 - **Not yet run on hardware:** the temperature tracking (ESP32) and the
   CC2652P7 NCP.
 - **Images.** Every NCP image passes its CI layout and stack gates.
+  Compared with 0.1.5:
+  - **Flash.** ESP32-H2 USJ app +3,392 B, H2 Thread BR +3,152 B, ESP32-C6
+    +4,528 B; MG24 Dongle-M +1,584 B; CC2652P7 +944 B.
+  - **RAM.** +72 B on the ESP32-H2 USJ and ESP32-C6 images and +64 B on
+    the H2 Thread BR (temperature tracking); CC2652P7 +4 B.
+  - **Stack.** The static stack bound of the ESP NCPs fell by about 1.9 KB
+    (#43).
 
 ## Upgrade notes
 
