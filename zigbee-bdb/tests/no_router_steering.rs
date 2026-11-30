@@ -4,7 +4,9 @@ use core::future::Future;
 use core::task::{Context, Poll, Waker};
 
 use zigbee_aps::ApsLayer;
-use zigbee_bdb::{BdbLayer, BdbStatus};
+use zigbee_bdb::BdbLayer;
+#[cfg(feature = "end-device")]
+use zigbee_bdb::BdbStatus;
 use zigbee_mac::mock::MockMac;
 use zigbee_nwk::frames::NwkHeader;
 use zigbee_nwk::{DeviceType, NwkLayer};

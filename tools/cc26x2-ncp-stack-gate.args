@@ -1,0 +1,76 @@
+# Static stack gate for the CC2652P7 ZRHP NCP image (examples/cc26x2-ncp).
+# Usage: tools/esp32-ncp-stack-gate.py ELF @tools/cc26x2-ncp-stack-gate.args
+#
+# Heuristic static bound, not a whole-program proof. The image has never run
+# on hardware (no CC2652P7 unit in the lab): a hardware stack paint stays the
+# authoritative evidence and is required before the first release.
+
+# cortex-m-rt: the main stack is all RAM above .bss/.uninit, `_stack_end`
+# (= __euninit) .. `_stack_start` (top of the 144 KiB SRAM). No guard word.
+--stack-low
+_stack_end
+--stack-top
+_stack_start
+--data-end
+__euninit
+--guard
+0
+
+# 2026-11-30 (in-place composition): 26 400 B of stack; direct-call worst
+# case 19 976 B task (steady state: Trust Center step -> child journal scan)
+# + 768 B log sink + 452 B interrupts = 21 196 B, a 5 204 B gap.
+--min-gap
+4096
+
+# Frames above 8 KiB must be reviewed. Ncp::new_into (inlined into the
+# example's `new_ncp` boot step) still builds the ZRHP link engine by value:
+# boot only, a sibling of the composition steps, never under the serve loop.
+--max-frame
+8192
+--frame-allow
+cc26x2_ncp::new_ncp=16384
+
+# Task context: `main` runs the executor, which polls the main task through
+# a pointer (the second entry adds its depth). Every `log!` reaches the ring
+# logger through `dyn Log`.
+--entry
+^main$
+--entry
+TaskStorage<cc26x2_ncp::____embassy_main_task::\{closure#0\}>>::poll$
+--task-extra
+RingLogger as log::Log>::log$
+
+# Interrupts: the NVIC vectors straight to the handlers (no dispatcher);
+# each preempting handler adds a Cortex-M4F exception frame with lazy FP
+# state (26 words) and the alignment word. Every bound handler (RTC time
+# driver, host UART, the default handler) counts once.
+--trap-frame
+108
+--irq-handler
+^(?!OUTLINED_FUNCTION_)[A-Z][A-Z0-9_]+$
+
+# Chain budgets: worst depth below (and including) any matching function,
+# rounded up to the next 512 B with >= 512 B of regression headroom.
+# boot: the composition steps (2026-11-30: 10 908 B; 47 832 B before the
+# in-place composition, which overflowed the stack at every boot).
+--chain-budget
+boot=^cc26x2_ncp::compose$=11776
+--chain-budget
+ncp=^cc26x2_ncp::new_ncp$=16896
+# serve: the main task's poll, direct calls (19 920 B).
+--chain-budget
+serve=TaskStorage<cc26x2_ncp::____embassy_main_task::\{closure#0\}>>::poll$=20480
+
+# dyn-future polls (`await_out_of_line!`) resolved from the vtables each
+# function loads. 2026-11-30: 27 984 B, 1 584 B MORE than the stack, on the
+# coordinator's secure-rejoin recovery (TC step -> coordinator tick ->
+# handle_action(Rejoin) -> rejoin_previous_network_mode -> APS decrypt),
+# which only a queued `UserAction::Rejoin` reaches and the NCP never queues
+# one; the tick's own rejoin retry (a restored `rejoin_pending`) is 2 280 B
+# shallower (~25 700 B), every other path <= 22 592 B + log + interrupts.
+# The ceiling only stops regressions; it is not a fit. Removing the
+# coordinator's rejoin arms or shrinking the Trust Center step's 5 680 B
+# poll frame must bring it under the stack before the first hardware run.
+--resolve-indirect
+--resolved-max
+28672

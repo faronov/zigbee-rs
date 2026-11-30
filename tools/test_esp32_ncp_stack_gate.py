@@ -1,4 +1,4 @@
-"""Self-tests for tools/esp32-ncp-stack-gate.py (synthetic RISC-V listings)."""
+"""Self-tests for tools/esp32-ncp-stack-gate.py (synthetic RISC-V and Thumb listings)."""
 
 import importlib.util
 from pathlib import Path
@@ -135,6 +135,118 @@ class Esp32NcpStackGateTests(unittest.TestCase):
         args = GATE.parser().parse_args(["dummy.elf", f"@{path}"])
         self.assertEqual(args.guard, 64)
         self.assertGreaterEqual(args.min_gap, 16384)
+        self.assertTrue(args.chain_budget)
+
+
+# Cortex-M (cortex-m-rt): 0x6000 B of stack above .uninit.
+ARM_SYMBOLS = {"__euninit": 0x2001A000, "_stack_end": 0x2001A000, "_stack_start": 0x20020000}
+VTABLE = 0x00009000
+FN_LITERAL = 0x00009100
+
+
+def thumb_function(address: int, name: str, frame: int, *body: str) -> list[str]:
+    lines = [f"{address:08x} <{name}>:", f"{address:8x}:      \tpush\t{{r7, lr}}"]
+    pc = address + 2
+    if frame:
+        lines.append(f"{pc:8x}:      \tsub\tsp, #0x{frame:x}")
+        pc += 2
+    for instruction in body:
+        lines.append(f"{pc:8x}:      \t{instruction}")
+        pc += 4
+    lines.append(f"{pc:8x}:      \tpop\t{{r7, pc}}")
+    return lines
+
+
+def arm_listing(poll_literal: bool = True) -> str:
+    """main -> executor -(pointer)-> task poll -(dyn Future)-> deep future;
+    the task poll loads the future's vtable with movw/movt and calls through
+    it; the executor loads the poll's address from a literal pool."""
+    lines: list[str] = []
+    lines += thumb_function(0x1000, "main", 0x8, "bl\t0x1100 <executor::run>")
+    executor = ["ldr\tr0, [pc, #0x40]        @ 0x%x <executor::run+0x40>" % FN_LITERAL]
+    lines += thumb_function(0x1100, "executor::run", 0x10, *(executor if poll_literal else []),
+                            "blx\tr0")
+    lines += thumb_function(0x1200, "app::task::poll", 0x400,
+                            "bl\t0x1300 <app::compose>",
+                            f"movw\tr1, #0x{VTABLE & 0xFFFF:x}",
+                            f"movt\tr1, #0x{VTABLE >> 16:x}",
+                            "ldr\tr2, [r1, #0xc]",
+                            "blx\tr2")
+    lines += thumb_function(0x1300, "app::compose", 0x200)
+    lines += thumb_function(0x1400, "app::deep_future::poll", 0x1000)
+    lines += thumb_function(0x1500, "<app::RingLogger as log::Log>::log", 0x80)
+    lines += thumb_function(0x1600, "UART0_COMB", 0x20)
+    lines += thumb_function(0x1700, "OUTLINED_FUNCTION_1", 0x0)
+    return "\n".join(lines)
+
+
+def arm_words(address: int) -> int | None:
+    # Rust vtable: drop_in_place (none), size, align, poll (Thumb bit set).
+    vtable = {VTABLE: 0, VTABLE + 4: 0x40, VTABLE + 8: 4, VTABLE + 12: 0x1401,
+              VTABLE + 16: 0xFFFFFFFF, FN_LITERAL: 0x1201}
+    return vtable.get(address)
+
+
+def arm_arguments(*extra: str) -> list[str]:
+    return ["dummy.elf", "--stack-low", "_stack_end", "--stack-top", "_stack_start",
+            "--data-end", "__euninit", "--guard", "0", "--min-gap", "4096",
+            "--max-frame", "0x2000", "--entry", "^main$", "--entry", "^app::task::poll$",
+            "--task-extra", r"RingLogger as log::Log>::log$", "--trap-frame", "108",
+            "--irq-handler", "^(?!OUTLINED_FUNCTION_)[A-Z][A-Z0-9_]+$", *extra]
+
+
+def arm_run(symbols=ARM_SYMBOLS, disasm=None, *extra: str):
+    args = GATE.parser().parse_args(arm_arguments(*extra))
+    return GATE.run(args, dict(symbols), disasm if disasm is not None else arm_listing(),
+                    arm_words)
+
+
+class CortexMStackGateTests(unittest.TestCase):
+    def test_entries_reached_through_a_pointer_add_up(self):
+        report = arm_run()
+        self.assertEqual(report.failures, [])
+        main = 8 + 0x8 + 8 + 0x10
+        poll = 8 + 0x400 + 8 + 0x200
+        irq = 108 + 8 + 0x20
+        self.assertIn(f"budget: task {main + poll} + task extra {8 + 0x80} + irq {irq} ",
+                      report.lines[1])
+        self.assertIn("irq: 1 nestable handler(s) x (trap 108 + dispatch 0)", report.lines[3])
+
+    def test_uninit_overlapping_the_stack_fails(self):
+        symbols = dict(ARM_SYMBOLS, __euninit=0x2001A004)
+        self.assertTrue(any("__euninit overlap" in f for f in arm_run(symbols).failures))
+
+    def test_resolved_bound_follows_the_loaded_vtable(self):
+        report = arm_run(ARM_SYMBOLS, None, "--resolve-indirect")
+        self.assertEqual(report.failures, [])
+        resolved = next(line for line in report.lines if line.startswith("resolved:"))
+        # The executor's literal resolves the poll, so main reaches it and the
+        # poll entry is not added again; the poll's vtable call reaches the
+        # deep future instead of compose.
+        main = 8 + 0x8 + 8 + 0x10 + 8 + 0x400 + 8 + 0x1000
+        self.assertIn(f"resolved: task {main} + task extra", resolved)
+        self.assertIn("0 function(s) keep unresolved", resolved)
+
+    def test_unresolved_sites_are_counted(self):
+        report = arm_run(ARM_SYMBOLS, arm_listing(poll_literal=False), "--resolve-indirect")
+        resolved = next(line for line in report.lines if line.startswith("resolved:"))
+        self.assertIn("1 function(s) keep unresolved", resolved)
+
+    def test_resolved_ceiling_fails_a_regression(self):
+        main = 8 + 0x8 + 8 + 0x10 + 8 + 0x400 + 8 + 0x1000
+        total = main + 8 + 0x80 + 108 + 8 + 0x20
+        self.assertEqual(arm_run(ARM_SYMBOLS, None, "--resolved-max", str(total)).failures, [])
+        report = arm_run(ARM_SYMBOLS, None, "--resolved-max", str(total - 1))
+        self.assertTrue(any(f.startswith("resolved:") for f in report.failures))
+
+    def test_checked_in_args_file_parses(self):
+        path = SCRIPT.parent / "cc26x2-ncp-stack-gate.args"
+        args = GATE.parser().parse_args(["dummy.elf", f"@{path}"])
+        self.assertEqual((args.stack_low, args.stack_top, args.data_end),
+                         ("_stack_end", "_stack_start", ["__euninit"]))
+        self.assertEqual(args.guard, 0)
+        self.assertTrue(args.resolve_indirect)
+        self.assertEqual(len(args.entry), 2)
         self.assertTrue(args.chain_budget)
 
 

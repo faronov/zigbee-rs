@@ -4547,6 +4547,7 @@ mod resume_tests {
 
     /// An APS data frame from the Trust Center secured with its link key, so
     /// that accepting it requires a durable APS replay floor.
+    #[cfg(feature = "router")]
     #[allow(clippy::too_many_arguments)]
     fn tclk_secured_unicast_payload(
         dst_endpoint: u8,

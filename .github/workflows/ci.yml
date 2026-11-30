@@ -68,7 +68,7 @@ jobs:
         run: python3 -m unittest discover -s tools -p 'test_mac_footprint.py' -v
       - name: Test BL702 static stack gate
         run: python3 -m unittest discover -s tools -p 'test_bl702_stack_gate.py' -v
-      - name: Test ESP32 NCP static stack gate
+      - name: Test NCP static stack gate (ESP32, Cortex-M)
         run: python3 -m unittest discover -s tools -p 'test_esp32_ncp_stack_gate.py' -v
       - name: Test BL702 loader soak monitor
         run: python3 -m unittest discover -s tools -p 'test_bl702_soak_monitor.py' -v
@@ -154,6 +154,46 @@ jobs:
       - run: cargo test --manifest-path products/nrf52833-sensor/Cargo.toml --locked
       - run: cargo test --manifest-path products/nrf52833-sensor/Cargo.toml --features sensor-bme280 --locked
       - run: cargo test --manifest-path products/nrf52833-sensor/Cargo.toml --features green-power --locked
+
+  # Each stack crate in its own feature graph: `cargo test --workspace` and
+  # `--all-features` unify features across the stack, which hid a test that
+  # needs `zigbee-nwk/router` (no-feature build failed) and Finding & Binding
+  # tests that only passed with a routing NWK. `-p` without `--workspace`
+  # builds exactly the selected crate's graph.
+  feature-graphs:
+    name: Stack crates without features and as a sleepy end device
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: x86_64-unknown-linux-gnu-feature-graphs-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Without features (each crate's default graph)
+        run: |
+          cargo test -p zigbee-nwk --locked
+          cargo test -p zigbee-aps --locked
+          cargo test -p zigbee-zdo --locked
+          cargo test -p zigbee-bdb --locked
+          cargo test -p zigbee-bdb --no-default-features --locked
+          cargo clippy -p zigbee-nwk -p zigbee-aps -p zigbee-zdo --all-targets --locked -- -D warnings
+          cargo clippy -p zigbee-bdb --all-targets --locked -- -D warnings
+          cargo clippy -p zigbee-bdb --all-targets --no-default-features --locked -- -D warnings
+      # The sensor-sed graph: zigbee-runtime with `sleepy-end-device` and the
+      # Finding & Binding target only (NWK without `router`).
+      - name: Minimal sleepy end device
+        run: |
+          cargo test -p zigbee-aps --features sleepy-end-device --locked
+          cargo test -p zigbee-zdo --features end-device --locked
+          cargo test -p zigbee-bdb --no-default-features --features sleepy-end-device,finding-binding-target --locked
+          cargo test -p zigbee-runtime --no-default-features --features sleepy-end-device,finding-binding-target --locked
+          cargo clippy -p zigbee-runtime --all-targets --no-default-features \
+            --features sleepy-end-device,finding-binding-target --locked -- -D warnings
+          cargo clippy -p zigbee-bdb --all-targets --no-default-features \
+            --features sleepy-end-device,finding-binding-target --locked -- -D warnings
 
   standalone-host:
     name: Host ${{ matrix.name }}
@@ -3057,7 +3097,7 @@ jobs:
       - name: Clippy CC2652P7 NCP
         working-directory: examples/cc26x2-ncp
         run: cargo clippy --release --locked --target thumbv7em-none-eabihf -- -D warnings
-      - name: Layout and CCFG gate, size report
+      - name: Layout, CCFG and stack gates, size report
         run: |
           ELF=examples/cc26x2-ncp/target/thumbv7em-none-eabihf/release/cc26x2-ncp
           OBJCOPY=$(find "$(rustc --print sysroot)" -name llvm-objcopy -print -quit)
@@ -3072,6 +3112,11 @@ jobs:
             echo "CC2652P7 NCP is missing the CRYPTO engine AES backend" >&2
             exit 1
           fi
+          # Static stack budget (boot composition, main task, nested
+          # interrupts, dyn-future polls resolved) against the RAM left above
+          # .uninit.
+          LLVM_BIN_DIR="$(dirname "$NM")" python3 tools/esp32-ncp-stack-gate.py \
+            "$ELF" @tools/cc26x2-ncp-stack-gate.args
           "$OBJCOPY" -O ihex "$ELF" examples/cc26x2-ncp/target/cc26x2-ncp-cc2652p7.hex
           ./tools/firmware-size-report.sh cc26x2-ncp-cc2652p7 "$ELF" examples/cc26x2-ncp/target/cc26x2-ncp-cc2652p7.size.json
       - name: Upload CC2652P7 NCP firmware

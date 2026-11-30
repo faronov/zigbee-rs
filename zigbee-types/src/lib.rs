@@ -69,6 +69,29 @@ pub fn emplace_future<F: core::future::Future>(
     }
 }
 
+/// Initialize one field of a value under construction in caller-provided
+/// storage, from a short frame of its own.
+///
+/// A `write_into`-style constructor that writes every field with
+/// `ptr.write(Table::new())` reserves a temporary for each table in its own
+/// frame, and the optimizer does not overlap them: the frame becomes the sum
+/// of the tables, nested under every layer above it. This helper builds one
+/// field per call: `slot` is `dereferenceable` and `noalias`, so `make` can
+/// usually build the value in place, and at worst its temporary is a single
+/// table in a frame that has returned before the next field is built.
+///
+/// # Safety
+/// `field` must be valid for writes and properly aligned for `T` (a field
+/// of storage that is being initialized). Any previous value is
+/// overwritten without being dropped.
+#[inline(never)]
+pub unsafe fn init_field<T>(field: *mut T, make: impl FnOnce() -> T) {
+    // SAFETY: the caller guarantees `field` is valid and aligned;
+    // `MaybeUninit<T>` has the layout of `T` and no validity invariant.
+    let slot = unsafe { &mut *field.cast::<core::mem::MaybeUninit<T>>() };
+    slot.write(make());
+}
+
 /// IEEE 802.15.4 extended address (EUI-64)
 pub type IeeeAddress = [u8; 8];
 

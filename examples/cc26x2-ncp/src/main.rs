@@ -38,6 +38,7 @@ use static_cell::StaticCell;
 use zigbee_aps::PROFILE_HOME_AUTOMATION;
 use zigbee_mac::cc26x2::{Cc26x2RadioPhy, Cc26x2RouterMac};
 use zigbee_runtime::ZigbeeDevice;
+use zigbee_runtime::builder::DeviceBuilder;
 use zigbee_runtime::node::ZigbeeNode;
 use zigbee_runtime::power::PowerMode;
 use zigbee_runtime::profile::{ApplicationProfile, DeviceProfile, RangeExtender};
@@ -232,6 +233,13 @@ async fn main(_spawner: Spawner) {
 }
 
 /// Radio, stores, device and Trust Center coordinator in static storage.
+///
+/// Each large object is constructed in its own non-inlined step, directly
+/// in static storage where its constructor allows it (the device, the
+/// security journal, the app), so no step's temporaries stack on another's
+/// and no app-sized value crosses the stack. The boot stack budget is
+/// checked by `tools/esp32-ncp-stack-gate.py` with
+/// `tools/cc26x2-ncp-stack-gate.args`.
 #[inline(never)]
 fn compose(
     radio: cc26x2_dongle::BoardRadio,
@@ -248,31 +256,8 @@ fn compose(
         RangeExtender,
     ));
     let (device, ieee) = compose_device(radio, trng, crypto, eui64, profile);
-    let (stores, opened) = stores::open(flash, product::ROLE_TAG).unwrap_or_else(|_| halt());
-    let stores::Stores {
-        security,
-        trust_center,
-        children,
-        green_power,
-        aps_tables,
-    } = stores;
-    static SECURITY: StaticCell<stores::SecurityStore> = StaticCell::new();
-    let security = SECURITY.init(security);
-    // Persisted keys/counters may never be resumed under another EUI-64.
-    if device
-        .reset_security_state_if_identity_changed(security, ieee)
-        .is_err()
-    {
-        halt()
-    }
-    let app = compose_app(
-        ZigbeeNode::new(device, security, profile),
-        children,
-        aps_tables,
-        trust_center,
-    );
-    static GP_STORE: StaticCell<stores::GreenPowerStore> = StaticCell::new();
-    app.set_green_power_store(GP_STORE.init(green_power));
+    let (security, journals, opened) = compose_security(device, flash, ieee);
+    let app = compose_app(ZigbeeNode::new(device, security, profile), journals);
     (TcPort::new(app, ieee, clock_ms), opened)
 }
 
@@ -287,18 +272,50 @@ fn compose_device(
     profile: &Profile,
 ) -> (&'static mut ZigbeeDevice<Mac, Router>, [u8; 8]) {
     static DEVICE: StaticCell<ZigbeeDevice<Mac, Router>> = StaticCell::new();
+    let mut ieee = [0; 8];
+    let device = device_builder(radio, trng, crypto, eui64, profile, &mut ieee)
+        .build_coordinator_into(DEVICE.uninit());
+    (device, ieee)
+}
+
+/// The radio as a parent MAC with the CRYPTO engine. A separate frame: the
+/// PHY and MAC temporaries of the conversion are released before the
+/// device is assembled.
+#[inline(never)]
+fn radio_mac(
+    radio: cc26x2_dongle::BoardRadio,
+    trng: cc26x2_hal::trng::Trng,
+    crypto: cc26x2_hal::crypto::CryptoToken,
+    eui64: [u8; 8],
+) -> Mac {
     let radio = radio.init(product::TX_POWER_DBM).unwrap_or_else(|_| halt());
     let mut phy = Cc26x2RadioPhy::new(radio, trng, eui64).unwrap_or_else(|_| halt());
     // NWK/APS AES-128 on the CRYPTO engine (no software AES in the image).
     if phy.install_aes_engine(crypto).is_err() {
         halt()
     }
-    let mac: Mac = phy.into_parent_mac().unwrap_or_else(|_| halt());
-    let ieee = mac.pib().extended_address();
-    if ieee == [0; 8] || ieee == [0xFF; 8] {
+    phy.into_parent_mac().unwrap_or_else(|_| halt())
+}
+
+/// The configured device builder around the parent MAC; `ieee` receives
+/// the MAC's IEEE address. A separate frame: the MAC and the by-value
+/// builder chain's temporaries are released before the device is
+/// assembled.
+#[inline(never)]
+fn device_builder(
+    radio: cc26x2_dongle::BoardRadio,
+    trng: cc26x2_hal::trng::Trng,
+    crypto: cc26x2_hal::crypto::CryptoToken,
+    eui64: [u8; 8],
+    profile: &Profile,
+    ieee: &mut [u8; 8],
+) -> DeviceBuilder<Mac> {
+    let mac = radio_mac(radio, trng, crypto, eui64);
+    *ieee = mac.pib().extended_address();
+    if *ieee == [0; 8] || *ieee == [0xFF; 8] {
         halt()
     }
-    let device = ZigbeeDevice::builder(mac)
+    ZigbeeDevice::builder(mac)
         .power_mode(PowerMode::AlwaysOn)
         .manufacturer(product::MANUFACTURER)
         .model(product::MODEL)
@@ -310,20 +327,45 @@ fn compose_device(
             profile.device_id(),
             |endpoint| profile.configure_endpoint(endpoint),
         )
-        .build_coordinator_into(DEVICE.uninit());
-    (device, ieee)
 }
 
-/// The Trust Center coordinator app, constructed in its static storage.
+/// The NV journals under the product's opening policy: the security
+/// journal opened in its static storage and guarded against another
+/// EUI-64, and the token for the other journals.
+#[inline(never)]
+fn compose_security(
+    device: &mut ZigbeeDevice<Mac, Router>,
+    flash: cc26x2_hal::flash::Flash,
+    ieee: [u8; 8],
+) -> (&'static mut stores::SecurityStore, stores::Journals, Opened) {
+    static SECURITY: StaticCell<stores::SecurityStore> = StaticCell::new();
+    let (security, journals, opened) =
+        stores::open(flash, product::ROLE_TAG, SECURITY.uninit()).unwrap_or_else(|_| halt());
+    // Persisted keys/counters may never be resumed under another EUI-64.
+    if device
+        .reset_security_state_if_identity_changed(security, ieee)
+        .is_err()
+    {
+        halt()
+    }
+    (security, journals, opened)
+}
+
+/// The Trust Center coordinator app, constructed in its static storage,
+/// with the GP combo's journal.
 #[inline(never)]
 fn compose_app(
     node: ZigbeeNode<'static, Mac, stores::SecurityStore, Profile, Router>,
-    children: stores::ChildStore,
-    aps_tables: stores::ApsTableStore,
-    trust_center: stores::TrustCenterStore,
+    journals: stores::Journals,
 ) -> &'static mut App {
     static APP: StaticCell<App> = StaticCell::new();
-    TrustCenterCoordinatorApp::new_with_aps_tables_into(
+    let stores::JournalSet {
+        trust_center,
+        children,
+        green_power,
+        aps_tables,
+    } = journals.open();
+    let app = TrustCenterCoordinatorApp::new_with_aps_tables_into(
         APP.uninit(),
         node,
         PersistentChildren::new(children),
@@ -332,7 +374,10 @@ fn compose_app(
         &product::POLICY,
         RouterParts::new(NoStatus, NoSupervisor, NoDiagnostics),
     )
-    .unwrap_or_else(|_| halt())
+    .unwrap_or_else(|_| halt());
+    static GP_STORE: StaticCell<stores::GreenPowerStore> = StaticCell::new();
+    app.set_green_power_store(GP_STORE.init(green_power));
+    app
 }
 
 /// The NCP in static storage (its own frame).

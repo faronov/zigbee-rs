@@ -329,6 +329,33 @@ impl NeighborTable {
         }
     }
 
+    /// Construct an empty table in place, entry by entry, without a
+    /// table-sized temporary on the stack (the layers are built in static
+    /// storage at boot, see `NwkLayer::write_into`).
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned. Any previous
+    /// value is overwritten without being dropped.
+    #[inline(never)]
+    pub unsafe fn write_empty(slot: *mut Self) {
+        unsafe {
+            let entries = core::ptr::addr_of_mut!((*slot).entries).cast::<NeighborEntry>();
+            for index in 0..MAX_NEIGHBORS {
+                entries.add(index).write(NeighborEntry::empty());
+            }
+            core::ptr::addr_of_mut!((*slot).count).write(0);
+        }
+    }
+
+    /// Empty the table in place: the same state as [`Self::new`], without
+    /// building a table-sized temporary (NLME-RESET and leave run deep in the
+    /// tick's call chain).
+    pub fn reset(&mut self) {
+        // SAFETY: `self` is valid and aligned; the entries own no resources
+        // (plain data), so overwriting them without a drop leaks nothing.
+        unsafe { Self::write_empty(self) }
+    }
+
     /// Find neighbor by short address.
     pub fn find_by_short(&self, addr: ShortAddress) -> Option<&NeighborEntry> {
         self.entries[..self.count]
@@ -577,6 +604,35 @@ mod tests {
         entry.relationship = relationship;
         entry.age = index as u16;
         entry
+    }
+
+    #[test]
+    fn in_place_construction_and_reset_match_new() {
+        use std::format;
+        let fresh = format!("{:?}", NeighborTable::new().entries);
+        let mut storage = std::boxed::Box::new(core::mem::MaybeUninit::<NeighborTable>::uninit());
+        // Poisoned storage: a field `write_empty` skipped would keep 0xA5.
+        let table = unsafe {
+            core::ptr::write_bytes(
+                storage.as_mut_ptr().cast::<u8>(),
+                0xA5,
+                core::mem::size_of::<NeighborTable>(),
+            );
+            NeighborTable::write_empty(storage.as_mut_ptr());
+            storage.assume_init_mut()
+        };
+        assert_eq!(format!("{:?}", table.entries), fresh);
+        assert!(table.is_empty());
+
+        for index in 0..4 {
+            table
+                .add_or_update(entry(index, Relationship::Child))
+                .unwrap();
+        }
+        assert_eq!(table.len(), 4);
+        table.reset();
+        assert_eq!(format!("{:?}", table.entries), fresh);
+        assert!(table.is_empty());
     }
 
     #[test]

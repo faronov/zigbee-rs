@@ -13,6 +13,8 @@
 //!
 //! A power loss during an erase repeats the same path on the next boot.
 
+use core::mem::MaybeUninit;
+
 use cc26x2_hal::flash::{Flash, FlashPartition};
 use embedded_storage::nor_flash::NorFlash;
 use zigbee_runtime::aps_table_store::ApsTableJournal;
@@ -65,26 +67,80 @@ pub enum Opened {
     RoleChanged,
 }
 
-pub struct Stores {
-    pub security: SecurityStore,
+/// The NCP journals other than the security journal, available once
+/// [`open`] has applied the opening policy. Consuming the token is the only
+/// way to construct them, so each window has exactly one journal.
+pub struct Journals {
+    _owned: (),
+}
+
+/// The journals a [`Journals`] token opens.
+pub struct JournalSet {
     pub trust_center: TrustCenterStore,
     pub children: ChildStore,
     pub green_power: GreenPowerStore,
     pub aps_tables: ApsTableStore,
 }
 
-/// Open every NCP journal from the exclusive raw flash handle.
-pub fn open(flash: Flash, role_tag: u16) -> Result<(Stores, Opened), SecurityStoreError> {
+impl Journals {
+    /// Open the remaining journals (each over its own window).
+    ///
+    /// Not inlined: the journals are built in this frame, a sibling of the
+    /// caller's other boot steps (boot stack budget, see
+    /// `tools/cc26x2-ncp-stack-gate.args`).
+    #[inline(never)]
+    pub fn open(self) -> JournalSet {
+        // SAFETY: the windows are disjoint from each other, from the
+        // security window and from the application (layout.rs and the
+        // linker script assert it); `open` consumed the only flash handle
+        // and created one token.
+        unsafe {
+            JournalSet {
+                trust_center: TrustCenterStore::new(
+                    TrustCenterFlash::new_unchecked(),
+                    0,
+                    TRUST_CENTER.sector as u32,
+                ),
+                children: ChildStore::new_with_sector_size(
+                    ChildFlash::new_unchecked(),
+                    0,
+                    CHILDREN.sector as u32,
+                ),
+                green_power: GreenPowerStore::new(
+                    GreenPowerFlash::new_unchecked(),
+                    0,
+                    GREEN_POWER.sector as u32,
+                ),
+                aps_tables: ApsTableStore::new_with_sector_size(
+                    ApsTableFlash::new_unchecked(),
+                    0,
+                    APS_TABLES.sector as u32,
+                ),
+            }
+        }
+    }
+}
+
+/// Apply the opening policy from the exclusive raw flash handle: open the
+/// security journal directly in `security` (static storage of the
+/// composition root, so the journal never crosses the stack) and return the
+/// token for the other journals.
+#[inline(never)]
+pub fn open(
+    flash: Flash,
+    role_tag: u16,
+    security: &mut MaybeUninit<SecurityStore>,
+) -> Result<(&mut SecurityStore, Journals, Opened), SecurityStoreError> {
     let _owned = flash;
     // SAFETY: the windows are disjoint from each other and from the
     // application (layout.rs and the linker script assert it); the single
     // flash handle is consumed here, and `nv` is dropped before the
     // journals are used.
-    let mut security = SecurityStore::new_with_sector_size(
+    let security = security.write(SecurityStore::new_with_sector_size(
         unsafe { SecurityFlash::new_unchecked() },
         0,
         SECURITY.sector as u32,
-    );
+    ));
     let mut opened = Opened::Existing;
     if security.load()?.is_none() {
         let mut nv = unsafe { NvFlash::new_unchecked() };
@@ -101,32 +157,7 @@ pub fn open(flash: Flash, role_tag: u16) -> Result<(Stores, Opened), SecuritySto
             .map_err(|_| SecurityStoreError::Hardware)?;
         opened = Opened::RoleChanged;
     }
-    let stores = unsafe {
-        Stores {
-            security,
-            trust_center: TrustCenterStore::new(
-                TrustCenterFlash::new_unchecked(),
-                0,
-                TRUST_CENTER.sector as u32,
-            ),
-            children: ChildStore::new_with_sector_size(
-                ChildFlash::new_unchecked(),
-                0,
-                CHILDREN.sector as u32,
-            ),
-            green_power: GreenPowerStore::new(
-                GreenPowerFlash::new_unchecked(),
-                0,
-                GREEN_POWER.sector as u32,
-            ),
-            aps_tables: ApsTableStore::new_with_sector_size(
-                ApsTableFlash::new_unchecked(),
-                0,
-                APS_TABLES.sector as u32,
-            ),
-        }
-    };
-    Ok((stores, opened))
+    Ok((security, Journals { _owned: () }, opened))
 }
 
 const _: () = {
