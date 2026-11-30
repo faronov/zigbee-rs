@@ -64,11 +64,16 @@ pub const fn routing_random_sample(mut seed: u32) -> u32 {
     seed ^ (seed << 5)
 }
 
-/// Maximum number of source route table entries.
-#[cfg(feature = "router")]
+/// Maximum number of source route table entries: only a concentrator keeps
+/// source routes (`concentrator` feature).
+#[cfg(feature = "concentrator")]
 pub const MAX_SOURCE_ROUTES: usize = crate::ncp_capacity_tier(32, 128, 64);
-#[cfg(not(feature = "router"))]
+#[cfg(not(feature = "concentrator"))]
 pub const MAX_SOURCE_ROUTES: usize = 0;
+
+/// Whether this build can be a many-to-one concentrator (`concentrator`
+/// feature); [`crate::NwkLayer::configure_concentrator`] refuses otherwise.
+pub const CONCENTRATOR_SUPPORTED: bool = cfg!(feature = "concentrator");
 
 /// A source route table entry — stores the full relay path to a destination.
 /// Populated from incoming Route Record commands at the concentrator.
@@ -362,7 +367,7 @@ pub struct ConcentratorStats {
 
 /// Concentrator state of the NWK layer: configuration, the MTORR schedule
 /// and its repair triggers.
-#[cfg(feature = "router")]
+#[cfg(feature = "concentrator")]
 #[derive(Debug, Clone)]
 pub struct Concentrator {
     config: Option<ConcentratorConfig>,
@@ -378,7 +383,7 @@ pub struct Concentrator {
     stats: ConcentratorStats,
 }
 
-#[cfg(feature = "router")]
+#[cfg(feature = "concentrator")]
 impl Concentrator {
     pub const fn new() -> Self {
         Self {
@@ -538,20 +543,21 @@ impl Concentrator {
     }
 }
 
-#[cfg(feature = "router")]
+#[cfg(feature = "concentrator")]
 impl Default for Concentrator {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// A build without the `router` feature cannot originate or relay routing
-/// traffic, so it is never a concentrator.
-#[cfg(not(feature = "router"))]
+/// A build without the `concentrator` feature is never a concentrator: it
+/// originates no MTORR and keeps no source routes (it still answers other
+/// concentrators' MTORRs and relays source-routed frames with `router`).
+#[cfg(not(feature = "concentrator"))]
 #[derive(Debug, Clone, Default)]
 pub struct Concentrator;
 
-#[cfg(not(feature = "router"))]
+#[cfg(not(feature = "concentrator"))]
 impl Concentrator {
     pub const fn new() -> Self {
         Self
@@ -575,6 +581,14 @@ impl Concentrator {
     pub fn reset_stats(&mut self) {}
 
     pub fn tick(&mut self, _elapsed_secs: u16) {}
+
+    pub fn note_route_error(&mut self) {}
+
+    pub fn note_route_record(&mut self, _source: ShortAddress) {}
+
+    pub fn note_delivery_failure(&mut self) {}
+
+    pub fn note_source_routed(&mut self) {}
 }
 
 /// Maximum routing table entries

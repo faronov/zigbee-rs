@@ -1231,14 +1231,14 @@ impl<M: MacDriver> NwkLayer<M> {
     /// source routes already learned until they age out, but no new unicast
     /// is source-routed.
     ///
-    /// `InvalidRequest` on an end device or a build without the `router`
-    /// feature; `InvalidParameter` for an inconsistent configuration
-    /// ([`routing::ConcentratorConfig::is_valid`]).
+    /// `InvalidRequest` on an end device or a build without the
+    /// `concentrator` feature; `InvalidParameter` for an inconsistent
+    /// configuration ([`routing::ConcentratorConfig::is_valid`]).
     pub fn configure_concentrator(
         &mut self,
         config: Option<routing::ConcentratorConfig>,
     ) -> Result<(), NwkStatus> {
-        #[cfg(feature = "router")]
+        #[cfg(feature = "concentrator")]
         {
             let Some(config) = config else {
                 if self.concentrator.config().is_some() {
@@ -1263,7 +1263,7 @@ impl<M: MacDriver> NwkLayer<M> {
             );
             Ok(())
         }
-        #[cfg(not(feature = "router"))]
+        #[cfg(not(feature = "concentrator"))]
         match config {
             None => Ok(()),
             Some(_) => Err(NwkStatus::InvalidRequest),
@@ -1302,7 +1302,7 @@ impl<M: MacDriver> NwkLayer<M> {
     /// `DstAddrMode` 0x00, R22 §3.6.3.5.1). Used when the network (re)starts.
     /// `InvalidRequest` when this device is no concentrator.
     pub fn request_many_to_one_route_discovery(&mut self) -> Result<(), NwkStatus> {
-        #[cfg(feature = "router")]
+        #[cfg(feature = "concentrator")]
         if self.concentrator.config().is_some() {
             self.concentrator.request(routing::MtorrReason::Requested);
             return Ok(());
@@ -1530,6 +1530,7 @@ impl<M: MacDriver> NwkLayer<M> {
             return false;
         }
         self.update_address_map(device, device_ieee);
+        #[cfg(feature = "concentrator")]
         if self
             .source_route_table
             .lookup(device)
@@ -1581,6 +1582,7 @@ impl<M: MacDriver> NwkLayer<M> {
     /// whose last relay is that parent. Returns whether a route was dropped.
     #[cfg(feature = "router")]
     pub fn note_device_left_parent(&mut self, device: ShortAddress, parent: ShortAddress) -> bool {
+        #[cfg(feature = "concentrator")]
         if self
             .source_route_table
             .lookup(device)

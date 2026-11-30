@@ -486,13 +486,17 @@ reset forgets every source route.
 
 ### Many-to-one and source routing (concentrator)
 
-A coordinator or router becomes a concentrator with
+A coordinator or router built with the `concentrator` feature (enabled by
+`ncp-capacity`, so every ZRHP NCP image has it) becomes a concentrator with
 `NwkLayer::configure_concentrator(Some(ConcentratorConfig))` (R22
 `nwkIsConcentrator`, `nwkConcentratorRadius`,
-`nwkConcentratorDiscoveryTime`, Table 3-58); `None` turns it off and an end
-device or a build without the `router` feature refuses it. The ZRHP NCP turns
-it on by default on its full-capacity images (see the host protocol, config
-`0x000D`).
+`nwkConcentratorDiscoveryTime`, Table 3-58); `None` turns it off. An end
+device, or a build without the feature, refuses it with `InvalidRequest`.
+Without the feature a router keeps no source-route cache
+(`MAX_SOURCE_ROUTES` 0) and drops Route Records addressed to it, but still
+answers other concentrators' MTORRs, sends Route Records and relays
+source-routed frames. The ZRHP NCP turns it on by default on its
+full-capacity images (see the host protocol, config `0x000D`).
 
 | Field | Default | Meaning |
 |---|---|---|

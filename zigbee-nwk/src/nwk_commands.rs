@@ -943,7 +943,7 @@ impl<M: MacDriver> NwkLayer<M> {
     /// `InvalidRequest` when this device is no concentrator
     /// ([`NwkLayer::configure_concentrator`]).
     pub async fn send_many_to_one_rreq(&mut self) -> Result<(), NwkStatus> {
-        #[cfg(feature = "router")]
+        #[cfg(feature = "concentrator")]
         {
             let result = self.transmit_many_to_one_rreq().await;
             match result {
@@ -954,11 +954,11 @@ impl<M: MacDriver> NwkLayer<M> {
             }
             result
         }
-        #[cfg(not(feature = "router"))]
+        #[cfg(not(feature = "concentrator"))]
         Err(NwkStatus::InvalidRequest)
     }
 
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     async fn transmit_many_to_one_rreq(&mut self) -> Result<(), NwkStatus> {
         let Some(config) = self.concentrator.config() else {
             return Err(NwkStatus::InvalidRequest);
@@ -1185,7 +1185,7 @@ impl<M: MacDriver> NwkLayer<M> {
         // `nwkConcentratorDiscoveryTime`, and as a repair (route errors, a
         // failed source-routed transmission, a Route Record miss) no sooner
         // than the minimum interval after the previous one.
-        #[cfg(feature = "router")]
+        #[cfg(feature = "concentrator")]
         if self.joined
             && let Some(reason) = self.concentrator.due()
         {

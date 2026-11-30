@@ -187,15 +187,15 @@ pub(crate) const MAX_NWK_FRAME: usize = 128;
 /// Largest NWK frame a MAC data frame carries: `aMaxPhyPacketSize` (127)
 /// less a 9-byte header with short addresses and PAN ID compression and the
 /// 2-byte FCS.
-#[cfg(feature = "router")]
+#[cfg(feature = "concentrator")]
 const MAX_NWK_FRAME_ON_AIR: usize = 116;
 
 /// NWK header without IEEE addresses, multicast control or source route.
-#[cfg(feature = "router")]
+#[cfg(feature = "concentrator")]
 const NWK_BASE_HEADER_LEN: usize = 8;
 
 /// MIC of ENC-MIC-32, the Zigbee NWK security level.
-#[cfg(feature = "router")]
+#[cfg(feature = "concentrator")]
 const NWK_MIC_LEN: usize = 4;
 
 /// Largest CCM* additional authenticated data block (NWK header || aux header).
@@ -456,14 +456,14 @@ impl<M: MacDriver> NwkLayer<M> {
         // route starts at `relay_count - 1` and each relay decrements the
         // index as the frame approaches the destination (see
         // [`process_source_route`]).
-        #[cfg(feature = "router")]
+        #[cfg(feature = "concentrator")]
         let source_route_subframe = self.originated_source_route(
             dst_addr,
             payload.len(),
             security_enable && self.nib.security_enabled,
         );
-        #[cfg(not(feature = "router"))]
-        let source_route_subframe = None;
+        #[cfg(not(feature = "concentrator"))]
+        let source_route_subframe: Option<crate::frames::SourceRoute> = None;
         let has_source_route = source_route_subframe.is_some();
 
         // Resolve the MAC next hop before allocating a sequence number or a
@@ -3058,7 +3058,7 @@ impl<M: MacDriver> NwkLayer<M> {
     /// A destination several hops away with neither a source route nor a
     /// route is a Route Record miss: the concentrator schedules a repair
     /// MTORR so that its next upstream frame records its path.
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn originated_source_route(
         &mut self,
         destination: ShortAddress,
@@ -3355,7 +3355,10 @@ impl<M: MacDriver> NwkLayer<M> {
             // sender's own links: both stay keyed on the NWK source.
             #[cfg(feature = "router")]
             Some(NwkCommandId::RouteReply) => self.handle_route_reply(prev_hop, lqi, cmd_payload),
-            #[cfg(feature = "router")]
+            // Only a concentrator keeps the paths Route Records report; any
+            // other device drops one addressed to it (stale many-to-one
+            // routes of a concentrator this build is not).
+            #[cfg(feature = "concentrator")]
             Some(NwkCommandId::RouteRecord) => self.handle_route_record(src, cmd_payload),
             #[cfg(feature = "router")]
             // Link Status is a one-hop frame (radius 1): a copy that did not
@@ -4445,7 +4448,7 @@ impl<M: MacDriver> NwkLayer<M> {
     /// closest to the destination is first and the relay closest to this
     /// concentrator is last. The source-route index starts at that last entry,
     /// while the regular routing-table next hop is the same last relay.
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn handle_route_record(&mut self, src: ShortAddress, payload: &[u8]) {
         if !self.can_route() {
             // A Route Record exists to fill a concentrator's source route
@@ -4624,18 +4627,11 @@ impl<M: MacDriver> NwkLayer<M> {
             // to us failed (0x0C). Either path is broken: forget it, and let
             // enough such reports trigger a repair MTORR (EmberZNet
             // `routeErrorThreshold`), which relearns every path at once.
-            #[cfg(feature = "router")]
             crate::frames::NetworkStatusCommand::SOURCE_ROUTE_FAILURE
             | crate::frames::NetworkStatusCommand::MANY_TO_ONE_ROUTE_FAILURE => {
                 self.source_route_table.remove(ns.destination);
                 self.routing.remove(ns.destination);
                 self.concentrator.note_route_error();
-            }
-            #[cfg(not(feature = "router"))]
-            crate::frames::NetworkStatusCommand::SOURCE_ROUTE_FAILURE
-            | crate::frames::NetworkStatusCommand::MANY_TO_ONE_ROUTE_FAILURE => {
-                self.source_route_table.remove(ns.destination);
-                self.routing.remove(ns.destination);
             }
             // R22 §3.6.1.9.3 — the network is being told that two devices hold
             // the address in the destination field.
@@ -5871,7 +5867,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn concentrator_options_and_mtor_destinations_match_r22() {
         assert_eq!(
             crate::routing::ConcentratorType::HighRam.rreq_options(),
@@ -5928,7 +5924,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn startup_mtor_remains_pending_until_the_concentrator_is_joined() {
         let mut concentrator = node(DeviceType::Coordinator, CONCENTRATOR);
         concentrator.joined = false;
@@ -6099,7 +6095,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn route_and_source_route_ages_use_elapsed_seconds() {
         let mut router = node(DeviceType::Router, OUR_ADDR);
         router.routing.update_route(FAR, NEXT_HOP, 1).unwrap();
@@ -6116,7 +6112,7 @@ mod tests {
     /// retired after ROUTE_EXPIRY_SECS so a device that left stops holding
     /// an entry.
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn idle_source_routes_expire_while_used_or_rerecorded_ones_stay() {
         use crate::routing::ROUTE_EXPIRY_SECS;
         const RERECORDED: ShortAddress = ShortAddress(0x5A5A);
@@ -8841,7 +8837,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn source_route_statuses_invalidate_cached_return_paths() {
         let mut concentrator = node(DeviceType::Coordinator, CONCENTRATOR);
 
@@ -11975,7 +11971,6 @@ mod tests {
     #[cfg(feature = "router")]
     fn a_relayed_route_record_appends_each_router_exactly_once() {
         const RELAY_B: ShortAddress = FAR;
-        const CONCENTRATOR_IEEE: IeeeAddress = [0xD0; 8];
 
         // The device whose path is being recorded starts with an empty list.
         let mut origin = secured_node(DeviceType::Router, ORIGIN, ORIGIN_IEEE);
@@ -12067,39 +12062,43 @@ mod tests {
         );
 
         // The concentrator consumes the final record into source-route state.
-        let mut concentrator =
-            secured_node(DeviceType::Coordinator, CONCENTRATOR, CONCENTRATOR_IEEE);
-        assert!(
-            block_on(concentrator.process_incoming_nwk_frame_from(&from_b, 42, Some(RELAY_B)))
-                .is_none()
-        );
-        assert_eq!(concentrator.rx_security_stats().decrypt_successes, 1);
-        assert!(
-            concentrator.mac.tx_history().is_empty(),
-            "the record stops at the device it was addressed to"
-        );
-        assert_eq!(
-            concentrator.source_route_table.lookup(ORIGIN),
-            Some([OUR_ADDR, RELAY_B].as_slice()),
-            "the stored path is destination-nearest first"
-        );
-        assert_eq!(
-            concentrator.routing.next_hop(ORIGIN),
-            Some(RELAY_B),
-            "and the routing table names that same first hop"
-        );
-        assert_eq!(
-            concentrator.source_route_table.lookup(OUR_ADDR),
-            Some([RELAY_B].as_slice()),
-            "the destination-nearest intermediary gets the remaining suffix"
-        );
-        assert_eq!(
-            concentrator.source_route_table.lookup(RELAY_B),
-            Some([].as_slice()),
-            "the concentrator-nearest relay is stored as a direct route"
-        );
-        assert_eq!(concentrator.routing.next_hop(OUR_ADDR), Some(RELAY_B));
-        assert_eq!(concentrator.routing.next_hop(RELAY_B), Some(RELAY_B));
+        #[cfg(feature = "concentrator")]
+        {
+            const CONCENTRATOR_IEEE: IeeeAddress = [0xD0; 8];
+            let mut concentrator =
+                secured_node(DeviceType::Coordinator, CONCENTRATOR, CONCENTRATOR_IEEE);
+            assert!(
+                block_on(concentrator.process_incoming_nwk_frame_from(&from_b, 42, Some(RELAY_B)))
+                    .is_none()
+            );
+            assert_eq!(concentrator.rx_security_stats().decrypt_successes, 1);
+            assert!(
+                concentrator.mac.tx_history().is_empty(),
+                "the record stops at the device it was addressed to"
+            );
+            assert_eq!(
+                concentrator.source_route_table.lookup(ORIGIN),
+                Some([OUR_ADDR, RELAY_B].as_slice()),
+                "the stored path is destination-nearest first"
+            );
+            assert_eq!(
+                concentrator.routing.next_hop(ORIGIN),
+                Some(RELAY_B),
+                "and the routing table names that same first hop"
+            );
+            assert_eq!(
+                concentrator.source_route_table.lookup(OUR_ADDR),
+                Some([RELAY_B].as_slice()),
+                "the destination-nearest intermediary gets the remaining suffix"
+            );
+            assert_eq!(
+                concentrator.source_route_table.lookup(RELAY_B),
+                Some([].as_slice()),
+                "the concentrator-nearest relay is stored as a direct route"
+            );
+            assert_eq!(concentrator.routing.next_hop(OUR_ADDR), Some(RELAY_B));
+            assert_eq!(concentrator.routing.next_hop(RELAY_B), Some(RELAY_B));
+        }
     }
 
     #[test]
@@ -12160,7 +12159,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn a_route_record_longer_than_this_device_can_store_is_refused_not_truncated() {
         let mut concentrator = node(DeviceType::Coordinator, CONCENTRATOR);
         let relays = crate::routing::MAX_SOURCE_ROUTE_RELAYS + 1;
@@ -12190,7 +12189,7 @@ mod tests {
     // ── Source routing from a concentrator ───────────────────
 
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn a_source_routed_frame_walks_the_relay_list_from_its_last_entry() {
         // The path a Route Record established: destination-nearest first,
         // concentrator-nearest last.
@@ -12258,7 +12257,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn a_stored_path_with_no_relays_is_sent_straight_to_the_destination() {
         let mut concentrator = node(DeviceType::Coordinator, CONCENTRATOR);
         concentrator.start_concentrator(crate::routing::ConcentratorType::LowRam, 60, 5);
@@ -12569,7 +12568,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn a_secured_route_request_forward_authenticates_at_the_next_router() {
         // The concentrator's own secured many-to-one request, produced by the
         // real transmit path.
@@ -14928,12 +14927,12 @@ mod tests {
 
     // ── Concentrator operation (R22 §3.6.3.5.1, §3.6.3.5.4, §3.6.3.3.1) ──
 
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     const CONCENTRATOR_IEEE: IeeeAddress = [0xC0; 8];
 
     /// A coordinator running as a high-RAM concentrator with the default
     /// (EmberZNet-equivalent) schedule, its startup MTORR already sent.
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn running_concentrator() -> NwkLayer<MockMac> {
         let mut concentrator = node(DeviceType::Coordinator, CONCENTRATOR);
         concentrator.nib.ieee_address = CONCENTRATOR_IEEE;
@@ -14950,7 +14949,7 @@ mod tests {
     }
 
     /// Many-to-one Route Requests in a device's transmit history.
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn mtorrs(nwk: &NwkLayer<MockMac>) -> usize {
         nwk.mac
             .tx_history()
@@ -14967,7 +14966,7 @@ mod tests {
 
     /// The request IDs of the MTORRs in a device's transmit history (Link
     /// Status frames go out in between).
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn mtorr_frames(nwk: &NwkLayer<MockMac>) -> std::vec::Vec<heapless::Vec<u8, 128>> {
         nwk.mac
             .tx_history()
@@ -14984,13 +14983,13 @@ mod tests {
     }
 
     /// One routing pass `secs` seconds later.
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn concentrator_pass(nwk: &mut NwkLayer<MockMac>, secs: u16) {
         nwk.tick_router_maintenance(secs);
         block_on(nwk.process_pending_routing());
     }
 
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn network_status_body(status_code: u8, destination: ShortAddress) -> heapless::Vec<u8, 4> {
         let status = crate::frames::NetworkStatusCommand {
             status_code,
@@ -15003,7 +15002,7 @@ mod tests {
 
     /// An unsecured Route Record from `source` whose `relays` were appended
     /// on the way, as the last relay hands it to the concentrator.
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn route_record_on_air(
         source: ShortAddress,
         relays: &[ShortAddress],
@@ -15034,7 +15033,7 @@ mod tests {
     /// once. The next one follows `nwkConcentratorDiscoveryTime` (60 s)
     /// later, with a new request ID.
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn a_concentrator_sends_its_mtorr_at_start_and_every_discovery_time() {
         let mut concentrator = node(DeviceType::Coordinator, CONCENTRATOR);
         concentrator.nib.ieee_address = CONCENTRATOR_IEEE;
@@ -15093,7 +15092,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn concentrator_configuration_is_validated_and_end_devices_refuse_it() {
         use crate::routing::{ConcentratorConfig, ConcentratorType};
         let mut end_device = node(DeviceType::EndDevice, OUR_ADDR);
@@ -15150,7 +15149,7 @@ mod tests {
     /// An MTORR that cannot go out (here: no network key) is retried one
     /// minimum interval later, not on every routing pass.
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn a_failed_mtorr_is_retried_after_the_minimum_interval() {
         let mut concentrator = node(DeviceType::Coordinator, CONCENTRATOR);
         concentrator.nib.security_enabled = true;
@@ -15180,7 +15179,7 @@ mod tests {
     /// or one failed source-routed transmission schedule an MTORR, which
     /// still waits for the minimum interval (10 s) since the previous one.
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn route_errors_and_delivery_failures_trigger_a_repair_mtorr_after_the_minimum_interval() {
         let mut concentrator = running_concentrator();
         for (count, code) in [
@@ -15252,7 +15251,7 @@ mod tests {
     /// MTORR, and further misses for the same destination do not until it
     /// has recorded a path. A destination with a route is no miss.
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn a_route_record_miss_schedules_one_repair_mtorr_per_destination() {
         let mut concentrator = running_concentrator();
         concentrator.tick_router_maintenance(10);
@@ -15301,7 +15300,7 @@ mod tests {
     /// relays closest to the destination first, sent to the last relay, with
     /// no route discovery. Every intermediary gets the suffix of the path.
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn a_recorded_path_source_routes_the_next_unicast_without_discovery() {
         let mut concentrator = running_concentrator();
         neighbour_with_cost(&mut concentrator, NEXT_HOP, 1);
@@ -15340,7 +15339,7 @@ mod tests {
     /// Record beats that route again; a departure report through the last
     /// relay drops the path.
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn source_routes_rank_below_direct_links_and_yield_to_newer_join_reports() {
         let mut concentrator = running_concentrator();
         neighbour_with_cost(&mut concentrator, PEER, 1);
@@ -15412,7 +15411,7 @@ mod tests {
     /// A path that would not fit the frame is skipped for that frame only: a
     /// full-size payload falls back to the route instead of failing.
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn a_source_route_that_does_not_fit_the_frame_falls_back_to_the_route() {
         let mut concentrator = running_concentrator();
         neighbour_with_cost(&mut concentrator, NEXT_HOP, 1);
@@ -15448,7 +15447,7 @@ mod tests {
     /// relay index, R2 delivers to its child. The next MTORR re-arms R2's
     /// Route Record (CCB 1487).
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn mtorr_and_route_records_let_a_concentrator_source_route_two_relays_deep() {
         const R1: ShortAddress = OUR_ADDR;
         const R2: ShortAddress = NEXT_HOP;
@@ -15717,11 +15716,34 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn a_network_reset_forgets_every_source_route() {
         let mut concentrator = running_concentrator();
         concentrator.source_route_table.insert(FAR, &[PEER]);
         concentrator.nlme_reset(false).unwrap();
         assert!(concentrator.source_route_table().is_empty());
+    }
+
+    /// A router without the `concentrator` feature refuses to become one
+    /// (explicitly, not silently) and keeps no source routes, but still
+    /// answers MTORRs and relays source-routed frames (tests above).
+    #[test]
+    #[cfg(all(feature = "router", not(feature = "concentrator")))]
+    fn a_router_without_the_concentrator_feature_refuses_to_be_one() {
+        let mut router = node(DeviceType::Router, OUR_ADDR);
+        const { assert!(!crate::routing::CONCENTRATOR_SUPPORTED) };
+        const { assert!(crate::routing::MAX_SOURCE_ROUTES == 0) };
+        assert_eq!(
+            router.configure_concentrator(Some(crate::routing::ConcentratorConfig::new(
+                crate::routing::ConcentratorType::HighRam,
+            ))),
+            Err(NwkStatus::InvalidRequest)
+        );
+        assert_eq!(router.configure_concentrator(None), Ok(()));
+        assert_eq!(
+            block_on(router.send_many_to_one_rreq()),
+            Err(NwkStatus::InvalidRequest)
+        );
+        assert!(router.mac.tx_history().is_empty());
     }
 }

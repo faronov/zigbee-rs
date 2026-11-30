@@ -384,7 +384,9 @@ impl<M: MacDriver> DeviceBuilder<M> {
 
     /// Enable concentrator (many-to-one) mode for this device.
     ///
-    /// Only valid for Router or Coordinator device types.
+    /// Only valid for Router or Coordinator device types built with the
+    /// `zigbee-nwk/concentrator` feature (`ncp-capacity` enables it);
+    /// otherwise the NWK layer refuses it and logs a warning.
     /// - `ctype`: LowRam (no Route Record table, so records are re-sent) or
     ///   HighRam (routes are cached)
     /// - `interval_secs`: periodic MTOR discovery interval; `0` sends only at

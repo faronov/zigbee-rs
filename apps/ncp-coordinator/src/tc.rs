@@ -472,6 +472,9 @@ impl<A: TcApp> TcPort<A> {
     /// every step, like the Trust Center policy: a wipe or a re-formation
     /// may rebuild the NWK state behind the port.
     fn apply_concentrator_policy(&mut self) {
+        if !zigbee_nwk::routing::CONCENTRATOR_SUPPORTED {
+            return;
+        }
         let desired = self.concentrator.nwk_config();
         let nwk = self.app.device_mut().aps_mut().nwk_mut();
         if nwk.concentrator_config() != desired {
@@ -1092,10 +1095,13 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
     }
 
     fn concentrator(&self) -> Option<ConcentratorSetting> {
-        Some(self.concentrator)
+        zigbee_nwk::routing::CONCENTRATOR_SUPPORTED.then_some(self.concentrator)
     }
 
     fn set_concentrator(&mut self, setting: ConcentratorSetting) -> Result<(), OpError> {
+        if !zigbee_nwk::routing::CONCENTRATOR_SUPPORTED {
+            return Err(OpError::Unsupported);
+        }
         if !setting.is_valid() {
             return Err(OpError::InvalidParameter);
         }

@@ -19,6 +19,10 @@ constrained-memory = []
 compact-single-endpoint = []
 end-device = []
 router = ["zigbee-aps/router", "zigbee-nwk/router"]
+# A NWK layer that can be a many-to-one concentrator (zigbee-nwk
+# `concentrator`): its ZDP responses reserve room for a source-route
+# subframe. Off by default: images without it are unchanged.
+concentrator = ["router", "zigbee-nwk/concentrator"]
 # Network co-processor: replace and remove registry endpoints at run time
 # (host-registered endpoints). Off by default: images without it are
 # unchanged.
