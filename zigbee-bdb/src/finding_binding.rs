@@ -875,6 +875,12 @@ mod tests {
             nib.ieee_address = LOCAL_IEEE;
             nib.security_enabled = true;
             nib.outgoing_frame_counter_limit = 0x400;
+            // A NWK built without `zigbee-nwk/router` (the end-device graph,
+            // e.g. `cargo test -p zigbee-bdb` without features) sends every
+            // unicast through its parent; a routing NWK reaches the target
+            // as a neighbour. Either way the NWK header names the target,
+            // which is what these tests inspect.
+            nib.parent_address = ShortAddress::COORDINATOR;
         }
         let aps = ApsLayer::new(nwk);
         let mut zdo = ZdoLayer::new(aps);

@@ -565,18 +565,30 @@ impl<M: MacDriver> NwkLayer<M> {
 
     /// Construct a NWK layer directly into caller-provided storage.
     ///
+    /// The tables are built one at a time ([`zigbee_types::init_field`],
+    /// [`neighbor::NeighborTable::write_empty`]), so no table leaves a
+    /// temporary in this frame: the composition roots build the stack in
+    /// static storage at boot, under every frame above this one.
+    ///
     /// # Safety
     /// `slot` must point to valid, properly aligned, uninitialized storage for `Self`.
     #[inline(never)]
     pub unsafe fn write_into(slot: *mut Self, mac: M, device_type: DeviceType) {
+        use zigbee_types::init_field;
         unsafe {
             core::ptr::addr_of_mut!((*slot).mac).write(mac);
             core::ptr::addr_of_mut!((*slot).nib).write(nib::Nib::new());
-            core::ptr::addr_of_mut!((*slot).neighbors).write(neighbor::NeighborTable::new());
-            core::ptr::addr_of_mut!((*slot).address_map).write(address_map::AddressMap::new());
+            neighbor::NeighborTable::write_empty(core::ptr::addr_of_mut!((*slot).neighbors));
+            init_field(
+                core::ptr::addr_of_mut!((*slot).address_map),
+                address_map::AddressMap::new,
+            );
             core::ptr::addr_of_mut!((*slot).routing).write(routing::RoutingTable::new());
             core::ptr::addr_of_mut!((*slot).btr).write(routing::BtrTable::new());
-            core::ptr::addr_of_mut!((*slot).security).write(security::NwkSecurity::new());
+            init_field(
+                core::ptr::addr_of_mut!((*slot).security),
+                security::NwkSecurity::new,
+            );
             core::ptr::addr_of_mut!((*slot).rx_security_stats).write(NwkRxSecurityStats::default());
             core::ptr::addr_of_mut!((*slot).rejoin_diagnostics).write(RejoinDiagnostics::default());
             core::ptr::addr_of_mut!((*slot).device_type).write(device_type);
@@ -591,17 +603,25 @@ impl<M: MacDriver> NwkLayer<M> {
             #[cfg(not(feature = "router"))]
             core::ptr::addr_of_mut!((*slot).pending_rreq_forwards).write(heapless::Vec::new());
             #[cfg(feature = "router")]
-            core::ptr::addr_of_mut!((*slot).rreq_records).write(routing::RreqRecordTable::new());
+            init_field(
+                core::ptr::addr_of_mut!((*slot).rreq_records),
+                routing::RreqRecordTable::new,
+            );
             #[cfg(feature = "router")]
             core::ptr::addr_of_mut!((*slot).broadcast_tx).write(routing::BroadcastTxTable::new());
             #[cfg(feature = "router")]
             core::ptr::addr_of_mut!((*slot).pending_route_errors).write(heapless::Vec::new());
             #[cfg(not(feature = "router"))]
             core::ptr::addr_of_mut!((*slot).pending_route_errors).write(heapless::Vec::new());
-            core::ptr::addr_of_mut!((*slot).indirect).write(indirect::IndirectQueue::new());
+            init_field(
+                core::ptr::addr_of_mut!((*slot).indirect),
+                indirect::IndirectQueue::new,
+            );
             #[cfg(feature = "adaptive-indirect")]
-            core::ptr::addr_of_mut!((*slot).poll_estimates)
-                .write(poll_estimate::PollEstimates::new());
+            init_field(
+                core::ptr::addr_of_mut!((*slot).poll_estimates),
+                poll_estimate::PollEstimates::new,
+            );
             core::ptr::addr_of_mut!((*slot).link_status_counter).write(0);
             core::ptr::addr_of_mut!((*slot).link_status_due).write(false);
             core::ptr::addr_of_mut!((*slot).concentrator_active).write(false);
@@ -611,8 +631,10 @@ impl<M: MacDriver> NwkLayer<M> {
             core::ptr::addr_of_mut!((*slot).concentrator_interval).write(60);
             core::ptr::addr_of_mut!((*slot).concentrator_rreq_due).write(false);
             core::ptr::addr_of_mut!((*slot).concentrator_radius).write(5);
-            core::ptr::addr_of_mut!((*slot).source_route_table)
-                .write(routing::SourceRouteTable::new());
+            init_field(
+                core::ptr::addr_of_mut!((*slot).source_route_table),
+                routing::SourceRouteTable::new,
+            );
             core::ptr::addr_of_mut!((*slot).pending_conflicts).write(heapless::Vec::new());
             core::ptr::addr_of_mut!((*slot).pending_pan_id_update).write(None);
             core::ptr::addr_of_mut!((*slot).pending_channel_change).write(None);
@@ -629,7 +651,10 @@ impl<M: MacDriver> NwkLayer<M> {
             core::ptr::addr_of_mut!((*slot).child_countdown_mark_us).write(0);
             core::ptr::addr_of_mut!((*slot).next_child_addr_offset).write(1);
             core::ptr::addr_of_mut!((*slot).pending_command_outcome).write(None);
-            core::ptr::addr_of_mut!((*slot).host_events).write(host_events::HostNwkEvents::new());
+            init_field(
+                core::ptr::addr_of_mut!((*slot).host_events),
+                host_events::HostNwkEvents::new,
+            );
             core::ptr::addr_of_mut!((*slot).rx_authenticated).write(false);
             #[cfg(feature = "green-power")]
             core::ptr::addr_of_mut!((*slot).tx_alias).write(None);

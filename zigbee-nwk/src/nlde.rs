@@ -4600,6 +4600,7 @@ mod tests {
 
     const OUR_ADDR: ShortAddress = ShortAddress(0x1111);
 
+    #[cfg(feature = "router")]
     #[test]
     fn empty_source_route_delivers_directly_to_the_destination() {
         let sr = crate::frames::SourceRoute {

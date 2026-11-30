@@ -713,12 +713,16 @@ impl<M: MacDriver> ApsLayer<M> {
     /// `slot` must point to valid, properly aligned, uninitialized storage for `Self`.
     #[inline(never)]
     pub unsafe fn write_into(slot: *mut Self, mac: M, device_type: zigbee_nwk::DeviceType) {
+        use zigbee_types::init_field;
         unsafe {
             NwkLayer::write_into(core::ptr::addr_of_mut!((*slot).nwk), mac, device_type);
             core::ptr::addr_of_mut!((*slot).aib).write(aib::Aib::new());
             core::ptr::addr_of_mut!((*slot).binding_table).write(binding::BindingTable::new());
             core::ptr::addr_of_mut!((*slot).group_table).write(group::GroupTable::new());
-            core::ptr::addr_of_mut!((*slot).security).write(security::ApsSecurity::new());
+            init_field(
+                core::ptr::addr_of_mut!((*slot).security),
+                security::ApsSecurity::new,
+            );
             core::ptr::addr_of_mut!((*slot).aps_counter).write(0);
             core::ptr::addr_of_mut!((*slot).security_handshake_stats)
                 .write(ApsSecurityHandshakeStats::default());
@@ -748,14 +752,21 @@ impl<M: MacDriver> ApsLayer<M> {
             #[cfg(feature = "fragmentation")]
             core::ptr::addr_of_mut!((*slot).fragment_tx).write(None);
             core::ptr::addr_of_mut!((*slot).fragment_tx_confirm).write(None);
-            core::ptr::addr_of_mut!((*slot).ack_table).write(heapless::Vec::new());
+            init_field(
+                core::ptr::addr_of_mut!((*slot).ack_table),
+                heapless::Vec::new,
+            );
             core::ptr::addr_of_mut!((*slot).ack_completions).write(heapless::Vec::new());
             core::ptr::addr_of_mut!((*slot).next_ack_generation).write(1);
             #[cfg(feature = "adaptive-indirect")]
             core::ptr::addr_of_mut!((*slot).extended_timeout).write(false);
             core::ptr::addr_of_mut!((*slot).pin_next_ack).write(false);
+            core::ptr::addr_of_mut!((*slot).consecutive_ack_failures).write(0);
             core::ptr::addr_of_mut!((*slot).host_rx).write(HostRxSecurity::new());
-            core::ptr::addr_of_mut!((*slot).fragment_rx).write(fragment::FragmentReassembly::new());
+            init_field(
+                core::ptr::addr_of_mut!((*slot).fragment_rx),
+                fragment::FragmentReassembly::new,
+            );
         }
     }
 
@@ -1715,5 +1726,49 @@ impl<M: MacDriver> ApsLayer<M> {
                 generation,
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod write_into_tests {
+    use super::*;
+    use zigbee_mac::mock::MockMac;
+    use zigbee_nwk::DeviceType;
+
+    /// `write_into` writes every field: storage poisoned with 0xA5 reads back
+    /// as a freshly constructed layer (a skipped field would keep the
+    /// poison, which static storage would only hide by being zeroed).
+    #[test]
+    fn write_into_initializes_every_field_over_poisoned_storage() {
+        let mut storage =
+            std::boxed::Box::new(core::mem::MaybeUninit::<ApsLayer<MockMac>>::uninit());
+        let aps = unsafe {
+            core::ptr::write_bytes(
+                storage.as_mut_ptr().cast::<u8>(),
+                0xA5,
+                core::mem::size_of::<ApsLayer<MockMac>>(),
+            );
+            ApsLayer::write_into(
+                storage.as_mut_ptr(),
+                MockMac::new([1; 8]),
+                DeviceType::Router,
+            );
+            storage.assume_init_mut()
+        };
+        assert_eq!(aps.consecutive_ack_failures(), 0);
+        assert_eq!(aps.next_aps_counter(), 0);
+        assert!(aps.binding_table().is_empty());
+        assert!(aps.group_table().is_empty());
+        assert!(aps.security().key_table().is_empty());
+        assert!(aps.take_network_key_join_method().is_none());
+        assert!(!aps.take_local_remove_device());
+        let nwk = aps.nwk();
+        assert_eq!(nwk.device_type(), DeviceType::Router);
+        assert!(!nwk.is_joined());
+        assert!(nwk.rx_on_when_idle());
+        assert!(nwk.neighbor_table().is_empty());
+        assert!(nwk.address_map().is_empty());
+        assert_eq!(nwk.indirect_queue().pending_children().count(), 0);
+        unsafe { storage.assume_init_drop() };
     }
 }
