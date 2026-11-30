@@ -281,7 +281,14 @@ The J-Link OB on the DK (OB-SAM3U128-V2-NordicSemi, firmware of
   opens the port at the same rate, which blocks the NCP's output until the
   line coding changes. The default is therefore **no flow control**: the
   NCP never needs RTS (its DMA ring always has room and ZRHP credits bound
-  the host) and the probe keeps up at 1 Mbaud.
+  the host) and the probe keeps up at 1 Mbaud;
+- what the NCP sends while no host has the port open (retransmissions of
+  what the last host did not acknowledge, keepalives, `RESET_REQ` retries)
+  is partly kept: the next opener receives up to two 64-byte packets of a
+  frame whose tail the probe dropped, already in the OS buffer when the
+  open returns. A host that does not flush its input before `RESET_REQ`
+  (spec 5.5) counts them as one bad frame per session; `tools/zrhp-host`
+  flushes and then discards input until the line has been quiet for 20 ms.
 
 SYS_ECHO floods (64-byte echoes, 16 in flight, 64-byte host writes): 38.5
 KiB/s each way at 1 Mbaud with and without RTS/CTS, 17.3 KiB/s at 460 800
@@ -369,7 +376,7 @@ dongle are **build/layout-tested** only.
 | Linux hub (zigbee-rs-hub 0.4.4, `--backend zrhp --baud 1000000`) | adopted the network, backup, `network/reset` (new PAN 0xE957, channel 19), permit join, energy and active scans (three neighbour PANs), `set_tx_power` 5 → applied 5, diagnostics |
 | watchdog | running (4 s) through all of the above without a reset |
 | stack paint | `stack: 33064 of 76252 B used by the boot`; `0x0709` = 33 064 and `0x070A` = 76 252 after the flood (32.5 KiB/s each way with 64-byte echoes, 0 bad frames), the energy scan and the permit join |
-| link errors | the host link counted one bad frame in each `smoke` session of the final image, outside the floods (whose deltas were 0); the session continued, cause not investigated |
+| link errors | the host link counted one bad frame in each `smoke` session, outside the floods (whose deltas were 0): the head of a frame retransmitted after the previous host exited, held by the J-Link and read before a flush (`zrhp-host` did not flush on open). With the flush and drain: 0 bad frames in 5 sessions, after a flood and after an NCP reset (64–128 stale bytes discarded at each open); the NCP's `rx_bad_frame` (`0x0113`) did not change across sessions |
 
 Open hardware gates: a device join and interview through the nRF NCP
 (no Zigbee device was available on that PC), sniffer timing of the
