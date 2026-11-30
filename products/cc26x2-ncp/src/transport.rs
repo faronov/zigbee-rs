@@ -1,12 +1,17 @@
-//! ZRHP host transport: UART0 through the dongle's USB-UART bridge
-//! (spec 4.1), interrupt-driven receive into an 8 KiB ring (at least the
+//! ZRHP host transport: UART0 through the board's UART bridge (a dongle's
+//! USB-UART bridge, or a gateway's ESP32) (spec 4.1), interrupt-driven
+//! receive into an 8 KiB ring (at least the
 //! 8-frame `compact` window x 656 bytes) and an interrupt-fed 2 KiB
 //! transmit ring (`cc26x2-hal` `uart-host-rings`).
 //!
 //! No RTS/CTS: the ZBDongle-P's optional flow-control DIP switch shares the
 //! bridge's RTS with the RESET circuit and is not verified, so ZRHP credits
-//! are the only flow control. The product default is 460 800 baud (spec
-//! 4.4, no flow control). Flash erase/program masks interrupts for
+//! are the only flow control. The product default is 460 800 baud on the
+//! dongles (spec 4.4, no flow control) and 115 200 baud on the
+//! RF-BM-2652P4I gateways, whose ESP32 bridges (XZG, ZigStar) default to
+//! it; the bridge's rate must match, and a volatile `SYS_SET_UART` through
+//! a bridge breaks the link until the NCP resets (the bridge keeps its own
+//! rate). Flash erase/program masks interrupts for
 //! milliseconds; bytes the 32-byte UART FIFO cannot hold meanwhile are
 //! lost and counted as line faults, and ARQ recovers the frame.
 
@@ -15,7 +20,12 @@ use ncp_coordinator_app::transport::{HostTransport, LineFaults, TransportInfo, U
 
 /// Product default line rate (volatile `SYS_SET_UART` changes revert to it
 /// on reboot).
+#[cfg(not(feature = "rf-bm-2652p4i"))]
 pub const UART_DEFAULT_BAUD: u32 = 460_800;
+/// Product default line rate: the ESP32 bridge's default (115 200, as
+/// Koenkk's Z-Stack for these gateways).
+#[cfg(feature = "rf-bm-2652p4i")]
+pub const UART_DEFAULT_BAUD: u32 = cc26x2_dongle::UART_BAUD;
 
 /// Rates `SYS_SET_UART` accepts: the spec's no-flow-control rates plus
 /// 115 200 (the rate of the dongle's ROM bootloader tooling, for hosts or

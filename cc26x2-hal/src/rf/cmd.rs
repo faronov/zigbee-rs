@@ -331,6 +331,19 @@ pub const fn hw_reg_override(addr: u32, val: u16) -> u32 {
     (addr & 0xFFFC) | ((val as u32) << 16)
 }
 
+/// `ADI_HALFREG_OVERRIDE(adiNo, addr, mask, val)`: read-modify-write of a
+/// 4-bit half of an ADI register (`ADI_VAL_MASK` places mask and value in
+/// the half the address selects).
+pub const fn adi_halfreg_override(adi1: bool, addr: u8, mask: u8, val: u8) -> u32 {
+    let (mask, val) = ((mask & 0x0F) as u32, (val & 0x0F) as u32);
+    let val_mask = if addr & 1 != 0 {
+        mask | (val << 4)
+    } else {
+        (mask << 4) | val
+    };
+    2 | (val_mask << 16) | (((addr & 0x3F) as u32) << 24) | (1 << 30) | ((adi1 as u32) << 31)
+}
+
 /// `TX_STD_POWER_OVERRIDE(txPower)`.
 pub const fn tx_std_power_override(raw: u16) -> u32 {
     0x022B | ((raw as u32) << 10)

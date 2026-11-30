@@ -10,12 +10,18 @@ with the web flasher (`tools/flasher_site.py`); it is documented in the book
     esp_release.py assemble --board h2-usj --elf ELF --stem STEM --out DIR [--expect-version V]
     esp_release.py sign --dir DIR --key PEM --version V
     esp_release.py gecko --gbl GBL --id ID --title T --kind application|maintenance --out DIR [--expect-version V]
-    esp_release.py manifest --dirs DIR... [--gecko DIR...] --out DIR --tag TAG --version V --commit SHA ...
+    esp_release.py ti --elf ELF --id ID --title T --stem STEM --install TEXT --out DIR [--expect-version V]
+    esp_release.py manifest --dirs DIR... [--gecko DIR...] [--ti DIR...] --out DIR --tag TAG --version V --commit SHA ...
 
 Gecko bootloader images (EFR32 GBL files, for boards such as the SONOFF
 Dongle Max whose MG24 is only reachable through its Gecko bootloader) are
 release assets listed under `gecko_images`, never under `boards`: the web
-flasher installs ESP images only and ignores them.
+flasher installs ESP images only and ignores them. TI CC26x2 images (the
+CC2652P7 NCP for RF-BM-2652P4I gateways) are listed under `ti_images` the
+same way: an Intel HEX file (application + CCFG) and the full flash image
+(`.bin` from 0x0, NV windows erased, CCFG at the end), both written through
+the chip's serial ROM bootloader. Their CCFG must keep that bootloader and
+its backdoor pin, or the chip can only be recovered with a debug probe.
 """
 
 from __future__ import annotations
@@ -119,6 +125,11 @@ GBL_TAG_ERASEPROG = 0xFD0303FD
 GBL_TAG_END = 0xFC0404FC
 GBL_VERSION = 0x03000000
 GECKO_KINDS = ("application", "maintenance")
+
+# CC26x2/CC13x2 CCFG: the last 88 bytes of flash (`inc/hw_ccfg.h`).
+TI_CCFG_LEN = 88
+TI_SECTOR = 8192
+TI_RAM_BASE = 0x1000_0000
 
 # Every version a ZRHP NCP image reports or carries, with the lock files
 # that pin it: the release tag must match all of them.
@@ -292,6 +303,132 @@ def cmd_gecko(args: argparse.Namespace) -> None:
     print(json.dumps(entry))
 
 
+def elf32_segments(data: bytes) -> list[tuple[int, bytes]]:
+    """`(physical address, bytes)` of the loadable segments of a
+    little-endian ELF32 file (`PT_LOAD` with file contents)."""
+    if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        raise ReleaseError("not a little-endian ELF32 file")
+    phoff, = struct.unpack_from("<I", data, 28)
+    phentsize, phnum = struct.unpack_from("<HH", data, 42)
+    segments = []
+    for i in range(phnum):
+        p_type, offset, _vaddr, paddr, filesz, _memsz, _flags, _align = struct.unpack_from(
+            "<IIIIIIII", data, phoff + i * phentsize)
+        if p_type == 1 and filesz:
+            segments.append((paddr, data[offset:offset + filesz]))
+    return segments
+
+
+def ti_ccfg_check(ccfg: bytes, backdoor_dio: int) -> dict:
+    """Refuse a CCFG that would lock the ROM bootloader out (the rules of
+    `cc26x2_hal::ccfg::Ccfg::check_recoverable` and tools/cc26xx-rom-bsl.py)
+    or use another backdoor pin than the board's; describe it."""
+    words = struct.unpack("<22I", ccfg)
+    bl = words[12]
+    if bl >> 24 != 0xC5 or bl & 0xFF != 0xC5:
+        raise ReleaseError(f"CCFG disables the ROM bootloader or its backdoor (BL_CONFIG {bl:#010x})")
+    pin, active_high = (bl >> 8) & 0xFF, bool(bl & (1 << 16))
+    if pin != backdoor_dio or active_high:
+        raise ReleaseError(f"CCFG backdoor is DIO{pin} active {'high' if active_high else 'low'}, "
+                           f"the board's is DIO{backdoor_dio} active low")
+    if words[13] & 0x101 != 0x101:
+        raise ReleaseError("CCFG disables chip/bank erase")
+    if words[17] != 0:
+        raise ReleaseError("CCFG IMAGE_VALID_CONF is not 0")
+    if any(w != 0xFFFF_FFFF for w in words[18:22]):
+        raise ReleaseError("CCFG write-protects flash sectors")
+    return {"bl_config": f"0x{bl:08X}", "backdoor_dio": pin, "backdoor_active_low": True,
+            "mode_conf": f"0x{words[3]:08X}"}
+
+
+def ti_flash_image(elf: bytes, flash_size: int) -> tuple[bytearray, list[tuple[int, int]]]:
+    """The full flash image of an ELF (erased bytes 0xFF) and the ranges the
+    ELF fills, merged and sorted."""
+    image = bytearray(b"\xff" * flash_size)
+    ranges = []
+    for address, segment in elf32_segments(elf):
+        if address >= TI_RAM_BASE:
+            continue
+        end = address + len(segment)
+        if end > flash_size:
+            raise ReleaseError(f"segment {address:#x}..{end:#x} is outside the {flash_size:#x}-byte flash")
+        image[address:end] = segment
+        ranges.append((address, end))
+    merged = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return image, merged
+
+
+def intel_hex(image: bytes, ranges: list[tuple[int, int]]) -> str:
+    """Intel HEX of `ranges` of `image`: extended linear address records and
+    16-byte data records."""
+    lines, upper = [], None
+
+    def line(kind: int, address: int, data: bytes) -> str:
+        body = bytes([len(data), (address >> 8) & 0xFF, address & 0xFF, kind]) + data
+        return ":" + (body + bytes([-sum(body) & 0xFF])).hex().upper()
+
+    for start, end in ranges:
+        for address in range(start, end, 16):
+            if address >> 16 != upper:
+                upper = address >> 16
+                lines.append(line(4, 0, struct.pack(">H", upper)))
+            chunk = image[address:min(address + 16, end, (upper + 1) << 16)]
+            lines.append(line(0, address & 0xFFFF, bytes(chunk)))
+    lines.append(":00000001FF")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_ti(args: argparse.Namespace) -> None:
+    """Build and describe the flashable images of one CC26x2 NCP ELF
+    (`ti.json` in `--out`, a list the manifest step collects)."""
+    elf = Path(args.elf).read_bytes()
+    flash_size = args.flash_size
+    image, ranges = ti_flash_image(elf, flash_size)
+    ccfg_at = flash_size - TI_CCFG_LEN
+    if not any(start <= ccfg_at and end >= flash_size for start, end in ranges):
+        raise ReleaseError(f"{args.elf}: no CCFG at {ccfg_at:#x} (wrong chip or flash size?)")
+    ccfg = ti_ccfg_check(bytes(image[ccfg_at:]), args.backdoor_dio)
+    ccfg_sector = flash_size - TI_SECTOR
+    application = [(start, end) for start, end in ranges if end <= ccfg_sector]
+    if [r for r in ranges if r not in application] != [(ccfg_at, flash_size)]:
+        raise ReleaseError(f"{args.elf}: writes into the CCFG sector besides the CCFG")
+    application_end = max(end for _, end in application)
+    if args.application_end is not None and application_end > args.application_end:
+        raise ReleaseError(f"{args.elf}: application ends at {application_end:#x}, "
+                           f"beyond the NV windows at {args.application_end:#x}")
+    version = args.expect_version or package_version(ROOT / "examples/cc26x2-ncp/Cargo.toml")
+    if not any(version.encode() in segment for _, segment in elf32_segments(elf)):
+        raise ReleaseError(f"{args.elf}: firmware version {version} not found in the image")
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    hex_path = out / f"{args.stem}.hex"
+    bin_path = out / f"{args.stem}.bin"
+    hex_path.write_text(intel_hex(image, ranges))
+    bin_path.write_bytes(bytes(image))
+    entry = {
+        "id": args.id,
+        "title": args.title,
+        "chip_family": args.chip_family,
+        "kind": "application",
+        "app_version": version,
+        "install": args.install,
+        "flash_size": f"0x{flash_size:x}",
+        "application_end": f"0x{application_end:05x}",
+        "ccfg": ccfg,
+        "files": {"hex": file_entry(hex_path, None), "bin": file_entry(bin_path, 0)},
+    }
+    listing = out / "ti.json"
+    entries = json.loads(listing.read_text()) if listing.exists() else []
+    entries = [e for e in entries if e["id"] != args.id] + [entry]
+    listing.write_text(json.dumps(entries, indent=2) + "\n")
+    print(json.dumps(entry))
+
+
 def cmd_assemble(args: argparse.Namespace) -> None:
     spec = board(args.board)
     chip = spec["chip"]
@@ -444,6 +581,17 @@ def cmd_manifest(args: argparse.Namespace) -> None:
                                    f"(Gecko {entry.get('gecko_version')}) != release {args.version}")
             shutil.copyfile(src, out / src.name)
             gecko.append(entry)
+    ti = []
+    for directory in map(Path, getattr(args, "ti", None) or []):
+        for entry in json.loads((directory / "ti.json").read_text()):
+            if entry["app_version"] != args.version:
+                raise ReleaseError(f"{entry['id']}: firmware {entry['app_version']} != release {args.version}")
+            for item in entry["files"].values():
+                src = directory / item["name"]
+                if sha256(src) != item["sha256"]:
+                    raise ReleaseError(f"{src.name}: SHA-256 changed since it was described")
+                shutil.copyfile(src, out / src.name)
+            ti.append(entry)
     manifest = {
         "schema": SCHEMA,
         "product": "zrhp-ncp",
@@ -463,12 +611,16 @@ def cmd_manifest(args: argparse.Namespace) -> None:
         # Not for the web flasher (it reads `boards` only): images for the
         # Gecko bootloader, e.g. through the hub's NCP update.
         manifest["gecko_images"] = gecko
+    if ti:
+        # Not for the web flasher either: TI ROM bootloader images.
+        manifest["ti_images"] = ti
     (out / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     names = sorted(p.name for p in out.iterdir() if p.is_file() and p.name != "SHA256SUMS")
     (out / "SHA256SUMS").write_text("".join(f"{sha256(out / n)}  {n}\n" for n in names))
     print(json.dumps({"tag": args.tag, "boards": [b["id"] for b in boards],
                       "signed": [b["fw_update"]["signed"] for b in boards],
-                      "gecko_images": [g["id"] for g in gecko]}))
+                      "gecko_images": [g["id"] for g in gecko],
+                      "ti_images": [t["id"] for t in ti]}))
 
 
 def main() -> None:
@@ -499,9 +651,25 @@ def main() -> None:
     p.add_argument("--out", required=True)
     p.add_argument("--expect-version")
     p.set_defaults(func=cmd_gecko)
+    p = sub.add_parser("ti", help="build and describe the TI ROM bootloader images of a CC26x2 NCP")
+    p.add_argument("--elf", required=True)
+    p.add_argument("--id", required=True)
+    p.add_argument("--title", required=True)
+    p.add_argument("--stem", required=True, help="file name without extension")
+    p.add_argument("--chip-family", default="CC2652P7")
+    p.add_argument("--flash-size", type=lambda v: int(v, 0), default=0xB0000)
+    p.add_argument("--application-end", type=lambda v: int(v, 0),
+                   help="start of the NV windows; the application must end below it")
+    p.add_argument("--backdoor-dio", type=int, default=15,
+                   help="the board's ROM bootloader backdoor DIO (active low)")
+    p.add_argument("--install", required=True, help="how the image is installed (text)")
+    p.add_argument("--out", required=True)
+    p.add_argument("--expect-version")
+    p.set_defaults(func=cmd_ti)
     p = sub.add_parser("manifest")
     p.add_argument("--dirs", nargs="+", required=True)
     p.add_argument("--gecko", nargs="+", help="directories with a gecko.json from `gecko`")
+    p.add_argument("--ti", nargs="+", help="directories with a ti.json from `ti`")
     p.add_argument("--out", required=True)
     p.add_argument("--tag", required=True)
     p.add_argument("--version", required=True)

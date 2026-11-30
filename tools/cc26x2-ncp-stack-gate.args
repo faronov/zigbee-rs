@@ -2,8 +2,11 @@
 # Usage: tools/esp32-ncp-stack-gate.py ELF @tools/cc26x2-ncp-stack-gate.args
 #
 # Heuristic static bound, not a whole-program proof. The image has never run
-# on hardware (no CC2652P7 unit in the lab): a hardware stack paint stays the
-# authoritative evidence and is required before the first release.
+# on hardware (no CC2652P7 unit in the lab): the stack painted at reset
+# (cortex-m-rt `paint-stack`; boot log and DIAG counters 0x0709/0x070A)
+# stays the authoritative evidence and is required before the first release.
+# Both CC2652P7 variants (USB dongle, RF-BM-2652P4I gateway radio) are gated
+# with this file.
 
 # cortex-m-rt: the main stack is all RAM above .bss/.uninit, `_stack_end`
 # (= __euninit) .. `_stack_start` (top of the 144 KiB SRAM). No guard word.
@@ -16,9 +19,10 @@ __euninit
 --guard
 0
 
-# 2026-11-30 (in-place composition): 26 400 B of stack; direct-call worst
-# case 19 976 B task (steady state: Trust Center step -> child journal scan)
-# + 768 B log sink + 452 B interrupts = 21 196 B, a 5 204 B gap.
+# 2026-11-30 (in-place composition, coordinator without rejoin): 26 336 B
+# of stack; direct-call worst case 19 968 B task (steady state: Trust Center
+# step -> child journal scan) + 768 B log sink + 452 B interrupts =
+# 21 188 B, a 5 148 B gap.
 --min-gap
 4096
 
@@ -57,20 +61,23 @@ RingLogger as log::Log>::log$
 boot=^cc26x2_ncp::compose$=11776
 --chain-budget
 ncp=^cc26x2_ncp::new_ncp$=16896
-# serve: the main task's poll, direct calls (19 920 B).
+# serve: the main task's poll, direct calls (19 912 B).
 --chain-budget
 serve=TaskStorage<cc26x2_ncp::____embassy_main_task::\{closure#0\}>>::poll$=20480
 
 # dyn-future polls (`await_out_of_line!`) resolved from the vtables each
-# function loads. 2026-11-30: 27 984 B, 1 584 B MORE than the stack, on the
-# coordinator's secure-rejoin recovery (TC step -> coordinator tick ->
-# handle_action(Rejoin) -> rejoin_previous_network_mode -> APS decrypt),
-# which only a queued `UserAction::Rejoin` reaches and the NCP never queues
-# one; the tick's own rejoin retry (a restored `rejoin_pending`) is 2 280 B
-# shallower (~25 700 B), every other path <= 22 592 B + log + interrupts.
-# The ceiling only stops regressions; it is not a fit. Removing the
-# coordinator's rejoin arms or shrinking the Trust Center step's 5 680 B
-# poll frame must bring it under the stack before the first hardware run.
+# function loads. They must fit the stack too (--resolved-min-gap).
+# Up to NCP 0.1.6 the resolved bound was 27 984 B, 1 584 B MORE than
+# the stack, on the coordinator's secure-rejoin recovery (TC step -> coordinator
+# tick -> handle_action(Rejoin) -> secure rejoin -> APS decrypt). A PAN
+# coordinator never rejoins: its tick selects the rejoin future through
+# `CoordinatorActionStartup`, which supplies a ready future, so that chain
+# is not linked into the coordinator tick at all (and nothing arms a rejoin
+# on a coordinator: NWK and Mgmt_Leave requests to leave are not executed).
+# 2026-11-30: 23 844 B resolved (TC step -> child departure -> child
+# journal scan), a 2 492 B gap.
 --resolve-indirect
 --resolved-max
-28672
+24576
+--resolved-min-gap
+2048

@@ -4,9 +4,13 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
-    let chip = match env::var_os("CARGO_FEATURE_CC2652P7_DONGLE").is_some() {
+    // Both CC2652P7 variants link the same map, so a variant change never
+    // moves persistence.
+    let p7 = env::var_os("CARGO_FEATURE_CC2652P7_DONGLE").is_some()
+        || env::var_os("CARGO_FEATURE_RF_BM_2652P4I").is_some();
+    let chip = match p7 {
         true => "cc2652p7",
-        false => panic!("enable the board variant: cc2652p7-dongle"),
+        false => panic!("enable a board variant: cc2652p7-dongle or rf-bm-2652p4i"),
     };
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let source = manifest

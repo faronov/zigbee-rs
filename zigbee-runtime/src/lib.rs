@@ -1156,6 +1156,55 @@ mod resume_tests {
         );
     }
 
+    /// A PAN coordinator never rejoins: a rejoin armed in memory (nothing
+    /// arms one on a coordinator; its journal record cannot carry one) is
+    /// dropped by the next tick, and a queued Rejoin action is refused. The
+    /// coordinator stays on its network; the rejoin sequence is not part of
+    /// its tick.
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    #[test]
+    fn coordinator_tick_drops_a_pending_rejoin_and_refuses_rejoin_actions() {
+        const IEEE_ADDRESS: [u8; 8] = [0x02, 0x55, 0x4E, 0x33, 0x39, 0x36, 0x34, 0x46];
+        let mut device = ZigbeeDevice::builder(coordinator_mac(IEEE_ADDRESS))
+            .channels(ChannelMask(1u32 << 15))
+            .build_coordinator();
+        let mut store = RamSecurityStateStore::new();
+        assert_eq!(
+            block_on(device.start_or_resume_coordinator_with_security_store(&mut store)).unwrap(),
+            ShortAddress::COORDINATOR.0
+        );
+        let mut rejoin_record = store.load().unwrap().unwrap();
+        rejoin_record.rejoin_pending = true;
+        assert_eq!(
+            rejoin_record.validate(),
+            Err(SecurityStoreError::Corrupt),
+            "a coordinator record never carries a pending rejoin"
+        );
+
+        device.secure_rejoin_retry_at = Some(crate::SecureRejoinRetry::Due);
+        let result =
+            block_on(device.tick_with_coordinator_security_store(0, &mut [], &mut store)).unwrap();
+        assert!(!matches!(
+            result,
+            crate::event_loop::TickResult::Event(
+                crate::event_loop::StackEvent::Joined { .. }
+                    | crate::event_loop::StackEvent::CommissioningComplete { .. }
+            )
+        ));
+        assert!(!device.secure_rejoin_pending());
+        assert!(device.is_joined());
+        assert_eq!(device.short_address(), ShortAddress::COORDINATOR.0);
+
+        device.user_action(crate::UserAction::Rejoin);
+        let result =
+            block_on(device.tick_with_coordinator_security_store(0, &mut [], &mut store)).unwrap();
+        assert!(matches!(result, crate::event_loop::TickResult::Idle));
+        assert!(!device.secure_rejoin_pending());
+        assert!(device.is_joined());
+        assert_eq!(device.short_address(), ShortAddress::COORDINATOR.0);
+        assert!(!store.load().unwrap().unwrap().rejoin_pending);
+    }
+
     #[test]
     fn persisted_coordinator_restart_preserves_pan_key_and_counter_floors() {
         const IEEE_ADDRESS: [u8; 8] = [0x02, 0x55, 0x4E, 0x33, 0x39, 0x36, 0x34, 0x46];
@@ -13341,18 +13390,28 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             Some(UserAction::Leave | UserAction::FactoryReset)
         ) || (matches!(self.pending_action, Some(UserAction::Toggle))
             && self.is_joined());
+        // A PAN coordinator never rejoins (`A::REJOIN` is false): it ignores
+        // Leave requests (NWK and Mgmt_Leave), has no parent, and its
+        // journal record cannot carry a pending rejoin (`validate`). A rejoin
+        // armed anyway is dropped here, explicitly, rather than left pending.
+        if !A::REJOIN && self.secure_rejoin_pending() {
+            log::error!("[Runtime] PAN coordinator: dropping a pending secure rejoin");
+            self.secure_rejoin_retry_at = None;
+        }
         // A user action that asks for recovery and a due automatic retry both
         // resolve to the same secured rejoin. They are selected together so
         // that rejoin is awaited from a single place: an `.await` embeds the
         // awaited future here, and a second copy of this one would carry a
         // second copy of the whole secured-rejoin sequence in flash.
-        let recovery_action = self.secure_rejoin_pending()
+        let recovery_action = A::REJOIN
+            && self.secure_rejoin_pending()
             && matches!(
                 self.pending_action,
                 Some(UserAction::Join | UserAction::Rejoin | UserAction::Toggle)
             );
-        let rejoin_now =
-            recovery_action || (self.pending_action.is_none() && self.secure_rejoin_retry_due());
+        let rejoin_now = A::REJOIN
+            && (recovery_action
+                || (self.pending_action.is_none() && self.secure_rejoin_retry_due()));
         let result = if security_reset_action {
             self.pending_action = None;
             if !DEFER_RESET {
@@ -13368,7 +13427,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             // Already `None` on the due-retry path; consumed here on the
             // user-action path so the action is not replayed next tick.
             self.pending_action = None;
-            await_out_of_line!(self.retry_secure_rejoin_with_security_store(store))?
+            await_out_of_line!(A::retry_rejoin_with_security_store(self, store))?
         } else {
             if let Some(action) = self.pending_action.take() {
                 if matches!(action, UserAction::Join | UserAction::Toggle) {
@@ -13549,8 +13608,8 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             // folded into the join arm so no panic path is linked for a state
             // that cannot occur.
             UserAction::Join | UserAction::Toggle => {
-                if self.secure_rejoin_pending() {
-                    return await_in_place!(self.retry_secure_rejoin_with_security_store(store));
+                if A::REJOIN && self.secure_rejoin_pending() {
+                    return await_in_place!(A::retry_rejoin_with_security_store(self, store));
                 }
                 log::info!("[Runtime] User action: Join");
                 match await_in_place!(A::start_with_security_store(self, store)) {
@@ -13567,9 +13626,13 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                     )),
                 }
             }
-            UserAction::Rejoin => {
+            UserAction::Rejoin if A::REJOIN => {
                 log::info!("[Runtime] User action: Rejoin");
-                await_in_place!(self.retry_secure_rejoin_with_security_store(store))
+                await_in_place!(A::retry_rejoin_with_security_store(self, store))
+            }
+            UserAction::Rejoin => {
+                log::warn!("[Runtime] User action: Rejoin refused (PAN coordinator)");
+                Ok(event_loop::TickResult::Idle)
             }
             UserAction::Leave | UserAction::FactoryReset => {
                 log::info!("[Runtime] User action: Leave/Factory Reset");

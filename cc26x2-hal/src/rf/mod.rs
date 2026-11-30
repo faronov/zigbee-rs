@@ -36,7 +36,7 @@ pub mod settings;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 
 use cmd::*;
-use settings::{Pa, TxPower};
+use settings::{HighPaTables, Pa, TxPower};
 
 use crate::mmio::{self, AON_RTC_BASE, RFC_DBELL_BASE, RFC_PWR_BASE};
 use crate::prcm::{self, Domain};
@@ -92,6 +92,9 @@ pub enum RadioError {
     Op(u16),
     /// A radio operation did not finish within its bound.
     Timeout,
+    /// The board's +20 dBm PA settings are not available on the compiled
+    /// chip ([`HighPaTables::supported`]).
+    Unsupported,
     InvalidChannel,
     FrameTooLong,
     /// The radio is not set up.
@@ -193,7 +196,7 @@ impl RfSwitch {
                     pin.drive(true);
                 }
             }
-            Pa::High => {
+            Pa::High | Pa::High10 => {
                 if let Some(pin) = &self.path_24ghz {
                     pin.follow_rfc(PORT_RFC_GPO0);
                 }
@@ -203,6 +206,14 @@ impl RfSwitch {
             }
         }
     }
+}
+
+/// A board's RF front end: its switch lines and the +20 dBm PA settings
+/// its RF design supports.
+#[derive(Debug)]
+pub struct FrontEnd {
+    pub switch: RfSwitch,
+    pub high_pa: HighPaTables,
 }
 
 /// Frame Pending table address.
@@ -269,6 +280,8 @@ struct RfMem {
     base_overrides: [u32; settings::BASE_LEN],
     tx_std_overrides: [u32; settings::TX_LEN],
     tx20_overrides: [u32; settings::TX_LEN],
+    #[cfg(not(feature = "family-x2"))]
+    tx10_overrides: [u32; settings::TX10_LEN],
     rx: CmdIeeeRx,
     rx_output: IeeeRxOutput,
     queue: DataQueue,
@@ -290,6 +303,8 @@ static mut RF_MEM: RfMem = RfMem {
     base_overrides: settings::base_overrides(),
     tx_std_overrides: settings::tx_std_overrides(0),
     tx20_overrides: settings::tx20_overrides(0),
+    #[cfg(not(feature = "family-x2"))]
+    tx10_overrides: settings::tx10_overrides(0),
     rx: CmdIeeeRx::with_header(id::CMD_IEEE_RX, COND_NEVER),
     rx_output: IeeeRxOutput {
         n_tx_ack: 0,
@@ -357,6 +372,15 @@ fn addr<T>(p: *const T) -> u32 {
     p as usize as u32
 }
 
+/// The TX20 list of the 10 dBm setting (P7 parts; never selected elsewhere,
+/// where the 20 dBm list stands in so no list exists for it).
+fn tx10_list(m: &RfMem) -> u32 {
+    #[cfg(not(feature = "family-x2"))]
+    return addr(m.tx10_overrides.as_ptr());
+    #[cfg(feature = "family-x2")]
+    addr(m.tx20_overrides.as_ptr())
+}
+
 /// Doorbell write (driverlib `RFCDoorbellSendTo`); returns `CMDSTA[7:0]`.
 fn doorbell(word: u32) -> u8 {
     if !prcm::wait(|| mmio::read(CMDR) == 0) {
@@ -396,6 +420,16 @@ pub struct Radio {
     tx_pending: bool,
     keep_crc_errors: bool,
     rf_switch: RfSwitch,
+    /// The board's +20 dBm PA settings. Only P7 parts have a choice; on the
+    /// CC13x2/CC26x2 (rev E) the chip default is a constant
+    /// ([`Radio::high_pa_tables`]), which keeps the TX power code of the
+    /// full CC2652P router image unchanged.
+    #[cfg(not(feature = "family-x2"))]
+    high_pa: HighPaTables,
+    /// The +20 dBm PA setting (`Pa::High` or `Pa::High10`) whose override
+    /// list the radio setup currently points `pRegOverrideTx20` at.
+    #[cfg(not(feature = "family-x2"))]
+    setup_high: Pa,
 }
 
 impl RadioToken {
@@ -406,12 +440,38 @@ impl RadioToken {
     }
 
     /// [`RadioToken::init`] for a board with an RF front-end switch; the
-    /// switch is set for the selected PA before the radio is set up.
+    /// switch is set for the selected PA before the radio is set up. The
+    /// chip's default +20 dBm PA settings ([`HighPaTables::CHIP_DEFAULT`]).
     pub fn init_with_switch(
         self,
         tx_power_dbm: i8,
         rf_switch: RfSwitch,
     ) -> Result<Radio, RadioError> {
+        self.init_with_front_end(
+            tx_power_dbm,
+            FrontEnd {
+                switch: rf_switch,
+                high_pa: HighPaTables::CHIP_DEFAULT,
+            },
+        )
+    }
+
+    /// [`RadioToken::init`] for a board's RF front end (switch lines and
+    /// the +20 dBm PA settings of its RF design).
+    pub fn init_with_front_end(
+        self,
+        tx_power_dbm: i8,
+        front_end: FrontEnd,
+    ) -> Result<Radio, RadioError> {
+        let FrontEnd {
+            switch: rf_switch,
+            high_pa,
+        } = front_end;
+        if !high_pa.supported()
+            || (cfg!(feature = "family-x2") && high_pa != HighPaTables::CHIP_DEFAULT)
+        {
+            return Err(RadioError::Unsupported);
+        }
         let mem = addr_of_mut!(RF_MEM);
         let mut radio = Radio {
             mem,
@@ -419,12 +479,16 @@ impl RadioToken {
             filter: None,
             rx_wanted: false,
             read_index: 0,
-            power: settings::select(tx_power_dbm, crate::chip::HIGH_PA),
+            power: settings::select(tx_power_dbm, high_pa),
             random_state: 0xACE1,
             stats: RadioStats::default(),
             tx_pending: false,
             keep_crc_errors: false,
             rf_switch,
+            #[cfg(not(feature = "family-x2"))]
+            high_pa,
+            #[cfg(not(feature = "family-x2"))]
+            setup_high: high_pa.initial_high(),
         };
         radio.rf_switch.apply(radio.power.pa);
         radio.init_queue();
@@ -502,9 +566,16 @@ impl Radio {
     }
 
     /// Fill `CMD_RADIO_SETUP(_PA)` and the override lists for the current
-    /// TX power (`RF_updatePaConfiguration`).
+    /// TX power (`RF_updatePaConfiguration`). The setup's TX20 list is the
+    /// one of the selected +20 dBm PA setting, or of the last one used
+    /// while the standard PA is selected.
     fn prepare_setup(&mut self) {
         let power = self.power;
+        #[cfg(not(feature = "family-x2"))]
+        if power.pa.is_high() {
+            self.setup_high = power.pa;
+        }
+        let setup_high = self.setup_high();
         let m = self.m();
         m.setup.mode = 1; // IEEE 802.15.4
         m.setup.lo_divider = 0;
@@ -514,20 +585,30 @@ impl Radio {
         if crate::chip::HIGH_PA {
             m.tx_std_overrides = settings::tx_std_overrides(match power.pa {
                 Pa::Standard => power.raw as u16,
-                Pa::High => settings::STD_PA[0].raw as u16,
+                Pa::High | Pa::High10 => settings::STD_PA[0].raw as u16,
             });
             m.tx20_overrides = settings::tx20_overrides(match power.pa {
                 Pa::High => power.raw,
-                Pa::Standard => settings::HIGH_PA[settings::HIGH_PA.len() - 1].raw,
+                _ => settings::HIGH_PA[settings::HIGH_PA.len() - 1].raw,
             });
+            #[cfg(not(feature = "family-x2"))]
+            {
+                m.tx10_overrides = settings::tx10_overrides(match power.pa {
+                    Pa::High10 => power.raw,
+                    _ => settings::HIGH_PA_10DBM[settings::HIGH_PA_10DBM.len() - 1].raw,
+                });
+            }
+            let high_list = match setup_high {
+                Pa::High10 => tx10_list(m),
+                _ => addr(m.tx20_overrides.as_ptr()),
+            };
             m.setup.reg_override_tx_std = addr(m.tx_std_overrides.as_ptr());
-            m.setup.reg_override_tx20 = addr(m.tx20_overrides.as_ptr());
+            m.setup.reg_override_tx20 = high_list;
             match power.pa {
                 Pa::Standard => m.setup.tx_power = power.raw as u16,
-                Pa::High => {
+                Pa::High | Pa::High10 => {
                     m.setup.tx_power = settings::TX20_ENABLED;
-                    m.base_overrides[settings::BASE_END_INDEX] =
-                        new_override_segment(addr(m.tx20_overrides.as_ptr()));
+                    m.base_overrides[settings::BASE_END_INDEX] = new_override_segment(high_list);
                 }
             }
         } else {
@@ -552,6 +633,29 @@ impl Radio {
 
     pub fn tx_power(&self) -> TxPower {
         self.power
+    }
+
+    /// The board's +20 dBm PA settings.
+    #[inline(always)]
+    pub fn high_pa_tables(&self) -> HighPaTables {
+        #[cfg(not(feature = "family-x2"))]
+        return self.high_pa;
+        #[cfg(feature = "family-x2")]
+        HighPaTables::CHIP_DEFAULT
+    }
+
+    /// The +20 dBm PA setting of the setup's TX20 list.
+    #[inline(always)]
+    fn setup_high(&self) -> Pa {
+        #[cfg(not(feature = "family-x2"))]
+        return self.setup_high;
+        #[cfg(feature = "family-x2")]
+        Pa::High
+    }
+
+    /// Supported TX power range in dBm ([`settings::range`]).
+    pub fn tx_power_range(&self) -> (i8, i8) {
+        settings::range(self.high_pa_tables())
     }
 
     pub fn is_rx_on(&self) -> bool {
@@ -680,18 +784,32 @@ impl Radio {
 
     /// Select the TX power; returns the setting actually used (the highest
     /// table entry not above `dbm`).
+    ///
+    /// Within one +20 dBm PA setting (and to or from the standard PA) the
+    /// change is `CMD_CHANGE_PA`, as TI's `RF_setTxPower`. A change to the
+    /// other +20 dBm PA setting ([`HighPaTables::Max10And20`]) runs
+    /// `CMD_RADIO_SETUP` again with that setting's TX20 list: the 10 dBm
+    /// list writes analog PA trims (VCTRIM) that the 20 dBm list does not
+    /// restore, and a fresh setup rewrites the analog configuration. TI's
+    /// driver never switches between the two (one setting per image).
     pub fn set_tx_power(&mut self, dbm: i8) -> Result<TxPower, RadioError> {
-        let new = settings::select(dbm, crate::chip::HIGH_PA);
+        let new = settings::select(dbm, self.high_pa_tables());
         if new == self.power {
             return Ok(new);
         }
         self.power = new;
+        if settings::PA_10DBM_SETTING && new.pa.is_high() && new.pa != self.setup_high() {
+            self.resetup()?;
+            self.rf_switch.apply(new.pa);
+            return Ok(new);
+        }
         self.prepare_setup();
         let m = self.m();
         if crate::chip::HIGH_PA {
             m.change_pa.reg_override = match new.pa {
                 Pa::Standard => addr(m.tx_std_overrides.as_ptr()),
                 Pa::High => addr(m.tx20_overrides.as_ptr()),
+                Pa::High10 => tx10_list(m),
             };
             let word = addr(addr_of!(m.change_pa));
             submit(word)?;
@@ -702,6 +820,29 @@ impl Radio {
         }
         self.rf_switch.apply(new.pa);
         Ok(new)
+    }
+
+    /// Run `CMD_RADIO_SETUP` again for the current TX power (analog
+    /// configuration rewritten, override lists re-applied), with the
+    /// background receiver stopped around it and restarted if it was wanted.
+    fn resetup(&mut self) -> Result<(), RadioError> {
+        self.stop_rx();
+        self.prepare_setup();
+        let m = self.m();
+        m.setup.status = status::IDLE;
+        m.setup.next_op = 0;
+        let word = addr(addr_of!(m.setup));
+        let setup_status = addr_of!(m.setup.status);
+        submit(word)?;
+        self.wait_op(setup_status)?;
+        match op_status(setup_status) {
+            status::DONE_OK => {}
+            other => return Err(RadioError::Op(other)),
+        }
+        if self.rx_wanted {
+            self.start_rx()?;
+        }
+        Ok(())
     }
 
     /// Diagnostics: keep CRC-failed frames in the RX queue so

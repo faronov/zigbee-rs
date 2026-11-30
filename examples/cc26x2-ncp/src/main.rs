@@ -1,7 +1,8 @@
-//! zigbee-rs ZRHP v1 network co-processor for CC2652P7 USB dongles
-//! (composition root).
+//! zigbee-rs ZRHP v1 network co-processor for CC2652P7 radios behind a
+//! UART bridge: USB dongles and the RF-BM-2652P4I radio of HMG-01 Plus /
+//! UZG-01 class gateways (composition root).
 //!
-//! Brings up trim and clocks, the host UART (the dongle's USB-UART bridge,
+//! Brings up trim and clocks, the host UART (the board's UART bridge,
 //! `products/cc26x2-ncp` transport policy), the RF core as a parent MAC
 //! with PAN-coordinator support, the product's NV journals and the Trust
 //! Center coordinator with the Green Power combo, then runs the NCP loop:
@@ -10,7 +11,10 @@
 //!
 //! The UART carries only ZRHP: logs go to the ZRHP LOG endpoint. A panic
 //! or a fault resets the chip. Firmware updates go through the serial ROM
-//! bootloader (CCFG backdoor kept enabled); `FW_*` is not built in.
+//! bootloader (CCFG backdoor kept enabled); `FW_*` is not built in. The
+//! reset handler paints the main stack (cortex-m-rt `paint-stack`); the
+//! boot log and `DIAG_GET_COUNTERS` (0x0709/0x070A) report how deep it was
+//! used.
 
 #![no_std]
 #![no_main]
@@ -25,9 +29,10 @@ use cc26x2_ncp_product as product;
 use embassy_executor::Spawner;
 use embassy_time::{Instant, Timer};
 use ncp_coordinator_app::log_ring::level_code;
-use ncp_coordinator_app::platform::NoPlatform;
+use ncp_coordinator_app::platform::NcpPlatform;
 use ncp_coordinator_app::tc::TcPort;
 use ncp_coordinator_app::{LogRing, Ncp, NcpIdentity, PlatformRequest};
+use product::platform::{Cc26x2Platform, PaintedStack};
 use product::stores::{self, Opened};
 use product::transport::Host;
 use router_app::{
@@ -229,7 +234,31 @@ async fn main(_spawner: Spawner) {
     static NCP: StaticCell<Ncp<LOG_RECORDS>> = StaticCell::new();
     static PORT: StaticCell<Port> = StaticCell::new();
     let ncp = new_ncp(NCP.uninit(), ncp_identity, cookie);
-    run(ncp, host, PORT.init(port)).await
+    let platform = Cc26x2Platform::new(Some(painted_stack()));
+    if let Some(stack) = platform.stack_usage() {
+        log::info!(
+            "stack: {} of {} B used by the boot",
+            stack.high_water,
+            stack.size
+        );
+    }
+    run(ncp, host, PORT.init(port), platform).await
+}
+
+/// The main stack cortex-m-rt painted at reset (`_stack_end` .. `_stack_start`).
+fn painted_stack() -> PaintedStack {
+    unsafe extern "C" {
+        static _stack_end: u32;
+        static _stack_start: u32;
+    }
+    // SAFETY: the linker symbols bound the main stack, which the reset
+    // handler painted (`paint-stack`) and which stays mapped SRAM.
+    unsafe {
+        PaintedStack::new(
+            core::ptr::addr_of!(_stack_end),
+            core::ptr::addr_of!(_stack_start),
+        )
+    }
 }
 
 /// Radio, stores, device and Trust Center coordinator in static storage.
@@ -390,14 +419,19 @@ fn new_ncp(
     Ncp::new_into(slot, identity, cookie, now_us())
 }
 
-async fn run(ncp: &mut Ncp<LOG_RECORDS>, host: &mut Host, port: &mut Port) -> ! {
-    let mut platform = NoPlatform;
+async fn run(
+    ncp: &mut Ncp<LOG_RECORDS>,
+    host: &mut Host,
+    port: &mut Port,
+    mut platform: Cc26x2Platform,
+) -> ! {
     loop {
         if let Some(PlatformRequest::Reset { .. }) =
             ncp.service_with(now_us(), host, port, &mut platform, &LOG)
         {
             // Mode 1 (ROM bootloader) is entered by the host through the
-            // bridge's DTR/RTS lines (CCFG backdoor); both modes reboot.
+            // bridge's DTR/RTS lines, or on a gateway by its ESP32 (BSL and
+            // RESET GPIOs; CCFG backdoor DIO15); both modes reboot.
             system_reset();
         }
         while ncp.drive_with(port, &mut platform, now_us).await {

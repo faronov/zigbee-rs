@@ -568,6 +568,10 @@ jobs:
             manifest: boards/cc26x2-dongle/Cargo.toml
             workspace: boards/cc26x2-dongle
             features: "cc2652p7-dongle"
+          - name: CC26x2 dongle board (RF-BM-2652P4I gateway radio)
+            manifest: boards/cc26x2-dongle/Cargo.toml
+            workspace: boards/cc26x2-dongle
+            features: "rf-bm-2652p4i"
           - name: CC26x2 dongle product (ZBDongle-P)
             manifest: products/cc26x2-dongle/Cargo.toml
             workspace: products/cc26x2-dongle
@@ -584,6 +588,10 @@ jobs:
             manifest: products/cc26x2-ncp/Cargo.toml
             workspace: products/cc26x2-ncp
             features: "cc2652p7-dongle"
+          - name: CC26x2 NCP product (RF-BM-2652P4I, HMG-01 Plus / UZG-01)
+            manifest: products/cc26x2-ncp/Cargo.toml
+            workspace: products/cc26x2-ncp
+            features: "rf-bm-2652p4i"
           # Chip-independent logic (word flash, MAC address/confirm mapping);
           # the chip feature only builds for the target.
           - name: STM32WB HAL
@@ -3091,40 +3099,56 @@ jobs:
         with:
           workspaces: examples/cc26x2-ncp
           key: thumbv7em-cc26x2-ncp-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('examples/cc26x2-ncp/Cargo.lock', 'products/cc26x2-ncp/link/**', 'cc26x2-hal/link/**') }}
-      - name: Build CC2652P7 NCP (release)
+      - name: Build CC2652P7 NCP (release; USB dongle and RF-BM-2652P4I gateway radio)
         working-directory: examples/cc26x2-ncp
-        run: cargo build --release --locked
+        run: |
+          cargo build --release --locked
+          cargo build --release --locked --no-default-features --features rf-bm-2652p4i \
+            --target-dir target/rf-bm-2652p4i
       - name: Clippy CC2652P7 NCP
         working-directory: examples/cc26x2-ncp
-        run: cargo clippy --release --locked --target thumbv7em-none-eabihf -- -D warnings
-      - name: Layout, CCFG and stack gates, size report
         run: |
-          ELF=examples/cc26x2-ncp/target/thumbv7em-none-eabihf/release/cc26x2-ncp
-          OBJCOPY=$(find "$(rustc --print sysroot)" -name llvm-objcopy -print -quit)
-          python3 examples/cc26x2-router/tools/verify-layout.py --chip cc2652p7 --layout ncp "$ELF"
+          cargo clippy --release --locked --target thumbv7em-none-eabihf -- -D warnings
+          cargo clippy --release --locked --target thumbv7em-none-eabihf --no-default-features \
+            --features rf-bm-2652p4i --target-dir target/rf-bm-2652p4i -- -D warnings
+      - name: Layout, CCFG and stack gates, images, size report
+        run: |
           NM=$(find "$(rustc --print sysroot)" -name llvm-nm -print -quit)
-          SYMS="$("$NM" --demangle "$ELF")"
-          if grep -Eq 'aes::soft|SoftwareAes' <<<"$SYMS"; then
-            echo "CC2652P7 NCP still links software AES" >&2
-            exit 1
-          fi
-          if ! grep -q 'Cc26x2HardwareAes128' <<<"$SYMS"; then
-            echo "CC2652P7 NCP is missing the CRYPTO engine AES backend" >&2
-            exit 1
-          fi
-          # Static stack budget (boot composition, main task, nested
-          # interrupts, dyn-future polls resolved) against the RAM left above
-          # .uninit.
-          LLVM_BIN_DIR="$(dirname "$NM")" python3 tools/esp32-ncp-stack-gate.py \
-            "$ELF" @tools/cc26x2-ncp-stack-gate.args
-          "$OBJCOPY" -O ihex "$ELF" examples/cc26x2-ncp/target/cc26x2-ncp-cc2652p7.hex
-          ./tools/firmware-size-report.sh cc26x2-ncp-cc2652p7 "$ELF" examples/cc26x2-ncp/target/cc26x2-ncp-cc2652p7.size.json
+          OUT=examples/cc26x2-ncp/target
+          for variant in "cc2652p7:$OUT/thumbv7em-none-eabihf/release/cc26x2-ncp" \
+                         "rf-bm-2652p4i:$OUT/rf-bm-2652p4i/thumbv7em-none-eabihf/release/cc26x2-ncp"; do
+            name="${variant%%:*}"; ELF="${variant#*:}"
+            python3 examples/cc26x2-router/tools/verify-layout.py --chip cc2652p7 --layout ncp "$ELF"
+            SYMS="$("$NM" --demangle "$ELF")"
+            if grep -Eq 'aes::soft|SoftwareAes' <<<"$SYMS"; then
+              echo "CC2652P7 NCP ($name) still links software AES" >&2
+              exit 1
+            fi
+            if ! grep -q 'Cc26x2HardwareAes128' <<<"$SYMS"; then
+              echo "CC2652P7 NCP ($name) is missing the CRYPTO engine AES backend" >&2
+              exit 1
+            fi
+            # Static stack budget (boot composition, main task, nested
+            # interrupts, dyn-future polls resolved) against the RAM left
+            # above .uninit.
+            LLVM_BIN_DIR="$(dirname "$NM")" python3 tools/esp32-ncp-stack-gate.py \
+              "$ELF" @tools/cc26x2-ncp-stack-gate.args
+            # Flashable images: Intel HEX (application + CCFG) and the full
+            # 704 KiB flash image (NV windows erased, CCFG last); the CCFG
+            # must keep the ROM bootloader on the board's DIO15 backdoor.
+            python3 tools/ncp-release/esp_release.py ti --elf "$ELF" --id "cc26x2-ncp-$name" \
+              --title "CC2652P7 ZRHP NCP ($name)" --stem "cc26x2-ncp-$name" \
+              --application-end 0x86000 --backdoor-dio 15 --install "TI ROM bootloader" --out "$OUT/ti"
+            cp "$OUT/ti/cc26x2-ncp-$name.hex" "$OUT/ti/cc26x2-ncp-$name.bin" "$OUT/"
+            ./tools/firmware-size-report.sh "cc26x2-ncp-$name" "$ELF" "$OUT/cc26x2-ncp-$name.size.json"
+          done
       - name: Upload CC2652P7 NCP firmware
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cc26x2-ncp-firmware
           path: |
             examples/cc26x2-ncp/target/cc26x2-ncp-*.hex
+            examples/cc26x2-ncp/target/cc26x2-ncp-*.bin
             examples/cc26x2-ncp/target/cc26x2-ncp-*.size.json
           if-no-files-found: error
 

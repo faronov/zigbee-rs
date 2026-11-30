@@ -1141,8 +1141,13 @@ impl<M: MacDriver> ZdoLayer<M> {
     ///
     /// `Ok(Some(request))` means the request is well formed, authorized, and
     /// targets this device, so the runtime must execute it even if transmitting
-    /// `Mgmt_Leave_rsp` fails. `Ok(None)` is a valid authorized request for a
-    /// different device; `Err` is malformed or unauthorized.
+    /// `Mgmt_Leave_rsp` fails. `Ok(None)` is a valid authorized request this
+    /// device does not execute (answered `NOT_SUPPORTED`): one for a different
+    /// device, or one asking a PAN coordinator to leave its own network. A
+    /// coordinator ignores Leave requests (R22 §3.6.1.10.3.1, the NWK command
+    /// this asks the NLME to act out); it leaves only on a local request, so a
+    /// joined node cannot take the network down. `Err` is malformed or
+    /// unauthorized.
     pub fn classify_mgmt_leave_request(
         &self,
         src: ShortAddress,
@@ -1156,11 +1161,10 @@ impl<M: MacDriver> ZdoLayer<M> {
             return Err(ZdoError::InvalidData);
         }
         let local_ieee = self.nwk().nib().ieee_address;
-        if request.device_address == [0; 8] || request.device_address == local_ieee {
-            Ok(Some(request))
-        } else {
-            Ok(None)
-        }
+        let executed_here = (request.device_address == [0; 8]
+            || request.device_address == local_ieee)
+            && self.nwk().device_type() != zigbee_nwk::DeviceType::Coordinator;
+        Ok(executed_here.then_some(request))
     }
 
     #[cfg(any(not(feature = "end-device"), feature = "router"))]
@@ -1894,6 +1898,36 @@ mod tests {
         let (cluster, body) = last_zdp_tx(&zdo).expect("Mgmt_Leave_rsp");
         assert_eq!(cluster, crate::MGMT_LEAVE_RSP);
         assert_eq!(body.as_slice(), &[0x42, ZdpStatus::Success as u8]);
+    }
+
+    /// A PAN coordinator does not leave its own network on a remote
+    /// Mgmt_Leave_req (with or without rejoin): it answers NOT_SUPPORTED and
+    /// the runtime is not asked to act on it.
+    #[test]
+    #[cfg(feature = "router")]
+    fn coordinator_refuses_mgmt_leave_of_itself() {
+        let mut zdo = test_zdo_for(DeviceType::Coordinator);
+        for (device, flags) in [([0u8; 8], 0x80u8), (LOCAL_IEEE, 0x00), (LOCAL_IEEE, 0xC0)] {
+            let mut payload = [0u8; 10];
+            payload[0] = 0x42;
+            payload[1..9].copy_from_slice(&device);
+            payload[9] = flags;
+            assert!(matches!(
+                zdo.classify_mgmt_leave_request(ShortAddress(0x1234), &payload[1..]),
+                Ok(None)
+            ));
+            block_on(zdo.handle_indication(&unicast(crate::MGMT_LEAVE_REQ, &payload))).unwrap();
+            let (cluster, body) = last_zdp_tx(&zdo).expect("Mgmt_Leave_rsp");
+            assert_eq!(cluster, crate::MGMT_LEAVE_RSP);
+            assert_eq!(body.as_slice(), &[0x42, ZdpStatus::NotSupported as u8]);
+        }
+        let router = test_zdo_for(DeviceType::Router);
+        let mut payload = [0u8; 9];
+        payload[8] = 0x80;
+        assert!(matches!(
+            router.classify_mgmt_leave_request(ShortAddress::COORDINATOR, &payload),
+            Ok(Some(_))
+        ));
     }
 
     #[test]

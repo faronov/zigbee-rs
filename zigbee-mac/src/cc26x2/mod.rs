@@ -100,7 +100,7 @@ impl<const D: i8> Cc26x2RadioPhy<D> {
     /// Wrap a started radio. `eui64` is the factory address in over-the-air
     /// order (`cc26x2_hal::chip::Identity::eui64`).
     pub fn new(radio: Radio, trng: Trng, eui64: IeeeAddress) -> Result<Self, PhyError> {
-        let (min, max) = rf::settings::range(cc26x2_hal::chip::HIGH_PA);
+        let (min, max) = radio.tx_power_range();
         if D < min || D > max {
             return Err(PhyError::Unsupported);
         }
@@ -239,7 +239,7 @@ impl<const D: i8> RadioPhy for Cc26x2RadioPhy<D> {
     const POLL_ACK_REPORT: crate::PollAckReport = crate::PollAckReport::Exact;
 
     fn capabilities(&self) -> PhyCapabilities {
-        let (min, max) = rf::settings::range(cc26x2_hal::chip::HIGH_PA);
+        let (min, max) = self.radio.tx_power_range();
         PhyCapabilities {
             hardware_auto_ack: true,
             hardware_address_filter: true,
@@ -459,6 +459,7 @@ fn map_error(error: RadioError) -> PhyError {
     match error {
         RadioError::InvalidChannel => PhyError::InvalidChannel,
         RadioError::FrameTooLong => PhyError::FrameTooLong,
+        RadioError::Unsupported => PhyError::Unsupported,
         RadioError::Power
         | RadioError::Doorbell(_)
         | RadioError::Op(_)

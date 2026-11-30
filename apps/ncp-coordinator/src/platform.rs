@@ -176,6 +176,15 @@ pub trait NcpPlatform {
 
     // ── Counters (spec 7.8) ─────────────────────────────────────────
 
+    /// Main-stack use measured by stack painting, since boot: reported as
+    /// `stack_high_water` (`0x0709`) and `stack_size` (`0x070A`) in the
+    /// queues group (bit 6). `None`: the platform does not paint its stack
+    /// (the counters are absent). Not zeroed by `DIAG_RESET_COUNTERS`: the
+    /// paint below the live stack is not renewed.
+    fn stack_usage(&self) -> Option<StackUsage> {
+        None
+    }
+
     /// Platform counters of the `DIAG_GET_COUNTERS` groups in `group_mask`
     /// (MAC/radio, group bit 1, `0x02xx`), each as `sink(id, value)` in id
     /// order. Called twice per response (count, then encode): the values
@@ -183,6 +192,16 @@ pub trait NcpPlatform {
     fn visit_counters(&self, _group_mask: u8, _sink: &mut dyn FnMut(u16, u32)) {}
     /// `DIAG_RESET_COUNTERS` for the groups in `group_mask`.
     fn reset_counters(&mut self, _group_mask: u8) {}
+}
+
+/// [`NcpPlatform::stack_usage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackUsage {
+    /// Deepest main-stack use since boot, in bytes (painted words found
+    /// overwritten, from the stack limit up).
+    pub high_water: u32,
+    /// Size of the main stack region in bytes.
+    pub size: u32,
 }
 
 /// A product with none of the optional services.

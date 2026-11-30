@@ -150,6 +150,9 @@ def parser() -> argparse.ArgumentParser:
                         "vtable/function-pointer literals (Thumb)")
     p.add_argument("--resolved-max", type=_int,
                    help="reviewed ceiling of the resolved bound (task + extra + irq)")
+    p.add_argument("--resolved-min-gap", type=_int,
+                   help="the resolved bound must also fit the stack with this many "
+                        "bytes to spare")
     return p
 
 
@@ -416,7 +419,7 @@ def check_graph(args, disasm: str, stack_bytes: int, report: Report,
             report.failures.append(f"chain {name}: {value} B over its {budget} B budget: "
                                    f"{graph.path(address)}")
 
-    if args.resolve_indirect or args.resolved_max is not None:
+    if args.resolve_indirect or args.resolved_max is not None or args.resolved_min_gap is not None:
         if read_word is None:
             report.failures.append("resolved: no ELF words to resolve indirect calls")
             return
@@ -433,6 +436,10 @@ def check_graph(args, disasm: str, stack_bytes: int, report: Report,
         if args.resolved_max is not None and r["total"] > args.resolved_max:
             report.failures.append(
                 f"resolved: {r['total']} B over its reviewed {args.resolved_max} B ceiling")
+        resolved_gap = stack_bytes - r["total"]
+        if args.resolved_min_gap is not None and resolved_gap < args.resolved_min_gap:
+            report.failures.append(
+                f"resolved: gap {resolved_gap} B below the {args.resolved_min_gap} B minimum")
 
 
 def run(args, symbols: dict[str, int], disasm: str, read_word=None) -> Report:

@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use ncp_coordinator_app::platform::{
-    FwBegin, FwImage, FwSlot, NcpPlatform, PlatformError, slot_state,
+    FwBegin, FwImage, FwSlot, NcpPlatform, PlatformError, StackUsage, slot_state,
 };
 use ncp_coordinator_app::port::CoordinatorPort;
 use ncp_coordinator_app::tc::{TcApp, TcPort};
@@ -392,6 +392,12 @@ impl NcpPlatform for FakePlatform {
         if group_mask & 0x02 != 0 {
             self.mac_tx = 0;
         }
+    }
+    fn stack_usage(&self) -> Option<StackUsage> {
+        Some(StackUsage {
+            high_water: 21_196,
+            size: 26_400,
+        })
     }
 }
 
@@ -2729,6 +2735,14 @@ fn energy_scan_tx_power_and_stack_counters() {
     let mut ids: Vec<u16> = all.iter().map(|(id, _)| *id).collect();
     ids.dedup();
     assert_eq!(ids.len(), all.len());
+    // The platform's painted-stack high-water mark closes the queues group.
+    let queues = host.request(&DiagGetCounters { group_mask: 0x40 });
+    exchange!();
+    let queues = counter_values(host.response(queues));
+    assert_eq!(
+        queues[queues.len() - 2..],
+        [(0x0709, 21_196), (0x070A, 26_400)]
+    );
 }
 
 fn neighbour_beacon(channel: u8, src: u16) -> zigbee_mac::primitives::PanDescriptor {
