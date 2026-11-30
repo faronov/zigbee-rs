@@ -44,8 +44,11 @@ mod radio_phy;
 use crate::esp_aes::{AesDriver, AesRegisters};
 
 pub use crate::esp_aes::AesEngineError;
+pub use crate::esp_phy_track::PhyTrackStats;
 pub use esp_radio::ieee802154::SuspendError;
-pub use radio_phy::{DEFAULT_TX_POWER_DBM, ESP_PENDING_RX, EspRadioPhy, EspSoftMac};
+pub use radio_phy::{
+    DEFAULT_TX_POWER_DBM, ESP_PENDING_RX, EspRadioPhy, EspSoftMac, phy_track_stats,
+};
 #[cfg(feature = "esp-parent")]
 pub use radio_phy::{
     ESP_ACK_PENDING_SOURCES, ESP_PARENT_ASSOCIATIONS, ESP_PARENT_EVENTS, EspParentStats,

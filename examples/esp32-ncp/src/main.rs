@@ -479,6 +479,7 @@ async fn run(
         lab::tick(host);
         radio_watch(now_us());
         radio_stats(now_us());
+        phy_track_log(now_us());
         #[cfg(feature = "transport-uart")]
         uart_stats(now_us(), host);
         // Trial window without FW_CONFIRM: the previous image is selected
@@ -621,6 +622,33 @@ fn radio_stats(now_us: u64) {
             stats.tx_errors
         );
     }
+}
+
+/// PHY temperature tracking (ESP-IDF's 1 s PLL/TX-gain correction, see
+/// `zigbee_mac::esp::phy_track_stats`) 60 s after boot and then every
+/// 10 minutes (LOG endpoint): calls, deferrals (radio busy when due), the
+/// last and longest call and the largest delay past the due time. Out of
+/// line for the same reason as `radio_stats`.
+#[inline(never)]
+fn phy_track_log(now_us: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    use portable_atomic::AtomicU64;
+    const FIRST_US: u64 = 60_000_000;
+    const PERIOD_US: u64 = 600_000_000;
+    static NEXT_US: AtomicU64 = AtomicU64::new(FIRST_US);
+    if now_us < NEXT_US.load(Relaxed) {
+        return;
+    }
+    NEXT_US.store(now_us + PERIOD_US, Relaxed);
+    let stats = zigbee_mac::esp::phy_track_stats();
+    log::info!(
+        "[RADIO] phy-track {} deferred {} last {} us max {} us late-max {} us",
+        stats.tracks,
+        stats.deferred,
+        stats.last_us,
+        stats.max_us,
+        stats.max_late_us
+    );
 }
 
 /// `DIAG_GET_COUNTERS` MAC group (`product::radio::MacCounters` order).
