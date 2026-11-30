@@ -193,6 +193,137 @@ class GeckoTest(unittest.TestCase):
                 REL.core_version(bad)
 
 
+P7_FLASH = 0xB0000
+P7_CCFG = P7_FLASH - 88
+
+
+def ccfg_words(bl_config=0xC5FE_0FC5, image_valid=0, protect=0xFFFF_FFFF):
+    """The RF-BM-2652P4I / ZBDongle-P CCFG with optional damage."""
+    words = [0x0180_0000, 0xFFC0_0010, 0x0058_FFFD, 0xF1BB_FFFF] + [0xFFFF_FFFF] * 8
+    words += [bl_config, 0xFFFF_FFFF, 0xFFFF_FF00, 0xFFC5_C500, 0xFF00_0000, image_valid]
+    words += [protect, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF]
+    return struct.pack("<22I", *words)
+
+
+def elf32(segments):
+    """A minimal little-endian ELF32 with one PT_LOAD per `(paddr, bytes)`."""
+    header_size, ph_size = 52, 32
+    offset = header_size + ph_size * len(segments)
+    headers, bodies = b"", b""
+    for paddr, body in segments:
+        headers += struct.pack("<IIIIIIII", 1, offset + len(bodies), paddr, paddr,
+                               len(body), len(body), 5, 4)
+        bodies += body
+    ident = b"\x7fELF" + bytes([1, 1, 1]) + bytes(9)
+    header = ident + struct.pack("<HHIIIIIHHHHHH", 2, 40, 1, 0, header_size, 0, 0,
+                                 header_size, ph_size, len(segments), 40, 0, 0)
+    return header + headers + bodies
+
+
+def p7_elf(version="0.1.6", ccfg=None, extra=()):
+    app = b"\x00\x40\x02\x20" + b"\x11" * 60 + f"zigbee-rs {version}".encode()
+    return elf32([(0, app), (0x2000_0000, b"\x22" * 16), *extra,
+                  (P7_CCFG, ccfg if ccfg is not None else ccfg_words())])
+
+
+def ti_args(elf, out, version="0.1.6", ident="cc2652p7-rf-bm-2652p4i-ncp"):
+    return argparse.Namespace(
+        elf=str(elf), id=ident, title="RF-BM-2652P4I", stem=f"zrhp-ncp-{ident}-{version}",
+        chip_family="CC2652P7", flash_size=P7_FLASH, application_end=0x86000, backdoor_dio=15,
+        install="TI ROM bootloader", out=str(out), expect_version=version)
+
+
+def parse_ihex(text):
+    memory, upper = {}, 0
+    for line in text.split():
+        body = bytes.fromhex(line[1:])
+        assert sum(body) & 0xFF == 0, line
+        length, address, kind, data = body[0], (body[1] << 8) | body[2], body[3], body[4:-1]
+        assert len(data) == length
+        if kind == 4:
+            upper = struct.unpack(">H", data)[0] << 16
+        elif kind == 0:
+            for i, byte in enumerate(data):
+                memory[upper + address + i] = byte
+    return memory
+
+
+class TiImageTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def describe(self, elf_bytes, **kwargs):
+        elf = self.dir / "cc26x2-ncp"
+        elf.write_bytes(elf_bytes)
+        out = self.dir / "ti"
+        with mock.patch("builtins.print"):
+            REL.cmd_ti(ti_args(elf, out, **kwargs))
+        return out, json.loads((out / "ti.json").read_text())
+
+    def test_hex_and_full_image_carry_the_application_and_the_ccfg(self):
+        out, entries = self.describe(p7_elf())
+        (entry,) = entries
+        self.assertEqual(entry["ccfg"]["bl_config"], "0xC5FE0FC5")
+        self.assertEqual((entry["ccfg"]["backdoor_dio"], entry["ccfg"]["backdoor_active_low"]), (15, True))
+        image = (out / entry["files"]["bin"]["name"]).read_bytes()
+        self.assertEqual(len(image), P7_FLASH)
+        self.assertEqual(image[P7_CCFG:], ccfg_words())
+        self.assertEqual(image[:4], b"\x00\x40\x02\x20")
+        self.assertEqual(set(image[0x100:P7_CCFG]), {0xFF}, "NV windows erased")
+        memory = parse_ihex((out / entry["files"]["hex"]["name"]).read_text())
+        self.assertEqual(max(memory), P7_FLASH - 1)
+        self.assertTrue(all(image[a] == v for a, v in memory.items()))
+        self.assertNotIn(0x2000_0000, memory, "RAM segments are not flashed")
+        self.assertEqual(entry["files"]["bin"]["offset"], 0)
+        self.assertEqual(entry["files"]["bin"]["sha256"], hashlib.sha256(image).hexdigest())
+
+    def test_a_ccfg_that_would_lock_the_bootloader_is_refused(self):
+        for name, ccfg in [
+            ("bootloader disabled", ccfg_words(bl_config=0x00FF_FFFF)),
+            ("backdoor disabled", ccfg_words(bl_config=0xC5FE_0F00)),
+            ("other backdoor pin", ccfg_words(bl_config=0xC5FE_0DC5)),
+            ("backdoor active high", ccfg_words(bl_config=0xC5FF_0FC5)),
+            ("image not valid at 0", ccfg_words(image_valid=0x1000)),
+            ("write protection", ccfg_words(protect=0xFFFF_FFFE)),
+        ]:
+            with self.subTest(name), self.assertRaises(REL.ReleaseError):
+                self.describe(p7_elf(ccfg=ccfg))
+        with self.assertRaises(REL.ReleaseError):
+            self.describe(elf32([(0, b"\x00" * 64)]))  # no CCFG
+        self.assertFalse((self.dir / "ti" / "ti.json").exists())
+
+    def test_application_inside_the_nv_windows_or_a_wrong_version_is_refused(self):
+        with self.assertRaises(REL.ReleaseError):
+            self.describe(p7_elf(extra=[(0x86000, b"\x33" * 16)]))
+        with self.assertRaises(REL.ReleaseError):
+            self.describe(p7_elf(version="0.1.5"))
+
+    def test_ti_images_are_release_assets_but_not_boards(self):
+        out, _ = self.describe(p7_elf())
+        esp = ManifestTest.esp_board(self, "0.1.6")
+        args = argparse.Namespace(
+            dirs=[str(esp)], gecko=None, ti=[str(out)], out=str(self.dir / "dist"),
+            tag="ncp-v0.1.6", version="0.1.6", commit="c" * 40, repository="faronov/zigbee-rs",
+            date="2026-11-30T00:00:00Z", toolchain=None)
+        with mock.patch("builtins.print"):
+            REL.cmd_manifest(args)
+        manifest = json.loads((self.dir / "dist/release-manifest.json").read_text())
+        self.assertEqual([b["id"] for b in manifest["boards"]], ["esp32h2-devkit-ncp"])
+        (ti,) = manifest["ti_images"]
+        for item in ti["files"].values():
+            self.assertTrue((self.dir / "dist" / item["name"]).exists())
+        self.assertIn(ti["files"]["bin"]["name"], (self.dir / "dist/SHA256SUMS").read_text())
+        # A TI image of another version (no ESP board in the way).
+        args.dirs, args.version, args.tag = [], "0.1.7", "ncp-v0.1.7"
+        with self.assertRaises(REL.ReleaseError) as refused:
+            REL.cmd_manifest(args)
+        self.assertIn("cc2652p7-rf-bm-2652p4i-ncp", str(refused.exception))
+
+
 class ManifestTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

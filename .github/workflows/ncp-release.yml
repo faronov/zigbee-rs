@@ -11,8 +11,11 @@ name: NCP release
 # blank otadata, app and the FW_* update file. It also carries Gecko
 # bootloader images for the SONOFF Dongle Max's EFR32MG24 (the Dongle-M ZRHP
 # NCP GBL and the NV clear GBL; listed under `gecko_images`, never in the
-# web flasher, which cannot reach that chip), release-manifest.json (the web
-# flasher's input) and SHA256SUMS. The hand-written notes come from
+# web flasher, which cannot reach that chip), the CC2652P7 NCP for
+# RF-BM-2652P4I gateways (HamGeek HMG-01 Plus, ZigStar UZG-01 v0.2+: Intel
+# HEX and full flash image for the TI ROM bootloader, listed under
+# `ti_images`), release-manifest.json (the web flasher's input) and
+# SHA256SUMS. The hand-written notes come from
 # docs/releases/<tag without pre-release suffix>.md. Builds are
 # reproducible from the tag: pinned toolchains and espflash, --locked, no
 # build cache, SOURCE_DATE_EPOCH and ZRHP_BUILD_ID from the commit (the
@@ -46,6 +49,7 @@ on:
             - examples/cc26x2-ncp/Cargo.toml
             - examples/efr32mg24-ncp/Cargo.toml
             - products/efr32mg24/Cargo.toml
+            - products/cc26x2-ncp/Cargo.toml
 
 permissions:
     contents: read
@@ -59,6 +63,8 @@ env:
     ESP_PHY_RUST_TOOLCHAIN: nightly-2026-08-01
     # EFR32MG24 images: the toolchain ci.yml builds and tests them with.
     MG24_RUST_TOOLCHAIN: nightly-2026-03-23
+    # CC2652P7 images: likewise (ci.yml RUST_TOOLCHAIN).
+    CC26X2_RUST_TOOLCHAIN: nightly-2026-03-23
     ESPFLASH_VERSION: 4.5.0
     IMGTOOL_VERSION: 2.4.0
 
@@ -215,9 +221,53 @@ jobs:
                   path: out/gecko/
                   if-no-files-found: error
 
+    ti:
+        # CC2652P7 radios of RF-BM-2652P4I gateways (HamGeek HMG-01 Plus,
+        # ZigStar UZG-01 v0.2+): written through the chip's serial ROM
+        # bootloader (the gateway's ESP32 firmware, cc2538-bsl, TI Flash
+        # Programmer 2). The CCFG keeps that bootloader on DIO15 (checked).
+        name: CC2652P7 (RF-BM-2652P4I gateways) TI images
+        needs: meta
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+            - uses: dtolnay/rust-toolchain@master
+              with:
+                  toolchain: ${{ env.CC26X2_RUST_TOOLCHAIN }}
+                  targets: thumbv7em-none-eabihf
+                  components: rust-src, llvm-tools
+            - name: Build the RF-BM-2652P4I ZRHP NCP
+              working-directory: examples/cc26x2-ncp
+              run: |
+                  cargo +"$CC26X2_RUST_TOOLCHAIN" build --release --locked \
+                    --no-default-features --features rf-bm-2652p4i --target-dir target/rf-bm-2652p4i
+            - name: Gates, images and description
+              env:
+                  VERSION: ${{ needs.meta.outputs.version }}
+              run: |
+                  set -euo pipefail
+                  ELF=examples/cc26x2-ncp/target/rf-bm-2652p4i/thumbv7em-none-eabihf/release/cc26x2-ncp
+                  NM=$(find "$(rustc +"$CC26X2_RUST_TOOLCHAIN" --print sysroot)" -name llvm-nm -print -quit)
+                  python3 examples/cc26x2-router/tools/verify-layout.py --chip cc2652p7 --layout ncp "$ELF"
+                  LLVM_BIN_DIR="$(dirname "$NM")" python3 tools/esp32-ncp-stack-gate.py \
+                    "$ELF" @tools/cc26x2-ncp-stack-gate.args
+                  python3 tools/ncp-release/esp_release.py ti --elf "$ELF" \
+                    --id cc2652p7-rf-bm-2652p4i-ncp \
+                    --title "RF-BM-2652P4I gateways (HamGeek HMG-01 Plus, ZigStar UZG-01 v0.2+), CC2652P7: ZRHP NCP" \
+                    --stem "zrhp-ncp-cc2652p7-rf-bm-2652p4i-$VERSION" \
+                    --application-end 0x86000 --backdoor-dio 15 \
+                    --install "TI ROM bootloader (backdoor DIO15): the gateway's Zigbee flash function with the .bin, or cc2538-bsl / TI Flash Programmer 2 over USB in the gateway's USB mode; erases the Z-Stack network (take a coordinator backup first)" \
+                    --out out/ti --expect-version "$VERSION"
+                  cat out/ti/ti.json
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: ti-cc2652p7
+                  path: out/ti/
+                  if-no-files-found: error
+
     release:
         name: GitHub release
-        needs: [meta, build, gecko]
+        needs: [meta, build, gecko, ti]
         runs-on: ubuntu-latest
         permissions:
             contents: write
@@ -234,6 +284,10 @@ jobs:
               with:
                   name: gecko-mg24
                   path: gecko/mg24
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ti-cc2652p7
+                  path: ti/cc2652p7
             - name: Release manifest and checksums
               env:
                   VERSION: ${{ needs.meta.outputs.version }}
@@ -241,8 +295,10 @@ jobs:
               run: |
                   set -euo pipefail
                   toolchain=$(jq -cn --arg rust "$ESP_PHY_RUST_TOOLCHAIN" --arg espflash "$ESPFLASH_VERSION" \
-                    --arg rust_efr32 "$MG24_RUST_TOOLCHAIN" '{rust: $rust, espflash: $espflash, rust_efr32: $rust_efr32}')
-                  python3 tools/ncp-release/esp_release.py manifest --dirs boards/ncp-* --gecko gecko/mg24 --out dist \
+                    --arg rust_efr32 "$MG24_RUST_TOOLCHAIN" --arg rust_cc26x2 "$CC26X2_RUST_TOOLCHAIN" \
+                    '{rust: $rust, espflash: $espflash, rust_efr32: $rust_efr32, rust_cc26x2: $rust_cc26x2}')
+                  python3 tools/ncp-release/esp_release.py manifest --dirs boards/ncp-* --gecko gecko/mg24 \
+                    --ti ti/cc2652p7 --out dist \
                     --tag "$TAG" --version "$VERSION" --commit "$GITHUB_SHA" \
                     --date "$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
                     --toolchain "$toolchain"
@@ -281,6 +337,18 @@ jobs:
                           writes = ", ".join(f"{p['start']}..{p['end']}" for p in g["program"])
                           ident = f"{g['app_version']} / `{g['build_id']}`" if g["kind"] == "application" else "maintenance (no application)"
                           print(f"| {g['title']} | `{g['file']['name']}` | {writes} | {ident} |")
+                  ti = m.get("ti_images", [])
+                  if ti:
+                      print("\n**CC2652P7 gateways (RF-BM-2652P4I: HamGeek HMG-01 Plus, ZigStar UZG-01 v0.2+):** "
+                            "images for the TI ROM bootloader, not in the web flasher. Flashing, TX power and the way "
+                            "back to Z-Stack: https://faronov.github.io/zigbee-rs/platform-guides/cc26x2.html "
+                            "(\"RF-BM-2652P4I gateways\"). Not yet run on hardware.\n")
+                      print("| Image | Full flash image (from 0x0, erases the network) | Intel HEX (application + CCFG) | CCFG bootloader |")
+                      print("|---|---|---|---|")
+                      for t in ti:
+                          c = t["ccfg"]
+                          print(f"| {t['title']} | `{t['files']['bin']['name']}` | `{t['files']['hex']['name']}` | "
+                                f"`BL_CONFIG {c['bl_config']}`, backdoor DIO{c['backdoor_dio']} active low |")
                   print("\nVerify downloads with `SHA256SUMS`. `release-manifest.json` describes every image (offsets, layout, versions).\n")
                   EOF
                   prev=$(git tag --list 'ncp-v*' --sort=-v:refname | grep -vx "$TAG" | head -1 || true)

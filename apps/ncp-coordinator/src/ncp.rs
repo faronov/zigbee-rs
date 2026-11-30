@@ -2893,6 +2893,10 @@ fn visit_counters<C: CoordinatorPort, P: NcpPlatform>(
         ] {
             sink(id, value);
         }
+        if let Some(stack) = platform.stack_usage() {
+            sink(0x0709, stack.high_water);
+            sink(0x070A, stack.size);
+        }
     }
     crate::gp::visit_counters(group_mask, sink);
 }

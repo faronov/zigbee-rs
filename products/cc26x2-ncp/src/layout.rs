@@ -59,7 +59,7 @@ const _: () = {
     assert!((NV_START as usize).is_multiple_of(SECTOR_SIZE));
 };
 
-#[cfg(feature = "cc2652p7-dongle")]
+#[cfg(any(feature = "cc2652p7-dongle", feature = "rf-bm-2652p4i"))]
 const _: () = {
     assert!(FLASH_SIZE == 704 * 1024);
     // link/memory-cc2652p7.x

@@ -3304,7 +3304,7 @@ impl<M: MacDriver> NwkLayer<M> {
                             NwkLifecyclePersistence::SecurityState
                         },
                     )
-                } else if src == self.nib.parent_address {
+                } else if self.is_parent(src) {
                     self.parent_leave_ends_membership(leave.remove_children)
                         .then_some(NwkLifecyclePersistence::SecurityState)
                 } else {
@@ -3728,6 +3728,13 @@ impl<M: MacDriver> NwkLayer<M> {
             || (self.device_type == DeviceType::Router && src == ShortAddress::COORDINATOR)
     }
 
+    /// Whether `src` is this device's parent. Only a unicast parent counts:
+    /// a coordinator, or a router whose parent left, has none (0xFFFF), so a
+    /// Leave indication with that source address cannot end its membership.
+    fn is_parent(&self, src: ShortAddress) -> bool {
+        is_unicast_address(self.nib.parent_address) && src == self.nib.parent_address
+    }
+
     /// Whether our parent's Leave *indication* ends our own membership.
     ///
     /// R22 §3.6.1.10.3: an end device whose parent left must find a new
@@ -3810,7 +3817,7 @@ impl<M: MacDriver> NwkLayer<M> {
         // through it are stale from now on.
         #[cfg(feature = "router")]
         self.forget_routes_for(src);
-        if src == self.nib.parent_address {
+        if self.is_parent(src) {
             if !self.parent_leave_ends_membership(leave.remove_children) {
                 // The router stays on the network with its keys and address.
                 // The departed parent's address may be reassigned, so it must
@@ -8127,6 +8134,37 @@ mod tests {
             })
         );
         assert!(!nwk.is_joined());
+    }
+
+    /// A coordinator has no parent (`parent_address` 0xFFFF): a Leave
+    /// indication carrying that source address, even one removing children,
+    /// neither ends its membership nor asks the runtime for a rejoin, and a
+    /// Leave request is ignored (R22 §3.6.1.10.3.1).
+    #[test]
+    fn coordinator_has_no_parent_to_lose() {
+        let mut nwk = node(DeviceType::Coordinator, ShortAddress::COORDINATOR);
+        nwk.nib.parent_address = ShortAddress(0xFFFF);
+        let leave = crate::frames::LeaveCommand {
+            remove_children: true,
+            ..LEAVE_INDICATION
+        };
+        let (persistence, outcome) = deliver_leave(
+            &mut nwk,
+            ShortAddress(0xFFFF),
+            ShortAddress::BROADCAST_RX_ON_WHEN_IDLE,
+            leave,
+        );
+        assert_eq!((persistence, outcome), (None, None));
+        assert!(nwk.is_joined());
+
+        let (persistence, outcome) = deliver_leave(
+            &mut nwk,
+            ShortAddress(0x1234),
+            ShortAddress::COORDINATOR,
+            leave_request(true),
+        );
+        assert_eq!((persistence, outcome), (None, None));
+        assert!(nwk.is_joined());
     }
 
     /// An end device always needs a new parent once its parent left.

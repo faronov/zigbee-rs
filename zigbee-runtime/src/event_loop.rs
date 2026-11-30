@@ -210,6 +210,12 @@ pub enum StartError {
 /// Typed router application frontends therefore materialize only their allowed
 /// join future even though the legacy generic tick remains device-type aware.
 pub(crate) trait ActionStartup<R: crate::role::DeviceRole> {
+    /// Whether this startup path can recover by a secured NWK rejoin. A
+    /// PAN coordinator has no parent to rejoin through: its tick never
+    /// awaits the rejoin sequence, so that future (the deepest stack chain
+    /// of the coordinator tick) is not linked into coordinator images.
+    const REJOIN: bool = true;
+
     fn start<M: MacDriver>(
         device: &mut crate::ZigbeeDevice<M, R>,
     ) -> impl Future<Output = Result<u16, StartError>>;
@@ -221,6 +227,29 @@ pub(crate) trait ActionStartup<R: crate::role::DeviceRole> {
     where
         M: MacDriver,
         S: crate::security_store::SecurityStateStore;
+
+    /// The secured-rejoin recovery of the storeless tick. Selected through
+    /// the marker, like the fresh start, so a path without rejoin
+    /// ([`Self::REJOIN`] false) never instantiates the rejoin future: a
+    /// const-false branch would not remove it, the coroutine keeps every
+    /// await point it was written with.
+    fn retry_rejoin<M: MacDriver>(
+        device: &mut crate::ZigbeeDevice<M, R>,
+    ) -> impl Future<Output = TickResult> {
+        device.retry_secure_rejoin()
+    }
+
+    /// [`Self::retry_rejoin`] for the store-backed tick.
+    fn retry_rejoin_with_security_store<'a, M, S>(
+        device: &'a mut crate::ZigbeeDevice<M, R>,
+        store: &'a mut S,
+    ) -> impl Future<Output = Result<TickResult, crate::security_store::SecurityStoreError>> + 'a
+    where
+        M: MacDriver,
+        S: crate::security_store::SecurityStateStore,
+    {
+        device.retry_secure_rejoin_with_security_store(store)
+    }
 }
 
 pub(crate) struct DynamicActionStartup;
@@ -270,6 +299,27 @@ impl<R: crate::role::DeviceRole> ActionStartup<R> for SteeringActionStartup {
 
 #[cfg(any(feature = "router", test))]
 impl<R: crate::role::ParentRole> ActionStartup<R> for CoordinatorActionStartup {
+    const REJOIN: bool = false;
+
+    /// Never awaited (the callers check [`ActionStartup::REJOIN`] first);
+    /// a ready future, so no rejoin code is linked into coordinator images.
+    fn retry_rejoin<M: MacDriver>(
+        _device: &mut crate::ZigbeeDevice<M, R>,
+    ) -> impl Future<Output = TickResult> {
+        core::future::ready(TickResult::Idle)
+    }
+
+    fn retry_rejoin_with_security_store<'a, M, S>(
+        _device: &'a mut crate::ZigbeeDevice<M, R>,
+        _store: &'a mut S,
+    ) -> impl Future<Output = Result<TickResult, crate::security_store::SecurityStoreError>> + 'a
+    where
+        M: MacDriver,
+        S: crate::security_store::SecurityStateStore,
+    {
+        core::future::ready(Ok(TickResult::Idle))
+    }
+
     fn start<M: MacDriver>(
         device: &mut crate::ZigbeeDevice<M, R>,
     ) -> impl Future<Output = Result<u16, StartError>> {
@@ -813,8 +863,8 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
             // folded into the join arm rather than into an unreachable branch
             // so no panic path is linked for a state that cannot occur.
             UserAction::Join | UserAction::Toggle => {
-                if self.secure_rejoin_pending() {
-                    return self.retry_secure_rejoin().await;
+                if A::REJOIN && self.secure_rejoin_pending() {
+                    return A::retry_rejoin(self).await;
                 }
                 log::info!("[Runtime] User action: Join");
                 match A::start(self).await {
@@ -835,9 +885,13 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
                 }
             }
 
-            UserAction::Rejoin => {
+            UserAction::Rejoin if A::REJOIN => {
                 log::info!("[Runtime] User action: Rejoin");
-                self.retry_secure_rejoin().await
+                A::retry_rejoin(self).await
+            }
+            UserAction::Rejoin => {
+                log::warn!("[Runtime] User action: Rejoin refused (PAN coordinator)");
+                TickResult::Idle
             }
             UserAction::Leave => {
                 log::info!("[Runtime] User action: Leave");

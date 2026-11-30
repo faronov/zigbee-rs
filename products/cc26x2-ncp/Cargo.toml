@@ -3,7 +3,7 @@ name = "cc26x2-ncp-product"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "ZRHP network co-processor product for CC2652P7 / CC2652P USB dongles"
+description = "ZRHP network co-processor product for CC2652P7 USB dongles and RF-BM-2652P4I gateway radios"
 repository = "https://github.com/faronov/zigbee-rs"
 publish = false
 
@@ -11,6 +11,8 @@ publish = false
 default = ["cc2652p7-dongle"]
 # Board variant (memory map, CCFG); exactly one.
 cc2652p7-dongle = ["cc26x2-dongle/cc2652p7-dongle"]
+# RF-BM-2652P4I radio of the HMG-01 Plus / UZG-01 class ESP32 gateways.
+rf-bm-2652p4i = ["cc26x2-dongle/rf-bm-2652p4i"]
 zbdongle-p = ["cc26x2-dongle/zbdongle-p"]
 
 [dependencies]

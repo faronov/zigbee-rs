@@ -196,6 +196,7 @@ not boot; the release notes list the commands for that release.
 | `…-fw-signed.bin` (NCP) | `FW_*` update over ZRHP, signed for the NCP's trusted key |
 | `efr32mg24-ncp-sonoff-dongle-m.gbl` (NCP, 0.1.3 on) | ZRHP NCP for the SONOFF Dongle Max's EFR32MG24, for its Gecko bootloader (UART XMODEM, e.g. the hub's NCP update); not on this page |
 | `efr32mg24-nv-clear.gbl` (NCP, 0.1.3 on) | erases the NCP's NV window `0x08158000..0x08180000` (no application record): installed before the stock EmberZNet GBL on the way back |
+| `zrhp-ncp-cc2652p7-rf-bm-2652p4i-<version>.bin` / `.hex` (NCP, 0.1.7 on) | ZRHP NCP for the CC2652P7 radio (RF-star RF-BM-2652P4I) of HamGeek HMG-01 Plus, ZigStar UZG-01 v0.2+ and similar gateways, for the TI ROM bootloader: the full 704 KiB flash image from `0x0` (NV erased, CCFG at the end) and the Intel HEX (application + CCFG); not on this page ([flashing](../platform-guides/cc26x2.md#rf-bm-2652p4i-gateways-hamgeek-hmg-01-plus-zigstar-uzg-01)) |
 | `release-manifest.json` | machine-readable description (below) |
 | `SHA256SUMS` | SHA-256 of every asset |
 
@@ -266,6 +267,15 @@ over ZRHP; flashing over USB is not affected.
     "app_version": "0.1.3",               // application images only: the ZRHP firmware version,
     "gecko_version": "0.1.3",             // and the Gecko word (MAJOR.MINOR.PATCH, no suffix)
     "build_id": "<16 hex>"
+  }],
+  "ti_images": [{                         // NCP only; the page ignores it
+    "id": "cc2652p7-rf-bm-2652p4i-ncp", "title": "…", "chip_family": "CC2652P7",
+    "kind": "application", "app_version": "0.1.7", "install": "TI ROM bootloader (backdoor DIO15): …",
+    "flash_size": "0xb0000", "application_end": "0x709cc",
+    "ccfg": {"bl_config": "0xC5FE0FC5", "backdoor_dio": 15, "backdoor_active_low": true,
+             "mode_conf": "0xF1BBFFFF"},
+    "files": {"hex": {"name": "….hex", "size": …, "sha256": "…"},
+              "bin": {"name": "….bin", "offset": 0, "size": 720896, "sha256": "…"}}
   }]
 }
 ```
@@ -282,7 +292,12 @@ equal the release version, pre-release suffix included. The Gecko
 application version word (`0xMMmmpp00`) has no room for a suffix, so it
 must equal the release's `MAJOR.MINOR.PATCH`: a `0.2.0-rc.1` image carries
 `0.2.0` there. The Gecko bootloader therefore cannot tell a release
-candidate from its final release. Hub manifests add `components` (e.g. the bundled bridge version)
+candidate from its final release. `ti_images` lists TI CC26x2 images for
+the chip's serial ROM bootloader, also kept out of `boards`. The tooling
+builds both files from the ELF and refuses an image whose CCFG would
+disable that bootloader or its backdoor, uses another backdoor pin than the
+board's (DIO15, active low), write-protects a sector or is not valid at
+address 0, and an application that reaches the NV windows. Hub manifests add `components` (e.g. the bundled bridge version)
 and, once the hub speaks Improv Serial, `improv` (`firmware` name and wait
 time) for ESP Web Tools. A board with `"web_install": false` (default
 `true`) is never installed through ESP Web Tools; `flash` then lists the

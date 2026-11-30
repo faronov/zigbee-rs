@@ -7,8 +7,12 @@ publish = false
 autobins = false
 
 # zigbee-rs ZRHP v1 network co-processor (coordinator + Trust Center + GP
-# combo) for CC2652P7 USB dongles; the host link is the dongle's UART.
-#   cargo build --release
+# combo) for CC2652P7 radios behind a UART bridge; the host link is the
+# board's UART.
+#   cargo build --release                                   # CC2652P7 USB dongle
+#   cargo build --release --no-default-features \
+#     --features rf-bm-2652p4i --target-dir target/rf-bm-2652p4i
+#                                    # HMG-01 Plus / UZG-01 (RF-BM-2652P4I)
 [[bin]]
 name = "cc26x2-ncp"
 path = "src/main.rs"
@@ -16,10 +20,13 @@ path = "src/main.rs"
 [features]
 default = ["cc2652p7-dongle"]
 cc2652p7-dongle = ["cc26x2-ncp-product/cc2652p7-dongle", "cc26x2-dongle/cc2652p7-dongle"]
+rf-bm-2652p4i = ["cc26x2-ncp-product/rf-bm-2652p4i", "cc26x2-dongle/rf-bm-2652p4i"]
 
 [dependencies]
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
-cortex-m-rt = { version = "0.7", features = ["device"] }
+# `paint-stack`: the reset handler fills the main stack with 0xCCCCCCCC, so
+# the NCP reports its high-water mark to the host (DIAG counters 0x0709/0x070A).
+cortex-m-rt = { version = "0.7", features = ["device", "paint-stack"] }
 cc26x2-hal = { path = "../../cc26x2-hal", features = ["rt", "time-driver", "uart-host-rings"] }
 cc26x2-dongle = { path = "../../boards/cc26x2-dongle", default-features = false }
 cc26x2-ncp-product = { path = "../../products/cc26x2-ncp", default-features = false }

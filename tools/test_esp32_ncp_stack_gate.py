@@ -239,6 +239,15 @@ class CortexMStackGateTests(unittest.TestCase):
         report = arm_run(ARM_SYMBOLS, None, "--resolved-max", str(total - 1))
         self.assertTrue(any(f.startswith("resolved:") for f in report.failures))
 
+    def test_resolved_bound_must_fit_with_the_minimum_gap(self):
+        report = arm_run(ARM_SYMBOLS, None, "--resolved-min-gap", "-1000000")
+        self.assertEqual(report.failures, [])
+        line = next(line for line in report.lines if line.startswith("resolved:"))
+        gap = int(line.split("(gap ")[1].split(" B")[0])
+        self.assertEqual(arm_run(ARM_SYMBOLS, None, "--resolved-min-gap", str(gap)).failures, [])
+        report = arm_run(ARM_SYMBOLS, None, "--resolved-min-gap", str(gap + 1))
+        self.assertTrue(any(f.startswith("resolved: gap") for f in report.failures))
+
     def test_checked_in_args_file_parses(self):
         path = SCRIPT.parent / "cc26x2-ncp-stack-gate.args"
         args = GATE.parser().parse_args(["dummy.elf", f"@{path}"])
@@ -246,6 +255,8 @@ class CortexMStackGateTests(unittest.TestCase):
                          ("_stack_end", "_stack_start", ["__euninit"]))
         self.assertEqual(args.guard, 0)
         self.assertTrue(args.resolve_indirect)
+        # The resolved bound (dyn-future polls included) must fit the stack.
+        self.assertGreaterEqual(args.resolved_min_gap, 2048)
         self.assertEqual(len(args.entry), 2)
         self.assertTrue(args.chain_budget)
 
