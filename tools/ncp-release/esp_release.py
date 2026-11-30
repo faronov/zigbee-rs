@@ -11,6 +11,14 @@ with the web flasher (`tools/flasher_site.py`); it is documented in the book
     esp_release.py sign --dir DIR --key PEM --version V
     esp_release.py gecko --gbl GBL --id ID --title T --kind application|maintenance --out DIR [--expect-version V]
     esp_release.py manifest --dirs DIR... [--gecko DIR...] --out DIR --tag TAG --version V --commit SHA ...
+    esp_release.py sign-manifest --dir DIST --key PEM
+
+`sign-manifest` writes `release-manifest.json.sig` (Ed25519 over the
+manifest's exact bytes, with OpenSSL 3; the manifest names every file's
+SHA-256) and lists it in SHA256SUMS: `{"alg": "ed25519", "key_id": "<16 hex
+digits: SHA-256 of the raw public key, first 8 bytes>", "signature":
+"<base64>"}`. zigbee-rs-hub's online update check verifies it (the same
+format as its own releases, faronov/zigbee-rs-hub tools/sign-manifest.py).
 
 Gecko bootloader images (EFR32 GBL files, for boards such as the SONOFF
 Dongle Max whose MG24 is only reachable through its Gecko bootloader) are
@@ -397,6 +405,30 @@ def cmd_sign(args: argparse.Namespace) -> None:
     (directory / "board.json").write_text(json.dumps(entry, indent=2) + "\n")
 
 
+def cmd_sign_manifest(args: argparse.Namespace) -> None:
+    """Sign `release-manifest.json` (Ed25519, see the module docs)."""
+    import base64
+
+    openssl = os.environ.get("OPENSSL", "openssl")
+    out = Path(args.dir)
+    manifest = out / "release-manifest.json"
+    der = subprocess.run([openssl, "pkey", "-in", args.key, "-pubout", "-outform", "DER"],
+                         check=True, capture_output=True).stdout
+    prefix = bytes.fromhex("302a300506032b6570032100")
+    if len(der) != 44 or not der.startswith(prefix):
+        raise ReleaseError("the manifest signing key is not an Ed25519 key")
+    signature = subprocess.run([openssl, "pkeyutl", "-sign", "-inkey", args.key, "-rawin", "-in", str(manifest)],
+                               check=True, capture_output=True).stdout
+    if len(signature) != 64:
+        raise ReleaseError(f"openssl gave a {len(signature)}-byte signature")
+    sig = out / "release-manifest.json.sig"
+    sig.write_text(json.dumps({"alg": "ed25519", "key_id": hashlib.sha256(der[12:]).digest()[:8].hex(),
+                               "signature": base64.b64encode(signature).decode()}) + "\n")
+    names = sorted(p.name for p in out.iterdir() if p.is_file() and p.name != "SHA256SUMS")
+    (out / "SHA256SUMS").write_text("".join(f"{sha256(out / n)}  {n}\n" for n in names))
+    print(f"{sig}: key {json.loads(sig.read_text())['key_id']}")
+
+
 def unsigned_update(entry: dict) -> dict:
     """Without a signing key the update file is the plain app image, which
     only development firmware (`dev-unsigned-fw`) accepts over `FW_*`."""
@@ -510,6 +542,10 @@ def main() -> None:
     p.add_argument("--date")
     p.add_argument("--toolchain", help="JSON object with the pinned tool versions")
     p.set_defaults(func=cmd_manifest)
+    p = sub.add_parser("sign-manifest", help="sign release-manifest.json (Ed25519) and list the signature in SHA256SUMS")
+    p.add_argument("--dir", required=True)
+    p.add_argument("--key", required=True, help="PEM Ed25519 private key")
+    p.set_defaults(func=cmd_sign_manifest)
     p = sub.add_parser("boards", help="print the board matrix as JSON (workflow matrix)")
     p.set_defaults(func=lambda _: print(json.dumps(BOARDS)))
     args = parser.parse_args()

@@ -24,6 +24,12 @@ name: NCP release
 # uploaded as the `ncp-release-dry-run` artifact; nothing is signed,
 # published or deployed.
 #
+# release-manifest.json.sig (`esp_release.py sign-manifest`: Ed25519 over
+# the manifest, which names every file's SHA-256) when the repository secret
+# RELEASE_MANIFEST_SIGNING_KEY (a PEM Ed25519 private key) exists; the
+# zigbee-rs-hub online update check verifies it with the public key compiled
+# into the hub. Without it the release is unsigned (a warning). Not in a dry run.
+#
 # FW_* update files are signed only when the repository secret
 # NCP_FW_SIGNING_KEY (PEM, ECDSA P-256, the key behind
 # bootloaders/keys/own-ec-p256.xy.hex) exists. Without it the update file is
@@ -247,6 +253,20 @@ jobs:
                     --date "$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
                     --toolchain "$toolchain"
                   ls -l dist
+            - name: Sign the release manifest
+              if: needs.meta.outputs.dry_run != 'true'
+              env:
+                  RELEASE_MANIFEST_SIGNING_KEY: ${{ secrets.RELEASE_MANIFEST_SIGNING_KEY }}
+              run: |
+                  set -euo pipefail
+                  if [ -z "$RELEASE_MANIFEST_SIGNING_KEY" ]; then
+                    echo "::warning::RELEASE_MANIFEST_SIGNING_KEY is not set: release-manifest.json is not signed (zigbee-rs-hub reports the release as unsigned)"
+                    exit 0
+                  fi
+                  key="$RUNNER_TEMP/manifest-key.pem"
+                  (umask 077 && printf '%s\n' "$RELEASE_MANIFEST_SIGNING_KEY" >"$key")
+                  trap 'rm -f "$key"' EXIT
+                  python3 tools/ncp-release/esp_release.py sign-manifest --dir dist --key "$key"
             - name: Release notes
               env:
                   VERSION: ${{ needs.meta.outputs.version }}
@@ -281,7 +301,8 @@ jobs:
                           writes = ", ".join(f"{p['start']}..{p['end']}" for p in g["program"])
                           ident = f"{g['app_version']} / `{g['build_id']}`" if g["kind"] == "application" else "maintenance (no application)"
                           print(f"| {g['title']} | `{g['file']['name']}` | {writes} | {ident} |")
-                  print("\nVerify downloads with `SHA256SUMS`. `release-manifest.json` describes every image (offsets, layout, versions).\n")
+                  print("\nVerify downloads with `SHA256SUMS`. `release-manifest.json` describes every image (offsets, layout, versions); "
+                        "`release-manifest.json.sig`, when present, is its Ed25519 signature.\n")
                   EOF
                   prev=$(git tag --list 'ncp-v*' --sort=-v:refname | grep -vx "$TAG" | head -1 || true)
                   echo "previous tag: ${prev:-none}"

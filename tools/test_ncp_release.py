@@ -2,11 +2,13 @@
 version sources, Gecko bootloader images and the release manifest."""
 
 import argparse
+import base64
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -279,6 +281,61 @@ class ManifestTest(unittest.TestCase):
         (gecko / "efr32mg24-nv-clear.gbl").write_bytes(clear_gbl() + b"\xff\xff\xff\xff")
         with self.assertRaises(REL.ReleaseError):
             self.manifest([self.esp_board("0.1.3")], [gecko])
+
+
+def openssl_ed25519():
+    try:
+        return subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519"], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+@unittest.skipUnless(openssl_ed25519(), "OpenSSL with Ed25519 is not available")
+class ManifestSignatureTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.dist = self.dir / "dist"
+        self.dist.mkdir()
+        (self.dist / "release-manifest.json").write_text('{"tag": "ncp-v0.1.3"}\n')
+        (self.dist / "app.bin").write_bytes(b"app")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def key(self, *algorithm):
+        path = self.dir / "key.pem"
+        subprocess.run(["openssl", "genpkey", *algorithm, "-out", str(path)], check=True, capture_output=True)
+        return path
+
+    def sign(self, key):
+        with mock.patch("builtins.print"):
+            REL.cmd_sign_manifest(argparse.Namespace(dir=str(self.dist), key=str(key)))
+
+    def test_signature_verifies_and_is_listed(self):
+        key = self.key("-algorithm", "ed25519")
+        self.sign(key)
+        sig = json.loads((self.dist / "release-manifest.json.sig").read_text())
+        pub = subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-outform", "DER"],
+                             check=True, capture_output=True).stdout
+        self.assertEqual(sig["alg"], "ed25519")
+        self.assertEqual(sig["key_id"], hashlib.sha256(pub[12:]).digest()[:8].hex())
+        raw = self.dir / "sig.bin"
+        raw.write_bytes(base64.b64decode(sig["signature"]))
+        verify = ["openssl", "pkeyutl", "-verify", "-inkey", str(key), "-rawin",
+                  "-in", str(self.dist / "release-manifest.json"), "-sigfile", str(raw)]
+        self.assertEqual(subprocess.run(verify, capture_output=True).returncode, 0)
+        (self.dist / "release-manifest.json").write_text('{"tag": "ncp-v0.1.4"}\n')
+        self.assertNotEqual(subprocess.run(verify, capture_output=True).returncode, 0)
+        sums = dict(reversed(line.split("  ")) for line in (self.dist / "SHA256SUMS").read_text().splitlines())
+        self.assertEqual(sorted(sums), ["app.bin", "release-manifest.json", "release-manifest.json.sig"])
+        self.assertEqual(sums["release-manifest.json.sig"],
+                         hashlib.sha256((self.dist / "release-manifest.json.sig").read_bytes()).hexdigest())
+
+    def test_other_key_types_are_refused(self):
+        with self.assertRaises(REL.ReleaseError):
+            self.sign(self.key("-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"))
+        self.assertFalse((self.dist / "release-manifest.json.sig").exists())
 
 
 class VersionsTest(unittest.TestCase):
