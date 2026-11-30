@@ -79,6 +79,7 @@ const RADIO_EVENTS_DISABLED: usize = RADIO + 0x110;
 const RADIO_EVENTS_CRCOK: usize = RADIO + 0x130;
 const RADIO_EVENTS_CRCERROR: usize = RADIO + 0x134;
 const RADIO_EVENTS_FRAMESTART: usize = RADIO + 0x138;
+const RADIO_EVENTS_EDEND: usize = RADIO + 0x13C;
 const RADIO_EVENTS_CCAIDLE: usize = RADIO + 0x144;
 const RADIO_EVENTS_CCABUSY: usize = RADIO + 0x148;
 const RADIO_EVENTS_TXREADY: usize = RADIO + 0x154;
@@ -100,11 +101,15 @@ const RADIO_CRCINIT: usize = RADIO + 0x53C;
 const RADIO_STATE: usize = RADIO + 0x550;
 const RADIO_MODECNF0: usize = RADIO + 0x650;
 const RADIO_SFD: usize = RADIO + 0x660;
+const RADIO_EDCNT: usize = RADIO + 0x664;
+const RADIO_EDSAMPLE: usize = RADIO + 0x668;
 const RADIO_CCACTRL: usize = RADIO + 0x66C;
 const RADIO_POWER: usize = RADIO + 0xFFC;
 
 const SHORT_END_DISABLE: u32 = 1 << 1;
 const SHORT_RXREADY_CCASTART: u32 = 1 << 11;
+const SHORT_READY_EDSTART: u32 = 1 << 15;
+const SHORT_EDEND_DISABLE: u32 = 1 << 16;
 const SHORT_CCAIDLE_TXEN: u32 = 1 << 12;
 const SHORT_CCABUSY_DISABLE: u32 = 1 << 13;
 const SHORT_TXREADY_START: u32 = 1 << 18;
@@ -113,6 +118,7 @@ const SHORT_PHYEND_DISABLE: u32 = 1 << 20;
 
 const SHORTS_RX: u32 = SHORT_RXREADY_START | SHORT_END_DISABLE;
 const SHORTS_TX_ACK: u32 = SHORT_TXREADY_START | SHORT_PHYEND_DISABLE;
+const SHORTS_ED: u32 = SHORT_READY_EDSTART | SHORT_EDEND_DISABLE;
 const SHORTS_CCA_TX: u32 = SHORT_RXREADY_CCASTART
     | SHORT_CCABUSY_DISABLE
     | SHORT_CCAIDLE_TXEN
@@ -136,6 +142,10 @@ const CRCPOLY_IEEE802154: u32 = 0x0001_1021;
 const SFD_IEEE802154: u32 = 0xA7;
 /// MODECNF0.RU = Fast (40 µs ramp-up), DTX = B1 — as in Nordic's driver.
 const MODECNF0_FAST_RAMP_UP: u32 = 1;
+/// One energy-detect iteration: 8 symbol periods (PS 6.20.12.4).
+const ED_ITERATION_US: u32 = 128;
+/// `EDCNT` is 21 bits wide.
+const ED_MAX_ITERATIONS: u32 = 1 << 21;
 /// Nordic 802.15.4 driver defaults: ED mode, ED threshold 0x14,
 /// correlator threshold 45, correlator limit 2.
 const CCACTRL_DEFAULT: u32 = (2 << 24) | (45 << 16) | (0x14 << 8);
@@ -258,6 +268,8 @@ enum Mode {
     AckTx,
     /// CCA-gated transmission of the TX buffer.
     Tx,
+    /// Energy detection (`READY → EDSTART`, `EDEND → DISABLE`).
+    Ed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +290,9 @@ struct Shared {
     awaiting_ack: Option<u8>,
     ack_received: Option<bool>,
     tx_outcome: Option<TxOutcome>,
+    /// `EDSAMPLE` of a completed energy detection; `Some(None)` when the
+    /// radio was disabled before `EDEND`.
+    ed_result: Option<Option<u8>>,
     rx_end: u32,
     ack_txen_at: u32,
     ack_frame_pending: bool,
@@ -298,6 +313,7 @@ impl Shared {
             awaiting_ack: None,
             ack_received: None,
             tx_outcome: None,
+            ed_result: None,
             rx_end: 0,
             ack_txen_at: 0,
             ack_frame_pending: false,
@@ -388,7 +404,41 @@ impl Shared {
                 self.rx_or_off();
                 true
             }
+            Mode::Ed => {
+                let sample = (read(RADIO_EVENTS_EDEND) != 0).then(|| read(RADIO_EDSAMPLE) as u8);
+                write(RADIO_EVENTS_EDEND, 0);
+                self.ed_result = Some(sample);
+                self.rx_or_off();
+                true
+            }
         }
+    }
+
+    /// Start an energy detection of `iterations` x 128 µs on the current
+    /// channel. An Imm-Ack or a transmission in progress makes it busy; a
+    /// reception in progress is abandoned (the caller is scanning).
+    fn begin_ed(&mut self, iterations: u32) -> Result<(), PhyError> {
+        self.recover_stalled_ack();
+        if matches!(self.mode, Mode::AckTx | Mode::Tx | Mode::Ed) {
+            return Err(PhyError::ChannelBusy);
+        }
+        if self.sleeping {
+            return Err(PhyError::Hardware);
+        }
+        if !self.halt() {
+            return Err(PhyError::Hardware);
+        }
+        for event in [RADIO_EVENTS_READY, RADIO_EVENTS_EDEND] {
+            write(event, 0);
+        }
+        clear_event(RADIO_EVENTS_DISABLED);
+        write(RADIO_EDCNT, iterations.clamp(1, ED_MAX_ITERATIONS) - 1);
+        write(RADIO_SHORTS, SHORTS_ED);
+        self.mode = Mode::Ed;
+        self.ed_result = None;
+        compiler_fence(Ordering::SeqCst);
+        write(RADIO_TASKS_RXEN, 1);
+        Ok(())
     }
 
     fn on_rx_end(&mut self) -> bool {
@@ -520,7 +570,7 @@ impl Shared {
     fn begin_tx(&mut self, frame: &[u8], ack: Option<u8>) -> Result<(), PhyError> {
         self.recover_stalled_ack();
         match self.mode {
-            Mode::AckTx | Mode::Tx => return Err(self.busy()),
+            Mode::AckTx | Mode::Tx | Mode::Ed => return Err(self.busy()),
             Mode::Rx => {
                 let state = read(RADIO_STATE);
                 // A frame is being received, or its end is still pending in
@@ -646,6 +696,16 @@ pub struct NrfIsrRadioPhy<'a, R: RngInstance> {
     _end: PeripheralRef<'a, peripherals::PPI_CH27>,
     rng: Rng<'a, R>,
     aes: NrfAesState,
+    /// `phyTransmitPower` of the initial PIB and of every `MLME-RESET`.
+    default_tx_power: i8,
+}
+
+/// `RADIO.TXPOWER` values the PHY programs (dBm).
+fn is_tx_power_step(dbm: i8) -> bool {
+    matches!(
+        dbm,
+        -40 | -30 | -20 | -16 | -12 | -8 | -4 | 0 | 2 | 3 | 4 | 5 | 6 | 7 | 8
+    )
 }
 
 /// Parent-role resources of the nRF router MAC: 8 queued MAC commands,
@@ -730,7 +790,19 @@ impl<'a, R: RngInstance> NrfIsrRadioPhy<'a, R> {
             _end: end,
             rng,
             aes: NrfAesState::new(),
+            default_tx_power: 0,
         }
+    }
+
+    /// Start at, and reset to, `dbm` instead of the IEEE default 0 dBm (a
+    /// product whose RF path was characterised at another output, e.g. a
+    /// coordinator at the radio's +8 dBm). `dbm` must be a `TXPOWER` step.
+    pub fn with_default_tx_power(mut self, dbm: i8) -> Result<Self, PhyError> {
+        if !is_tx_power_step(dbm) {
+            return Err(PhyError::Unsupported);
+        }
+        self.default_tx_power = dbm;
+        Ok(self)
     }
 
     /// Consume the unique ECB token and install hardware AES after both
@@ -756,33 +828,40 @@ impl<'a, R: RngInstance> NrfIsrRadioPhy<'a, R> {
         u32::from_le_bytes(entropy)
     }
 
-    fn pib(&mut self) -> MacPib {
+    fn pib(&mut self) -> Result<MacPib, MacError> {
         let seed = self.random_u32();
-        MacPib::new(Self::read_ficr_ieee(), seed as u8, (seed >> 8) as u8)
+        let mut pib = MacPib::new(Self::read_ficr_ieee(), seed as u8, (seed >> 8) as u8);
+        if self.default_tx_power != 0 {
+            pib.set(
+                crate::PibAttribute::PhyTransmitPower,
+                crate::PibValue::I8(self.default_tx_power),
+            )
+            .map_err(|_| MacError::InvalidParameter)?;
+        }
+        Ok(pib)
     }
 
     /// Build the router [`NrfRouterMac`]. Install the AES engine first.
     #[inline(never)]
     pub fn into_parent_mac(mut self) -> Result<NrfRouterMac<'a, R>, MacError> {
-        let pib = self.pib();
+        let pib = self.pib()?;
         SoftMacCore::new_custom(self, pib)
     }
 
     /// Build the end-device [`NrfIsrSoftMac`]. Install the AES engine first.
     #[inline(never)]
     pub fn into_soft_mac(mut self) -> Result<NrfIsrSoftMac<'a, R>, MacError> {
-        let pib = self.pib();
+        let pib = self.pib()?;
         SoftMacCore::new_custom(self, pib)
     }
 
     /// Snapshot of the RADIO handler's diagnostic counters.
     pub fn counters(&self) -> NrfRadioCounters {
-        with_shared(|shared| shared.counters)
+        radio_counters()
     }
 
-    /// Wait (bounded) for an in-flight Imm-Ack, then run `f` with the
-    /// receiver stopped, and resume receiving if it was running.
-    fn reconfigure<T>(&mut self, f: impl FnOnce(&mut Shared) -> T) -> T {
+    /// Wait (bounded) until no Imm-Ack is armed or on air.
+    fn drain_ack() {
         const ACK_DRAIN_US: u32 = 2_000;
         let started = timer_now();
         while with_shared(|shared| shared.mode == Mode::AckTx)
@@ -790,8 +869,14 @@ impl<'a, R: RngInstance> NrfIsrRadioPhy<'a, R> {
         {
             core::hint::spin_loop();
         }
+    }
+
+    /// Wait (bounded) for an in-flight Imm-Ack, then run `f` with the
+    /// receiver stopped, and resume receiving if it was running.
+    fn reconfigure<T>(&mut self, f: impl FnOnce(&mut Shared) -> T) -> T {
+        Self::drain_ack();
         with_shared(|shared| {
-            let was_receiving = matches!(shared.mode, Mode::Rx | Mode::AckTx);
+            let was_receiving = matches!(shared.mode, Mode::Rx | Mode::AckTx | Mode::Ed);
             if was_receiving {
                 shared.halt();
             }
@@ -921,6 +1006,45 @@ impl Drop for TxGuard {
     }
 }
 
+/// Stops an energy detection whose future is dropped or timed out, and
+/// resumes reception when it is needed.
+struct EdGuard {
+    armed: bool,
+}
+
+impl EdGuard {
+    fn disarm(mut self) {
+        self.armed = false;
+        with_shared(|shared| {
+            if shared.mode == Mode::Ed {
+                shared.halt();
+                shared.rx_or_off();
+            }
+        });
+    }
+}
+
+impl Drop for EdGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            with_shared(|shared| {
+                shared.ed_result = None;
+                if shared.mode == Mode::Ed {
+                    shared.halt();
+                    shared.rx_or_off();
+                }
+            });
+        }
+    }
+}
+
+/// Snapshot of the RADIO handler's diagnostic counters (the same as
+/// [`NrfIsrRadioPhy::counters`], for code that does not own the PHY, such
+/// as a network co-processor's counter report).
+pub fn radio_counters() -> NrfRadioCounters {
+    with_shared(|shared| shared.counters)
+}
+
 /// Clears `receive_active` when a receive future completes or is dropped.
 struct ReceiveGuard;
 
@@ -1014,10 +1138,7 @@ impl<R: RngInstance> RadioPhy for NrfIsrRadioPhy<'_, R> {
     }
 
     fn set_tx_power(&mut self, dbm: i8) -> Result<(), PhyError> {
-        if !matches!(
-            dbm,
-            -40 | -30 | -20 | -16 | -12 | -8 | -4 | 0 | 2 | 3 | 4 | 5 | 6 | 7 | 8
-        ) {
+        if !is_tx_power_step(dbm) {
             return Err(PhyError::Unsupported);
         }
         // TXPOWER is the two's-complement dBm value; it is latched at the
@@ -1026,8 +1147,32 @@ impl<R: RngInstance> RadioPhy for NrfIsrRadioPhy<'_, R> {
         Ok(())
     }
 
-    async fn energy_detect(&mut self, _duration_us: u32) -> Result<u8, PhyError> {
-        Err(PhyError::Unsupported)
+    /// Peak energy over `duration_us` (128 µs iterations, at least one) on
+    /// the current channel, as `EDSAMPLE * ED_RSSISCALE` (4) saturated at
+    /// 255: the scale of the received LQI ([`crate::lqi::nrf_from_hardware`],
+    /// `P[dBm] = -92 + value / 4`). The receiver is off meanwhile and
+    /// resumes afterwards when it is needed.
+    async fn energy_detect(&mut self, duration_us: u32) -> Result<u8, PhyError> {
+        let iterations = (duration_us / ED_ITERATION_US).clamp(1, ED_MAX_ITERATIONS);
+        let timeout_us = u64::from(iterations) * u64::from(ED_ITERATION_US) + 2_000;
+        Self::drain_ack();
+        with_shared(|shared| shared.begin_ed(iterations))?;
+        let guard = EdGuard { armed: true };
+        let done = poll_fn(|cx| {
+            WAKER.register(cx.waker());
+            match with_shared(|shared| shared.ed_result.take()) {
+                Some(sample) => Poll::Ready(sample),
+                None => Poll::Pending,
+            }
+        });
+        let sample = match select(done, Timer::after_micros(timeout_us)).await {
+            Either::First(sample) => sample,
+            Either::Second(()) => None,
+        };
+        guard.disarm();
+        sample
+            .map(crate::lqi::nrf_from_hardware)
+            .ok_or(PhyError::Hardware)
     }
 
     fn set_address_filter(&mut self, filter: Option<PhyAddressFilter>) -> Result<(), PhyError> {
@@ -1070,6 +1215,10 @@ impl<R: RngInstance> RadioPhy for NrfIsrRadioPhy<'_, R> {
         } else {
             Err(PhyError::Hardware)
         }
+    }
+
+    fn default_tx_power_dbm(&self) -> i8 {
+        self.default_tx_power
     }
 
     fn wake(&mut self) -> Result<(), PhyError> {

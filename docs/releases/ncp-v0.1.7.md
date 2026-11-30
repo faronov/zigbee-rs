@@ -47,14 +47,52 @@ and hosts written for 0.1.6 keep working.
   boot's use. The counters are new IDs in an existing group; hosts that do
   not know them ignore them.
 
+## New: nRF52840 NCP
+
+ZRHP NCP images for nRF52840 boards (`examples/nrf52840-ncp`), at the full
+capacity of the ESP32-H2 NCP (256 Trust Center devices):
+
+- **nRF52840 DK** (PCA10056) over the J-Link virtual COM port, 1 000 000
+  baud without flow control (`.hex`), or over its "nRF USB" port (`.hex`);
+- **Nordic nRF52840 Dongle** (PCA10059) over USB CDC-ACM, an nRF5 SDK DFU
+  package for its stock bootloader (`.zip`, `nrfutil dfu usb-serial`);
+- **Makerdiary MDK USB Dongle** and **nice!nano-compatible ProMicro /
+  SuperMini** boards over USB CDC-ACM (`.uf2`).
+
+They are listed under `nrf_images` in `release-manifest.json`; the web
+flasher does not install them (installation: nRF platform guide, "ZRHP
+network co-processor"). The network lives in a 160 KiB NV window below the
+board's bootloader, which no application update touches. The nRF radio
+gained energy detection (`NWK_ENERGY_SCAN`, formation's channel choice),
+the platform reports TX power steps (−40…+8 dBm), radio counters
+(`0x0201`/`0x0203`/`0x0207`) and the painted stack's high-water mark
+(`0x0709`/`0x070A`, as the CC2652P7 NCP).
+
+- **J-Link VCOM.** The DK's J-Link OB corrupts host → NCP USB transfers
+  longer than 64 bytes while its mass storage is enabled. Hosts write at
+  most 64 bytes per transfer, or disable the probe's mass storage once
+  (J-Link Commander `MSDDisable`). Its hardware flow control can stay
+  stuck after a host closes the port with NCP output pending, so the DK
+  image runs without it.
+
 ## Validation
 
 - **Host-tested:** the coordinator's refusal of Mgmt_Leave and rejoin (ZDO,
   NWK, runtime tick), the TX power steps of both CC2652P7 boards, the stack
   paint scan and its counters, the TI release images (CCFG checks, HEX and
   full image).
+- **Tested on hardware (nRF52840 DK, VCOM image):** on a Linux PC with
+  `tools/zrhp-host` and zigbee-rs-hub 0.4.4: ZRHP sessions and echo floods
+  at 1 Mbaud (0 bad frames), formation with the energy scan, permit join,
+  reset/resume with advancing frame counters, an update keeping the
+  network, the hub's backup, re-formation, scans and TX power; the painted
+  stack: 33,064 B of 76,252 B used. No device has joined through it yet.
 - **Not yet run on hardware:** the CC2652P7 NCP (dongle and RF-BM-2652P4I
-  gateway images); the first run is planned on a HamGeek HMG-01 Plus.
+  gateway images); the first run is planned on a HamGeek HMG-01 Plus. The
+  nRF52840 USB CDC-ACM images (every dongle, the DK's nRF USB port), the
+  PCA10059 DFU and the UF2 installs, the AT2401C front end.
 - **Images** (local build, against 0.1.6): CC2652P7 NCP +1,340 B flash
   (461,088 B; gateway image 461,104 B), +64 B static RAM (121,120 B; the
-  stack is 26,336 B). The CC2652P router image is 88 B smaller.
+  stack is 26,336 B). The CC2652P router image is 88 B smaller. nRF52840
+  NCP (new): DK 464,280 B flash, 185,892 B static RAM, 76,252 B stack;
+  USB images 474,480–474,536 B flash, 175,332 B static RAM.

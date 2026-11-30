@@ -1,0 +1,38 @@
+# nRF52840 ZRHP network co-processor
+
+zigbee-rs coordinator, Trust Center and Green Power combo speaking ZRHP v1
+to a host (Zigbee2MQTT/zigpy adapters, `zigbee-rs-hub`), for nRF52840
+boards. The composition root; the product (`products/nrf52840-ncp`) owns
+the memory maps, the NV journals, the host transports, transmit power, the
+watchdog and the fault record. See the platform guide,
+`docs/book/src/platform-guides/nrf.md` ("ZRHP network co-processor").
+
+| feature | board | host link | image |
+|---|---|---|---|
+| `dk` (default) | nRF52840 DK (PCA10056) | J-Link VCOM, 1 000 000 baud, no flow control | `.hex` (J-Link) |
+| `dk-usb` | nRF52840 DK | USB CDC-ACM on "nRF USB" | `.hex` (J-Link) |
+| `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | DFU `.zip` (stock open bootloader) |
+| `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle | USB CDC-ACM | `.uf2` |
+| `promicro` | nice!nano-compatible ProMicro / SuperMini | USB CDC-ACM | `.uf2` |
+
+`fem-at2401c` adds the DK's AT2401C front-end add-on (hardware-unverified).
+
+```bash
+cargo +nightly-2026-03-23 build --release --locked
+cargo +nightly-2026-03-23 build --release --locked --no-default-features \
+  --features mdk-dongle --target-dir target/mdk-dongle
+python3 tools/verify-layout.py --board mdk-dongle --usb \
+  target/mdk-dongle/thumbv7em-none-eabihf/release/nrf52840-ncp
+python3 ../../tools/ncp-release/nrf_release.py package --board mdk-dongle \
+  --elf target/mdk-dongle/thumbv7em-none-eabihf/release/nrf52840-ncp \
+  --stem zrhp-ncp-nrf52840-mdk-dongle --out out
+```
+
+**DK host link.** The J-Link OB VCOM corrupts host → NCP USB transfers
+longer than 64 bytes while its mass storage is enabled: write at most 64
+bytes per transfer (`tools/zrhp-host --write-chunk 64`) or disable the
+probe's mass storage once (J-Link Commander `MSDDisable`).
+
+Status: the `dk` image is lab-tested on a PCA10056 (ZRHP, formation,
+scans, reset/resume, the Linux hub); the USB images and every dongle are
+build/layout-tested only.

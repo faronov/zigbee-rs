@@ -1,0 +1,88 @@
+# Static stack gate for the nRF52840 ZRHP NCP images (examples/nrf52840-ncp).
+# Usage: tools/esp32-ncp-stack-gate.py ELF @tools/nrf52840-ncp-stack-gate.args
+#
+# Heuristic static bound, not a whole-program proof. The images paint the
+# main stack at reset (cortex-m-rt `paint-stack`); the boot log and the DIAG
+# counters 0x0709/0x070A report the measured high-water mark.
+
+# cortex-m-rt: the main stack is all RAM above .bss/.uninit, `_stack_end`
+# (= __euninit) .. `_stack_start` (top of the 256 KiB SRAM). No guard word.
+--stack-low
+_stack_end
+--stack-top
+_stack_start
+--data-end
+__euninit
+--guard
+0
+
+# 2026-11-30, DK UART image (full ncp-capacity, coordinator without
+# rejoin): 76 252 B of stack; direct worst case 33 184 B task (boot:
+# Ncp::new_into) + 768 B log sink + 912 B interrupts = 34 864 B, a
+# 41 388 B gap. The USB and ProMicro images have
+# less RAM above .uninit (USB buffers, the 8 KiB the S140 keeps): the gate
+# runs on every variant.
+--min-gap
+16384
+
+# Frames above 8 KiB must be reviewed. Ncp::new_into (inlined into
+# `new_ncp`) builds the ZRHP link engine by value, and the APS security
+# state is built in place through one 10 KiB `init_field` frame: both boot
+# only, siblings of the other composition steps, never under the serve loop.
+--max-frame
+8192
+--frame-allow
+nrf52840_ncp::new_ncp=32768
+--frame-allow
+zigbee_types::init_field::<zigbee_aps::security::ApsSecurity, <zigbee_aps::security::ApsSecurity>::new>=10752
+
+# Task context: `main` runs the executor, which polls the main task through
+# a pointer (the second entry adds its depth). Every `log!` reaches the ring
+# logger through `dyn Log`. The watchdog and USB tasks are far shallower.
+--entry
+^main$
+--entry
+TaskStorage<nrf52840_ncp::____embassy_main_task::\{closure#0\}>>::poll$
+--task-extra
+RingLogger as log::Log>::log$
+
+# Interrupts: the NVIC vectors straight to the handlers; each preempting
+# handler adds a Cortex-M4F exception frame with lazy FP state (26 words)
+# and the alignment word. Every bound handler counts once (RADIO, RTC1,
+# RNG, the host link's, the default handler).
+--trap-frame
+108
+--irq-handler
+^(?!OUTLINED_FUNCTION_)[A-Z][A-Z0-9_]+$
+
+# Chain budgets: worst depth below (and including) any matching function,
+# rounded up to the next 512 B with >= 512 B of regression headroom
+# (2026-11-30, DK UART image).
+# boot: the composition steps (15 956 B).
+--chain-budget
+boot=^nrf52840_ncp::compose$=16896
+# Ncp::new_into (31 904 B).
+--chain-budget
+ncp=^nrf52840_ncp::new_ncp$=32768
+# serve: the NCP loop (19 856 B: Trust Center step -> child journal scan).
+--chain-budget
+serve=^nrf52840_ncp::run::\{closure#0\}$=20480
+# The main task's poll, boot included (33 096 B).
+--chain-budget
+task=TaskStorage<nrf52840_ncp::____embassy_main_task::\{closure#0\}>>::poll$=33792
+# Trust Center: initialization, the step's TC service and persistence
+# (17 640 B).
+--chain-budget
+trust-center=TrustCenterCoordinatorApp<.*>>::(step_deferred_factory_reset|ensure_trust_center_initialized|service_network_key_rotation)::?=18432
+--chain-budget
+tc-journal=TrustCenterStreamJournal<.*>>::(load_into|store|frame_snapshot|decode_snapshot|newest_framed)$=5632
+
+# dyn-future polls (`await_out_of_line!`) resolved from the vtables each
+# function loads: 34 832 B on the DK UART image (2026-11-30). A regression
+# ceiling, and the resolved bound must fit the stack with the same margin
+# as the direct one.
+--resolve-indirect
+--resolved-max
+35840
+--resolved-min-gap
+16384

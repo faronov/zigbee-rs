@@ -13,7 +13,10 @@
 //!
 //! `--serial` opens the port directly with DTR and RTS asserted (the Thread
 //! BR bridge maps the esptool DTR/RTS reset; both asserted keeps the H2
-//! running).
+//! running). `--write-chunk 64` splits every write into separate USB
+//! transfers of at most 64 bytes: the nRF52840 DK's J-Link OB VCOM
+//! (OB-SAM3U128-V2-NordicSemi, mass storage enabled) was measured to
+//! corrupt or drop longer OUT transfers.
 //!
 //! `smoke` never opens the network for joining and never transmits user
 //! frames on air except what formation itself sends. Optional steps after
@@ -29,6 +32,8 @@
 //!                  NWK_GROUP_MEMBERSHIP (1 add, 2 remove, 3 clear)
 //! --group-table    TBL_STATS / every TBL_READ page of the APS group table
 //!                  (0x0D, capability bit 24; after --group)
+//! --energy-scan    NWK_ENERGY_SCAN of channels 11..26 (exponent 4) and
+//!                  its result (energy and dBm per channel)
 //! --fw-slots       FW_GET_SLOTS
 //! --fw-update FILE --fw-version 0xMMmmrrrr
 //!                  FW_BEGIN/WRITE/FINISH/ACTIVATE of FILE (format 1); the
@@ -170,10 +175,14 @@ impl ByteStream for Hwlab {
 /// A serial port opened directly (DTR = RTS = 1, no reset).
 struct Serial {
     port: Box<dyn serialport::SerialPort>,
+    /// Largest single write (0 = unlimited). The J-Link OB VCOM of the
+    /// nRF52840 DK corrupts or drops USB OUT transfers longer than one
+    /// 64-byte packet while its mass-storage interface is enabled.
+    write_chunk: usize,
 }
 
 impl Serial {
-    fn open(path: &str, baud: u32) -> Result<Self, String> {
+    fn open(path: &str, baud: u32, write_chunk: usize) -> Result<Self, String> {
         let mut port = serialport::new(path, baud)
             .timeout(Duration::from_millis(20))
             .open()
@@ -182,7 +191,7 @@ impl Serial {
             .map_err(|e| e.to_string())?;
         port.write_request_to_send(true)
             .map_err(|e| e.to_string())?;
-        Ok(Self { port })
+        Ok(Self { port, write_chunk })
     }
 }
 
@@ -193,7 +202,17 @@ impl ByteStream for Serial {
 
     fn write(&mut self, data: &[u8]) -> Result<(), String> {
         use std::io::Write;
-        self.port.write_all(data).map_err(|e| e.to_string())
+        let chunk = if self.write_chunk == 0 {
+            data.len().max(1)
+        } else {
+            self.write_chunk
+        };
+        // Each write(2) of a CDC-ACM tty is submitted as its own USB
+        // transfer (Linux cdc-acm does not coalesce them).
+        for part in data.chunks(chunk) {
+            self.port.write_all(part).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     fn read(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
@@ -657,7 +676,8 @@ fn smoke<S: ByteStream>(host: &mut Host<S>, form: bool, floors: (u32, u32)) -> R
             );
         }
     }
-    let tid = host.request(&DiagGetCounters { group_mask: 0x41 });
+    // Every group: link, MAC/radio (platform), NWK, APS, TC, queues, GP.
+    let tid = host.request(&DiagGetCounters { group_mask: 0xFF });
     let rsp = host.response(tid)?;
     let counters: DiagGetCountersRsp = body(&rsp)?;
     let nonzero: Vec<_> = counters
@@ -684,6 +704,32 @@ fn smoke<S: ByteStream>(host: &mut Host<S>, form: bool, floors: (u32, u32)) -> R
 }
 
 /// The NCP's link counters (DIAG group LINK) as `(id, value)`.
+/// `NWK_ENERGY_SCAN` of channels 11..=26 (duration exponent 4, one pass,
+/// the hub default) and its `EVT_ENERGY_SCAN_RESULT`.
+fn energy_scan<S: ByteStream>(host: &mut Host<S>) -> Result<(), String> {
+    use zigbee_zrhp::msg::network::{EvtEnergyScanResult, NwkEnergyScan};
+    let tid = host.request(&NwkEnergyScan {
+        channel_mask: 0x07FF_F800,
+        duration_exp: 4,
+        count: 1,
+    });
+    let rsp = host.response(tid)?;
+    println!("NWK_ENERGY_SCAN: {:?}", rsp.status());
+    let event = host.event(ids::EVT_ENERGY_SCAN_RESULT, Duration::from_secs(30))?;
+    let result: EvtEnergyScanResult = event.raw().decode().map_err(|e| format!("{e:?}"))?;
+    let channels: Vec<String> = result
+        .results
+        .iter()
+        .map(|r| format!("{}:{}/{}dBm", r.channel, r.energy, r.max_rssi_dbm))
+        .collect();
+    println!(
+        "EVT_ENERGY_SCAN_RESULT: status {} {}",
+        result.status,
+        channels.join(" ")
+    );
+    Ok(())
+}
+
 fn ncp_link_counters<S: ByteStream>(host: &mut Host<S>) -> Result<Vec<(u16, u32)>, String> {
     let tid = host.request(&DiagGetCounters { group_mask: 0x01 });
     let rsp = host.response(tid)?;
@@ -1391,7 +1437,8 @@ fn main() {
         Box::new(Hwlab { device })
     } else if let Some(path) = value("--serial") {
         let baud = value("--baud").map_or(460_800, |b| b.parse().unwrap_or(460_800));
-        match Serial::open(&path, baud) {
+        let write_chunk = value("--write-chunk").map_or(0, |n| n.parse().unwrap_or(0));
+        match Serial::open(&path, baud, write_chunk) {
             Ok(serial) => Box::new(serial),
             Err(error) => {
                 eprintln!("{path}: {error}");
@@ -1444,6 +1491,9 @@ fn main() {
         }
         if let Some(path) = value("--backup") {
             backup_export(&mut host, &path)?;
+        }
+        if args.iter().any(|a| a == "--energy-scan") {
+            energy_scan(&mut host)?;
         }
         if args.iter().any(|a| a == "--tables") {
             tables(&mut host)?;

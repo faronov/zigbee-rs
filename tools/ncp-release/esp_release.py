@@ -11,7 +11,7 @@ with the web flasher (`tools/flasher_site.py`); it is documented in the book
     esp_release.py sign --dir DIR --key PEM --version V
     esp_release.py gecko --gbl GBL --id ID --title T --kind application|maintenance --out DIR [--expect-version V]
     esp_release.py ti --elf ELF --id ID --title T --stem STEM --install TEXT --out DIR [--expect-version V]
-    esp_release.py manifest --dirs DIR... [--gecko DIR...] [--ti DIR...] --out DIR --tag TAG --version V --commit SHA ...
+    esp_release.py manifest --dirs DIR... [--gecko DIR...] [--ti DIR...] [--nrf DIR...] --out DIR --tag TAG --version V --commit SHA ...
 
 Gecko bootloader images (EFR32 GBL files, for boards such as the SONOFF
 Dongle Max whose MG24 is only reachable through its Gecko bootloader) are
@@ -22,6 +22,9 @@ same way: an Intel HEX file (application + CCFG) and the full flash image
 (`.bin` from 0x0, NV windows erased, CCFG at the end), both written through
 the chip's serial ROM bootloader. Their CCFG must keep that bootloader and
 its backdoor pin, or the chip can only be recovered with a debug probe.
+nRF52840 images (Intel HEX for J-Link, UF2 and nRF5 SDK DFU zips for the
+dongles, packaged by `nrf_release.py`) are listed under `nrf_images` for the
+same reason.
 """
 
 from __future__ import annotations
@@ -140,6 +143,8 @@ NCP_VERSION_SOURCES = [
     ("examples/cc26x2-ncp", "cc26x2-ncp", ["examples/cc26x2-ncp/Cargo.lock"]),
     # EFR32MG24: SYS_GET_INFO.fw_version and the GBL's ZRHP record.
     ("examples/efr32mg24-ncp", "efr32mg24-ncp", ["examples/efr32mg24-ncp/Cargo.lock"]),
+    # nRF52840: SYS_GET_INFO.fw_version and the image identity record.
+    ("examples/nrf52840-ncp", "nrf52840-ncp", ["examples/nrf52840-ncp/Cargo.lock"]),
     # EFR32MG24: the Gecko ApplicationProperties_t version (also the Router's).
     ("products/efr32mg24", "efr32mg24-product",
      ["examples/efr32mg24-ncp/Cargo.lock", "examples/efr32mg24-router/Cargo.lock",
@@ -581,17 +586,24 @@ def cmd_manifest(args: argparse.Namespace) -> None:
                                    f"(Gecko {entry.get('gecko_version')}) != release {args.version}")
             shutil.copyfile(src, out / src.name)
             gecko.append(entry)
-    ti = []
-    for directory in map(Path, getattr(args, "ti", None) or []):
-        for entry in json.loads((directory / "ti.json").read_text()):
-            if entry["app_version"] != args.version:
-                raise ReleaseError(f"{entry['id']}: firmware {entry['app_version']} != release {args.version}")
-            for item in entry["files"].values():
-                src = directory / item["name"]
-                if sha256(src) != item["sha256"]:
-                    raise ReleaseError(f"{src.name}: SHA-256 changed since it was described")
-                shutil.copyfile(src, out / src.name)
-            ti.append(entry)
+
+    def side_images(dirs, description: str, verb: str) -> list:
+        """The entries of every `description` file in `dirs`, files copied."""
+        entries = []
+        for directory in map(Path, dirs or []):
+            for entry in json.loads((directory / description).read_text()):
+                if entry["app_version"] != args.version:
+                    raise ReleaseError(f"{entry['id']}: firmware {entry['app_version']} != release {args.version}")
+                for item in entry["files"].values():
+                    src = directory / item["name"]
+                    if sha256(src) != item["sha256"]:
+                        raise ReleaseError(f"{src.name}: SHA-256 changed since it was {verb}")
+                    shutil.copyfile(src, out / src.name)
+                entries.append(entry)
+        return entries
+
+    ti = side_images(getattr(args, "ti", None), "ti.json", "described")
+    nrf = side_images(getattr(args, "nrf", None), "nrf.json", "packaged")
     manifest = {
         "schema": SCHEMA,
         "product": "zrhp-ncp",
@@ -614,13 +626,17 @@ def cmd_manifest(args: argparse.Namespace) -> None:
     if ti:
         # Not for the web flasher either: TI ROM bootloader images.
         manifest["ti_images"] = ti
+    if nrf:
+        # Not for the web flasher either: J-Link, UF2 and nRF5 SDK DFU images.
+        manifest["nrf_images"] = nrf
     (out / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     names = sorted(p.name for p in out.iterdir() if p.is_file() and p.name != "SHA256SUMS")
     (out / "SHA256SUMS").write_text("".join(f"{sha256(out / n)}  {n}\n" for n in names))
     print(json.dumps({"tag": args.tag, "boards": [b["id"] for b in boards],
                       "signed": [b["fw_update"]["signed"] for b in boards],
                       "gecko_images": [g["id"] for g in gecko],
-                      "ti_images": [t["id"] for t in ti]}))
+                      "ti_images": [t["id"] for t in ti],
+                      "nrf_images": [n["id"] for n in nrf]}))
 
 
 def main() -> None:
@@ -670,6 +686,7 @@ def main() -> None:
     p.add_argument("--dirs", nargs="+", required=True)
     p.add_argument("--gecko", nargs="+", help="directories with a gecko.json from `gecko`")
     p.add_argument("--ti", nargs="+", help="directories with a ti.json from `ti`")
+    p.add_argument("--nrf", nargs="+", help="directories with an nrf.json from nrf_release.py")
     p.add_argument("--out", required=True)
     p.add_argument("--tag", required=True)
     p.add_argument("--version", required=True)

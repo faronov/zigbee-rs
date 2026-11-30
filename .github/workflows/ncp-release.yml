@@ -14,8 +14,11 @@ name: NCP release
 # web flasher, which cannot reach that chip), the CC2652P7 NCP for
 # RF-BM-2652P4I gateways (HamGeek HMG-01 Plus, ZigStar UZG-01 v0.2+: Intel
 # HEX and full flash image for the TI ROM bootloader, listed under
-# `ti_images`), release-manifest.json (the web flasher's input) and
-# SHA256SUMS. The hand-written notes come from
+# `ti_images`), the nRF52840 images (Intel HEX for the DK through J-Link,
+# UF2 for the MDK dongle and ProMicro boards, an nRF5 SDK DFU zip for the
+# PCA10059 dongle; listed under `nrf_images`, not in the web flasher
+# either), release-manifest.json (the web flasher's input) and SHA256SUMS.
+# The hand-written notes come from
 # docs/releases/<tag without pre-release suffix>.md. Builds are
 # reproducible from the tag: pinned toolchains and espflash, --locked, no
 # build cache, SOURCE_DATE_EPOCH and ZRHP_BUILD_ID from the commit (the
@@ -50,6 +53,7 @@ on:
             - examples/efr32mg24-ncp/Cargo.toml
             - products/efr32mg24/Cargo.toml
             - products/cc26x2-ncp/Cargo.toml
+            - examples/nrf52840-ncp/Cargo.toml
 
 permissions:
     contents: read
@@ -65,6 +69,8 @@ env:
     MG24_RUST_TOOLCHAIN: nightly-2026-03-23
     # CC2652P7 images: likewise (ci.yml RUST_TOOLCHAIN).
     CC26X2_RUST_TOOLCHAIN: nightly-2026-03-23
+    # nRF52840 images: likewise.
+    NRF_RUST_TOOLCHAIN: nightly-2026-03-23
     ESPFLASH_VERSION: 4.5.0
     IMGTOOL_VERSION: 2.4.0
 
@@ -265,9 +271,52 @@ jobs:
                   path: out/ti/
                   if-no-files-found: error
 
+    nrf:
+        # nRF52840 boards: J-Link (DK), UF2 (MDK dongle, ProMicro) and nRF5
+        # SDK DFU (PCA10059) images; not for the web flasher.
+        name: nRF52840 images
+        needs: meta
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+            - uses: dtolnay/rust-toolchain@master
+              with:
+                  toolchain: ${{ env.NRF_RUST_TOOLCHAIN }}
+                  targets: thumbv7em-none-eabihf
+                  components: rust-src, llvm-tools
+            - name: Build, check and package every board
+              env:
+                  VERSION: ${{ needs.meta.outputs.version }}
+                  ZRHP_BUILD_ID: ${{ github.sha }}
+              run: |
+                  set -euo pipefail
+                  export ZRHP_BUILD_ID="${ZRHP_BUILD_ID:0:16}"
+                  NM=$(find "$(rustc +"$NRF_RUST_TOOLCHAIN" --print sysroot)" -name llvm-nm -print -quit)
+                  cd examples/nrf52840-ncp
+                  for board in dk dk-usb pca10059 mdk-dongle promicro; do
+                    cargo +"$NRF_RUST_TOOLCHAIN" build --release --locked --no-default-features \
+                      --features "$board" --target-dir "target/$board"
+                    elf="target/$board/thumbv7em-none-eabihf/release/nrf52840-ncp"
+                    case "$board" in
+                      dk) python3 tools/verify-layout.py --board dk "$elf" ;;
+                      dk-usb) python3 tools/verify-layout.py --board dk --usb "$elf" ;;
+                      *) python3 tools/verify-layout.py --board "$board" --usb "$elf" ;;
+                    esac
+                    LLVM_BIN_DIR="$(dirname "$NM")" python3 ../../tools/esp32-ncp-stack-gate.py \
+                      "$elf" @../../tools/nrf52840-ncp-stack-gate.args
+                    python3 ../../tools/ncp-release/nrf_release.py package --board "$board" --elf "$elf" \
+                      --stem "zrhp-ncp-nrf52840-$board-$VERSION" --out ../../out/nrf --expect-version "$VERSION"
+                  done
+                  cat ../../out/nrf/nrf.json
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: nrf52840-images
+                  path: out/nrf/
+                  if-no-files-found: error
+
     release:
         name: GitHub release
-        needs: [meta, build, gecko, ti]
+        needs: [meta, build, gecko, ti, nrf]
         runs-on: ubuntu-latest
         permissions:
             contents: write
@@ -288,6 +337,10 @@ jobs:
               with:
                   name: ti-cc2652p7
                   path: ti/cc2652p7
+            - uses: actions/download-artifact@v4
+              with:
+                  name: nrf52840-images
+                  path: nrf/nrf52840
             - name: Release manifest and checksums
               env:
                   VERSION: ${{ needs.meta.outputs.version }}
@@ -296,9 +349,10 @@ jobs:
                   set -euo pipefail
                   toolchain=$(jq -cn --arg rust "$ESP_PHY_RUST_TOOLCHAIN" --arg espflash "$ESPFLASH_VERSION" \
                     --arg rust_efr32 "$MG24_RUST_TOOLCHAIN" --arg rust_cc26x2 "$CC26X2_RUST_TOOLCHAIN" \
-                    '{rust: $rust, espflash: $espflash, rust_efr32: $rust_efr32, rust_cc26x2: $rust_cc26x2}')
+                    --arg rust_nrf "$NRF_RUST_TOOLCHAIN" \
+                    '{rust: $rust, espflash: $espflash, rust_efr32: $rust_efr32, rust_cc26x2: $rust_cc26x2, rust_nrf: $rust_nrf}')
                   python3 tools/ncp-release/esp_release.py manifest --dirs boards/ncp-* --gecko gecko/mg24 \
-                    --ti ti/cc2652p7 --out dist \
+                    --ti ti/cc2652p7 --nrf nrf/nrf52840 --out dist \
                     --tag "$TAG" --version "$VERSION" --commit "$GITHUB_SHA" \
                     --date "$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
                     --toolchain "$toolchain"
@@ -349,6 +403,17 @@ jobs:
                           c = t["ccfg"]
                           print(f"| {t['title']} | `{t['files']['bin']['name']}` | `{t['files']['hex']['name']}` | "
                                 f"`BL_CONFIG {c['bl_config']}`, backdoor DIO{c['backdoor_dio']} active low |")
+                  nrf = m.get("nrf_images", [])
+                  if nrf:
+                      print("\n**nRF52840 (DK, PCA10059, MDK dongle, ProMicro):** not in the web flasher. "
+                            "J-Link for the DK (`.hex`), UF2 drag-and-drop for the MDK dongle and ProMicro boards (`.uf2`), "
+                            "`nrfutil dfu usb-serial -pkg FILE.zip -p PORT` for the PCA10059 (`.zip`). "
+                            "The NV journals (the network) stay where they are.\n")
+                      print("| Board | Host link | Files | Install |")
+                      print("|---|---|---|---|")
+                      for n in nrf:
+                          files = ", ".join(f"`{f['name']}`" for f in n["files"].values())
+                          print(f"| {n['title']} | {n['transport']} | {files} | {n['install']} |")
                   print("\nVerify downloads with `SHA256SUMS`. `release-manifest.json` describes every image (offsets, layout, versions).\n")
                   EOF
                   prev=$(git tag --list 'ncp-v*' --sort=-v:refname | grep -vx "$TAG" | head -1 || true)

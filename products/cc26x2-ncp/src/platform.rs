@@ -13,52 +13,7 @@
 use cc26x2_hal::rf::settings::{range, select};
 use ncp_coordinator_app::platform::{NcpPlatform, StackUsage};
 
-/// The word cortex-m-rt's `paint-stack` writes over the whole main stack
-/// region (`_stack_end`..`_stack_start`) before `main`
-/// (`cortex_m_rt::STACK_PAINT_VALUE`).
-pub const STACK_PAINT: u32 = 0xCCCC_CCCC;
-
-/// The painted main stack region.
-#[derive(Debug, Clone, Copy)]
-pub struct PaintedStack {
-    bottom: *const u32,
-    words: usize,
-}
-
-impl PaintedStack {
-    /// The region `bottom..top` (word aligned, `bottom <= top`).
-    ///
-    /// # Safety
-    ///
-    /// The region must stay readable for as long as the value is used, and
-    /// must be the main stack painted with [`STACK_PAINT`] before anything
-    /// ran on it (cortex-m-rt `paint-stack`), or every word reads as used.
-    pub unsafe fn new(bottom: *const u32, top: *const u32) -> Self {
-        Self {
-            bottom,
-            words: (top as usize - bottom as usize) / 4,
-        }
-    }
-
-    /// Bytes from the region's top down to the deepest word found changed
-    /// (scanning up from the bottom for the first word that is not the
-    /// paint). A changed word that happens to equal the paint reads as
-    /// unused, so the result can only err low by such words at the very
-    /// bottom of the used part.
-    pub fn usage(&self) -> StackUsage {
-        let mut untouched = 0;
-        // SAFETY: `new`'s contract: `bottom..bottom + words` is readable.
-        while untouched < self.words
-            && unsafe { core::ptr::read_volatile(self.bottom.add(untouched)) } == STACK_PAINT
-        {
-            untouched += 1;
-        }
-        StackUsage {
-            high_water: ((self.words - untouched) * 4) as u32,
-            size: (self.words * 4) as u32,
-        }
-    }
-}
+pub use ncp_coordinator_app::platform::{PaintedStack, STACK_PAINT};
 
 /// The CC26x2 NCP's [`NcpPlatform`].
 #[derive(Debug, Clone, Copy)]

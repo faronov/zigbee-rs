@@ -2,8 +2,8 @@
 //!
 //! This crate exposes only the DK's physically fitted, board-specific
 //! wiring: LED1, LED2, Button 1, the external I2C sensor header
-//! (BME280/SHT31 breakout), and VCOM0 (UARTE0 TXD P0.06 to the interface
-//! MCU's USB CDC port). It has no dependency on `zigbee-runtime` and owns no
+//! (BME280/SHT31 breakout), and VCOM0 (UARTE0 TXD P0.06, RXD P0.08, RTS
+//! P0.05, CTS P0.07 to the interface MCU's USB CDC port). It has no dependency on `zigbee-runtime` and owns no
 //! partition layout, NV placement, security persistence, or firmware
 //! identity — those are product concerns. See `products/nrf52840-sensor`
 //! for the product crate that builds on this board and selects them.
@@ -116,6 +116,26 @@ pub fn vcom_tx<'d>(
     config.baudrate = VCOM_BAUDRATE;
     config.parity = uarte::Parity::EXCLUDED;
     uarte::UarteTx::new(uarte0, irqs, txd, config)
+}
+
+/// VCOM0 as the interface MCU (J-Link OB) wires it, including the
+/// hardware flow-control lines: UARTE TXD P0.06 and RXD P0.08, RTS P0.05
+/// (out, "ready to receive") and CTS P0.07 (in). The signature fixes the
+/// board wiring; the product's UART driver owns the lines.
+pub struct VcomPins {
+    pub txd: peripherals::P0_06,
+    pub rxd: peripherals::P0_08,
+    pub rts: peripherals::P0_05,
+    pub cts: peripherals::P0_07,
+}
+
+pub fn vcom_pins(
+    txd: peripherals::P0_06,
+    rxd: peripherals::P0_08,
+    rts: peripherals::P0_05,
+    cts: peripherals::P0_07,
+) -> VcomPins {
+    VcomPins { txd, rxd, rts, cts }
 }
 
 /// AT2401C RF front-end add-on (two control pins, SKY66112-11-compatible)

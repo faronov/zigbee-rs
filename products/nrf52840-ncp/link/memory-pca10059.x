@@ -1,0 +1,34 @@
+/* ZRHP NCP memory map for the Nordic nRF52840 Dongle (PCA10059) with its
+ * stock nRF5 SDK open USB bootloader (MBR at 0, bootloader at 0xE0000,
+ * MBR parameters 0xFE000, bootloader settings 0xFF000; DFU zip through
+ * nrfutil). The bootloader updates the application in place and keeps the
+ * 12 KiB below itself as application data; the journals end at 0xE0000.
+ *
+ *   0x00000..0x01000   MBR (kept)
+ *   0x01000..0xB8000   application (732 KiB)
+ *   0xB8000..0xE0000   NV journals (160 KiB, as on the DK)
+ *   0xE0000..0x100000  open bootloader, MBR parameters, settings (kept)
+ *
+ * Keep in sync with src/layout.rs.
+ */
+MEMORY
+{
+    MBR        : ORIGIN = 0x00000000, LENGTH = 4K
+    FLASH      : ORIGIN = 0x00001000, LENGTH = 732K
+    NCP_NV     : ORIGIN = 0x000B8000, LENGTH = 160K
+    BOOTLOADER : ORIGIN = 0x000E0000, LENGTH = 128K
+    RAM        : ORIGIN = 0x20000000, LENGTH = 256K
+}
+
+ASSERT(ORIGIN(MBR) + LENGTH(MBR) == ORIGIN(FLASH),
+  "PCA10059 NCP: the application must start right after the MBR");
+ASSERT(ORIGIN(FLASH) + LENGTH(FLASH) == ORIGIN(NCP_NV),
+  "PCA10059 NCP: the application must end at the NV journals");
+ASSERT(ORIGIN(NCP_NV) + LENGTH(NCP_NV) == ORIGIN(BOOTLOADER),
+  "PCA10059 NCP: the NV journals must end at the open bootloader (0xE0000)");
+ASSERT(ORIGIN(BOOTLOADER) + LENGTH(BOOTLOADER) == 0x00100000,
+  "PCA10059 NCP: bootloader, MBR parameters and settings occupy the top 128 KiB");
+ASSERT(ORIGIN(RAM) + LENGTH(RAM) == 0x20040000,
+  "PCA10059 NCP: RAM must end at the top of the 256 KiB SRAM");
+ASSERT(_stack_start - __euninit >= 32K,
+  "PCA10059 NCP: static storage must leave at least 32 KiB for the stack");

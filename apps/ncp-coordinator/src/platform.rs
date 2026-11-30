@@ -204,8 +204,98 @@ pub struct StackUsage {
     pub size: u32,
 }
 
+/// The word cortex-m-rt's `paint-stack` writes over the whole main stack
+/// region (`_stack_end`..`_stack_start`) before `main`
+/// (`cortex_m_rt::STACK_PAINT_VALUE`).
+pub const STACK_PAINT: u32 = 0xCCCC_CCCC;
+
+/// The painted main stack region.
+#[derive(Debug, Clone, Copy)]
+pub struct PaintedStack {
+    bottom: *const u32,
+    words: usize,
+}
+
+impl PaintedStack {
+    /// The region `bottom..top` (word aligned, `bottom <= top`).
+    ///
+    /// # Safety
+    ///
+    /// The region must stay readable for as long as the value is used, and
+    /// must be the main stack painted with [`STACK_PAINT`] before anything
+    /// ran on it (cortex-m-rt `paint-stack`), or every word reads as used.
+    pub unsafe fn new(bottom: *const u32, top: *const u32) -> Self {
+        Self {
+            bottom,
+            words: (top as usize - bottom as usize) / 4,
+        }
+    }
+
+    /// Bytes from the region's top down to the deepest word found changed
+    /// (scanning up from the bottom for the first word that is not the
+    /// paint). A changed word that happens to equal the paint reads as
+    /// unused, so the result can only err low by such words at the very
+    /// bottom of the used part.
+    pub fn usage(&self) -> StackUsage {
+        let mut untouched = 0;
+        // SAFETY: `new`'s contract: `bottom..bottom + words` is readable.
+        while untouched < self.words
+            && unsafe { core::ptr::read_volatile(self.bottom.add(untouched)) } == STACK_PAINT
+        {
+            untouched += 1;
+        }
+        StackUsage {
+            high_water: ((self.words - untouched) * 4) as u32,
+            size: (self.words * 4) as u32,
+        }
+    }
+}
+
 /// A product with none of the optional services.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoPlatform;
 
 impl NcpPlatform for NoPlatform {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn painted_stack_high_water_is_the_deepest_changed_word() {
+        let mut region = [STACK_PAINT; 64];
+        // Used from the top down to word 40; word 45 happens to hold the
+        // paint value and does not end the scan early.
+        for word in &mut region[40..] {
+            *word = 0x2000_0000;
+        }
+        region[45] = STACK_PAINT;
+        let range = region.as_ptr_range();
+        let stack = unsafe { PaintedStack::new(range.start, range.end) };
+        assert_eq!(
+            stack.usage(),
+            StackUsage {
+                high_water: 24 * 4,
+                size: 64 * 4
+            }
+        );
+
+        // Nothing left painted: the whole region reads as used.
+        region[0] = 0;
+        let range = region.as_ptr_range();
+        let overflowed = unsafe { PaintedStack::new(range.start, range.end) };
+        assert_eq!(overflowed.usage().high_water, 64 * 4);
+
+        // An untouched region.
+        let fresh = [STACK_PAINT; 8];
+        let range = fresh.as_ptr_range();
+        let idle = unsafe { PaintedStack::new(range.start, range.end) };
+        assert_eq!(
+            idle.usage(),
+            StackUsage {
+                high_water: 0,
+                size: 32
+            }
+        );
+    }
+}

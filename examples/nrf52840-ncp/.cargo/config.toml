@@ -1,0 +1,13 @@
+[build]
+target = "thumbv7em-none-eabihf"
+
+[target.thumbv7em-none-eabihf]
+rustflags = [
+    "-C", "link-arg=-Tlink.x",
+    "-C", "link-arg=--nmagic",
+    # Panic locations cost several KiB of strings; the panic message stays.
+    "-Zlocation-detail=none",
+]
+
+[unstable]
+build-std = ["core"]

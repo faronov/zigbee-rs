@@ -200,6 +200,210 @@ allocate that future from the insufficient default 4 KiB arena. The linker
 also requires at least 16 KiB between static storage and the initial stack
 pointer. This is a linked reserve, not a measured stack high-water mark.
 
+## ZRHP network co-processor (nRF52840)
+
+`examples/nrf52840-ncp` composes the shared `apps/ncp-coordinator` (ZRHP
+v1, [host protocol](../advanced/host-protocol.md)) with
+`products/nrf52840-ncp`: the same Trust Center coordinator with the Green
+Power combo (Proxy Basic + sink, without the TempMaster: the nRF MAC has no
+timed transmission) as the other NCPs, at full `ncp-capacity` (256 Trust
+Center devices, 16-frame link window), on `NrfRouterMac` (the interrupt
+PHY: Imm-Ack from the RADIO handler, hardware Frame Pending table) with
+`pan-coordinator`, Nordic ECB AES (startup known-answer tests, no software
+AES) and FICR `DEVICEID` as the EUI-64. ZRHP chip code 3.
+
+```text
+apps/ncp-coordinator (ZRHP dispatch, Trust Center port)
+        ↓
+products/nrf52840-ncp: layout, NV windows (partial erase), stores,
+  UARTE0 ring / USB CDC-ACM transport, TX power, fatal record, WDT
+        ↓
+boards/nrf52840-dk (VCOM pins, AT2401C) / pca10059 / mdk-usb-dongle / promicro
+        ↓
+zigbee_mac::nrf::NrfIsrRadioPhy (+ energy detection) / embassy-nrf
+```
+
+### Boards
+
+| feature | board | host link | kept at the top of flash | application | NV journals | release image |
+|---|---|---|---|---|---|---|
+| `dk` (default) | nRF52840 DK (PCA10056) | UARTE0 on the J-Link VCOM, 1 Mbaud, no flow control | nothing (J-Link) | `0x00000..0xD8000` | `0xD8000..0x100000` | `.hex` |
+| `dk-usb` | nRF52840 DK, "nRF USB" connector | USB CDC-ACM | nothing | `0x00000..0xD8000` | `0xD8000..0x100000` | `.hex` |
+| `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | MBR, nRF5 SDK open USB bootloader `0xE0000..`, MBR params, settings | `0x01000..0xB8000` | `0xB8000..0xE0000` | DFU `.zip` (+ `.hex`) |
+| `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle | USB CDC-ACM | MBR, UF2 bootloader `0xF4000..` | `0x01000..0xCC000` | `0xCC000..0xF4000` | `.uf2` (+ `.hex`) |
+| `promicro` | nice!nano-compatible ProMicro / SuperMini | USB CDC-ACM | MBR + S140 `..0x26000` (disabled at boot), guard `0xF0000..`, Adafruit UF2 bootloader `0xF4000..` | `0x26000..0xC8000` | `0xC8000..0xF0000` | `.uf2` (+ `.hex`) |
+
+The NV journals are the other NCPs' 160 KiB (security 2 × 16 KiB, Trust
+Center 2 × 32 KiB, children, Green Power, APS tables and identity 2 × 8 KiB
+each) on 4 KiB pages, directly below whatever the board keeps. An
+application update never reaches them: J-Link with sector erase programs
+only the image's pages, UF2 writes only the file's blocks, and the
+PCA10059's stock open bootloader (nRF5 SDK, `NRF_DFU_SINGLE_BANK_APP_UPDATES`)
+erases only the pages of the new image and keeps the 12 KiB below itself
+(read from the SDK source; no PCA10059 run). The opening policy is the
+EFR32MG24 NCP's: a page start that is neither erased nor one of our record
+magics erases the whole region (`Foreign`), a valid security record of
+another role keeps its frame-counter limits and clears its keys
+(`RoleChanged`). On the lab DK the previous zigbee-rs router journal at
+`0xFE000` was found that way; the NCP kept its counter limits.
+
+The journals erase a page in 2 ms `ERASEPAGEPARTIAL` slices instead of one
+85 ms `ERASEPAGE`: the CPU stalls only for a slice, so the RADIO handler's
+Imm-Acks and the UART DMA re-arm run between slices.
+
+### Host link
+
+**UART (DK).** UARTE0 on P0.06/P0.08 (RTS P0.05, CTS P0.07), received by
+EasyDMA into a 16 KiB ring of two 8 KiB chunks that never stops
+(`ENDRX→STARTRX` short; the RXSTARTED interrupt queues the other chunk,
+with a whole chunk time to do it). TIMER1 counts `RXDRDY` through PPI
+channel 0, so bytes reach the NCP as they arrive. A reader more than the
+ring behind, or an interrupt that ran later than a chunk, drops the stream
+and counts an overrun (`rx_overflow`); framing/parity/break errors are line
+faults. Transmit is a 4 KiB ring sent by EasyDMA from the interrupt.
+`SYS_SET_UART`: 115 200, 460 800 and 1 000 000 baud, with or without
+RTS/CTS (921 600 is not offered: the UARTE's nearest setting is +2.1 %).
+
+The J-Link OB on the DK (OB-SAM3U128-V2-NordicSemi, firmware of
+2025-07-08, mass storage enabled) shapes the defaults; measured on Linux:
+
+- it takes its UART rate from the host's line coding: the host opens the
+  port at the NCP's rate (1 000 000 by default);
+- **host → NCP USB transfers longer than one 64-byte packet are corrupted
+  or lost**: mass-storage status blocks (`USBS…`) are spliced into the
+  stream, or the whole transfer disappears. Writes of at most 64 bytes pass
+  intact (2 KiB in 32-byte writes, byte-exact in the NCP's ring).
+  `tools/zrhp-host --write-chunk 64` writes that way; other hosts either do
+  the same or disable the probe's mass storage once (J-Link Commander,
+  `MSDDisable`);
+- with RTS/CTS the probe deasserts its RTS (the NCP's CTS) once its buffer
+  towards a closed port is full and does not reassert it when the next host
+  opens the port at the same rate, which blocks the NCP's output until the
+  line coding changes. The default is therefore **no flow control**: the
+  NCP never needs RTS (its DMA ring always has room and ZRHP credits bound
+  the host) and the probe keeps up at 1 Mbaud.
+
+SYS_ECHO floods (64-byte echoes, 16 in flight, 64-byte host writes): 38.5
+KiB/s each way at 1 Mbaud with and without RTS/CTS, 17.3 KiB/s at 460 800
+with RTS/CTS, no retransmission, no bad frame.
+
+**USB CDC-ACM (`dk-usb` and the dongles).** `embassy-usb` on the USBD with
+VBUS detection, pid.codes test VID/PID `1209:0001`, the EUI-64 as serial
+number. Two executor tasks bridge the endpoints to 4 KiB pipes: OUT
+packets wait for room (USB NAK flow control, nothing dropped), IN data
+goes out in 64-byte packets with a zero-length packet after a full one.
+Reported as transport 1, baud 0. **Not run on hardware yet** (the DK's nRF
+USB port was not connected in the lab).
+
+### Radio services
+
+- `NWK_SET_TX_POWER`: the `RADIO.TXPOWER` steps −40, −20…−4 (4 dB), 0,
+  +2…+8 dBm, rounded down; default +8 dBm (the boards' PCB/chip antennas
+  are about 0–2 dBi, which keeps +8 dBm conducted below EN 300 328's
+  10 dBm/MHz EIRP density). With the AT2401C add-on (`fem-at2401c`, DK,
+  hardware-unverified) the range is antenna-referred, −18…+18 dBm.
+- `NWK_ENERGY_SCAN` and formation's channel choice use the PHY's energy
+  detection (`EDSTART`, 128 µs iterations, `EDCNT`; `READY→EDSTART` and
+  `EDEND→DISABLE` shorts, completion in the RADIO handler), reported as
+  `4 × EDSAMPLE` (the LQI scale, −92 dBm + value / 4).
+- `DIAG_GET_COUNTERS` group 2: `0x0201` (`tx_frames + tx_busy`), `0x0203`
+  and `0x0207` from the RADIO handler's counters.
+
+### Faults, watchdog, resets
+
+- A panic or HardFault writes a three-word record (magic, code, complement)
+  to `.uninit` and resets; the next boot reports `reset_reason` 6. A
+  bootloader that reuses that RAM leaves no valid record, and the reset is
+  then reported as software (2), never invented.
+- `POWER.RESETREAS`: power-on 1, software 2, watchdog 3, lockup 6, reset
+  pin or debugger 7. A resident bootloader may clear it first (reported as
+  power-on).
+- The WDT (4 s, paused while a debugger halts the CPU) runs on the DK and
+  the PCA10059, fed by an executor task every 500 ms and by the flash
+  windows between pages. The UF2 boards run without it: `SYS_RESET` mode 1
+  soft-resets into their UF2 bootloader (`GPREGRET` `0x57`), which a
+  running WDT would reset again. The PCA10059's stock bootloader enters DFU
+  only on a pin reset (its side button), so mode 1 is a plain reboot there
+  and on the DK.
+- The reset handler paints the main stack with `0xCCCCCCCC` (cortex-m-rt
+  `paint-stack`, after `__pre_init` has powered the RAM sections; the
+  `.uninit` fault record lies below it). The NCP logs the boot's use and
+  reports the high-water mark since boot in `DIAG_GET_COUNTERS` group bit
+  6: `stack_high_water` (`0x0709`) and `stack_size` (`0x070A`).
+
+### Size
+
+Release images, 2026-11-30 (`nightly-2026-03-23`, `opt-level = "z"`, LTO):
+
+| image | flash (incl. `.data`) | application window | static RAM | stack |
+|---|---:|---:|---:|---:|
+| `dk` (VCOM) | 464 280 B | 864 KiB | 185 892 B | 76 252 B |
+| `dk-usb` | 474 536 B | 864 KiB | 175 332 B | 86 812 B |
+| `pca10059` | 474 536 B | 732 KiB | 175 332 B | 86 812 B |
+| `mdk-dongle` | 474 480 B | 812 KiB | 175 332 B | 86 812 B |
+| `promicro` | 474 480 B | 648 KiB | 175 332 B (from `0x20002000`) | 78 620 B |
+
+Static stack gate (`tools/nrf52840-ncp-stack-gate.args`, every image): on
+the DK image the worst task path is 33 184 B (boot: `Ncp::new_into`), the
+serve loop 19 848 B, the resolved `dyn Future` polls 34 832 B, interrupts
+912 B: a 41 KiB gap; CI requires 16 KiB for both the direct and the
+resolved bound. Measured on the DK (stack paint): 33 064 B used by the
+boot, unchanged after a 20 s echo flood, an energy scan and a permit join.
+
+### Validation
+
+Lab: an nRF52840 DK (PCA10056, nRF52840 `AAD0`) on a Linux PC, every
+probe access through hwlab (`jlinknative`: flash backup read twice,
+programming through the NVMC registers, reset, memory reads). Level:
+**lab-tested** for the `dk` VCOM image; the USB images, the FEM and every
+dongle are **build/layout-tested** only.
+
+| check | result |
+|---|---|
+| ZRHP session (`tools/zrhp-host`, 1 Mbaud) | negotiate, `SYS_GET_INFO` (chip 3, transport 2, 1 000 000 baud), echo, status; five reconnects in a row |
+| flood | 12 280 echoes in 20 s, 38.4 KiB/s each way, 0 retransmissions, 0 bad frames |
+| formation | `NWK_FORM` over channels 11–26: energy scan, channel 17 (quietest, −90 dBm), PAN 0x3F2B; permit join opened and closed |
+| energy scan | `NWK_ENERGY_SCAN` 16 channels: −35…−90 dBm, matching the neighbourhood's Wi-Fi |
+| reset/resume | hwlab reset, `NWK_INIT`: same PAN/channel, NV preserved, frame counters advanced to the next reservation |
+| update keeps the network | the release `.hex` programmed over a commissioned NCP: network resumed, counters advanced |
+| Linux hub (zigbee-rs-hub 0.4.4, `--backend zrhp --baud 1000000`) | adopted the network, backup, `network/reset` (new PAN 0xE957, channel 19), permit join, energy and active scans (three neighbour PANs), `set_tx_power` 5 → applied 5, diagnostics |
+| watchdog | running (4 s) through all of the above without a reset |
+| stack paint | `stack: 33064 of 76252 B used by the boot`; `0x0709` = 33 064 and `0x070A` = 76 252 after the flood (32.5 KiB/s each way with 64-byte echoes, 0 bad frames), the energy scan and the permit join |
+| link errors | the host link counted one bad frame in each `smoke` session of the final image, outside the floods (whose deltas were 0); the session continued, cause not investigated |
+
+Open hardware gates: a device join and interview through the nRF NCP
+(no Zigbee device was available on that PC), sniffer timing of the
+Imm-Ack, USB CDC-ACM on any board, the PCA10059 DFU and the UF2 installs
+(journals kept), the ProMicro's S140 hand-over, the AT2401C front end, a
+watchdog and a fatal-record reset, and long runs.
+
+### Build and install
+
+```bash
+cd examples/nrf52840-ncp
+cargo +nightly-2026-03-23 build --release --locked                     # DK, VCOM
+cargo +nightly-2026-03-23 build --release --locked --no-default-features \
+  --features pca10059 --target-dir target/pca10059                     # or dk-usb, mdk-dongle, promicro
+python3 ../../tools/ncp-release/nrf_release.py package --board pca10059 \
+  --elf target/pca10059/thumbv7em-none-eabihf/release/nrf52840-ncp \
+  --stem zrhp-ncp-nrf52840-pca10059 --out out
+```
+
+- **DK:** program the `.hex` with J-Link (`nrfjprog --program FILE.hex
+  --sectorerase --verify --reset`, J-Flash or `probe-rs download --chip
+  nRF52840_xxAA`); `--chiperase` also wipes the network. The host opens the
+  J-Link VCOM at 1 000 000 baud, no flow control, and writes at most 64
+  bytes per USB transfer (or the probe's mass storage is disabled).
+- **PCA10059:** press the side RESET button (red LED pulses), then
+  `nrfutil dfu usb-serial -pkg FILE.zip -p PORT` (or nRF Connect
+  Programmer). The package is unsigned, for the stock open bootloader.
+- **MDK dongle, ProMicro:** enter the UF2 bootloader (MDK: hold the button
+  while plugging in; ProMicro: double-tap RESET) and copy the `.uf2` to its
+  drive. A host can also send `SYS_RESET` mode 1.
+
+The web flasher installs ESP images only; the release lists these images
+under `nrf_images`.
+
 ## RF front-end modules (PA/LNA)
 
 > **Status: hardware-unverified.** The register plan, power split and level
