@@ -1784,6 +1784,7 @@ other kinds above stay reserved until a cheap source exists.
 | `0x0221` | `coex_ack_rx_denied` | ACK receptions the arbiter broke off | ESP32-H2 with PTA |
 | `0x0222` | `coex_ack_tx_denied` | Automatic ACKs the arbiter broke off | ESP32-H2 with PTA |
 | `0x0223` | `coex_adapter_faults` | Requests of the vendor coexistence library the NCP's OS adapter could not honour (a wait, a timer, the semaphore or memory pool exhausted, an unknown handle). The first one turns PTA off until the next boot (11.5); resetting the counter does not re-enable it | ESP32-H2 with PTA |
+| `0x0230` | `mac_rx_retransmissions` | Acknowledged data frames addressed to this device that their sender repeated with the same source and DSN within 500 ms (it missed the Imm-Ack): acknowledged again and dropped before NWK, where they used to count as `nwk_replay_rejects` | every NCP on the shared software MAC (nRF52840, ESP32, EFR32MG24, CC26x2) |
 | `0x0301` | `nwk_secured_rx` | Secured NWK frames received | all |
 | `0x0302` | `nwk_decrypt_failures` | Of those, MIC/decrypt failures | all |
 | `0x0303` | `nwk_missing_key` | Of those, no key for the key sequence | all |

@@ -572,7 +572,8 @@ pub trait CoordinatorPort {
         None
     }
     /// Stack counters of the `DIAG_GET_COUNTERS` groups in `group_mask`
-    /// (spec 7.8: bit2 NWK `0x03xx`, bit4 security `0x05xx`).
+    /// (spec 7.8: bit1 MAC `0x0230` when the MAC keeps it, after the
+    /// platform's radio counters; bit2 NWK `0x03xx`; bit4 security `0x05xx`).
     /// Each as `sink(id, value)` in id order, the same on every call.
     fn visit_counters(&self, group_mask: u8, sink: &mut dyn FnMut(u16, u32)) {
         let _ = (group_mask, sink);

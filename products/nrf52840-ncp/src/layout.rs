@@ -7,14 +7,19 @@
 //! them:
 //!
 //! ```text
-//! board      application              NV journals          kept above
-//! dk         0x00000..0xD8000 (864K)  0xD8000..0x100000   -
-//! pca10059   0x01000..0xB8000 (732K)  0xB8000..0xE0000    open USB bootloader 0xE0000.., MBR params, settings
-//! mdk-dongle 0x01000..0xCC000 (812K)  0xCC000..0xF4000    UF2 bootloader 0xF4000.., MBR params, settings
-//! promicro   0x26000..0xC8000 (648K)  0xC8000..0xF0000    guard 0xF0000.., UF2 bootloader 0xF4000..
+//! board           application              NV journals          kept above
+//! dk              0x00000..0xD8000 (864K)  0xD8000..0x100000   -
+//! pca10059        0x01000..0xB8000 (732K)  0xB8000..0xE0000    open USB bootloader 0xE0000.., MBR params, settings
+//! mdk-dongle      0x01000..0xCC000 (812K)  0xCC000..0xF4000    UF2 bootloader 0xF4000.., MBR params, settings
+//! mdk-dongle-open 0x01000..0xB8000 (732K)  0xB8000..0xE0000    open USB bootloader 0xE0000.., MBR params, settings
+//! promicro        0x26000..0xC8000 (648K)  0xC8000..0xF0000    guard 0xF0000.., UF2 bootloader 0xF4000..
 //! ```
 //!
-//! `pca10059`: the stock open bootloader updates the application in place
+//! `mdk-dongle-open` is the MDK dongle with Makerdiary's Open Bootloader
+//! (Nordic's nRF5 SDK open USB bootloader): the PCA10059 map. The UF2 map
+//! would put the journals over that bootloader.
+//!
+//! `pca10059`, `mdk-dongle-open`: the open bootloader updates the application in place
 //! (`NRF_DFU_SINGLE_BANK_APP_UPDATES`) and erases only the pages the new
 //! image occupies; it keeps the 12 KiB below itself as application data.
 //! Its bank-0 limit is therefore well above the 732 KiB window, and the
@@ -52,7 +57,11 @@ const fn below(end: u32, sector: usize) -> Window {
 /// First byte of the application (after the MBR, or the MBR + S140).
 #[cfg(feature = "dk")]
 pub const APPLICATION_START: u32 = 0;
-#[cfg(any(feature = "pca10059", feature = "mdk-dongle"))]
+#[cfg(any(
+    feature = "pca10059",
+    feature = "mdk-dongle",
+    feature = "mdk-dongle-open"
+))]
 pub const APPLICATION_START: u32 = 0x1000;
 #[cfg(feature = "promicro")]
 pub const APPLICATION_START: u32 = 0x2_6000;
@@ -60,7 +69,7 @@ pub const APPLICATION_START: u32 = 0x2_6000;
 /// End of the NV journals: the first byte the board keeps above them.
 #[cfg(feature = "dk")]
 pub const NV_END: u32 = FLASH_SIZE;
-#[cfg(feature = "pca10059")]
+#[cfg(any(feature = "pca10059", feature = "mdk-dongle-open"))]
 pub const NV_END: u32 = 0xE_0000;
 #[cfg(feature = "mdk-dongle")]
 pub const NV_END: u32 = 0xF_4000;
@@ -103,7 +112,7 @@ const _: () = {
 // link/memory-<board>.x
 #[cfg(feature = "dk")]
 const _: () = assert!(NV_START == 0xD_8000 && SECURITY.start == 0xF_8000);
-#[cfg(feature = "pca10059")]
+#[cfg(any(feature = "pca10059", feature = "mdk-dongle-open"))]
 const _: () = assert!(NV_START == 0xB_8000 && SECURITY.start == 0xD_8000);
 #[cfg(feature = "mdk-dongle")]
 const _: () = assert!(NV_START == 0xC_C000 && SECURITY.start == 0xE_C000);
@@ -141,7 +150,7 @@ mod tests {
         const { assert!(APPLICATION_SIZE >= 640 * 1024) };
         // The open bootloader's bank-0 limit: below the 12 KiB application
         // data area under the bootloader.
-        #[cfg(feature = "pca10059")]
+        #[cfg(any(feature = "pca10059", feature = "mdk-dongle-open"))]
         const {
             assert!(APPLICATION_END <= 0xE_0000 - 12 * 1024)
         };

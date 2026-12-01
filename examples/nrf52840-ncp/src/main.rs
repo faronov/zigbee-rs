@@ -127,6 +127,8 @@ const BOARD_ID: &str = "dk-usb";
 const BOARD_ID: &str = "pca10059";
 #[cfg(feature = "mdk-dongle")]
 const BOARD_ID: &str = "mdk-dongle";
+#[cfg(feature = "mdk-dongle-open")]
+const BOARD_ID: &str = "mdk-dongle-open";
 #[cfg(feature = "promicro")]
 const BOARD_ID: &str = "promicro";
 

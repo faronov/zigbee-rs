@@ -12,7 +12,8 @@ watchdog and the fault record. See the platform guide,
 | `dk` (default) | nRF52840 DK (PCA10056) | J-Link VCOM, 1 000 000 baud, no flow control | `.hex` (J-Link) |
 | `dk-usb` | nRF52840 DK | USB CDC-ACM on "nRF USB" | `.hex` (J-Link) |
 | `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | DFU `.zip` (stock open bootloader) |
-| `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle | USB CDC-ACM | `.uf2` |
+| `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle, UF2 bootloader | USB CDC-ACM | `.uf2` |
+| `mdk-dongle-open` | Makerdiary nRF52840 MDK USB Dongle, Open Bootloader (older units) | USB CDC-ACM | DFU `.zip` (`nrfutil dfu usb-serial`) |
 | `promicro` | nice!nano-compatible ProMicro / SuperMini | USB CDC-ACM | `.uf2` |
 
 `fem-at2401c` adds the DK's AT2401C front-end add-on (hardware-unverified).
@@ -28,11 +29,20 @@ python3 ../../tools/ncp-release/nrf_release.py package --board mdk-dongle \
   --stem zrhp-ncp-nrf52840-mdk-dongle --out out
 ```
 
+**MDK dongle: two bootloaders.** Hold the button while plugging it in: a
+USB drive with `INFO_UF2.TXT` is the UF2 bootloader (`mdk-dongle`); a
+serial port "Open DFU Bootloader" (USB `1915:521F`, red LED breathing) is
+the Open Bootloader (`mdk-dongle-open`). The `mdk-dongle` map would put the
+network journals over an Open Bootloader at `0xE0000`; see the platform
+guide, "Which bootloader?".
+
 **DK host link.** The J-Link OB VCOM corrupts host → NCP USB transfers
 longer than 64 bytes while its mass storage is enabled: write at most 64
-bytes per transfer (`tools/zrhp-host --write-chunk 64`) or disable the
-probe's mass storage once (J-Link Commander `MSDDisable`).
+bytes per transfer (`tools/zrhp-host --write-chunk 64`; zigbee-rs-hub with
+chunked serial writes) or disable the probe's mass storage once: J-Link
+Commander, `MSDDisable`, then power-cycle the DK (`MSDEnable` undoes it).
 
 Status: the `dk` image is lab-tested on a PCA10056 (ZRHP, formation,
-scans, reset/resume, the Linux hub); the USB images and every dongle are
+scans, reset/resume, the Linux hub, a CC2530 end device joined, interviewed
+and kept for a 2 h soak); the USB images and every dongle are
 build/layout-tested only.

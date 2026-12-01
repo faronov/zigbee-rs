@@ -9,8 +9,9 @@ addresses, `.data` included):
 * every board: `STEM.hex` (Intel HEX; J-Link, nrfjprog, probe-rs);
 * `mdk-dongle`, `promicro`: `STEM.uf2` (UF2, family 0xADA52840, 256-byte
   payloads; copy it to the bootloader's drive);
-* `pca10059`: `STEM.zip`, an nRF5 SDK DFU package for the dongle's stock
-  open USB bootloader (`nrfutil dfu usb-serial -pkg STEM.zip -p PORT`):
+* `pca10059`, `mdk-dongle-open`: `STEM.zip`, an nRF5 SDK DFU package for
+  the open USB bootloader (the PCA10059's stock one, Makerdiary's Open
+  Bootloader on the MDK dongle; `nrfutil dfu usb-serial -pkg STEM.zip -p PORT`):
   the application binary from 0x1000 and an unsigned init packet
   (`dfu-cc.proto`: hardware version 52, no SoftDevice required, SHA-256 in
   the bootloader's byte order, boot validation by generated CRC).
@@ -77,7 +78,21 @@ BOARDS = {
         "window": (0x01000, 0xCC000), "nv": (0xCC000, 0xF4000),
         "transport": "USB CDC-ACM",
         "bootloader": "UF2 bootloader (0xF4000)", "formats": ["hex", "uf2"],
-        "install": "Hold the button while plugging in (UF2 drive appears), copy FILE.uf2 to it.",
+        "install": "Hold the button while plugging in: a USB drive with INFO_UF2.TXT appears "
+                   "(UF2 bootloader). Copy FILE.uf2 to it. If a serial port \"Open DFU Bootloader\" "
+                   "(USB 1915:521F) appears instead, the dongle has the Open Bootloader: use the "
+                   "mdk-dongle-open image.",
+    },
+    "mdk-dongle-open": {
+        "title": "Makerdiary nRF52840 MDK USB Dongle with the Open Bootloader: ZRHP NCP",
+        "window": (0x01000, 0xB8000), "nv": (0xB8000, 0xE0000),
+        "transport": "USB CDC-ACM",
+        "bootloader": "Makerdiary Open Bootloader (nRF5 SDK open USB bootloader, 0xE0000)",
+        "formats": ["hex", "zip"],
+        "install": "Hold the button while plugging in: the red LED breathes and a serial port "
+                   "\"Open DFU Bootloader\" (USB 1915:521F) appears. Then "
+                   "nrfutil dfu usb-serial -pkg FILE.zip -p PORT. If a USB drive with INFO_UF2.TXT "
+                   "appears instead, the dongle has the UF2 bootloader: use the mdk-dongle image.",
     },
     "promicro": {
         "title": "nRF52840 ProMicro / nice!nano / SuperMini (Adafruit UF2 + S140): ZRHP NCP",

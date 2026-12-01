@@ -380,6 +380,9 @@ pub struct TcPort<A: TcApp> {
     /// (pre-R21) devices never request a link key and are admitted on the
     /// global key instead of being removed after the join timeout.
     require_key_exchange: bool,
+    /// `mac_rx_retransmissions` at the last `DIAG_RESET_COUNTERS` (the MAC
+    /// keeps its own wrapping count).
+    mac_retransmissions_base: u32,
 }
 
 /// When the NCP may spend a flash erase (the ROM driver masks interrupts,
@@ -429,6 +432,7 @@ impl<A: TcApp> TcPort<A> {
                 ..PreEraseSchedule::default()
             },
             require_key_exchange: false,
+            mac_retransmissions_base: 0,
         };
         port.apply_trust_center_policy();
         // Probed after construction so that the port is built in place in
@@ -554,6 +558,17 @@ impl<A: TcApp> TcPort<A> {
 }
 
 impl<A: TcApp> TcPort<A> {
+    /// The MAC's count of rejected IEEE 802.15.4 retransmissions, when it
+    /// keeps one (`0x0230`).
+    fn mac_retransmissions(&self) -> Option<u32> {
+        self.app
+            .device()
+            .aps()
+            .nwk()
+            .mac()
+            .rx_retransmissions_rejected()
+    }
+
     /// Move NWK departures and Trust Center decisions into the host event
     /// queue while it has room; the rest waits in their own bounded queues.
     fn collect_device_events(&mut self) {
@@ -1444,8 +1459,15 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         }
     }
 
+    /// MAC group: `0x0230` `mac_rx_retransmissions` when the MAC detects
+    /// them (after the platform's radio counters, which are all lower).
     /// NWK group (`0x0301..`): the NWK layer's receive-security counters.
     fn visit_counters(&self, group_mask: u8, sink: &mut dyn FnMut(u16, u32)) {
+        if group_mask & 0x02 != 0
+            && let Some(rejected) = self.mac_retransmissions()
+        {
+            sink(0x0230, rejected.wrapping_sub(self.mac_retransmissions_base));
+        }
         if group_mask & 0x04 == 0 {
             return;
         }
@@ -1463,6 +1485,11 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
     }
 
     fn reset_counters(&mut self, group_mask: u8) {
+        if group_mask & 0x02 != 0
+            && let Some(rejected) = self.mac_retransmissions()
+        {
+            self.mac_retransmissions_base = rejected;
+        }
         if group_mask & 0x04 != 0 {
             *self
                 .app

@@ -230,7 +230,8 @@ zigbee_mac::nrf::NrfIsrRadioPhy (+ energy detection) / embassy-nrf
 | `dk` (default) | nRF52840 DK (PCA10056) | UARTE0 on the J-Link VCOM, 1 Mbaud, no flow control | nothing (J-Link) | `0x00000..0xD8000` | `0xD8000..0x100000` | `.hex` |
 | `dk-usb` | nRF52840 DK, "nRF USB" connector | USB CDC-ACM | nothing | `0x00000..0xD8000` | `0xD8000..0x100000` | `.hex` |
 | `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | MBR, nRF5 SDK open USB bootloader `0xE0000..`, MBR params, settings | `0x01000..0xB8000` | `0xB8000..0xE0000` | DFU `.zip` (+ `.hex`) |
-| `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle | USB CDC-ACM | MBR, UF2 bootloader `0xF4000..` | `0x01000..0xCC000` | `0xCC000..0xF4000` | `.uf2` (+ `.hex`) |
+| `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle with the UF2 bootloader | USB CDC-ACM | MBR, UF2 bootloader `0xF4000..` | `0x01000..0xCC000` | `0xCC000..0xF4000` | `.uf2` (+ `.hex`) |
+| `mdk-dongle-open` | Makerdiary nRF52840 MDK USB Dongle with the Open Bootloader (older units) | USB CDC-ACM | MBR, Makerdiary Open Bootloader (nRF5 SDK open USB bootloader) `0xE0000..`, MBR params, settings | `0x01000..0xB8000` | `0xB8000..0xE0000` | DFU `.zip` (+ `.hex`) |
 | `promicro` | nice!nano-compatible ProMicro / SuperMini | USB CDC-ACM | MBR + S140 `..0x26000` (disabled at boot), guard `0xF0000..`, Adafruit UF2 bootloader `0xF4000..` | `0x26000..0xC8000` | `0xC8000..0xF0000` | `.uf2` (+ `.hex`) |
 
 The NV journals are the other NCPs' 160 KiB (security 2 × 16 KiB, Trust
@@ -240,7 +241,10 @@ application update never reaches them: J-Link with sector erase programs
 only the image's pages, UF2 writes only the file's blocks, and the
 PCA10059's stock open bootloader (nRF5 SDK, `NRF_DFU_SINGLE_BANK_APP_UPDATES`)
 erases only the pages of the new image and keeps the 12 KiB below itself
-(read from the SDK source; no PCA10059 run). The opening policy is the
+(read from the SDK source; no PCA10059 run). The MDK dongle comes with
+either bootloader (below, "Which bootloader?"); its two images differ only
+in this map: the `mdk-dongle` journals (`0xCC000..0xF4000`) would lie over
+an Open Bootloader at `0xE0000`. The opening policy is the
 EFR32MG24 NCP's: a page start that is neither erased nor one of our record
 magics erases the whole region (`Foreign`), a valid security record of
 another role keeps its frame-counter limits and clears its keys
@@ -314,7 +318,13 @@ USB port was not connected in the lab).
   `EDEND→DISABLE` shorts, completion in the RADIO handler), reported as
   `4 × EDSAMPLE` (the LQI scale, −92 dBm + value / 4).
 - `DIAG_GET_COUNTERS` group 2: `0x0201` (`tx_frames + tx_busy`), `0x0203`
-  and `0x0207` from the RADIO handler's counters.
+  and `0x0207` from the RADIO handler's counters, and `0x0230`
+  `mac_rx_retransmissions` from the MAC: an acknowledged data frame that
+  its sender repeats with the same DSN within 500 ms because it missed the
+  Imm-Ack is acknowledged again and dropped. Before, the repeat reached the
+  NWK frame-counter check and was counted (`0x0304`) and logged as a
+  replay; a CC2530 end device at the edge of the DK's range produced 55 of
+  them in three hours.
 
 ### Faults, watchdog, resets
 
@@ -325,13 +335,14 @@ USB port was not connected in the lab).
 - `POWER.RESETREAS`: power-on 1, software 2, watchdog 3, lockup 6, reset
   pin or debugger 7. A resident bootloader may clear it first (reported as
   power-on).
-- The WDT (4 s, paused while a debugger halts the CPU) runs on the DK and
-  the PCA10059, fed by an executor task every 500 ms and by the flash
-  windows between pages. The UF2 boards run without it: `SYS_RESET` mode 1
-  soft-resets into their UF2 bootloader (`GPREGRET` `0x57`), which a
-  running WDT would reset again. The PCA10059's stock bootloader enters DFU
-  only on a pin reset (its side button), so mode 1 is a plain reboot there
-  and on the DK.
+- The WDT (4 s, paused while a debugger halts the CPU) runs on the DK, the
+  PCA10059 and the MDK dongle with the Open Bootloader, fed by an executor
+  task every 500 ms and by the flash windows between pages. The UF2 boards
+  run without it: `SYS_RESET` mode 1 soft-resets into their UF2 bootloader
+  (`GPREGRET` `0x57`), which a running WDT would reset again. The open
+  bootloader enters DFU on a pin reset (the PCA10059's side button; the
+  MDK: its button held while plugging in), which stops the WDT, so mode 1
+  is a plain reboot there and on the DK.
 - The reset handler paints the main stack with `0xCCCCCCCC` (cortex-m-rt
   `paint-stack`, after `__pre_init` has powered the RAM sections; the
   `.uninit` fault record lies below it). The NCP logs the boot's use and
@@ -348,7 +359,12 @@ Release images, 2026-11-30 (`nightly-2026-03-23`, `opt-level = "z"`, LTO):
 | `dk-usb` | 474 536 B | 864 KiB | 175 332 B | 86 812 B |
 | `pca10059` | 474 536 B | 732 KiB | 175 332 B | 86 812 B |
 | `mdk-dongle` | 474 480 B | 812 KiB | 175 332 B | 86 812 B |
+| `mdk-dongle-open` ¹ | 474 856 B | 732 KiB | 175 428 B | 86 716 B |
 | `promicro` | 474 480 B | 648 KiB | 175 332 B (from `0x20002000`) | 78 620 B |
+
+¹ 2026-12-01, with the MAC retransmission filter. The filter adds 248 B
+flash and 96 B static RAM to the DK image (464 528 B, 185 988 B, stack
+76 156 B); the other rows predate it.
 
 Static stack gate (`tools/nrf52840-ncp-stack-gate.args`, every image): on
 the DK image the worst task path is 33 184 B (boot: `Ncp::new_into`), the
@@ -362,8 +378,9 @@ boot, unchanged after a 20 s echo flood, an energy scan and a permit join.
 Lab: an nRF52840 DK (PCA10056, nRF52840 `AAD0`) on a Linux PC, every
 probe access through hwlab (`jlinknative`: flash backup read twice,
 programming through the NVMC registers, reset, memory reads). Level:
-**lab-tested** for the `dk` VCOM image; the USB images, the FEM and every
-dongle are **build/layout-tested** only.
+**lab-tested** for the `dk` VCOM image (including a joined end device and
+a 2 h soak); the USB images, the FEM and every dongle are
+**build/layout-tested** only.
 
 | check | result |
 |---|---|
@@ -378,11 +395,33 @@ dongle are **build/layout-tested** only.
 | stack paint | `stack: 33064 of 76252 B used by the boot`; `0x0709` = 33 064 and `0x070A` = 76 252 after the flood (32.5 KiB/s each way with 64-byte echoes, 0 bad frames), the energy scan and the permit join |
 | link errors | the host link counted one bad frame in each `smoke` session, outside the floods (whose deltas were 0): the head of a frame retransmitted after the previous host exited, held by the J-Link and read before a flush (`zrhp-host` did not flush on open). With the flush and drain: 0 bad frames in 5 sessions, after a flood and after an NCP reset (64–128 stale bytes discarded at each open); the NCP's `rx_bad_frame` (`0x0113`) did not change across sessions |
 
-Open hardware gates: a device join and interview through the nRF NCP
-(no Zigbee device was available on that PC), sniffer timing of the
-Imm-Ack, USB CDC-ACM on any board, the PCA10059 DFU and the UF2 installs
-(journals kept), the ProMicro's S140 hand-over, the AT2401C front end, a
-watchdog and a fatal-record reset, and long runs.
+A device through the NCP, 2026-12-01 (same DK and PC, the Linux hub of
+zigbee-rs-hub PR #129 at `0b27b3e6`, `--backend zrhp --baud 1000000`; a TI
+CC2530 end device with the cc2530-zigbee firmware; a separate nRF52840
+sniffer decrypting with the network key):
+
+| check | result |
+|---|---|
+| hub takes the network over | an empty data directory adopted the NCP's network (PAN 0xE957) |
+| join | beacon 4.7 ms after the Beacon Request, association, Transport Key, Device_annce (channel 11: the device scans only the BDB primary channels) |
+| TC link key | Request Key → Transport Key → Verify Key → Confirm Key `SUCCESS`; End Device Timeout accepted |
+| interview, reporting, command | descriptors and Basic read, binds and Configure Reporting accepted, reports every 10 min, Identify answered; a hub bug marked the first interview `partial` (zigbee-rs-hub #141) |
+| Imm-Ack timing | the same end-of-frame-to-ACK time as the CC2530's own hardware auto-ACK in the same capture (both 256 µs median by the sniffer's timestamps, which add a constant to the nominal 192 µs), 1 599 ACKs in the soak |
+| rejoin, ageing, leave | two secured rejoins accepted with the same address; the 2 min End Device Timeout aged the child out once (it had lost its parent), it rejoined by itself; Mgmt_Leave delivered through the indirect queue and the child removed |
+| channel change | 19 → 25 → 11 → 19 (`nwk_update_id` 3) |
+| hub restart | same NCP instance resumed; `NWK_INIT` floors moved the NWK counter 37 254 → 47 106 |
+| soak | 2 h 20 min: no NCP reset (uptime monotonic), 0 host-link retransmissions or link drops, ~28 700 frames each way, stack high water 33 064 of 76 252 B unchanged, the device available throughout (polls every 6 s, longest gap 18 s) |
+
+At the device, 96.7 % of its polls and 95.5 % of its data frames were
+acknowledged by the NCP, but only 66 % of the NCP's frames by the device
+(channel 11 shares the air with Wi-Fi channel 1 there); not attributed to
+either side without a reference coordinator.
+
+Open hardware gates: USB CDC-ACM on any board, the PCA10059 and MDK
+(Open Bootloader) DFU and the UF2 installs (journals kept), the ProMicro's
+S140 hand-over, the AT2401C front end, a watchdog and a fatal-record reset,
+an NCP firmware update with a joined device, and a channel change with a
+sleepy child joined.
 
 ### Build and install
 
@@ -400,13 +439,44 @@ python3 ../../tools/ncp-release/nrf_release.py package --board pca10059 \
   --sectorerase --verify --reset`, J-Flash or `probe-rs download --chip
   nRF52840_xxAA`); `--chiperase` also wipes the network. The host opens the
   J-Link VCOM at 1 000 000 baud, no flow control, and writes at most 64
-  bytes per USB transfer (or the probe's mass storage is disabled).
+  bytes per USB transfer: `tools/zrhp-host --write-chunk 64`, zigbee-rs-hub
+  with `write_chunk` (automatic on a SEGGER J-Link port). For any other
+  host, disable the probe's mass storage once: J-Link Commander
+  (`JLinkExe`), `MSDDisable`, then power-cycle the DK; the "JLINK" drive
+  disappears and transfers of any length pass. `MSDEnable` restores it.
 - **PCA10059:** press the side RESET button (red LED pulses), then
   `nrfutil dfu usb-serial -pkg FILE.zip -p PORT` (or nRF Connect
   Programmer). The package is unsigned, for the stock open bootloader.
-- **MDK dongle, ProMicro:** enter the UF2 bootloader (MDK: hold the button
-  while plugging in; ProMicro: double-tap RESET) and copy the `.uf2` to its
-  drive. A host can also send `SYS_RESET` mode 1.
+- **MDK dongle:** check which bootloader it has first (below), then:
+  UF2 bootloader: copy `zrhp-ncp-nrf52840-mdk-dongle-*.uf2` to its drive (a
+  host can also send `SYS_RESET` mode 1 to enter it); Open Bootloader:
+  `nrfutil dfu usb-serial -pkg zrhp-ncp-nrf52840-mdk-dongle-open-*.zip -p
+  PORT`. Do not program the other variant's `.hex` with a debug probe:
+  `mdk-dongle` over the Open Bootloader puts the network journals on the
+  bootloader, `mdk-dongle-open` over the UF2 bootloader leaves the journals
+  where an update to the UF2 image would not find them.
+- **ProMicro:** double-tap RESET and copy the `.uf2` to the UF2 drive. A
+  host can also send `SYS_RESET` mode 1.
+
+#### Which bootloader? (MDK dongle)
+
+Makerdiary shipped the nRF52840 MDK USB Dongle with the Open Bootloader
+(Nordic's nRF5 SDK open USB bootloader) on older units and with a UF2
+bootloader on newer ones, and either can be replaced by the other. Hold the
+dongle's button while plugging it in, then look at what appears:
+
+| | UF2 bootloader → `mdk-dongle` | Open Bootloader → `mdk-dongle-open` |
+|---|---|---|
+| host sees | a USB mass-storage drive with `INFO_UF2.TXT` (bootloader name and version), `CURRENT.UF2` (the application) and `INDEX.HTM` | a serial port (CDC ACM), USB `1915:521F` "Open DFU Bootloader"; no drive |
+| Linux | `lsblk`: a new `sd?` with a FAT volume | `lsusb` lists `1915:521f`; typically `/dev/serial/by-id/usb-Nordic_Semiconductor_Open_DFU_Bootloader_*` |
+| LED | as the UF2 bootloader sets it | the red LED breathes |
+| install | copy the `.uf2` to the drive | `nrfutil dfu usb-serial -pkg FILE.zip -p PORT` |
+
+Keep a copy of `INFO_UF2.TXT` and `CURRENT.UF2` before an install on a UF2
+unit. The open bootloader cannot be read back over DFU. Running firmware
+can be told apart too: an image that enters the bootloader by `GPREGRET`
+`0x57` (`SYS_RESET` mode 1 of the `mdk-dongle` image) shows the UF2 drive,
+the `mdk-dongle-open` image never does.
 
 The web flasher installs ESP images only; the release lists these images
 under `nrf_images`.

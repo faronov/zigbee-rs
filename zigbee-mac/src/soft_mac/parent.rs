@@ -57,6 +57,7 @@ pub struct Parent<const EVENTS: usize = 8, const ASSOC: usize = 8, const PENDING
     pending: heapless::Vec<MacAddress, PENDING>,
     service_request: bool,
     dropped_events: u16,
+    pub(super) retransmissions: super::RxRetransmissions,
 }
 
 impl<const EVENTS: usize, const ASSOC: usize, const PENDING: usize> role_sealed::Sealed
@@ -76,6 +77,7 @@ impl<const EVENTS: usize, const ASSOC: usize, const PENDING: usize> MacRole
             pending: heapless::Vec::new(),
             service_request: false,
             dropped_events: 0,
+            retransmissions: super::RxRetransmissions::new(),
         }
     }
 
@@ -116,6 +118,15 @@ impl<const EVENTS: usize, const ASSOC: usize, const PENDING: usize> MacRole
         self.associations.clear();
         self.pending.clear();
         self.service_request = false;
+        self.retransmissions.forget();
+    }
+
+    fn repeated_frame(&mut self, source: &MacAddress, sequence: u8, now_us: u32) -> bool {
+        self.retransmissions.repeated(source, sequence, now_us)
+    }
+
+    fn retransmissions_rejected(&self) -> Option<u32> {
+        Some(self.retransmissions.rejected)
     }
 }
 

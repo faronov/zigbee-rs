@@ -12,6 +12,7 @@ autobins = false
 #   cargo build --release --no-default-features --features dk-usb   --target-dir target/dk-usb
 #   cargo build --release --no-default-features --features pca10059 --target-dir target/pca10059
 #   cargo build --release --no-default-features --features mdk-dongle --target-dir target/mdk-dongle
+#   cargo build --release --no-default-features --features mdk-dongle-open --target-dir target/mdk-dongle-open
 #   cargo build --release --no-default-features --features promicro --target-dir target/promicro
 # `tools/ncp-release/nrf_release.py` packages the ELF (Intel HEX, UF2, DFU zip).
 [[bin]]
@@ -28,6 +29,9 @@ dk-usb = ["nrf52840-ncp-product/dk", "usb"]
 pca10059 = ["nrf52840-ncp-product/pca10059", "usb"]
 # Makerdiary nRF52840 MDK USB Dongle, UF2 bootloader.
 mdk-dongle = ["nrf52840-ncp-product/mdk-dongle", "usb"]
+# Makerdiary nRF52840 MDK USB Dongle, Open Bootloader (nRF5 SDK, 0xE0000;
+# older units): the PCA10059 memory map, DFU zip.
+mdk-dongle-open = ["nrf52840-ncp-product/mdk-dongle-open", "usb"]
 # nice!nano-compatible ProMicro / SuperMini, Adafruit UF2 + S140.
 promicro = ["nrf52840-ncp-product/promicro", "usb"]
 usb = ["nrf52840-ncp-product/transport-usb", "dep:embassy-usb"]

@@ -127,9 +127,11 @@ class PackageTest(unittest.TestCase):
         return NRF.package(board, path, f"zrhp-ncp-nrf52840-{board}", self.dir / "out", expect)
 
     def test_every_board_packages_its_formats(self):
-        starts = {"dk": 0, "dk-usb": 0, "pca10059": 0x1000, "mdk-dongle": 0x1000, "promicro": 0x26000}
+        starts = {"dk": 0, "dk-usb": 0, "pca10059": 0x1000, "mdk-dongle": 0x1000,
+                  "mdk-dongle-open": 0x1000, "promicro": 0x26000}
         formats = {"dk": {"hex"}, "dk-usb": {"hex"}, "pca10059": {"hex", "dfu_zip"},
-                   "mdk-dongle": {"hex", "uf2"}, "promicro": {"hex", "uf2"}}
+                   "mdk-dongle": {"hex", "uf2"}, "mdk-dongle-open": {"hex", "dfu_zip"},
+                   "promicro": {"hex", "uf2"}}
         for board, start in starts.items():
             with self.subTest(board):
                 entry = self.package(board, firmware(start, board))
@@ -157,6 +159,10 @@ class PackageTest(unittest.TestCase):
             ("dk", firmware(0, "dk", data_at=0xD8000)),  # into the NV journals
             ("promicro", firmware(0x1000, "promicro")),  # over the S140
             ("mdk-dongle", firmware(0x1000, "dk")),  # another board's image
+            # The UF2 image's journals (0xCC000..) overlap the Open Bootloader's
+            # application window end: an Open Bootloader image may not reach them.
+            ("mdk-dongle-open", firmware(0x1000, "mdk-dongle-open", data_at=0xB8000)),
+            ("mdk-dongle-open", firmware(0x1000, "mdk-dongle")),  # the UF2 variant's image
             ("dk", firmware(0, "dk", version="0.1.5")),  # another version
         ]
         for board, image in cases:

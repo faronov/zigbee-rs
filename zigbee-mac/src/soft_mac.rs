@@ -57,6 +57,16 @@ const POST_ASSOCIATION_RX_US: u32 = 250_000;
 const ASSOCIATION_POLL_DELAY_US: u32 = 100_000;
 const DATA_INDICATION_WAIT_US: u32 = 1_000_000;
 const MAX_ASSOCIATION_POLLS: u8 = 32;
+/// How long the DSN of an acknowledged data frame is remembered to recognise
+/// its retransmissions ([`RxRetransmissions`]). A sender repeats a frame whose
+/// ACK it missed within its `macMaxFrameRetries` budget (tens to a few
+/// hundred milliseconds; a TI CC2530 end device was seen repeating after
+/// 70–80 ms); no sender's 8-bit DSN wraps round in this time.
+const RX_RETRANSMISSION_WINDOW_US: u32 = 500_000;
+/// Senders whose last acknowledged data frame is remembered at once. A
+/// retransmission from a sender that was evicted is passed up and dropped
+/// later by the NWK replay check, as before.
+const RX_RETRANSMISSION_SOURCES: usize = 4;
 /// Upper bound on the frames handled by one receive window or receive loop,
 /// so a PHY whose clock stalls cannot keep the MAC spinning forever.
 const MAX_RX_FRAMES: u16 = 256;
@@ -314,9 +324,27 @@ pub trait MacRole: role_sealed::Sealed {
         false
     }
 
-    /// Drop every queued command, association transaction and pending flag.
+    /// Drop every queued command, association transaction and pending flag
+    /// (and the senders of [`Self::repeated_frame`], keeping its count).
     #[doc(hidden)]
     fn clear_role(&mut self) {}
+
+    /// IEEE 802.15.4 retransmission rejection (`RxRetransmissions`): record
+    /// the acknowledged data frame `sequence` from `source`; `true` when it
+    /// repeats that sender's last one. Only a parent keeps the table; an end
+    /// device leaves a repeat to the NWK replay check (and its images carry
+    /// no code or RAM for it).
+    #[doc(hidden)]
+    fn repeated_frame(&mut self, _source: &MacAddress, _sequence: u8, _now_us: u32) -> bool {
+        false
+    }
+
+    /// Retransmissions rejected since boot (wrapping); `None` without the
+    /// table.
+    #[doc(hidden)]
+    fn retransmissions_rejected(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// End-device / sleepy-end-device role: no parent state at all.
@@ -460,6 +488,93 @@ impl<const N: usize> RxQueue<N> {
     }
 }
 
+/// The last acknowledged data frame heard from one sender.
+#[derive(Clone, Copy)]
+struct RxHeard {
+    /// The sender: its IEEE address, or `SHORT_SOURCE` | PAN ID << 16 |
+    /// short address. 0: a free slot.
+    source: u64,
+    at_us: u32,
+    sequence: u8,
+}
+
+/// Marks a short-address sender in [`RxHeard::source`]: an IEEE address
+/// with these top bytes (an unassigned OUI) is not a real sender.
+const SHORT_SOURCE: u64 = 0xFFFF_0000_0000_0000;
+
+/// IEEE 802.15.4 retransmission rejection.
+///
+/// A sender that missed our Imm-Ack repeats the frame with the same DSN. The
+/// repeat is acknowledged again, but only the first copy goes up: before, the
+/// copy reached the NWK layer, whose frame-counter check rejected it as a
+/// replay (counted in `nwk_replay_rejects` and logged as a warning). Only
+/// acknowledged data frames addressed to this device are considered; MAC
+/// commands (a repeated Data Request must still be answered) and frames
+/// without an ACK request are not.
+struct RxRetransmissions {
+    heard: [RxHeard; RX_RETRANSMISSION_SOURCES],
+    /// Slot a new sender takes (round robin).
+    next: u8,
+    rejected: u32,
+}
+
+impl RxRetransmissions {
+    const fn new() -> Self {
+        Self {
+            heard: [RxHeard {
+                source: 0,
+                at_us: 0,
+                sequence: 0,
+            }; RX_RETRANSMISSION_SOURCES],
+            next: 0,
+            rejected: 0,
+        }
+    }
+
+    /// Forget every sender (MAC reset); the count is kept.
+    fn forget(&mut self) {
+        for heard in &mut self.heard {
+            heard.source = 0;
+        }
+    }
+
+    /// Record the acknowledged data frame `sequence` from `source`, heard at
+    /// `now_us`. `true` (and counted) when it repeats the frame last heard
+    /// from that sender less than [`RX_RETRANSMISSION_WINDOW_US`] ago. A new
+    /// sender takes the slots in turn.
+    fn repeated(&mut self, source: &MacAddress, sequence: u8, now_us: u32) -> bool {
+        let source = match source {
+            MacAddress::Short(pan, short) => {
+                SHORT_SOURCE | u64::from(pan.0) << 16 | u64::from(short.0)
+            }
+            MacAddress::Extended(_, ieee) => u64::from_le_bytes(*ieee),
+        };
+        let slot = match self.heard.iter().position(|heard| heard.source == source) {
+            Some(slot) => {
+                let heard = &self.heard[slot];
+                if heard.sequence == sequence
+                    && now_us.wrapping_sub(heard.at_us) < RX_RETRANSMISSION_WINDOW_US
+                {
+                    self.rejected = self.rejected.wrapping_add(1);
+                    return true;
+                }
+                slot
+            }
+            None => {
+                let slot = usize::from(self.next) % RX_RETRANSMISSION_SOURCES;
+                self.next = ((slot + 1) % RX_RETRANSMISSION_SOURCES) as u8;
+                slot
+            }
+        };
+        self.heard[slot] = RxHeard {
+            source,
+            at_us: now_us,
+            sequence,
+        };
+        false
+    }
+}
+
 /// Shared software-MAC state for one radio.
 ///
 /// * `P` — the radio backend ([`RadioPhy`] + [`PlatformServices`]).
@@ -546,6 +661,13 @@ impl<P: RadioPhy, R: MacRole, const RX: usize> SoftMacCore<P, R, RX> {
         self.random_state = Self::random_seed(&self.pib);
         self.clear_role_state();
         Ok(())
+    }
+
+    /// IEEE 802.15.4 retransmissions (an acknowledged data frame repeated
+    /// with the same source and DSN) acknowledged and dropped since boot,
+    /// wrapping; `None` for an end device, which does not filter them.
+    pub fn rx_retransmissions_rejected(&self) -> Option<u32> {
+        self.role.retransmissions_rejected()
     }
 
     pub fn take_pending_rx(&mut self) -> Option<PhyRxFrame> {
@@ -1323,7 +1445,9 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
     /// * Retained frames: data frames to an accepted destination (pending
     ///   RX), MAC commands on a parent (command queue), and Association
     ///   Responses addressed to us (pending RX, unless it is the response
-    ///   being waited for). Everything else is dropped.
+    ///   being waited for). Everything else is dropped, including the
+    ///   retransmission of an acknowledged data frame already retained
+    ///   on a parent ([`RxRetransmissions`]; it is acknowledged again).
     ///
     /// Returns the software ACK to send (`sequence`, `frame_pending`) and
     /// the early-exit outcome. The frame is the one just written to
@@ -1369,6 +1493,19 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
                     R::PARENT && command && self.role.frame_pending_for(&source),
                 )
             });
+        // An acknowledged data frame to us that repeats the sender's last one
+        // (it missed our ACK): acknowledged again, not retained (a parent).
+        if R::PARENT
+            && !command
+            && exact
+            && data[0] & (1 << 5) != 0
+            && data[1] & 0xC0 != 0
+            && self
+                .role
+                .repeated_frame(&source, data[2], self.phy.monotonic_micros())
+        {
+            return (ack, None);
+        }
         // The Frame Pending bit this poll was answered with: the software ACK
         // about to be sent, or the PHY's own auto-ACK as it marks it.
         let acked_without_frame_pending = match ack {
@@ -1619,6 +1756,10 @@ macro_rules! soft_mac_driver_common {
             &mut self,
         ) -> impl Future<Output = Result<McpsDataIndication, MacError>> {
             self.receive_data(DATA_INDICATION_WAIT_US)
+        }
+
+        fn rx_retransmissions_rejected(&self) -> Option<u32> {
+            self.role.retransmissions_rejected()
         }
 
         fn mcps_data_indication_timeout(
@@ -2523,6 +2664,176 @@ mod tests {
         block_on(core.receive_data(5_000)).unwrap();
 
         assert!(core.phy().sent_acks.is_empty());
+    }
+
+    /// A router at PAN 0x1234, short 0x0001 (`parent_core`), receiving
+    /// `frames`.
+    fn parent_receiving(frames: &[PhyRxFrame]) -> ParentCore {
+        let mut core = parent_core();
+        for frame in frames {
+            core.phy_mut()
+                .rx_frames
+                .push_back(Ok(Some(*frame)))
+                .unwrap();
+        }
+        core
+    }
+
+    /// `parent_core`'s own short address.
+    const TO_ROUTER: u16 = 0x0001;
+
+    #[test]
+    fn a_repeated_acknowledged_data_frame_is_acknowledged_again_but_indicated_once() {
+        let mut core = parent_receiving(&[
+            unicast_data(0x2A, 0x4321, TO_ROUTER, 0xCC),
+            unicast_data(0x2A, 0x4321, TO_ROUTER, 0xCC),
+            unicast_data(0x2B, 0x4321, TO_ROUTER, 0xDD),
+        ]);
+
+        let first = block_on(core.receive_data(5_000)).unwrap();
+        let second = block_on(core.receive_data(5_000)).unwrap();
+
+        assert_eq!(first.payload.as_slice(), [0xCC]);
+        assert_eq!(second.payload.as_slice(), [0xDD]);
+        // The sender missed the first ACK: the repeat is acknowledged too.
+        assert_eq!(
+            core.phy().sent_acks.as_slice(),
+            [(0x2A, false), (0x2A, false), (0x2B, false)]
+        );
+        assert_eq!(core.rx_retransmissions_rejected(), Some(1));
+        assert_eq!(MacDriver::rx_retransmissions_rejected(&core), Some(1));
+        assert_eq!(
+            block_on(core.receive_data(5_000)).map(|_| ()),
+            Err(MacError::NoData)
+        );
+    }
+
+    #[test]
+    fn the_same_dsn_from_another_sender_or_after_the_window_is_a_new_frame() {
+        let mut core = parent_receiving(&[
+            unicast_data(0x2A, 0x0011, TO_ROUTER, 0x01),
+            unicast_data(0x2A, 0x0012, TO_ROUTER, 0x02),
+        ]);
+        assert_eq!(
+            block_on(core.receive_data(5_000))
+                .unwrap()
+                .payload
+                .as_slice(),
+            [0x01]
+        );
+        assert_eq!(
+            block_on(core.receive_data(5_000))
+                .unwrap()
+                .payload
+                .as_slice(),
+            [0x02]
+        );
+
+        core.phy_mut().now_us += RX_RETRANSMISSION_WINDOW_US;
+        core.phy_mut()
+            .rx_frames
+            .push_back(Ok(Some(unicast_data(0x2A, 0x0011, TO_ROUTER, 0x03))))
+            .unwrap();
+        assert_eq!(
+            block_on(core.receive_data(5_000))
+                .unwrap()
+                .payload
+                .as_slice(),
+            [0x03]
+        );
+        assert_eq!(core.rx_retransmissions_rejected(), Some(0));
+    }
+
+    #[test]
+    fn frames_without_an_ack_request_are_never_retransmissions() {
+        let frame = build_data_frame(
+            0x2A,
+            AddressMode::Short,
+            ShortAddress(0x0011),
+            &[0; 8],
+            &MacAddress::Short(PanId(0x1234), ShortAddress(TO_ROUTER)),
+            &[0xEE],
+            false,
+            false,
+        )
+        .unwrap();
+        let frame = PhyRxFrame::from_slice(&frame, 200).unwrap();
+        let mut core = parent_receiving(&[frame, frame]);
+
+        block_on(core.receive_data(5_000)).unwrap();
+        block_on(core.receive_data(5_000)).unwrap();
+
+        assert_eq!(core.rx_retransmissions_rejected(), Some(0));
+    }
+
+    #[test]
+    fn a_sender_evicted_from_the_retransmission_table_is_indicated_again() {
+        let mut core = parent_receiving(&[]);
+        let newest = 0x0010 + RX_RETRANSMISSION_SOURCES as u16 + 1;
+        let mut payloads = heapless::Vec::<u8, 8>::new();
+        // Senders 0x11..=0x15: 0x15 takes 0x11's slot (round robin). Then
+        // 0x11 repeats its frame (taken as new) and 0x15 repeats its frame
+        // (rejected).
+        let senders = (0x0011..=newest).chain([0x0011, newest]);
+        for (index, sender) in senders.enumerate() {
+            core.phy_mut()
+                .rx_frames
+                .push_back(Ok(Some(unicast_data(0x10, sender, TO_ROUTER, index as u8))))
+                .unwrap();
+            if let Ok(indication) = block_on(core.receive_data(5_000)) {
+                payloads.push(indication.payload.as_slice()[0]).unwrap();
+            }
+            core.phy_mut().now_us += 1_000;
+        }
+
+        assert_eq!(payloads.as_slice(), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(core.rx_retransmissions_rejected(), Some(1));
+    }
+
+    #[test]
+    fn a_mac_reset_forgets_the_senders_but_keeps_the_count() {
+        let mut core = parent_receiving(&[
+            unicast_data(0x2A, 0x0011, TO_ROUTER, 0x01),
+            unicast_data(0x2A, 0x0011, TO_ROUTER, 0x01),
+        ]);
+        block_on(core.receive_data(5_000)).unwrap();
+        assert!(block_on(core.receive_data(5_000)).is_err());
+        assert_eq!(core.rx_retransmissions_rejected(), Some(1));
+
+        core.reset_pib(0, 0).unwrap();
+
+        assert_eq!(core.rx_retransmissions_rejected(), Some(1));
+        assert!(
+            core.role
+                .retransmissions
+                .heard
+                .iter()
+                .all(|heard| heard.source == 0)
+        );
+    }
+
+    #[test]
+    fn an_end_device_leaves_repeats_to_the_nwk_layer() {
+        let mut core = core();
+        core.set_pib(PibAttribute::MacPanId, PibValue::PanId(PanId(0x1234)))
+            .unwrap();
+        core.set_pib(
+            PibAttribute::MacShortAddress,
+            PibValue::ShortAddress(ShortAddress(0x5678)),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            core.phy_mut()
+                .rx_frames
+                .push_back(Ok(Some(unicast_data(0x2A, 0x0000, 0x5678, 0xCC))))
+                .unwrap();
+        }
+
+        block_on(core.receive_data(5_000)).unwrap();
+        block_on(core.receive_data(5_000)).unwrap();
+
+        assert_eq!(core.rx_retransmissions_rejected(), None);
+        assert_eq!(MacDriver::rx_retransmissions_rejected(&core), None);
     }
 
     #[test]

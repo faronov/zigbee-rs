@@ -389,6 +389,17 @@ pub trait MacDriver: PlatformServices {
         None
     }
 
+    // ── Diagnostics ─────────────────────────────────────────
+
+    /// IEEE 802.15.4 retransmissions rejected since boot (wrapping): an
+    /// acknowledged data frame to this device repeated by its sender with the
+    /// same source address and DSN shortly after (the sender missed the ACK),
+    /// acknowledged again and dropped instead of being indicated twice.
+    /// `None` when the backend does not detect them.
+    fn rx_retransmissions_rejected(&self) -> Option<u32> {
+        None
+    }
+
     // ── Capability queries ──────────────────────────────────
 
     /// Returns the hardware capabilities of this MAC backend.

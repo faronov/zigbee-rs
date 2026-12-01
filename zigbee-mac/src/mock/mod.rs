@@ -44,6 +44,8 @@ pub struct MockMac {
     beacon_payload: PibPayload,
     tx_power: i8,
     promiscuous: bool,
+    /// `MacDriver::rx_retransmissions_rejected` as reported.
+    rx_retransmissions_rejected: Option<u32>,
 
     // Pre-configured responses
     scan_beacons: Vec<PanDescriptor, MAX_PAN_DESCRIPTORS>,
@@ -146,6 +148,7 @@ impl MockMac {
             beacon_payload: PibPayload::new(),
             tx_power: 0,
             promiscuous: false,
+            rx_retransmissions_rejected: None,
             scan_beacons: Vec::new(),
             scan_energy: Vec::new(),
             associate_response: None,
@@ -278,6 +281,12 @@ impl MockMac {
     /// Enqueue a management/command event for `mac_command_event`.
     pub fn enqueue_command_event(&mut self, event: MacCommandEvent) {
         let _ = self.command_queue.push(event);
+    }
+
+    /// What `MacDriver::rx_retransmissions_rejected` reports (`None`: a MAC
+    /// that does not detect retransmissions, the default).
+    pub fn set_rx_retransmissions_rejected(&mut self, rejected: Option<u32>) {
+        self.rx_retransmissions_rejected = rejected;
     }
 
     /// Set the simulated delay before the next direct data indication.
@@ -795,6 +804,10 @@ impl MacDriver for MockMac {
     #[cfg(feature = "timed-tx")]
     fn take_gp_reply_outcome(&mut self) -> Option<crate::gp_reply::GpReplyOutcome> {
         self.gp_reply.outcome.take()
+    }
+
+    fn rx_retransmissions_rejected(&self) -> Option<u32> {
+        self.rx_retransmissions_rejected
     }
 
     fn capabilities(&self) -> MacCapabilities {

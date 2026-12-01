@@ -374,6 +374,10 @@ jobs:
             manifest: products/nrf52840-ncp/Cargo.toml
             workspace: products/nrf52840-ncp
             features: mdk-dongle,transport-usb
+          - name: nRF52840 NCP product (MDK dongle, Open Bootloader)
+            manifest: products/nrf52840-ncp/Cargo.toml
+            workspace: products/nrf52840-ncp
+            features: mdk-dongle-open,transport-usb
           - name: nRF52840 NCP product (ProMicro)
             manifest: products/nrf52840-ncp/Cargo.toml
             workspace: products/nrf52840-ncp
@@ -3179,15 +3183,16 @@ jobs:
           if-no-files-found: error
 
   # nRF52840 ZRHP NCP (nRF52840 DK over the J-Link VCOM or its nRF USB port,
-  # Nordic PCA10059, Makerdiary MDK dongle, nice!nano-compatible ProMicro):
-  # every board variant built, linted, checked against its memory map
-  # (application window below the NV journals and the kept bootloader
-  # regions), the hardware-AES and handler symbols, the static stack gate,
-  # and packaged as the release packages it (HEX, UF2, DFU zip). The DK
-  # VCOM image ran on a PCA10056 (ZRHP sessions at 1 Mbaud, formation,
-  # scans, reset/resume, the Linux hub); the USB images have not run.
+  # Nordic PCA10059, Makerdiary MDK dongle with the UF2 or the Open
+  # Bootloader, nice!nano-compatible ProMicro): every board variant built,
+  # linted, checked against its memory map (application window below the NV
+  # journals and the kept bootloader regions), the hardware-AES and handler
+  # symbols, the static stack gate, and packaged as the release packages it
+  # (HEX, UF2, DFU zip). The DK VCOM image ran on a PCA10056 (ZRHP sessions
+  # at 1 Mbaud, formation, scans, reset/resume, the Linux hub, a CC2530 end
+  # device joined and a 2 h soak); the USB images have not run.
   build-nrf52840-ncp:
-    name: Build nRF52840 ZRHP NCP (DK, PCA10059, MDK dongle, ProMicro)
+    name: Build nRF52840 ZRHP NCP (DK, PCA10059, MDK dongle UF2 and Open Bootloader, ProMicro)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -3205,7 +3210,7 @@ jobs:
         run: |
           cargo build --release --locked
           cargo clippy --release --locked --target thumbv7em-none-eabihf -- -D warnings
-          for variant in dk-usb pca10059 mdk-dongle promicro; do
+          for variant in dk-usb pca10059 mdk-dongle mdk-dongle-open promicro; do
             cargo build --release --locked --no-default-features --features "$variant" --target-dir "target/$variant"
             cargo clippy --release --locked --target thumbv7em-none-eabihf --no-default-features \
               --features "$variant" --target-dir "target/$variant" -- -D warnings
@@ -3220,7 +3225,7 @@ jobs:
           mkdir -p "$OUT"
           NM=$(find "$(rustc --print sysroot)" -name llvm-nm -print -quit)
           BASE=examples/nrf52840-ncp/target
-          for variant in dk dk-usb pca10059 mdk-dongle promicro dk-fem; do
+          for variant in dk dk-usb pca10059 mdk-dongle mdk-dongle-open promicro dk-fem; do
             case "$variant" in
               dk) DIR="$BASE/thumbv7em-none-eabihf/release"; BOARD=dk; FLAGS=() ;;
               dk-fem) DIR="$BASE/dk-fem/thumbv7em-none-eabihf/release"; BOARD=dk; FLAGS=() ;;

@@ -31,23 +31,16 @@
 
 #![cfg_attr(not(test), no_std)]
 
-#[cfg(any(
-    all(feature = "dk", feature = "pca10059"),
-    all(feature = "dk", feature = "mdk-dongle"),
-    all(feature = "dk", feature = "promicro"),
-    all(feature = "pca10059", feature = "mdk-dongle"),
-    all(feature = "pca10059", feature = "promicro"),
-    all(feature = "mdk-dongle", feature = "promicro"),
-))]
-compile_error!("nrf52840-ncp-product: enable exactly one board variant");
-#[cfg(not(any(
-    feature = "dk",
-    feature = "pca10059",
-    feature = "mdk-dongle",
-    feature = "promicro"
-)))]
-compile_error!(
-    "nrf52840-ncp-product: enable a board variant (`dk`, `pca10059`, `mdk-dongle` or `promicro`)"
+/// Board variants enabled (exactly one).
+const BOARD_VARIANTS: usize = cfg!(feature = "dk") as usize
+    + cfg!(feature = "pca10059") as usize
+    + cfg!(feature = "mdk-dongle") as usize
+    + cfg!(feature = "mdk-dongle-open") as usize
+    + cfg!(feature = "promicro") as usize;
+const _: () = assert!(
+    BOARD_VARIANTS == 1,
+    "nrf52840-ncp-product: enable exactly one board variant (`dk`, `pca10059`, `mdk-dongle`, \
+     `mdk-dongle-open` or `promicro`)"
 );
 #[cfg(all(feature = "transport-uart", feature = "transport-usb"))]
 compile_error!("nrf52840-ncp-product: enable exactly one host transport");
@@ -77,7 +70,10 @@ pub mod usb;
 
 #[cfg(all(target_os = "none", feature = "dk"))]
 pub use nrf52840_dk as board;
-#[cfg(all(target_os = "none", feature = "mdk-dongle"))]
+#[cfg(all(
+    target_os = "none",
+    any(feature = "mdk-dongle", feature = "mdk-dongle-open")
+))]
 pub use nrf52840_mdk_usb_dongle as board;
 #[cfg(all(target_os = "none", feature = "pca10059"))]
 pub use nrf52840_pca10059 as board;
@@ -90,7 +86,7 @@ pub const MANUFACTURER: &str = "Zigbee-RS";
 pub const MODEL: &str = "nRF52840-DK-NCP";
 #[cfg(feature = "pca10059")]
 pub const MODEL: &str = "nRF52840-Dongle-NCP";
-#[cfg(feature = "mdk-dongle")]
+#[cfg(any(feature = "mdk-dongle", feature = "mdk-dongle-open"))]
 pub const MODEL: &str = "nRF52840-MDK-Dongle-NCP";
 #[cfg(feature = "promicro")]
 pub const MODEL: &str = "nRF52840-ProMicro-NCP";
@@ -101,6 +97,8 @@ pub const BOARD_NAME: &str = "nRF52840 DK (PCA10056)";
 pub const BOARD_NAME: &str = "nRF52840 Dongle (PCA10059)";
 #[cfg(feature = "mdk-dongle")]
 pub const BOARD_NAME: &str = "Makerdiary nRF52840 MDK Dongle";
+#[cfg(feature = "mdk-dongle-open")]
+pub const BOARD_NAME: &str = "Makerdiary MDK Dongle (Open BL)";
 #[cfg(feature = "promicro")]
 pub const BOARD_NAME: &str = "nRF52840 ProMicro (UF2)";
 /// `SYS_GET_INFO.product`.
@@ -144,7 +142,7 @@ pub struct ImageInfo {
     /// `CARGO_PKG_VERSION`, NUL padded.
     pub version: [u8; 24],
     /// Release board ID (`dk`, `dk-usb`, `pca10059`, `mdk-dongle`,
-    /// `promicro`), NUL padded.
+    /// `mdk-dongle-open`, `promicro`), NUL padded.
     pub board: [u8; 16],
 }
 
