@@ -129,10 +129,11 @@ jobs:
       - run: cargo test -p zigbee-zcl --no-default-features --features float64 --locked
       - run: cargo test -p zigbee-zcl --features green-power --locked
       - run: cargo test -p zigbee-nwk --features router,green-power --locked
-      # ZRHP NCP: coordinator start, ED scan and closed formation (features
-      # that only the NCP image enables), and the NCP application (excluded
-      # from the workspace so its runtime features do not unify).
-      - run: cargo test -p zigbee-mac --features pan-coordinator --lib --locked
+      # ZRHP NCP: coordinator start, ED scan and closed formation, MAC
+      # retransmission rejection (features that only the NCP image enables),
+      # and the NCP application (excluded from the workspace so its runtime
+      # features do not unify).
+      - run: cargo test -p zigbee-mac --features pan-coordinator,rx-retransmission-filter --lib --locked
       # NCP receive metadata and host events (RSSI, departures, host
       # endpoints); APS and runtime are covered by their --all-features runs.
       - run: cargo test -p zigbee-mac --features rx-rssi,mock --lib --locked
@@ -712,7 +713,7 @@ jobs:
       - run: cargo clippy -p sensor-sed-app --all-targets --no-default-features --locked -- -D warnings
       - run: cargo clippy -p zigbee-aps --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p zigbee-bdb --all-targets --all-features --locked -- -D warnings
-      - run: cargo clippy -p zigbee-mac --features pan-coordinator --all-targets --locked -- -D warnings
+      - run: cargo clippy -p zigbee-mac --features pan-coordinator,rx-retransmission-filter --all-targets --locked -- -D warnings
       - run: cargo clippy --manifest-path apps/ncp-coordinator/Cargo.toml --all-targets --locked -- -D warnings
       - run: cargo clippy --manifest-path apps/ncp-coordinator/Cargo.toml --all-targets --features compact --locked -- -D warnings
       - run: cargo clippy -p router-app --all-targets --all-features --locked -- -D warnings

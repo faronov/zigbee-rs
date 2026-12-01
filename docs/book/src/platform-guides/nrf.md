@@ -359,12 +359,14 @@ Release images, 2026-11-30 (`nightly-2026-03-23`, `opt-level = "z"`, LTO):
 | `dk-usb` | 474 536 B | 864 KiB | 175 332 B | 86 812 B |
 | `pca10059` | 474 536 B | 732 KiB | 175 332 B | 86 812 B |
 | `mdk-dongle` | 474 480 B | 812 KiB | 175 332 B | 86 812 B |
-| `mdk-dongle-open` ¹ | 474 856 B | 732 KiB | 175 428 B | 86 716 B |
+| `mdk-dongle-open` ¹ | 474 944 B | 732 KiB | 175 428 B | 86 716 B |
 | `promicro` | 474 480 B | 648 KiB | 175 332 B (from `0x20002000`) | 78 620 B |
 
-¹ 2026-12-01, with the MAC retransmission filter. The filter adds 248 B
-flash and 96 B static RAM to the DK image (464 528 B, 185 988 B, stack
-76 156 B); the other rows predate it.
+¹ 2026-12-01, with the MAC retransmission filter (`rx-retransmission-filter`);
+the other rows predate it. Built the same way, the DK image grows from
+464 176 B to 464 608 B flash and from 185 892 B to 185 988 B static RAM
+(stack 76 156 B); about 80 B of the flash is the machine outliner
+reshuffling, not new code.
 
 Static stack gate (`tools/nrf52840-ncp-stack-gate.args`, every image): on
 the DK image the worst task path is 33 184 B (boot: `Ncp::new_into`), the

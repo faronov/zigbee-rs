@@ -56,22 +56,23 @@ counted a replay (`nwk_replay_rejects`, `0x0304`) and logged the warning
 "Frame counter replay". A CC2530 end device at the edge of the DK's range
 produced 55 such warnings in three hours.
 
-- **Retransmissions dropped in the MAC.** In the parent role (PAN
-  coordinator and router: every NCP, and router images on the shared
-  `SoftMacCore`: nRF52840, ESP32-H2/C6, EFR32, CC26x2, CC2340, BL702,
-  PHY62x2, TLSR8258) the software MAC remembers the last acknowledged data
-  frame of four recent senders. A data frame addressed to this device, with
-  an ACK request, the same source and the same DSN within 500 ms is
-  acknowledged again and dropped. MAC commands (a repeated Data Request
-  still gets its pending frame) and frames without an ACK request are never
-  dropped. A sender evicted from the four slots is still caught later by
-  the NWK check, as before. End device images do not contain the filter
-  (their only sender is the parent, whose repeats NWK still drops), so
-  sleepy sensors keep their size. The STM32WB MAC (its own driver) does
-  not have it and reports no counter.
+- **Retransmissions dropped in the MAC.** Every NCP image's software MAC
+  (`SoftMacCore`, parent role, new `zigbee-mac` feature
+  `rx-retransmission-filter`, enabled by `apps/ncp-coordinator`) remembers
+  the last acknowledged data frame of four recent senders. A data frame
+  addressed to the NCP, with an ACK request, the same source and the same
+  DSN within 500 ms is acknowledged again and dropped. MAC commands (a
+  repeated Data Request still gets its pending frame) and frames without an
+  ACK request are never dropped. A sender evicted from the four slots is
+  still caught later by the NWK check, as before.
+- **Router and end-device images are unchanged.** The feature is off by
+  default. With it on, the TLSR8258 router's one-shot boot frame
+  (`build_device`, which holds the MAC by value) grew from under its
+  reviewed 5,120 B cap to 5,328 B (CI `build-tc32`), so routers keep the
+  previous behaviour (NWK drops the repeat as a replay) until one opts in.
 - **New counter** `mac_rx_retransmissions` (`0x0230`, `DIAG_GET_COUNTERS`
-  group bit 1) on every NCP image (all use `SoftMacCore`). `nwk_replay_rejects` now
-  counts real replays (and the rare evicted sender), not lost ACKs.
+  group bit 1) on every NCP image. `nwk_replay_rejects` now counts real
+  replays (and the rare evicted sender), not lost ACKs.
 
 ## New: nRF52840 NCP
 
@@ -179,13 +180,14 @@ the platform reports TX power steps (−40…+8 dBm), radio counters
     router image is 88 B smaller.
   - nRF52840 NCP (new): DK 464,280 B flash, 185,892 B static RAM, 76,252 B
     stack; USB images 474,480–474,536 B flash, 175,332 B static RAM.
-  - MAC retransmission rejection (this branch vs master `98123108`,
-    `tools/mac-footprint.py`): end device and sensor images unchanged or
-    smaller (BL702 ED −32 B, CC2340 ED −120 B, CC2340 sensor −80 B flash
-    +8 B bss, EFR32MG1 ED and sensor −44 B, nRF52840 sensor −28 B,
-    PHY6222 ED 0 B); nRF52840 router +632 B flash, +88 B bss. nRF52840 NCP
-    DK 464,528 B flash (+248 B), 185,988 B static RAM (+96 B), stack
-    76,156 B. TLSR8258: CI `build-tc32` (see the PR).
-  - `mdk-dongle-open` (new): 474,856 B flash of 749,568 B
+  - MAC retransmission rejection, NCP images only (feature
+    `rx-retransmission-filter`): nRF52840 NCP DK 464,608 B flash, 185,988 B
+    static RAM, 76,156 B stack; +432 B flash and +96 B RAM over master
+    `98123108` built the same way (about 80 B of the flash is the machine
+    outliner reshuffling, not new code). Router, end-device and sensor
+    images (BL702, CC2340, EFR32MG1, nRF52840, PHY6222; `tools/mac-footprint.py`):
+    the MAC's code is byte-identical and the images move by −120…0 B; the
+    TLSR8258 images and the CC2652P router: CI.
+  - `mdk-dongle-open` (new): 474,944 B flash of 749,568 B
     (`0x1000..0xB8000`), NV `0xB8000..0xE0000`, 175,428 B static RAM,
     86,716 B stack.

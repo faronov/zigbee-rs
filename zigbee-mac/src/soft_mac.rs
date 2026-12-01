@@ -62,10 +62,12 @@ const MAX_ASSOCIATION_POLLS: u8 = 32;
 /// ACK it missed within its `macMaxFrameRetries` budget (tens to a few
 /// hundred milliseconds; a TI CC2530 end device was seen repeating after
 /// 70–80 ms); no sender's 8-bit DSN wraps round in this time.
+#[cfg(feature = "rx-retransmission-filter")]
 const RX_RETRANSMISSION_WINDOW_US: u32 = 500_000;
 /// Senders whose last acknowledged data frame is remembered at once. A
 /// retransmission from a sender that was evicted is passed up and dropped
 /// later by the NWK replay check, as before.
+#[cfg(feature = "rx-retransmission-filter")]
 const RX_RETRANSMISSION_SOURCES: usize = 4;
 /// Upper bound on the frames handled by one receive window or receive loop,
 /// so a PHY whose clock stalls cannot keep the MAC spinning forever.
@@ -331,9 +333,10 @@ pub trait MacRole: role_sealed::Sealed {
 
     /// IEEE 802.15.4 retransmission rejection (`RxRetransmissions`): record
     /// the acknowledged data frame `sequence` from `source`; `true` when it
-    /// repeats that sender's last one. Only a parent keeps the table; an end
-    /// device leaves a repeat to the NWK replay check (and its images carry
-    /// no code or RAM for it).
+    /// repeats that sender's last one. Only a parent built with the
+    /// `rx-retransmission-filter` feature keeps the table; other roles and
+    /// builds leave a repeat to the NWK replay check (and carry no code or
+    /// RAM for it).
     #[doc(hidden)]
     fn repeated_frame(&mut self, _source: &MacAddress, _sequence: u8, _now_us: u32) -> bool {
         false
@@ -489,6 +492,7 @@ impl<const N: usize> RxQueue<N> {
 }
 
 /// The last acknowledged data frame heard from one sender.
+#[cfg(feature = "rx-retransmission-filter")]
 #[derive(Clone, Copy)]
 struct RxHeard {
     /// The sender: its IEEE address, or `SHORT_SOURCE` | PAN ID << 16 |
@@ -500,6 +504,7 @@ struct RxHeard {
 
 /// Marks a short-address sender in [`RxHeard::source`]: an IEEE address
 /// with these top bytes (an unassigned OUI) is not a real sender.
+#[cfg(feature = "rx-retransmission-filter")]
 const SHORT_SOURCE: u64 = 0xFFFF_0000_0000_0000;
 
 /// IEEE 802.15.4 retransmission rejection.
@@ -511,6 +516,11 @@ const SHORT_SOURCE: u64 = 0xFFFF_0000_0000_0000;
 /// acknowledged data frames addressed to this device are considered; MAC
 /// commands (a repeated Data Request must still be answered) and frames
 /// without an ACK request are not.
+///
+/// Feature `rx-retransmission-filter` (the network co-processors enable it):
+/// the table adds about 72 B to every copy of a parent MAC, which the
+/// TLSR8258 router's one-shot boot frame cannot afford.
+#[cfg(feature = "rx-retransmission-filter")]
 struct RxRetransmissions {
     heard: [RxHeard; RX_RETRANSMISSION_SOURCES],
     /// Slot a new sender takes (round robin).
@@ -518,6 +528,7 @@ struct RxRetransmissions {
     rejected: u32,
 }
 
+#[cfg(feature = "rx-retransmission-filter")]
 impl RxRetransmissions {
     const fn new() -> Self {
         Self {
@@ -665,7 +676,8 @@ impl<P: RadioPhy, R: MacRole, const RX: usize> SoftMacCore<P, R, RX> {
 
     /// IEEE 802.15.4 retransmissions (an acknowledged data frame repeated
     /// with the same source and DSN) acknowledged and dropped since boot,
-    /// wrapping; `None` for an end device, which does not filter them.
+    /// wrapping; `None` for an end device, or a parent built without
+    /// `rx-retransmission-filter`, which does not filter them.
     pub fn rx_retransmissions_rejected(&self) -> Option<u32> {
         self.role.retransmissions_rejected()
     }
@@ -1495,6 +1507,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
             });
         // An acknowledged data frame to us that repeats the sender's last one
         // (it missed our ACK): acknowledged again, not retained (a parent).
+        #[cfg(feature = "rx-retransmission-filter")]
         if R::PARENT
             && !command
             && exact
@@ -2668,6 +2681,7 @@ mod tests {
 
     /// A router at PAN 0x1234, short 0x0001 (`parent_core`), receiving
     /// `frames`.
+    #[cfg(feature = "rx-retransmission-filter")]
     fn parent_receiving(frames: &[PhyRxFrame]) -> ParentCore {
         let mut core = parent_core();
         for frame in frames {
@@ -2680,8 +2694,10 @@ mod tests {
     }
 
     /// `parent_core`'s own short address.
+    #[cfg(feature = "rx-retransmission-filter")]
     const TO_ROUTER: u16 = 0x0001;
 
+    #[cfg(feature = "rx-retransmission-filter")]
     #[test]
     fn a_repeated_acknowledged_data_frame_is_acknowledged_again_but_indicated_once() {
         let mut core = parent_receiving(&[
@@ -2708,6 +2724,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rx-retransmission-filter")]
     #[test]
     fn the_same_dsn_from_another_sender_or_after_the_window_is_a_new_frame() {
         let mut core = parent_receiving(&[
@@ -2744,6 +2761,7 @@ mod tests {
         assert_eq!(core.rx_retransmissions_rejected(), Some(0));
     }
 
+    #[cfg(feature = "rx-retransmission-filter")]
     #[test]
     fn frames_without_an_ack_request_are_never_retransmissions() {
         let frame = build_data_frame(
@@ -2766,6 +2784,7 @@ mod tests {
         assert_eq!(core.rx_retransmissions_rejected(), Some(0));
     }
 
+    #[cfg(feature = "rx-retransmission-filter")]
     #[test]
     fn a_sender_evicted_from_the_retransmission_table_is_indicated_again() {
         let mut core = parent_receiving(&[]);
@@ -2790,6 +2809,7 @@ mod tests {
         assert_eq!(core.rx_retransmissions_rejected(), Some(1));
     }
 
+    #[cfg(feature = "rx-retransmission-filter")]
     #[test]
     fn a_mac_reset_forgets_the_senders_but_keeps_the_count() {
         let mut core = parent_receiving(&[
@@ -2810,6 +2830,27 @@ mod tests {
                 .iter()
                 .all(|heard| heard.source == 0)
         );
+    }
+
+    #[cfg(not(feature = "rx-retransmission-filter"))]
+    #[test]
+    fn without_the_filter_a_parent_leaves_repeats_to_the_nwk_layer() {
+        let mut core = parent_core();
+        for _ in 0..2 {
+            core.phy_mut()
+                .rx_frames
+                .push_back(Ok(Some(unicast_data(0x2A, 0x4321, 0x0001, 0xCC))))
+                .unwrap();
+        }
+
+        block_on(core.receive_data(5_000)).unwrap();
+        block_on(core.receive_data(5_000)).unwrap();
+
+        assert_eq!(
+            core.phy().sent_acks.as_slice(),
+            [(0x2A, false), (0x2A, false)]
+        );
+        assert_eq!(core.rx_retransmissions_rejected(), None);
     }
 
     #[test]
