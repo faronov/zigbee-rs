@@ -8,8 +8,13 @@
 //! * [`pump_tx`] sends [`TX_PIPE`] in 64-byte IN packets and ends a run
 //!   whose last packet was full-sized with a zero-length packet, so the
 //!   host's read completes (CDC-ACM bulk transfers end at a short packet).
-//! * While the host has the port closed (no configuration) queued output
-//!   is discarded; the ZRHP link recovers through its session handshake.
+//! * Output waits for a reader. A host that stops reading while its port
+//!   is closed (Linux cdc-acm) issues no IN tokens, so the packet in hand
+//!   and [`TX_PIPE`] are sent to the next host that opens the port (the
+//!   NCP's writes stop once the pipe is full); that host's session
+//!   handshake rejects them (spec 5.5: input flushed before `RESET_REQ`,
+//!   frames of another session discarded). Queued output is dropped only
+//!   when the device loses its configuration (USB reset, unplug).
 //!
 //! The composition root spawns [`run_device`], [`pump_rx`] and
 //! [`pump_tx`] as executor tasks.

@@ -191,8 +191,48 @@ impl Serial {
             .map_err(|e| e.to_string())?;
         port.write_request_to_send(true)
             .map_err(|e| e.to_string())?;
+        let stale = discard_stale_input(&mut *port)?;
+        if stale != 0 {
+            println!("serial: discarded {stale} B received before this session");
+        }
         Ok(Self { port, write_chunk })
     }
+}
+
+/// Drop what the NCP sent before this session (spec 5.5 step 1: the host
+/// flushes its input before its `RESET_REQ`). Without a host the NCP keeps
+/// sending: retransmissions of what the last host did not acknowledge,
+/// keepalives, then `RESET_REQ` retries. A USB bridge hands what it held to
+/// the next opener; the nRF52840 DK's J-Link OB delivers up to two 64-byte
+/// packets of a frame whose tail it dropped, already in the OS buffer when
+/// the open returns. Fed to the link, those bytes and the next frame's
+/// leading `0x00` would make one bad frame (`rx_bad_frame`) per session.
+///
+/// Flushes the OS input buffer, then discards input until the line has been
+/// quiet for `QUIET` (at most `LIMIT`), which also catches bytes still on
+/// their way from the bridge. Returns the number of bytes dropped.
+fn discard_stale_input(port: &mut dyn serialport::SerialPort) -> Result<usize, String> {
+    /// Longer than any gap inside one frame (the port's read timeout).
+    const QUIET: Duration = Duration::from_millis(20);
+    const LIMIT: Duration = Duration::from_millis(250);
+    let mut discarded = port.bytes_to_read().unwrap_or(0) as usize;
+    port.clear(serialport::ClearBuffer::Input)
+        .map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let mut last = started;
+    let mut buf = [0u8; 1024];
+    while last.elapsed() < QUIET && started.elapsed() < LIMIT {
+        match port.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                discarded += n;
+                last = Instant::now();
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(discarded)
 }
 
 impl ByteStream for Serial {
