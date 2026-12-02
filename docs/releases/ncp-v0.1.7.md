@@ -1,7 +1,12 @@
 # ZRHP NCP 0.1.7
 
-Changes since `ncp-v0.1.6` (not released yet). ZRHP stays at protocol 1.0,
-and hosts written for 0.1.6 keep working.
+Changes since `ncp-v0.1.6`. ZRHP stays at protocol 1.0, and hosts written
+for 0.1.6 keep working. New: the nRF52840 NCP and the CC2652P7 NCP for
+RF-BM-2652P4I gateways; every NCP drops repeated MAC frames instead of
+counting them as replays.
+
+`ncp-v0.1.7-rc.1` is a release candidate of this version: same content,
+published as a GitHub pre-release for hardware testing.
 
 ## The NCP never leaves or rejoins on a remote request (#49)
 
@@ -206,3 +211,17 @@ the platform reports TX power steps (−40…+8 dBm), radio counters
   - `mdk-dongle-open` (new): 474,944 B flash of 749,568 B
     (`0x1000..0xB8000`), NV `0xB8000..0xE0000`, 175,428 B static RAM,
     86,716 B stack.
+
+## Upgrade notes
+
+- **Hubs.** No change is needed. The new counters (`0x0230`, and
+  `0x0709`/`0x070A` on the CC2652P7 and nRF52840 NCPs) are new IDs in
+  existing `DIAG_GET_COUNTERS` groups; hosts that do not know them ignore
+  them. On the nRF52840 DK's J-Link VCOM, use zigbee-rs-hub 0.5.0 or later
+  (or `MSDDisable`, see above).
+- **Firmware version word.** `0.1.7-rc.1` and `0.1.7` share the firmware
+  version word 0.1.7 in the `FW_*` update, the Gecko image and the nRF5
+  SDK DFU package. Both directions are therefore accepted as updates, rc
+  to final and final to rc. The ZRHP version string tells them apart.
+- **Going back to 0.1.6.** No stored data format changed (ESP32, CC26x2
+  and EFR32MG24 NCPs; the nRF52840 NCP is new in 0.1.7).
