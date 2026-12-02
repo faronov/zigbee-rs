@@ -95,6 +95,17 @@ capacity of the ESP32-H2 NCP (256 Trust Center devices):
   Open Bootloader (nRF platform guide, "Which bootloader?");
 - **nice!nano-compatible ProMicro / SuperMini** boards over USB CDC-ACM
   (`.uf2`).
+- **Debug probe on the Open Bootloader boards** (`pca10059`,
+  `mdk-dongle-open`): program `*-probe.hex`, not the `.hex`. The nRF5 SDK
+  15.2 open bootloader starts an application only if its settings page
+  (`0xFF000`) marks it valid with its size and CRC-32. A DFU writes that
+  page; a probe does not, so the bare `.hex` leaves the dongle in the
+  bootloader. `*-probe.hex` is the application plus that settings page and
+  its backup (`0xFE000`), byte for byte what `nrfutil settings generate
+  --family NRF52840 --application FILE.hex --application-version V
+  --bootloader-version 0 --bl-settings-version 1` merged into the `.hex`
+  gives (`V`: the release as `0xMMmmpp`). The `.zip` remains the normal
+  way to install.
 
 They are listed under `nrf_images` in `release-manifest.json`; the web
 flasher does not install them (installation: nRF platform guide, "ZRHP
@@ -108,13 +119,16 @@ the platform reports TX power steps (−40…+8 dBm), radio counters
 - **J-Link VCOM.** The DK's J-Link OB corrupts host → NCP USB transfers
   longer than 64 bytes while its mass storage (the "JLINK" USB drive) is
   enabled. Hosts must write at most 64 bytes per transfer:
-  `tools/zrhp-host --write-chunk 64`, and zigbee-rs-hub with its
-  `write_chunk` serial option (automatic on a SEGGER J-Link port). The
-  alternative is to disable the probe's mass storage once: run J-Link
-  Commander (`JLinkExe`), enter `MSDDisable`, then power-cycle the DK
-  (`MSDEnable` undoes it); then any host works. Its hardware flow control
-  can stay stuck after a host closes the port with NCP output pending, so
-  the DK image runs without it.
+  `tools/zrhp-host --write-chunk 64`, and zigbee-rs-hub 0.5.0 or later
+  with its `write_chunk` serial option. The hub sets it to 64 by itself
+  only on Linux, where it recognises the J-Link VCOM by its
+  `/dev/serial/by-id` name or USB vendor (`0x1366`); on other systems set
+  it (`--write-chunk 64`, `write_chunk = 64` in the configuration file, or
+  `ZRH_WRITE_CHUNK=64`). The alternative is to disable the probe's mass
+  storage once: run J-Link Commander (`JLinkExe`), enter `MSDDisable`,
+  then power-cycle the DK (`MSDEnable` undoes it); then any host works.
+  The probe's hardware flow control can stay stuck after a host closes the
+  port with NCP output pending, so the DK image runs without it.
 
 ## Validation
 
@@ -156,8 +170,8 @@ the platform reports TX power steps (−40…+8 dBm), radio counters
   - the CC2652P7 NCP (dongle and RF-BM-2652P4I gateway images); the first
     run is planned on a HamGeek HMG-01 Plus;
   - every nRF52840 USB CDC-ACM image (every dongle, the DK's nRF USB
-    port), the PCA10059 and MDK (Open Bootloader) DFU and the UF2
-    installs;
+    port), the PCA10059 and MDK (Open Bootloader) DFU and `-probe.hex`
+    installs, and the UF2 installs;
   - an NCP firmware update with a device joined, and a channel change
     with a sleepy child joined;
   - the AT2401C front end;
@@ -167,9 +181,10 @@ the platform reports TX power steps (−40…+8 dBm), radio counters
   - zigbee-rs-hub before PR #141 can mark a new device's interview
     `partial` (node descriptor) when the device's own ZDO request uses
     the hub's sequence number. A re-interview or rejoin completes it.
-  - zigbee-rs-hub before chunked serial writes: on the DK's J-Link VCOM
-    with mass storage on, a host → NCP frame over 64 bytes is corrupted.
-    None occurred in the lab run, but update the hub or use `MSDDisable`.
+  - zigbee-rs-hub before 0.5.0 writes each frame at once: on the DK's
+    J-Link VCOM with mass storage on, a host → NCP frame over 64 bytes is
+    corrupted. None occurred in the lab run, but use hub 0.5.0 or later
+    (automatic on Linux, `--write-chunk 64` elsewhere) or `MSDDisable`.
   - In the same lab the NCP's frames reached the CC2530 end device less
     reliably (66 % acknowledged) than the device's frames reached the NCP
     (96–97 %), on channel 11 next to Wi-Fi channel 1. Not attributed yet:

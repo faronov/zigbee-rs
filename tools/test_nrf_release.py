@@ -11,6 +11,7 @@ import struct
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("nrf_release", ROOT / "tools/ncp-release/nrf_release.py")
@@ -108,6 +109,23 @@ class FormatTest(unittest.TestCase):
             self.assertEqual(manifest["manifest"]["application"], {"bin_file": "x.bin", "dat_file": "x.dat"})
             self.assertEqual(archive.read("x.bin"), app)
 
+    def test_bootloader_settings_v1_match_nrfutil(self):
+        # nrfutil `settings generate --family NRF52840 --application APP.hex
+        # --application-version 0x106 --bootloader-version 0
+        # --bl-settings-version 1` (pc-nrfutil `bl_dfu_sett.py`) for this
+        # application at 0x1000: the same 92 bytes at 0xFF000 and 0xFE000.
+        app = bytes(range(256)) * 5
+        expected = bytes.fromhex(
+            "499160b6010000000601000000000000000000000000000000050000246d7a1e01000000"
+            + "00" * 56)
+        settings = NRF.bootloader_settings_v1(app, 0x000106)
+        self.assertEqual(settings, expected)
+        # As the bootloader checks it: CRC-32 of bytes 4..0x5C, bank 0 valid
+        # with the image's size and CRC-32.
+        crc, version, _, _, _, _, size, image_crc, bank_code = struct.unpack_from("<9I", settings)
+        self.assertEqual(crc, zlib.crc32(settings[4:0x5C]))
+        self.assertEqual((version, size, image_crc, bank_code), (1, len(app), zlib.crc32(app), 1))
+
     def test_version_word(self):
         self.assertEqual(NRF.version_word("0.1.6-rc.1"), 0x000106)
         self.assertEqual(NRF.version_word("1.2.3"), 0x010203)
@@ -129,8 +147,8 @@ class PackageTest(unittest.TestCase):
     def test_every_board_packages_its_formats(self):
         starts = {"dk": 0, "dk-usb": 0, "pca10059": 0x1000, "mdk-dongle": 0x1000,
                   "mdk-dongle-open": 0x1000, "promicro": 0x26000}
-        formats = {"dk": {"hex"}, "dk-usb": {"hex"}, "pca10059": {"hex", "dfu_zip"},
-                   "mdk-dongle": {"hex", "uf2"}, "mdk-dongle-open": {"hex", "dfu_zip"},
+        formats = {"dk": {"hex"}, "dk-usb": {"hex"}, "pca10059": {"hex", "dfu_zip", "probe_hex"},
+                   "mdk-dongle": {"hex", "uf2"}, "mdk-dongle-open": {"hex", "dfu_zip", "probe_hex"},
                    "promicro": {"hex", "uf2"}}
         for board, start in starts.items():
             with self.subTest(board):
@@ -150,6 +168,18 @@ class PackageTest(unittest.TestCase):
                     with zipfile.ZipFile(self.dir / "out" / entry["files"]["dfu_zip"]["name"]) as archive:
                         app = archive.read(f"zrhp-ncp-nrf52840-{board}.bin")
                     self.assertEqual(app[:8], struct.pack("<II", 0x2004_0000, start + 0x101))
+                if "probe_hex" in entry["files"]:
+                    probe = NRF.parse_intel_hex((self.dir / "out" / entry["files"]["probe_hex"]["name"]).read_text())
+                    # The DFU package's application, then the settings page
+                    # and its backup; nothing in the NV journals or the
+                    # bootloader.
+                    self.assertEqual(bytes(probe[a] for a in range(start, start + len(app))), app)
+                    pages = {a & ~0xFFF for a in probe if a >= start + len(app)}
+                    self.assertEqual(pages, {0xFE000, 0xFF000})
+                    settings = bytes(probe[0xFF000 + i] for i in range(0x5C))
+                    self.assertEqual(settings, bytes(probe[0xFE000 + i] for i in range(0x5C)))
+                    self.assertEqual(settings, NRF.bootloader_settings_v1(app, 0x000106))
+                    self.assertEqual(len(probe), len(app) + 2 * 0x5C)
         listed = json.loads((self.dir / "out" / "nrf.json").read_text())
         self.assertEqual([e["board"] for e in listed], list(starts))
 

@@ -229,9 +229,9 @@ zigbee_mac::nrf::NrfIsrRadioPhy (+ energy detection) / embassy-nrf
 |---|---|---|---|---|---|---|
 | `dk` (default) | nRF52840 DK (PCA10056) | UARTE0 on the J-Link VCOM, 1 Mbaud, no flow control | nothing (J-Link) | `0x00000..0xD8000` | `0xD8000..0x100000` | `.hex` |
 | `dk-usb` | nRF52840 DK, "nRF USB" connector | USB CDC-ACM | nothing | `0x00000..0xD8000` | `0xD8000..0x100000` | `.hex` |
-| `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | MBR, nRF5 SDK open USB bootloader `0xE0000..`, MBR params, settings | `0x01000..0xB8000` | `0xB8000..0xE0000` | DFU `.zip` (+ `.hex`) |
+| `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | MBR, nRF5 SDK open USB bootloader `0xE0000..`, MBR params, settings | `0x01000..0xB8000` | `0xB8000..0xE0000` | DFU `.zip`; probe: `-probe.hex` (+ `.hex`, application only) |
 | `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle with the UF2 bootloader | USB CDC-ACM | MBR, UF2 bootloader `0xF4000..` | `0x01000..0xCC000` | `0xCC000..0xF4000` | `.uf2` (+ `.hex`) |
-| `mdk-dongle-open` | Makerdiary nRF52840 MDK USB Dongle with the Open Bootloader (older units) | USB CDC-ACM | MBR, Makerdiary Open Bootloader (nRF5 SDK open USB bootloader) `0xE0000..`, MBR params, settings | `0x01000..0xB8000` | `0xB8000..0xE0000` | DFU `.zip` (+ `.hex`) |
+| `mdk-dongle-open` | Makerdiary nRF52840 MDK USB Dongle with the Open Bootloader (older units) | USB CDC-ACM | MBR, Makerdiary Open Bootloader (nRF5 SDK open USB bootloader) `0xE0000..`, MBR params, settings | `0x01000..0xB8000` | `0xB8000..0xE0000` | DFU `.zip`; probe: `-probe.hex` (+ `.hex`, application only) |
 | `promicro` | nice!nano-compatible ProMicro / SuperMini | USB CDC-ACM | MBR + S140 `..0x26000` (disabled at boot), guard `0xF0000..`, Adafruit UF2 bootloader `0xF4000..` | `0x26000..0xC8000` | `0xC8000..0xF0000` | `.uf2` (+ `.hex`) |
 
 The NV journals are the other NCPs' 160 KiB (security 2 × 16 KiB, Trust
@@ -277,9 +277,10 @@ The J-Link OB on the DK (OB-SAM3U128-V2-NordicSemi, firmware of
   or lost**: mass-storage status blocks (`USBS…`) are spliced into the
   stream, or the whole transfer disappears. Writes of at most 64 bytes pass
   intact (2 KiB in 32-byte writes, byte-exact in the NCP's ring).
-  `tools/zrhp-host --write-chunk 64` writes that way; other hosts either do
-  the same or disable the probe's mass storage once (J-Link Commander,
-  `MSDDisable`);
+  `tools/zrhp-host --write-chunk 64` writes that way, and so does
+  zigbee-rs-hub 0.5.0 or later (`write_chunk`, automatic on Linux only);
+  other hosts either do the same or disable the probe's mass storage once
+  (J-Link Commander, `MSDDisable`);
 - with RTS/CTS the probe deasserts its RTS (the NCP's CTS) once its buffer
   towards a closed port is full and does not reassert it when the next host
   opens the port at the same rate, which blocks the NCP's output until the
@@ -441,24 +442,44 @@ python3 ../../tools/ncp-release/nrf_release.py package --board pca10059 \
   --sectorerase --verify --reset`, J-Flash or `probe-rs download --chip
   nRF52840_xxAA`); `--chiperase` also wipes the network. The host opens the
   J-Link VCOM at 1 000 000 baud, no flow control, and writes at most 64
-  bytes per USB transfer: `tools/zrhp-host --write-chunk 64`, zigbee-rs-hub
-  with `write_chunk` (automatic on a SEGGER J-Link port). For any other
-  host, disable the probe's mass storage once: J-Link Commander
-  (`JLinkExe`), `MSDDisable`, then power-cycle the DK; the "JLINK" drive
-  disappears and transfers of any length pass. `MSDEnable` restores it.
+  bytes per USB transfer: `tools/zrhp-host --write-chunk 64`, or
+  zigbee-rs-hub 0.5.0 or later with its `write_chunk` serial option. The hub
+  chooses 64 by itself only on Linux (the J-Link's `/dev/serial/by-id` name
+  or USB vendor `0x1366`); elsewhere set `--write-chunk 64` (`write_chunk =
+  64`, `ZRH_WRITE_CHUNK=64`). For any other host, disable the probe's mass
+  storage once: J-Link Commander (`JLinkExe`), `MSDDisable`, then
+  power-cycle the DK; the "JLINK" drive disappears and transfers of any
+  length pass. `MSDEnable` restores it.
 - **PCA10059:** press the side RESET button (red LED pulses), then
   `nrfutil dfu usb-serial -pkg FILE.zip -p PORT` (or nRF Connect
   Programmer). The package is unsigned, for the stock open bootloader.
+  With a debug probe on the SWD pads, see "Debug probe on an Open
+  Bootloader board" below.
 - **MDK dongle:** check which bootloader it has first (below), then:
   UF2 bootloader: copy `zrhp-ncp-nrf52840-mdk-dongle-*.uf2` to its drive (a
   host can also send `SYS_RESET` mode 1 to enter it); Open Bootloader:
   `nrfutil dfu usb-serial -pkg zrhp-ncp-nrf52840-mdk-dongle-open-*.zip -p
-  PORT`. Do not program the other variant's `.hex` with a debug probe:
-  `mdk-dongle` over the Open Bootloader puts the network journals on the
-  bootloader, `mdk-dongle-open` over the UF2 bootloader leaves the journals
-  where an update to the UF2 image would not find them.
+  PORT` (a debug probe: below). Do not program the other variant's image
+  with a debug probe: `mdk-dongle` over the Open Bootloader puts the
+  network journals on the bootloader, `mdk-dongle-open` over the UF2
+  bootloader leaves the journals where an update to the UF2 image would not
+  find them.
 - **ProMicro:** double-tap RESET and copy the `.uf2` to the UF2 drive. A
   host can also send `SYS_RESET` mode 1.
+- **Debug probe on an Open Bootloader board** (`pca10059`,
+  `mdk-dongle-open`): program `*-probe.hex` (`nrfjprog --program
+  FILE-probe.hex --sectorerase --verify --reset`), never the bare `.hex`.
+  The open bootloader (nRF5 SDK 15.2) starts an application only if its
+  settings page (`0xFF000`, version 1) marks bank 0 valid with the
+  application's size and CRC-32, and checks that CRC at boot. A DFU writes
+  the page; a probe does not, so the bare `.hex` leaves the board in the
+  bootloader. `*-probe.hex` adds that page and its backup in the MBR
+  parameter page (`0xFE000`), the same bytes as `nrfutil settings generate
+  --family NRF52840 --application FILE.hex --application-version V
+  --bootloader-version 0 --bl-settings-version 1 settings.hex` followed by
+  `mergehex` (`V`: the release as `0xMMmmpp`, as in the DFU package).
+  Sector erase keeps the bootloader and the network journals. Not yet run
+  on hardware.
 
 #### Which bootloader? (MDK dongle)
 

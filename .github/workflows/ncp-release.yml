@@ -408,7 +408,8 @@ jobs:
                   if nrf:
                       print("\n**nRF52840 (DK, PCA10059, MDK dongle, ProMicro):** not in the web flasher. "
                             "J-Link for the DK (`.hex`), UF2 drag-and-drop for the MDK dongle and ProMicro boards (`.uf2`), "
-                            "`nrfutil dfu usb-serial -pkg FILE.zip -p PORT` for the PCA10059 (`.zip`). "
+                            "`nrfutil dfu usb-serial -pkg FILE.zip -p PORT` for the PCA10059 and the MDK dongle with the Open Bootloader (`.zip`); "
+                            "with a debug probe on those two, `*-probe.hex` (application + bootloader settings page), not the `.hex`. "
                             "The NV journals (the network) stay where they are.\n")
                       print("| Board | Host link | Files | Install |")
                       print("|---|---|---|---|")

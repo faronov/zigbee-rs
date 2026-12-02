@@ -11,9 +11,9 @@ watchdog and the fault record. See the platform guide,
 |---|---|---|---|
 | `dk` (default) | nRF52840 DK (PCA10056) | J-Link VCOM, 1 000 000 baud, no flow control | `.hex` (J-Link) |
 | `dk-usb` | nRF52840 DK | USB CDC-ACM on "nRF USB" | `.hex` (J-Link) |
-| `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | DFU `.zip` (stock open bootloader) |
+| `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | DFU `.zip` (stock open bootloader); debug probe: `-probe.hex` |
 | `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle, UF2 bootloader | USB CDC-ACM | `.uf2` |
-| `mdk-dongle-open` | Makerdiary nRF52840 MDK USB Dongle, Open Bootloader (older units) | USB CDC-ACM | DFU `.zip` (`nrfutil dfu usb-serial`) |
+| `mdk-dongle-open` | Makerdiary nRF52840 MDK USB Dongle, Open Bootloader (older units) | USB CDC-ACM | DFU `.zip` (`nrfutil dfu usb-serial`); debug probe: `-probe.hex` |
 | `promicro` | nice!nano-compatible ProMicro / SuperMini | USB CDC-ACM | `.uf2` |
 
 `fem-at2401c` adds the DK's AT2401C front-end add-on (hardware-unverified).
@@ -36,11 +36,17 @@ the Open Bootloader (`mdk-dongle-open`). The `mdk-dongle` map would put the
 network journals over an Open Bootloader at `0xE0000`; see the platform
 guide, "Which bootloader?".
 
+**Open Bootloader boards and a debug probe.** The open bootloader starts
+an application only if its settings page (`0xFF000`) marks it valid with
+its CRC-32; a DFU writes it, a probe does not. With a probe, program the
+packaged `*-probe.hex` (application + settings page), not the `.hex`.
+
 **DK host link.** The J-Link OB VCOM corrupts host → NCP USB transfers
 longer than 64 bytes while its mass storage is enabled: write at most 64
-bytes per transfer (`tools/zrhp-host --write-chunk 64`; zigbee-rs-hub with
-chunked serial writes) or disable the probe's mass storage once: J-Link
-Commander, `MSDDisable`, then power-cycle the DK (`MSDEnable` undoes it).
+bytes per transfer (`tools/zrhp-host --write-chunk 64`; zigbee-rs-hub 0.5.0
+or later, `write_chunk`, automatic on Linux only) or disable the probe's
+mass storage once: J-Link Commander, `MSDDisable`, then power-cycle the DK
+(`MSDEnable` undoes it).
 
 Status: the `dk` image is lab-tested on a PCA10056 (ZRHP, formation,
 scans, reset/resume, the Linux hub, a CC2530 end device joined, interviewed
