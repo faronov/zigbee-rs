@@ -5,8 +5,42 @@ for 0.1.6 keep working. New: the nRF52840 NCP and the CC2652P7 NCP for
 RF-BM-2652P4I gateways; every NCP drops repeated MAC frames instead of
 counting them as replays.
 
-`ncp-v0.1.7-rc.1` is a release candidate of this version: same content,
-published as a GitHub pre-release for hardware testing.
+## Hardware validation
+
+Tested on two lab coordinators with the release candidate `0.1.7-rc.1`,
+built from the same source as this release: the images differ only in the
+version string, the build ID and the build date.
+
+- **nRF52840 DK** (`dk` image over the J-Link VCOM, on a Linux PC; every
+  probe access through hwlab):
+  - **Update keeping the network.** The release `.hex` was programmed over
+    the commissioned 0.1.6 NCP after a verified flash backup: 114 pages
+    from `0x00000`, the NV window `0xD8000..0x100000` untouched. The NCP
+    logged "NV journals preserved" and resumed PAN 0xE957 on channel 19.
+    Its NWK frame counter moved to the next reservation (50,541 before the
+    update; 52,037 of 52,224 after 41 minutes) and was never reused.
+  - **Hosts.** `tools/zrhp-host` smoke before and after the update, 0 bad
+    frames. zigbee-rs-hub with `write_chunk` (#149 of the hub, 64-byte
+    writes) resumed the network in 130 ms and moved it 19 → 11 → 19.
+  - **End device.** A factory-new TI CC2530 (LG-ESL29, cc2530-zigbee
+    firmware) joined on channel 11 and was interviewed. It answered 300 of
+    300 ZCL reads in 13 minutes (667 secured frames) and confirmed its
+    removal (Mgmt_Leave). `nwk_replay_rejects` (`0x0304`) stayed 0. So did
+    `mac_rx_retransmissions` (`0x0230`): the link was good this time (LQI
+    164) and the device repeated no frame, so the filter has not yet
+    dropped a frame on hardware (see [Validation](#validation)).
+  - **Stability.** 41 minutes without an NCP reset; the painted stack's
+    high water 33,072 B of 76,156 B.
+- **SONOFF Dongle Max** (EFR32MG24 Dongle-M image, hub 0.4.4):
+  - **Update** from `0.1.6-rc.1` through the hub's NCP update (Gecko
+    bootloader) in 100 s. The network (channel 20, PAN 0xE2E9) and its
+    sleepy ESP32-C6 child were kept; no restore was needed.
+  - **Stability.** 32 minutes without a hub or NCP restart; the child
+    stayed available, the host link error counters did not move, and
+    `0x0230` and `nwk_replay_rejects` stayed 0.
+- **Not run in this round:** the ESP32-H2 and ESP32-C6 images (the lab's
+  ESP32-S3 + H2 was busy), the CC2652P7 images and the nRF52840 USB images
+  (see [Validation](#validation)).
 
 ## The NCP never leaves or rejoins on a remote request (#49)
 
@@ -177,11 +211,14 @@ the platform reports TX power steps (−40…+8 dBm), radio counters
   - every nRF52840 USB CDC-ACM image (every dongle, the DK's nRF USB
     port), the PCA10059 and MDK (Open Bootloader) DFU and `-probe.hex`
     installs, and the UF2 installs;
-  - an NCP firmware update with a device joined, and a channel change
-    with a sleepy child joined;
+  - on the nRF52840: an NCP firmware update with a device joined, and a
+    channel change with a sleepy child joined (the Dongle Max update above
+    kept its sleepy child);
   - the AT2401C front end;
-  - the MAC retransmission rejection itself (host-tested; the lab run
-    above used the 0.1.6-based image, where repeats still reached NWK).
+  - the MAC retransmission rejection dropping a frame: host-tested. The
+    lab run above used the 0.1.6-based image, where repeats still reached
+    NWK; in the `0.1.7-rc.1` run the end device repeated no frame
+    (`0x0230` and `0x0304` both 0).
 - **Known issues:**
   - zigbee-rs-hub before PR #141 can mark a new device's interview
     `partial` (node descriptor) when the device's own ZDO request uses
@@ -194,7 +231,10 @@ the platform reports TX power steps (−40…+8 dBm), radio counters
     reliably (66 % acknowledged) than the device's frames reached the NCP
     (96–97 %), on channel 11 next to Wi-Fi channel 1. Not attributed yet:
     a comparison with a reference coordinator is pending.
-- **Images** (local build, against 0.1.6):
+- **Images** (release candidate against the 0.1.6 release, with the MAC
+  retransmission filter): ESP32-C6 app −1,168 B, ESP32-H2 Thread BR
+  −1,024 B, ESP32-H2 USJ −1,152 B, MG24 Dongle-M −96 B. Local builds,
+  against 0.1.6:
   - CC2652P7 NCP +1,340 B flash (461,088 B; gateway image 461,104 B),
     +64 B static RAM (121,120 B; the stack is 26,336 B). The CC2652P
     router image is 88 B smaller.
@@ -219,9 +259,11 @@ the platform reports TX power steps (−40…+8 dBm), radio counters
   existing `DIAG_GET_COUNTERS` groups; hosts that do not know them ignore
   them. On the nRF52840 DK's J-Link VCOM, use zigbee-rs-hub 0.5.0 or later
   (or `MSDDisable`, see above).
-- **Firmware version word.** `0.1.7-rc.1` and `0.1.7` share the firmware
-  version word 0.1.7 in the `FW_*` update, the Gecko image and the nRF5
-  SDK DFU package. Both directions are therefore accepted as updates, rc
-  to final and final to rc. The ZRHP version string tells them apart.
+- **From the release candidate.** The pre-release `0.1.7-rc.1` shares the
+  firmware version word 0.1.7 with this release, in the `FW_*` update, the
+  Gecko image and the nRF5 SDK DFU package. An NCP that runs it therefore
+  accepts 0.1.7 as an update (and the other way round). Its firmware is the
+  same apart from the version string; the ZRHP version string tells them
+  apart.
 - **Going back to 0.1.6.** No stored data format changed (ESP32, CC26x2
   and EFR32MG24 NCPs; the nRF52840 NCP is new in 0.1.7).
