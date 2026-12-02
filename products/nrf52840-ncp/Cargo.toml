@@ -21,6 +21,10 @@ pca10059 = ["dep:nrf52840-pca10059"]
 # Makerdiary nRF52840 MDK USB Dongle with its UF2 bootloader (MBR +
 # Adafruit-style bootloader at 0xF4000).
 mdk-dongle = ["dep:nrf52840-mdk-usb-dongle"]
+# The same dongle with Makerdiary's Open Bootloader (Nordic's nRF5 SDK open
+# USB bootloader, as on the PCA10059: MBR + bootloader at 0xE0000, DFU zip
+# through nrfutil); older units shipped with it. The PCA10059 memory map.
+mdk-dongle-open = ["dep:nrf52840-mdk-usb-dongle"]
 # nice!nano-compatible ProMicro / SuperMini boards with the Adafruit UF2
 # bootloader and S140 below 0x26000.
 promicro = ["dep:nrf52840-promicro"]

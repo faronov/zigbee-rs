@@ -9,6 +9,7 @@ fn main() {
         ("CARGO_FEATURE_DK_USB", "dk"),
         ("CARGO_FEATURE_PCA10059", "pca10059"),
         ("CARGO_FEATURE_MDK_DONGLE", "mdk-dongle"),
+        ("CARGO_FEATURE_MDK_DONGLE_OPEN", "mdk-dongle-open"),
         ("CARGO_FEATURE_PROMICRO", "promicro"),
     ];
     let selected: Vec<_> = boards
@@ -19,7 +20,8 @@ fn main() {
     assert_eq!(
         selected.len(),
         1,
-        "select exactly one board feature (dk, dk-usb, pca10059, mdk-dongle, promicro)"
+        "select exactly one board feature (dk, dk-usb, pca10059, mdk-dongle, mdk-dongle-open, \
+         promicro)"
     );
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let link = manifest.join("../../products/nrf52840-ncp/link");

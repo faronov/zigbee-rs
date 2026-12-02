@@ -6,14 +6,26 @@
 Writes, from the linked ELF (its loadable segments at their load
 addresses, `.data` included):
 
-* every board: `STEM.hex` (Intel HEX; J-Link, nrfjprog, probe-rs);
+* every board: `STEM.hex` (Intel HEX of the application alone; J-Link,
+  nrfjprog, probe-rs for the DK; on a board with a bootloader see below);
 * `mdk-dongle`, `promicro`: `STEM.uf2` (UF2, family 0xADA52840, 256-byte
   payloads; copy it to the bootloader's drive);
-* `pca10059`: `STEM.zip`, an nRF5 SDK DFU package for the dongle's stock
-  open USB bootloader (`nrfutil dfu usb-serial -pkg STEM.zip -p PORT`):
+* `pca10059`, `mdk-dongle-open`: `STEM.zip`, an nRF5 SDK DFU package for
+  the open USB bootloader (the PCA10059's stock one, Makerdiary's Open
+  Bootloader on the MDK dongle; `nrfutil dfu usb-serial -pkg STEM.zip -p PORT`):
   the application binary from 0x1000 and an unsigned init packet
   (`dfu-cc.proto`: hardware version 52, no SoftDevice required, SHA-256 in
-  the bootloader's byte order, boot validation by generated CRC).
+  the bootloader's byte order, boot validation by generated CRC);
+* `pca10059`, `mdk-dongle-open`: `STEM-probe.hex`, for a debug probe. The
+  open bootloader (nRF5 SDK 15.2) starts the application only if its
+  settings page (0xFF000) marks bank 0 valid with the application's size
+  and CRC-32, which a DFU writes but a probe does not: `STEM.hex` alone,
+  programmed with a probe, leaves the board in the bootloader. This file is
+  `STEM.hex` with the gaps filled (0xFF) plus a version 1 settings page and
+  its backup in the MBR parameter page (0xFE000), byte for byte what
+  `nrfutil settings generate --family NRF52840 --application STEM.hex
+  --application-version V --bootloader-version 0 --bl-settings-version 1`
+  writes (V: the version word of the DFU init packet).
 
 and appends the image's description to `DIR/nrf.json` (the `nrf_images`
 list of the release manifest, `esp_release.py manifest --nrf DIR`). The
@@ -35,6 +47,7 @@ import re
 import struct
 import sys
 import zipfile
+import zlib
 from pathlib import Path
 
 FAMILY_NRF52840 = 0xADA52840
@@ -45,6 +58,13 @@ UF2_FLAG_FAMILY = 0x0000_2000
 UF2_PAYLOAD = 256
 IMAGE_INFO_MAGIC = b"ZRHPNRF1"
 DFU_HW_VERSION = 52
+# nRF5 SDK 12.0..15.2 bootloader settings, version 1 (`nrf_dfu_settings_t`
+# up to `init_command`); nRF52840 addresses. The SDK >= 15.1 bootloader keeps
+# a backup copy in the MBR parameter page below it.
+BL_SETTINGS = 0xFF000
+BL_SETTINGS_BACKUP = 0xFE000
+BL_SETTINGS_V1_SIZE = 0x5C
+NRF_DFU_BANK_VALID_APP = 0x01
 
 # Board ID -> description. `window`: the application window
 # (products/nrf52840-ncp/src/layout.rs); `nv`: the journals above it.
@@ -68,16 +88,35 @@ BOARDS = {
         "title": "Nordic nRF52840 Dongle (PCA10059): ZRHP NCP",
         "window": (0x01000, 0xB8000), "nv": (0xB8000, 0xE0000),
         "transport": "USB CDC-ACM",
-        "bootloader": "nRF5 SDK open USB bootloader (stock, 0xE0000)", "formats": ["hex", "zip"],
+        "bootloader": "nRF5 SDK open USB bootloader (stock, 0xE0000)", "formats": ["hex", "zip", "probe-hex"],
         "install": "Press the side RESET button (red LED pulses), then "
-                   "nrfutil dfu usb-serial -pkg FILE.zip -p PORT (nRF Connect Programmer also takes the zip).",
+                   "nrfutil dfu usb-serial -pkg FILE.zip -p PORT (nRF Connect Programmer also takes the zip). "
+                   "With a debug probe on the SWD pads: program FILE-probe.hex (nrfjprog --program "
+                   "FILE-probe.hex --sectorerase --verify --reset), not FILE.hex, which the bootloader "
+                   "would not start.",
     },
     "mdk-dongle": {
         "title": "Makerdiary nRF52840 MDK USB Dongle: ZRHP NCP",
         "window": (0x01000, 0xCC000), "nv": (0xCC000, 0xF4000),
         "transport": "USB CDC-ACM",
         "bootloader": "UF2 bootloader (0xF4000)", "formats": ["hex", "uf2"],
-        "install": "Hold the button while plugging in (UF2 drive appears), copy FILE.uf2 to it.",
+        "install": "Hold the button while plugging in: a USB drive with INFO_UF2.TXT appears "
+                   "(UF2 bootloader). Copy FILE.uf2 to it. If a serial port \"Open DFU Bootloader\" "
+                   "(USB 1915:521F) appears instead, the dongle has the Open Bootloader: use the "
+                   "mdk-dongle-open image.",
+    },
+    "mdk-dongle-open": {
+        "title": "Makerdiary nRF52840 MDK USB Dongle with the Open Bootloader: ZRHP NCP",
+        "window": (0x01000, 0xB8000), "nv": (0xB8000, 0xE0000),
+        "transport": "USB CDC-ACM",
+        "bootloader": "Makerdiary Open Bootloader (nRF5 SDK open USB bootloader, 0xE0000)",
+        "formats": ["hex", "zip", "probe-hex"],
+        "install": "Hold the button while plugging in: the red LED breathes and a serial port "
+                   "\"Open DFU Bootloader\" (USB 1915:521F) appears. Then "
+                   "nrfutil dfu usb-serial -pkg FILE.zip -p PORT. If a USB drive with INFO_UF2.TXT "
+                   "appears instead, the dongle has the UF2 bootloader: use the mdk-dongle image. "
+                   "With a debug probe: program FILE-probe.hex, not FILE.hex, which the bootloader "
+                   "would not start.",
     },
     "promicro": {
         "title": "nRF52840 ProMicro / nice!nano / SuperMini (Adafruit UF2 + S140): ZRHP NCP",
@@ -284,6 +323,26 @@ def dfu_zip(app: bytes, stem: str, fw_version: int) -> bytes:
     return buffer.getvalue()
 
 
+def bootloader_settings_v1(app: bytes, app_version: int, bootloader_version: int = 0) -> bytes:
+    """A version 1 settings page (its first `BL_SETTINGS_V1_SIZE` bytes) that
+    marks `app`, programmed from 0x1000, as the valid bank 0 application.
+
+    Layout and CRC as nrfutil `settings generate --bl-settings-version 1`:
+    settings version, application and bootloader versions, single bank,
+    bank 0 = (size, CRC-32 of the image, valid application), no SoftDevice,
+    and a CRC-32 of bytes 4..0x5C (the bootloader's `settings_crc_get`) in
+    the first word."""
+    page = bytearray(BL_SETTINGS_V1_SIZE)
+    struct.pack_into("<IIIIIIII", page, 4,
+                     1,                               # settings_version
+                     app_version, bootloader_version,
+                     0, 0,                            # bank_layout, bank_current
+                     len(app), zlib.crc32(app),       # bank_0.image_size, .image_crc
+                     NRF_DFU_BANK_VALID_APP)          # bank_0.bank_code
+    struct.pack_into("<I", page, 0, zlib.crc32(bytes(page[4:])))
+    return bytes(page)
+
+
 def version_word(version: str) -> int:
     m = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
     if m is None:
@@ -325,11 +384,21 @@ def package(board: str, elf: Path, stem: str, out: Path, expect_version: str | N
         uf2_path = out / f"{stem}.uf2"
         uf2_path.write_bytes(uf2(memory))
         files["uf2"] = file_entry(uf2_path)
+    app = bytes(memory.get(a, 0xFF) for a in range(low, high))
     if "zip" in spec["formats"]:
-        app = bytes(memory.get(a, 0xFF) for a in range(low, high))
         zip_path = out / f"{stem}.zip"
         zip_path.write_bytes(dfu_zip(app, stem, version_word(info["version"])))
         files["dfu_zip"] = file_entry(zip_path)
+    if "probe-hex" in spec["formats"]:
+        if spec["nv"][1] > BL_SETTINGS_BACKUP:
+            raise ReleaseError(f"{board}: the NV journals reach the bootloader settings")
+        settings = bootloader_settings_v1(app, version_word(info["version"]))
+        probe = {low + i: byte for i, byte in enumerate(app)}
+        for base in (BL_SETTINGS_BACKUP, BL_SETTINGS):
+            probe.update({base + i: byte for i, byte in enumerate(settings)})
+        probe_path = out / f"{stem}-probe.hex"
+        probe_path.write_text(intel_hex(probe))
+        files["probe_hex"] = file_entry(probe_path)
     entry = {
         "id": f"nrf52840-{board}-ncp",
         "board": board,

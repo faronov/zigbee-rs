@@ -47,6 +47,33 @@ and hosts written for 0.1.6 keep working.
   boot's use. The counters are new IDs in an existing group; hosts that do
   not know them ignore them.
 
+## MAC: a repeated frame is not a replay
+
+When a sender misses the NCP's Imm-Ack, it sends the same frame again with
+the same MAC sequence number (DSN). The NCP acknowledged the repeat but
+also passed it up. The NWK layer then rejected the copy's frame counter,
+counted a replay (`nwk_replay_rejects`, `0x0304`) and logged the warning
+"Frame counter replay". A CC2530 end device at the edge of the DK's range
+produced 55 such warnings in three hours.
+
+- **Retransmissions dropped in the MAC.** Every NCP image's software MAC
+  (`SoftMacCore`, parent role, new `zigbee-mac` feature
+  `rx-retransmission-filter`, enabled by `apps/ncp-coordinator`) remembers
+  the last acknowledged data frame of four recent senders. A data frame
+  addressed to the NCP, with an ACK request, the same source and the same
+  DSN within 500 ms is acknowledged again and dropped. MAC commands (a
+  repeated Data Request still gets its pending frame) and frames without an
+  ACK request are never dropped. A sender evicted from the four slots is
+  still caught later by the NWK check, as before.
+- **Router and end-device images are unchanged.** The feature is off by
+  default. With it on, the TLSR8258 router's one-shot boot frame
+  (`build_device`, which holds the MAC by value) grew from under its
+  reviewed 5,120 B cap to 5,328 B (CI `build-tc32`), so routers keep the
+  previous behaviour (NWK drops the repeat as a replay) until one opts in.
+- **New counter** `mac_rx_retransmissions` (`0x0230`, `DIAG_GET_COUNTERS`
+  group bit 1) on every NCP image. `nwk_replay_rejects` now counts real
+  replays (and the rare evicted sender), not lost ACKs.
+
 ## New: nRF52840 NCP
 
 ZRHP NCP images for nRF52840 boards (`examples/nrf52840-ncp`), at the full
@@ -56,8 +83,29 @@ capacity of the ESP32-H2 NCP (256 Trust Center devices):
   baud without flow control (`.hex`), or over its "nRF USB" port (`.hex`);
 - **Nordic nRF52840 Dongle** (PCA10059) over USB CDC-ACM, an nRF5 SDK DFU
   package for its stock bootloader (`.zip`, `nrfutil dfu usb-serial`);
-- **Makerdiary MDK USB Dongle** and **nice!nano-compatible ProMicro /
-  SuperMini** boards over USB CDC-ACM (`.uf2`).
+- **Makerdiary MDK USB Dongle** over USB CDC-ACM, in two variants
+  because Makerdiary shipped it with two bootloaders: `mdk-dongle`
+  (`.uf2`) for the UF2 bootloader (newer units) and `mdk-dongle-open`
+  (`.zip`, `nrfutil dfu usb-serial`) for the Open Bootloader, Nordic's nRF5
+  SDK open USB bootloader at `0xE0000` (older units). The UF2 image's
+  network journals (`0xCC000..0xF4000`) would lie over the Open Bootloader,
+  so `mdk-dongle-open` uses the PCA10059's map. To tell them apart, hold
+  the button while plugging in: a USB drive with `INFO_UF2.TXT` is UF2, a
+  serial port "Open DFU Bootloader" (`1915:521F`, red LED breathing) is the
+  Open Bootloader (nRF platform guide, "Which bootloader?");
+- **nice!nano-compatible ProMicro / SuperMini** boards over USB CDC-ACM
+  (`.uf2`).
+- **Debug probe on the Open Bootloader boards** (`pca10059`,
+  `mdk-dongle-open`): program `*-probe.hex`, not the `.hex`. The nRF5 SDK
+  15.2 open bootloader starts an application only if its settings page
+  (`0xFF000`) marks it valid with its size and CRC-32. A DFU writes that
+  page; a probe does not, so the bare `.hex` leaves the dongle in the
+  bootloader. `*-probe.hex` is the application plus that settings page and
+  its backup (`0xFE000`), byte for byte what `nrfutil settings generate
+  --family NRF52840 --application FILE.hex --application-version V
+  --bootloader-version 0 --bl-settings-version 1` merged into the `.hex`
+  gives (`V`: the release as `0xMMmmpp`). The `.zip` remains the normal
+  way to install.
 
 They are listed under `nrf_images` in `release-manifest.json`; the web
 flasher does not install them (installation: nRF platform guide, "ZRHP
@@ -69,30 +117,92 @@ the platform reports TX power steps (−40…+8 dBm), radio counters
 (`0x0709`/`0x070A`, as the CC2652P7 NCP).
 
 - **J-Link VCOM.** The DK's J-Link OB corrupts host → NCP USB transfers
-  longer than 64 bytes while its mass storage is enabled. Hosts write at
-  most 64 bytes per transfer, or disable the probe's mass storage once
-  (J-Link Commander `MSDDisable`). Its hardware flow control can stay
-  stuck after a host closes the port with NCP output pending, so the DK
-  image runs without it.
+  longer than 64 bytes while its mass storage (the "JLINK" USB drive) is
+  enabled. Hosts must write at most 64 bytes per transfer:
+  `tools/zrhp-host --write-chunk 64`, and zigbee-rs-hub 0.5.0 or later
+  with its `write_chunk` serial option. The hub sets it to 64 by itself
+  only on Linux, where it recognises the J-Link VCOM by its
+  `/dev/serial/by-id` name or USB vendor (`0x1366`); on other systems set
+  it (`--write-chunk 64`, `write_chunk = 64` in the configuration file, or
+  `ZRH_WRITE_CHUNK=64`). The alternative is to disable the probe's mass
+  storage once: run J-Link Commander (`JLinkExe`), enter `MSDDisable`,
+  then power-cycle the DK (`MSDEnable` undoes it); then any host works.
+  The probe's hardware flow control can stay stuck after a host closes the
+  port with NCP output pending, so the DK image runs without it.
 
 ## Validation
 
-- **Host-tested:** the coordinator's refusal of Mgmt_Leave and rejoin (ZDO,
-  NWK, runtime tick), the TX power steps of both CC2652P7 boards, the stack
-  paint scan and its counters, the TI release images (CCFG checks, HEX and
-  full image).
-- **Tested on hardware (nRF52840 DK, VCOM image):** on a Linux PC with
-  `tools/zrhp-host` and zigbee-rs-hub 0.4.4: ZRHP sessions and echo floods
-  at 1 Mbaud (0 bad frames), formation with the energy scan, permit join,
-  reset/resume with advancing frame counters, an update keeping the
-  network, the hub's backup, re-formation, scans and TX power; the painted
-  stack: 33,064 B of 76,252 B used. No device has joined through it yet.
-- **Not yet run on hardware:** the CC2652P7 NCP (dongle and RF-BM-2652P4I
-  gateway images); the first run is planned on a HamGeek HMG-01 Plus. The
-  nRF52840 USB CDC-ACM images (every dongle, the DK's nRF USB port), the
-  PCA10059 DFU and the UF2 installs, the AT2401C front end.
-- **Images** (local build, against 0.1.6): CC2652P7 NCP +1,340 B flash
-  (461,088 B; gateway image 461,104 B), +64 B static RAM (121,120 B; the
-  stack is 26,336 B). The CC2652P router image is 88 B smaller. nRF52840
-  NCP (new): DK 464,280 B flash, 185,892 B static RAM, 76,252 B stack;
-  USB images 474,480–474,536 B flash, 175,332 B static RAM.
+- **Host-tested:**
+  - the coordinator's refusal of Mgmt_Leave and rejoin (ZDO, NWK, runtime
+    tick);
+  - the TX power steps of both CC2652P7 boards;
+  - the stack paint scan and its counters;
+  - the TI release images (CCFG checks, HEX and full image);
+  - the MAC's retransmission rejection (repeat dropped and ACKed again,
+    other sender, window, no ACK request, eviction, MAC reset) and its NCP
+    counter;
+  - the `mdk-dongle-open` packaging and layout checks.
+- **Tested on hardware (nRF52840 DK, VCOM image, ncp `98123108`):** on a
+  Linux PC with `tools/zrhp-host` and zigbee-rs-hub (0.4.4, then the Linux
+  daemon of hub PR #129):
+  - ZRHP sessions and echo floods at 1 Mbaud (0 bad frames);
+  - formation with the energy scan, permit join;
+  - reset/resume with advancing frame counters, and an update keeping the
+    network;
+  - the hub's backup, re-formation, scans and TX power.
+- **A real end device joined through it** (TI CC2530, cc2530-zigbee
+  firmware; checked with a decrypting nRF52840 sniffer):
+  - the hub took over the NCP's network;
+  - association and the Trust Center link-key exchange (Request Key →
+    Verify Key → Confirm Key `SUCCESS`), End Device Timeout;
+  - interview, binds, Configure Reporting, periodic reports, Identify
+    answered;
+  - two secured rejoins, one End Device Timeout ageing with a
+    self-rejoin, and Mgmt_Leave through the indirect queue;
+  - channel changes 19 → 25 → 11 → 19;
+  - a hub restart, after which the NWK frame counter moved forward by the
+    hub's floor (37,254 → 47,106);
+  - a 2 h 20 min soak with no NCP reset, 0 host-link retransmissions or
+    drops (about 28,700 frames each way) and the painted stack's high
+    water unchanged at 33,064 B of 76,252 B. The Imm-Ack turnaround
+    matches the CC2530's own hardware auto-ACK.
+- **Not yet run on hardware:**
+  - the CC2652P7 NCP (dongle and RF-BM-2652P4I gateway images); the first
+    run is planned on a HamGeek HMG-01 Plus;
+  - every nRF52840 USB CDC-ACM image (every dongle, the DK's nRF USB
+    port), the PCA10059 and MDK (Open Bootloader) DFU and `-probe.hex`
+    installs, and the UF2 installs;
+  - an NCP firmware update with a device joined, and a channel change
+    with a sleepy child joined;
+  - the AT2401C front end;
+  - the MAC retransmission rejection itself (host-tested; the lab run
+    above used the 0.1.6-based image, where repeats still reached NWK).
+- **Known issues:**
+  - zigbee-rs-hub before PR #141 can mark a new device's interview
+    `partial` (node descriptor) when the device's own ZDO request uses
+    the hub's sequence number. A re-interview or rejoin completes it.
+  - zigbee-rs-hub before 0.5.0 writes each frame at once: on the DK's
+    J-Link VCOM with mass storage on, a host → NCP frame over 64 bytes is
+    corrupted. None occurred in the lab run, but use hub 0.5.0 or later
+    (automatic on Linux, `--write-chunk 64` elsewhere) or `MSDDisable`.
+  - In the same lab the NCP's frames reached the CC2530 end device less
+    reliably (66 % acknowledged) than the device's frames reached the NCP
+    (96–97 %), on channel 11 next to Wi-Fi channel 1. Not attributed yet:
+    a comparison with a reference coordinator is pending.
+- **Images** (local build, against 0.1.6):
+  - CC2652P7 NCP +1,340 B flash (461,088 B; gateway image 461,104 B),
+    +64 B static RAM (121,120 B; the stack is 26,336 B). The CC2652P
+    router image is 88 B smaller.
+  - nRF52840 NCP (new): DK 464,280 B flash, 185,892 B static RAM, 76,252 B
+    stack; USB images 474,480–474,536 B flash, 175,332 B static RAM.
+  - MAC retransmission rejection, NCP images only (feature
+    `rx-retransmission-filter`): nRF52840 NCP DK 464,608 B flash, 185,988 B
+    static RAM, 76,156 B stack; +432 B flash and +96 B RAM over master
+    `98123108` built the same way (about 80 B of the flash is the machine
+    outliner reshuffling, not new code). Router, end-device and sensor
+    images (BL702, CC2340, EFR32MG1, nRF52840, PHY6222; `tools/mac-footprint.py`):
+    the MAC's code is byte-identical and the images move by −120…0 B; the
+    TLSR8258 images and the CC2652P router: CI.
+  - `mdk-dongle-open` (new): 474,944 B flash of 749,568 B
+    (`0x1000..0xB8000`), NV `0xB8000..0xE0000`, 175,428 B static RAM,
+    86,716 B stack.

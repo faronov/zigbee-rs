@@ -13,8 +13,9 @@
 //! ([`reboot_to_bootloader`]), which is not known to feed a watchdog the
 //! application started: a running WDT would reset it out of its update
 //! mode after [`WATCHDOG_TIMEOUT_MS`]. Those boards therefore run without
-//! the WDT. The DK has no bootloader and the PCA10059's enters DFU on a
-//! pin reset only, which stops the WDT.
+//! the WDT. The DK has no bootloader, and the open USB bootloader
+//! (PCA10059, MDK dongle with the Open Bootloader) is entered by a pin
+//! reset (or a power-on with the button held), which stops the WDT.
 
 use embassy_nrf::peripherals::WDT;
 use embassy_nrf::wdt::{Config, HaltConfig, SleepConfig, Watchdog, WatchdogHandle};
@@ -71,9 +72,11 @@ pub fn feed_watchdog() {
 ///
 /// * Adafruit nRF52 UF2 bootloader (MDK dongle, ProMicro): `0x57`
 ///   (`DFU_MAGIC_UF2_RESET`: UF2 mass storage plus serial DFU).
-/// * nRF5 SDK open USB bootloader (PCA10059): `None`. Its stock build
-///   enters DFU on a pin reset only (`NRF_BL_DFU_ENTER_METHOD_GPREGRET`
-///   is 0): press the dongle's side RESET button.
+/// * nRF5 SDK open USB bootloader (PCA10059, MDK dongle with Makerdiary's
+///   Open Bootloader): `None`. The PCA10059's stock build enters DFU on a
+///   pin reset only (`NRF_BL_DFU_ENTER_METHOD_GPREGRET` is 0): press the
+///   dongle's side RESET button; the MDK's, hold its button while plugging
+///   it in. A GPREGRET entry is not assumed for either.
 /// * DK: no resident bootloader.
 pub const fn bootloader_gpregret() -> Option<u8> {
     if cfg!(any(feature = "mdk-dongle", feature = "promicro")) {

@@ -115,6 +115,15 @@ esp32c5 = [
 # decided by a bounded source table in the RX_DONE interrupt
 # (vendor/esp-radio/LOCAL-PATCHES.md). Only router images enable it.
 esp-parent = ["esp-radio?/ieee802154-ack-pending"]
+# IEEE 802.15.4 retransmission rejection in the soft MAC's parent role: an
+# acknowledged data frame repeated with the same source and DSN within 500 ms
+# (its sender missed the Imm-Ack) is acknowledged again and dropped before
+# NWK, where it would count and log as a frame-counter replay. Counted by
+# `MacDriver::rx_retransmissions_rejected`. Costs a 4-sender table (~72 B)
+# in every copy of a parent MAC; the network co-processor
+# (`apps/ncp-coordinator`) enables it. Off by default: router and end-device
+# images are unchanged (the TLSR8258 router's boot frame has no room for it).
+rx-retransmission-filter = []
 # Zigbee coordinator on a parent-capable soft MAC: accept PAN-coordinator
 # MLME-START (short address 0x0000) and report `coordinator` capability.
 # Only coordinator/NCP images enable it; router images stay unchanged.
