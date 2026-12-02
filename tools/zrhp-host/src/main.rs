@@ -8,7 +8,7 @@
 //! ```text
 //! zrhp-host --hwlab uart/cu.usbmodem14601 smoke          # handshake + read-only commands
 //! zrhp-host --hwlab uart/cu.usbmodem14601 smoke --form   # also NWK_FORM / NWK_INIT
-//! zrhp-host --serial /dev/cu.usbmodem7CDFA1FE67F01 --baud 460800 smoke
+//! zrhp-host --serial /dev/cu.usbmodemXXXXXXXXXXXX --baud 460800 smoke
 //! ```
 //!
 //! `--serial` opens the port directly with DTR and RTS asserted (the Thread

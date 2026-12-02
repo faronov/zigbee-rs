@@ -11,9 +11,8 @@ measurement, captured 2026-11-26 with
 
 | item | value |
 |---|---|
-| radio board | BRD4187A Rev A01 (xG24 +20 dBm), on a BRD4001A mainboard (J-Link 440206286) |
+| radio board | BRD4187A Rev A01 (xG24 +20 dBm), on a BRD4001A mainboard (its J-Link) |
 | die | DEVINFO `PART` 0x011804C4 = **EFR32MG24B220F1536IM48**, `INFO` PRODREV 0x19 (rev A1/1.1), 1536 KiB flash, 256 KiB SRAM |
-| EUI-64 | C0:9B:9E:FF:FE:A8:45:C5 |
 | crystal | 39 MHz HFXO. The board had no `MFG_CTUNE` (USERDATA erased) and DEVINFO has no module calibration (`MODXOCAL` erased), so RAILtest used the BRD4187C default CTUNE 95. It was not measured. |
 | DEVINFO IR calibration | 0x0FE08248 / 0x0FE0824C = 0x80FBFFEF |
 | DEVINFO HP-PA ramp levels | 0x0FE08250..0x0FE0825B = `D6 D5 D5 D5 D5 D4 D3 D3 D2 D2 D1 D0`, one byte per slice 1..12. RAIL programs this byte into `MODEM.RAMPLEV`. |
@@ -22,8 +21,8 @@ measurement, captured 2026-11-26 with
 GSDK lists BRD4187A as an A020 part, but this unit carries a B220. The raw
 DEVINFO page and the (erased) USERDATA page are in `raw/devinfo.tar.xz`.
 
-Before anything was written, the board's flash was backed up and verified:
-`~/.hwlab/artifacts/mg24-brd4187a/jlink-flash-EFR32MG24BxxxF1536-08000000-180000-852aad42795f.bin`.
+Before anything was written, the board's flash was backed up and verified
+(a full J-Link flash read kept by hwlab).
 The flash was fully erased as delivered.
 
 ## Reference program
@@ -47,7 +46,10 @@ sample per 11 µs.
 1. A scenario JSON (`scenarios/*.json`) lists RAILtest CLI commands, sleeps,
    frame injections and register-dump sets.
 2. `efr32_radio_capture.py experiment` turns it into an hwlab experiment.
-   Run that experiment with `hwlab run --yes`.
+   Run that experiment with `hwlab run --yes`. The board's VCOM device,
+   J-Link serial and sniffer come from the scenario (`uart`, `jlink`,
+   `sniffer`) or from `EFR32_LAB_VCOM`, `EFR32_LAB_JLINK` and
+   `EFR32_LAB_SNIFFER`.
 3. Each dump is an SWD `MemoryAccess.read` of one block into
    `<out>/<state>/<block>.bin`.
 
@@ -110,7 +112,7 @@ same frame (125-byte payload, channel 26, frames back to back).
 Sessions: `2026-11-26T160219Z-mg24-rail-pw` (RAIL) and
 `2026-11-26T160108Z-mg24-ours-pw` (ours).
 
-On channel 20, RAIL and our lab binary were measured alternately, 4 × 500
+On a second channel, RAIL and our lab binary were measured alternately, 4 × 500
 frames: −46, −47, −46 and −45 dBm. Sessions:
 `2026-11-26T163255Z…163412Z-mg24-cmp-{rail,ours}`.
 

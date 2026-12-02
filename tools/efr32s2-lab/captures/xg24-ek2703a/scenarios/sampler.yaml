@@ -1,8 +1,9 @@
 name: mg24-ek-sampler
 duration: 24s
+# Fill in the kit's VCOM device and J-Link serial before running.
 devices:
-  vcom: {plugin: uart, device: cu.usbmodem0004403781041, baud: 115200, lines: true}
-  dbg: {plugin: jlink, device: "440378104", target: EFR32MG24BXXXF1536, control: true}
+  vcom: {plugin: uart, device: cu.usbmodemXXXXXXXXXXXX, baud: 115200, lines: true}
+  dbg: {plugin: jlink, device: "<jlink-serial>", target: EFR32MG24BXXXF1536, control: true}
 steps:
   - {name: c0, at: 1500ms, device: vcom, call: SerialTransport.write, args: {data: "rx 0", eol: crlf}}
   - {name: c1, at: 1900ms, device: vcom, call: SerialTransport.write, args: {data: "config2p4GHz802154", eol: crlf}}

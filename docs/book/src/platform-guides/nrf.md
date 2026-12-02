@@ -389,11 +389,11 @@ a 2 h soak); the USB images, the FEM and every dongle are
 |---|---|
 | ZRHP session (`tools/zrhp-host`, 1 Mbaud) | negotiate, `SYS_GET_INFO` (chip 3, transport 2, 1 000 000 baud), echo, status; five reconnects in a row |
 | flood | 12 280 echoes in 20 s, 38.4 KiB/s each way, 0 retransmissions, 0 bad frames |
-| formation | `NWK_FORM` over channels 11–26: energy scan, channel 17 (quietest, −90 dBm), PAN 0x3F2B; permit join opened and closed |
+| formation | `NWK_FORM` over channels 11–26: energy scan, the quietest channel (−90 dBm), a random PAN; permit join opened and closed |
 | energy scan | `NWK_ENERGY_SCAN` 16 channels: −35…−90 dBm, matching the neighbourhood's Wi-Fi |
 | reset/resume | hwlab reset, `NWK_INIT`: same PAN/channel, NV preserved, frame counters advanced to the next reservation |
 | update keeps the network | the release `.hex` programmed over a commissioned NCP: network resumed, counters advanced |
-| Linux hub (zigbee-rs-hub 0.4.4, `--backend zrhp --baud 1000000`) | adopted the network, backup, `network/reset` (new PAN 0xE957, channel 19), permit join, energy and active scans (three neighbour PANs), `set_tx_power` 5 → applied 5, diagnostics |
+| Linux hub (zigbee-rs-hub 0.4.4, `--backend zrhp --baud 1000000`) | adopted the network, backup, `network/reset` (a new network), permit join, energy and active scans (three neighbour PANs), `set_tx_power` 5 → applied 5, diagnostics |
 | watchdog | running (4 s) through all of the above without a reset |
 | stack paint | `stack: 33064 of 76252 B used by the boot`; `0x0709` = 33 064 and `0x070A` = 76 252 after the flood (32.5 KiB/s each way with 64-byte echoes, 0 bad frames), the energy scan and the permit join |
 | link errors | the host link counted one bad frame in each `smoke` session, outside the floods (whose deltas were 0): the head of a frame retransmitted after the previous host exited, held by the J-Link and read before a flush (`zrhp-host` did not flush on open). With the flush and drain: 0 bad frames in 5 sessions, after a flood and after an NCP reset (64–128 stale bytes discarded at each open); the NCP's `rx_bad_frame` (`0x0113`) did not change across sessions |
@@ -405,19 +405,19 @@ sniffer decrypting with the network key):
 
 | check | result |
 |---|---|
-| hub takes the network over | an empty data directory adopted the NCP's network (PAN 0xE957) |
-| join | beacon 4.7 ms after the Beacon Request, association, Transport Key, Device_annce (channel 11: the device scans only the BDB primary channels) |
+| hub takes the network over | an empty data directory adopted the NCP's network |
+| join | beacon 4.7 ms after the Beacon Request, association, Transport Key, Device_annce (on a BDB primary channel: the device scans only those) |
 | TC link key | Request Key → Transport Key → Verify Key → Confirm Key `SUCCESS`; End Device Timeout accepted |
 | interview, reporting, command | descriptors and Basic read, binds and Configure Reporting accepted, reports every 10 min, Identify answered; a hub bug marked the first interview `partial` (zigbee-rs-hub #141) |
 | Imm-Ack timing | the same end-of-frame-to-ACK time as the CC2530's own hardware auto-ACK in the same capture (both 256 µs median by the sniffer's timestamps, which add a constant to the nominal 192 µs), 1 599 ACKs in the soak |
 | rejoin, ageing, leave | two secured rejoins accepted with the same address; the 2 min End Device Timeout aged the child out once (it had lost its parent), it rejoined by itself; Mgmt_Leave delivered through the indirect queue and the child removed |
-| channel change | 19 → 25 → 11 → 19 (`nwk_update_id` 3) |
-| hub restart | same NCP instance resumed; `NWK_INIT` floors moved the NWK counter 37 254 → 47 106 |
+| channel change | three changes, back to the first channel (`nwk_update_id` 3) |
+| hub restart | same NCP instance resumed; `NWK_INIT` floors moved the NWK counter forward by about 10 000 |
 | soak | 2 h 20 min: no NCP reset (uptime monotonic), 0 host-link retransmissions or link drops, ~28 700 frames each way, stack high water 33 064 of 76 252 B unchanged, the device available throughout (polls every 6 s, longest gap 18 s) |
 
 At the device, 96.7 % of its polls and 95.5 % of its data frames were
 acknowledged by the NCP, but only 66 % of the NCP's frames by the device
-(channel 11 shares the air with Wi-Fi channel 1 there); not attributed to
+(that Zigbee channel shares the air with the lab's Wi-Fi channel); not attributed to
 either side without a reference coordinator.
 
 Open hardware gates: USB CDC-ACM on any board, the PCA10059 and MDK
@@ -757,14 +757,14 @@ partition symbols, hardware-AES symbols, and role-specific symbol removal.
 ## Validation
 
 Hardware runs on 2026-11-01 used an nRF52833 DK and a Home Assistant ZHA
-coordinator (channel 15, PAN 0xDFE9). Session IDs refer to hwlab VCOM
+coordinator (the lab ZHA network). Session IDs refer to hwlab VCOM
 captures.
 
 | image | level | evidence |
 |---|---|---|
 | `nrf52833-router` | lab-tested | `2026-11-01T103106Z-nrf52833-router-join`, `…103819Z-nrf52833-router-stability`, `…105237Z-nrf52833-router-v4-stability` |
 | `nrf52833-ed` | lab-tested | `2026-11-01T110833Z-nrf52833-ed-join`, `…111210Z-nrf52833-ed-identify-after-reset`, `…111329Z-nrf52833-ed-leave` |
-| `nrf52833-sensor` (SED) | lab-tested | ZHA side only (defmt RTT was not captured): joined as 0x9254 with MAC capabilities 0x80, interviewed, reported at 11:31:20Z, seen again on 0x9254 at 11:33:46Z after a reset |
+| `nrf52833-sensor` (SED) | lab-tested | ZHA side only (defmt RTT was not captured): joined with MAC capabilities 0x80, interviewed, reported at 11:31:20Z, seen again at the same address at 11:33:46Z after a reset |
 | `nrf52840-router`, `nrf52840-ed` | build/layout-tested | no nRF52840 hardware run |
 
 Router results:

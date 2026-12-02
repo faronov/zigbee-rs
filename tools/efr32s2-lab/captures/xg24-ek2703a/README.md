@@ -16,13 +16,12 @@ only.
 
 | item | value |
 |---|---|
-| kit | xG24 Explorer Kit EK2703A, board BRD2703A (J-Link OB 440378104) |
+| kit | xG24 Explorer Kit EK2703A, board BRD2703A (J-Link OB) |
 | die | DEVINFO `PART` 0x011804BA = **EFR32MG24B210F1536IM48** (10 dBm MP PA), PRODREV 0x19, 1536 KiB flash, 256 KiB SRAM |
-| EUI-64 | 40:38:02:FF:FE:37:31:AE |
 | crystal | 39 MHz HFXO. No `MFG_CTUNE`, so RAIL ran with the board's CTUNE 100. It was not measured. |
 | `RAC.RFLOCK0` | 0x00080000 (`RACTX20DBM`: the 20 dBm PA is locked) |
 | DEVINFO | IR word at 0x248/0x24C = 0x813A816E, but RAIL does not apply it. The HP ramp bytes at 0x250 are erased. |
-| flash as delivered | Factory demo at 0x0800_0000..0x0801_8000, no bootloader. Verified backup: `~/.hwlab/artifacts/mg24-ek2703a/jlink-flash-EFR32MG24BxxxF1536-08000000-180000-6bddae16ccef.bin` |
+| flash as delivered | Factory demo at 0x0800_0000..0x0801_8000, no bootloader. Verified backup: a full J-Link flash read kept by hwlab |
 
 The raw DEVINFO and USERDATA pages are in `raw/devinfo.tar.xz`.
 
@@ -98,19 +97,19 @@ These results come from our lab binary `s2-mg24-air --features ek2703`:
   filter address, and 0 of 5 for another address.
 - **RX.** RSSI read −49 dBm for the nRF at 0 dBm.
 - **Energy detect.** Ran on all 16 channels with the synthesizer locked.
-- **Beacons.** A beacon request on channel 15 brought back 44 beacons.
+- **Beacons.** A beacon request on the lab ZHA network's channel brought back 44 beacons.
 
 These results come from the Router `--features ek2703a`, running above a
 GSDK `bootloader-uart-xmodem` built for `brd2703a`:
 
-- **Join.** It joined the zigbee-rs-hub test network (PAN 0xE2E9, channel
-  20) as 0x3A55, with the BRD4187A router 0xB2B0 as its parent.
+- **Join.** It joined the zigbee-rs-hub test network with the BRD4187A
+  router as its parent.
   Commissioning completed.
 - **Imm-Acks.** The sniffer saw 22 of 24 ACKed 158–169 µs after the frame
   end, and the HAL reported a maximum turnaround of 165 µs. The two
   misses were the first copies of one frame right after the join, while
   the journals were being written.
 - **Coordinator ACKs.** The coordinator ACKed 30 of 30 of our frames.
-- **Resume.** The Router resumed 0x3A55 from its journals after a reset.
+- **Resume.** The Router resumed its address from its journals after a reset.
 
 Session: `2026-11-26T175540Z-mg24-ek-router-join`.

@@ -253,7 +253,7 @@ The WSTK Si7021 is not reachable from this QFN32 radio board (lab gate
 humidity instead.
 
 **Lab gates.** `tools/efr32s2-lab` contains `s2-blink`, `s2-i2c-scan`,
-`s2-radio` and `s2-em2`. On channel 15 they showed:
+`s2-radio` and `s2-em2`. On the lab ZHA network's channel they showed:
 
 - FCAL on all channels;
 - energy detect and CCA;
@@ -340,19 +340,19 @@ before every write.
 Measured sizes: 230,012 B file-backed from `0x4000`, 20,748 B `.bss`, and
 77,044 B linked stack headroom.
 
-Hardware evidence (2026-10-31, ZHA channel 15, PAN `0xDFE9`):
+Hardware evidence (2026-10-31, the lab ZHA network):
 
 - **Radio gates** (`tools/efr32s2-lab`, ZBT-1 variant): TX loop, ED
   monitor, and 19/20 ACKs with a 594 µs RX→TX→RX turnaround.
-- **Join.** Scanning found 10 parents. The first choice (`0xD586`) did not
-  deliver the Transport Key within 6 s, so the device fell back to `0x85FA`.
-  It joined as `0x888A`, received the network key, answered the interview
+- **Join.** Scanning found 10 parents. The first choice (an IKEA router) did not
+  deliver the Transport Key within 6 s, so the device fell back to the next
+  parent. It joined, received the network key, answered the interview
   (node, active-endpoint and simple descriptors, Basic reads), and sent its
   unique-TCLK verify. The parent accepted the End Device Timeout.
 - **Identify.** A press in HA reached the device, which stopped
   identifying after about 4 s.
 - **Reset.** After an SWD reset the security journal was preserved and
-  resume (`addr=0x888A`, parent `0x85FA`) took 14 ms. A second Identify
+  resume (same address and parent) took 14 ms. A second Identify
   worked.
 
 Not tested yet: long-duration stability, OTA, and a deliberate Leave
@@ -516,7 +516,7 @@ starts late (another handler, a critical section) only delays the steps
 after it. `AckStats::max_isr_us` records the longest `FRC`/`TIMER0` run.
 
 Measured on the MG24 lab pair (2026-11-28): BRD4187A ZRHP NCP (20 dBm PA)
-and EK2703A Router (10 dBm PA), channel 25, `hubctl`, 300 s of Basic reads
+and EK2703A Router (10 dBm PA), a test network, `hubctl`, 300 s of Basic reads
 from the hub to the Router with 16 pipelined reads every 20 s, both
 directions acknowledged. Interrupt and turnaround figures come from a
 temporary probe build (handler durations, a 100 µs TIMER1 tick at the same
@@ -575,7 +575,7 @@ from neighbours overflowed the old 512-byte RX buffer (1458 overflows in
 12.7 h on the software-ACK router). `transmit_cca` clears a pending overflow
 before it enables RX, so CCA never sees a stale RxOverflow. On the
 interrupt-ACK router a first version left foreign frames in a 2 KiB
-hardware buffer until the task read past them. Channel 15 carries about
+hardware buffer until the task read past them. The lab network's channel carries about
 25 frames/s, of which about 2.6/s are for us, so a 0.8 s RREQ relay
 (`nwk_commands.rs`) or broadcast jitter (`nlde.rs`) still overflowed it
 (86 overflows in 22 min, session `…102430Z-s2ack-mg22-sed-via-zbt1-israck-v2`).
@@ -611,21 +611,21 @@ asserts that it fails. Shrinking the routing, neighbour and child tables
 would make it fit, but that is a product decision; nothing shrinks them
 silently.
 
-**Hardware evidence** (2026-10-31, ZHA channel 15, PAN `0xDFE9`; hwlab
+**Hardware evidence** (2026-10-31, the lab ZHA network; hwlab
 session IDs):
 
 | board | role | result | sessions |
 |---|---|---|---|
-| ZBT-1 | Router | Joined as `0xBAAF` and completed the interview; ZHA shows a Router. After a topology update, ZHA lists 16 neighbours with LQI and an active route to `0x0000` via `0xD586`, which proves Mgmt_Lqi and Mgmt_Rtg. Resume from the journal after reflash. | `2026-10-31T195202Z-zbt1-router-join1`, `…195442Z-zbt1-router-topology`, `…200245Z-zbt1-router-topology2`, `…201147Z-zbt1-router-v2-overflowfix2` |
-| ZBT-1 → MG22 | Router as parent | ZHA permitted joining only through the ZBT-1. The MG22 SED's scan showed only `0xBAAF` permitting, and it associated as `0xEE0F`. The ZBT-1 relayed the Transport Key indirectly to the polling child, saw the key-possession proof, and saved its child table. The interview and Configure Reporting went through `0xBAAF`. ZHA shows the MG22 as `0xEE0F` with temperature and humidity updating. The ZBT-1 reports `children 1`, `child 0xEE0F rx_on=false`. | `…202132Z-mg22-sed-via-zbt1-router`, `…202457Z-mg22-sed-via-zbt1-steady` |
+| ZBT-1 | Router | Joined (address A) and completed the interview; ZHA shows a Router. After a topology update, ZHA lists 16 neighbours with LQI and an active route to `0x0000` via an IKEA router, which proves Mgmt_Lqi and Mgmt_Rtg. Resume from the journal after reflash. | `2026-10-31T195202Z-zbt1-router-join1`, `…195442Z-zbt1-router-topology`, `…200245Z-zbt1-router-topology2`, `…201147Z-zbt1-router-v2-overflowfix2` |
+| ZBT-1 → MG22 | Router as parent | ZHA permitted joining only through the ZBT-1. The MG22 SED's scan showed only the ZBT-1 permitting, and it associated with it. The ZBT-1 relayed the Transport Key indirectly to the polling child, saw the key-possession proof, and saved its child table. The interview and Configure Reporting went through the ZBT-1. ZHA shows the MG22 with temperature and humidity updating. The ZBT-1 reports `children 1`, `child … rx_on=false`. | `…202132Z-mg22-sed-via-zbt1-router`, `…202457Z-mg22-sed-via-zbt1-steady` |
 | ZBT-1 | always-on ED | See the ZBT-1 section above. | earlier sessions |
-| ZBT-1 | SED (`em2-debug` build) | After the reflash from the router role, the journal's role tag cleared the network state but kept the frame counters. The SED joined through `0xD586`. The Transport Key came by indirect poll, then Request-Key, Verify-Key and Confirm-Key SUCCESS. The parent accepted the ED Timeout Request (enum 14). Device_annce went out, and the fast-poll window ended after 120 s. In 30 s long polls, `power::EM2_ENTRIES`, read over SWD with hwlab `memory-read`, rose from 7 to 9 in 60 s. ZHA kept the IEEE's old Router descriptor, because zigpy doesn't re-interview a known device on rejoin. Current in EM2 was not measured: the ZBT-1 has no AEM. | `…203748Z-zbt1-sed-join` |
-| ZBT-1 | Router (final image, after the SED) | The role tag cleared the SED state. The first join reused `0xBAAF`, but the Node_Desc_rsp from the TC never arrived: the previous parent `0xD586` still held `0xBAAF` as its sleepy child. The TCLK exchange failed, so the router left and rejoined 12 s later as `0x794A`, with Confirm-Key SUCCESS. ZHA shows a Router at `0x794A`. Its former child, the MG22, found a new parent by itself (`0xD066`) and kept reporting. | `…204449Z-zbt1-router-final` |
-| ZBT-1 | Router (`service_overflow` out of line) | Resumed `0x794A` from the journal without rejoining. In 240 s: 15–17 neighbours, a route, 3 RX overflows cleared, 28 transmissions, 0 TX failures. ZHA still lists it as an available Router. | `…210701Z-zbt1-router-step7-inline-never` |
+| ZBT-1 | SED (`em2-debug` build) | After the reflash from the router role, the journal's role tag cleared the network state but kept the frame counters. The SED joined through an IKEA router. The Transport Key came by indirect poll, then Request-Key, Verify-Key and Confirm-Key SUCCESS. The parent accepted the ED Timeout Request (enum 14). Device_annce went out, and the fast-poll window ended after 120 s. In 30 s long polls, `power::EM2_ENTRIES`, read over SWD with hwlab `memory-read`, rose from 7 to 9 in 60 s. ZHA kept the IEEE's old Router descriptor, because zigpy doesn't re-interview a known device on rejoin. Current in EM2 was not measured: the ZBT-1 has no AEM. | `…203748Z-zbt1-sed-join` |
+| ZBT-1 | Router (final image, after the SED) | The role tag cleared the SED state. The first join reused address A, but the Node_Desc_rsp from the TC never arrived: the previous parent (the IKEA router) still held address A as its sleepy child. The TCLK exchange failed, so the router left and rejoined 12 s later with a new address (B), with Confirm-Key SUCCESS. ZHA shows a Router at address B. Its former child, the MG22, found a new parent by itself and kept reporting. | `…204449Z-zbt1-router-final` |
+| ZBT-1 | Router (`service_overflow` out of line) | Resumed address B from the journal without rejoining. In 240 s: 15–17 neighbours, a route, 3 RX overflows cleared, 28 transmissions, 0 TX failures. ZHA still lists it as an available Router. | `…210701Z-zbt1-router-step7-inline-never` |
 | MG22 | SED | See the BRD4183A section above. | earlier sessions |
 
 **Interrupt Imm-Ack on the ZBT-1 router** (2026-11-01, same network; the
-MG22 SED `0xEE0F` is the ZBT-1's child in every run; counters are at the end
+MG22 SED is the ZBT-1's child in every run; counters are at the end
 of each capture):
 
 | build | duration | ACKs (FP = 1) | late | RX overflow | queue-full (unACKed) | other | sessions |
@@ -640,14 +640,13 @@ of each capture):
 after their end. `max turnaround` is measured from interrupt entry to the
 ACK's TX start; it stays below the 400 µs deadline and the sender's 864 µs
 `macAckWaitDuration`. It was not cross-checked with a sniffer. In every run
-the router resumed `0x794A` from the journal, restored its children and sent
+the router resumed its address from the journal, restored its children and sent
 Parent_annce. The MG22 reported temperature and humidity through it without
 a MAC failure, except for the one v4 loss. Third-party sleepy children
 joined through the ZBT-1 and completed the ZHA interview during these runs:
-an nRF52833 SED (`0x9254`, v3) and a TLSR8258 SED (`0xBDF2`, v5). The FP = 1
+an nRF52833 SED (v3) and a TLSR8258 SED (v5). The FP = 1
 ACKs are from their Transport Key and interview traffic. After v5, ZHA lists
-the ZBT-1 Router `0x794A` and the end devices `0xEE0F`, `0x9254` and
-`0xBDF2` as available.
+the ZBT-1 Router and the three end devices as available.
 
 Not run on hardware: the MG22 always-on ED, every BRD4181A image (no board
 in the lab), and the MG21 router on BRD4181A.
@@ -698,7 +697,7 @@ Validation level:
   2026-11-21). The `efr32mg22-sensor` SED logged `AES_KAT_PASS CRYPTOACC`,
   joined ZHA from factory-new (Transport-Key, unique TCLK, Verify-Key ->
   Confirm-Key SUCCESS, Device_annce), finished its reporting configuration
-  and reported; after a reset it resumed as the same node (`0xDFE8`) and
+  and reported; after a reset it resumed as the same node and
   kept reporting. The GPD sensor's security level 3 GPDFs were accepted by
   the ZHA sink. `s2-aes`: KAT, SP 800-38A 4/4 and the 1,000-block chain
   pass; about 900 CPU cycles (23 µs at 38.4 MHz) per block including the
@@ -768,7 +767,7 @@ Not proven on hardware:
   GSDK's 38.4 MHz 802.15.4 configuration byte for byte, and RAIL's
   per-channel words. **First HIL (one unit, partial)**: the NCP image,
   uploaded through the stock bootloader, ran 22 minutes at 460 800 Bd with
-  the EmberZNet network restored onto it (channel 20) and decrypted the
+  the EmberZNet network restored onto it and decrypted the
   NWK-secured rejoins of an end device; transmission to a device, the
   output and the CTUNE offset are not yet measured, and the table still
   carries the 39 MHz B220 die's runtime trims. See
@@ -996,7 +995,7 @@ RSSI is the sniffer's reading. The two images were measured back to back.
 | TX 15 dBm | AEM saturated, −37.9 dBm | AEM saturated, −37.3 dBm |
 | TX 20 dBm | AEM saturated, −33.0 dBm | AEM saturated, −32.9 dBm |
 
-The two images were also measured alternately on channel 20, 4 × 500
+The two images were also measured alternately on a second channel, 4 × 500
 frames: −46, −47, −46 and −45 dBm. During one ten-minute window, the
 sniffer read both our lab binary and the Router 10–20 dB lower. Other
 devices stayed stable and the TX current did not change. The readings
@@ -1011,8 +1010,8 @@ not confirmed.
 | synthesizer | Locked on all 16 channels for RX and TX. ED scan ran on every channel. |
 | Imm-Ack (lab) | The nRF's ACK-wait got 11 of 11 ACKs for frames to the filter address, and none for other destinations. |
 | Imm-Ack (Router, interrupt path) | During a rejoin, the coordinator sent 8 ACK-requested frames. All 8 were ACKed 174–181 µs after the frame end (sniffer). HAL: 9 ACKs, 0 late, maximum turnaround 174 µs. The coordinator ACKed our 5 of 5 at 193 µs. |
-| Router join | The test network was PAN 0xE2E9 on channel 20 (zigbee-rs-hub with an EmberZNet NCP). With `permit 120` open, the Router joined as 0xB2B0 within 3 s. Commissioning (Trust Center link key) completed, and the interview went through. |
-| reset and reflash | The Router resumed 0xB2B0 from the journals without rejoining, both after a reset and after reflashing the application. |
+| Router join | The test network was formed by zigbee-rs-hub with an EmberZNet NCP. With `permit 120` open, the Router joined within 3 s. Commissioning (Trust Center link key) completed, and the interview went through. |
+| reset and reflash | The Router resumed its address from the journals without rejoining, both after a reset and after reflashing the application. |
 
 **Router log fix.** The first Router run joined, but the sniffer saw only
 21 of 105 coordinator frames ACKed in time. The rest needed MAC
@@ -1072,20 +1071,20 @@ Lab binary `s2-mg24-air --features ek2703`:
 - 12 of 12 Imm-Acks to the nRF's ACK-wait, and none for another address;
 - RX RSSI −49 dBm for the nRF at 0 dBm;
 - energy detect on all 16 channels with the synthesizer locked;
-- 44 beacons for one beacon request on channel 15.
+- 44 beacons for one beacon request on the lab ZHA network's channel.
 
 Router `--features ek2703a`, running above a GSDK `bootloader-uart-xmodem`
 built for `brd2703a`:
 
-- **Join.** It joined PAN 0xE2E9 on channel 20 as 0x3A55, with the BRD4187A
-  Router 0xB2B0 as its parent. This also exercises the xG24 HP Router as a
+- **Join.** It joined the hub's test network with the BRD4187A
+  Router as its parent. This also exercises the xG24 HP Router as a
   parent. Commissioning completed.
 - **Imm-Acks.** The sniffer saw 22 of 24 ACKed 158–169 µs after the frame
   end, and the HAL reported a maximum turnaround of 165 µs. The two
   misses were the first two copies of one frame right after the join,
   during the journal writes.
 - **Coordinator ACKs.** The coordinator ACKed 30 of 30 of our frames.
-- **Resume.** The Router resumed 0x3A55 from its journals after a reset.
+- **Resume.** The Router resumed its address from its journals after a reset.
 
 **Not verified on hardware:**
 
@@ -1110,8 +1109,8 @@ built for `brd2703a`:
   `--backend zrhp` over the WSTK VCOM, 115 200 8N1, no flow control.
 - EK2703A Router as the joining device; nRF52840 sniffer on the test
   channel; WSTK AEM for current.
-- Test network: formed by the hub on channel 25 (PAN 0x9BBF). The lab
-  networks on channels 15, 17 and 20 were not touched; the EK2703A Router
+- Test network: formed by the hub on its own channel and PAN ID. The lab
+  networks were not touched; the EK2703A Router
   was first removed from the network it was in (Mgmt_Leave from that hub).
 
 **Bring-up fixes**
@@ -1137,14 +1136,14 @@ built for `brd2703a`:
 | gate | result |
 |---|---|
 | session | `hubctl status`: session up at 115 200 in 68 ms; NCP fw 0.1.0, chip 12, board "BRD4187 on BRD4001A", capacities as `ncp-capacity` (256 TC devices). |
-| formation | `network/form` channel 25: PAN 0x9BBF, ownership `owned`. |
+| formation | `network/form` on a free channel: new PAN, ownership `owned`. |
 | join | After a reboot, the EK2703A Router joined: Transport-Key (verified on the sniffer capture against ZigBeeAlliance09), unique TCLK (Request-Key → Verify-Key → Confirm-Key SUCCESS), Device_annce. |
 | interview | Basic, active endpoint and simple descriptor (HA Range Extender, Basic + Identify). See the join note below. |
 | ZCL | Read of 8 Basic attributes, Identify (10 s, Default Response SUCCESS), Configure / Read Reporting Configuration on Identify Time (SUCCESS). |
-| backup / restore | `network/backup` (open coordinator backup, 1 device, 1 link key), then `network/restore` of the same backup with `force`: NWK frame counter start 31,504, APS 32,528 (backup limits + 10,000). The Router stayed joined; its Link Status continued through the restore. Unicast to it then failed (see the restore note); with the hub fix, a backup/restore cycle kept it reachable. |
+| backup / restore | `network/backup` (open coordinator backup, 1 device, 1 link key), then `network/restore` of the same backup with `force`: NWK and APS frame counters started at the backup limits + 10,000. The Router stayed joined; its Link Status continued through the restore. Unicast to it then failed (see the restore note); with the hub fix, a backup/restore cycle kept it reachable. |
 | leave / rejoin | `devices/remove`: Mgmt_Leave, the Router left (`flags 0`) and factory-reset, re-armed steering after its 5-minute wait, joined again as a new address with permit open, and the hub interviewed it completely. |
 | NCP reset | nRESET through the AEM connection (hwlab ADR 0042): the host saw `peer reset (Restarted)`, `NWK_INIT` with its floors and network state 2, resumed in 265 ms. Three APS requests in flight were reported as "link reset, outcome unknown". Ownership stayed `owned`. |
-| frame counters | NCP NWK counter on the air: 20,590 before the restore, 31,504 after it; 31,527 before the reset, 41,744 after it. Never reused. |
+| frame counters | NCP NWK counter on the air: about 10,000 higher after the restore, and again after the reset. Never reused. |
 | reflash | Reflashing the NCP application kept the network (journals). |
 | link | `hubctl soak` (echoes) at 115 200, 10 min: 30,106 echoes, 0 failed, worst 117 ms, no resync, one session; the host retransmitted 66 of 60,304 frames. After the final reflash, 5 min: 15,033 echoes, 0 failed, worst 62 ms; host 29 retransmissions of 30,121 frames; the NCP counted 6 UART overruns (7 bad frames) and retransmitted 17. ARQ recovered every frame. |
 
@@ -1440,7 +1439,7 @@ ESP32):
 | PHY | GSDK 4.5.0 38.4 MHz 802.15.4 configuration, byte for byte | the same (`hfxo-38m4hz`) with RAIL's per-channel words |
 | PA | `2P4GIG_HIGHEST`, 3300 mV, 10 µs ramp; power set by the EZSP host | 20 dBm PA table of the BRD4187A; +8 dBm default, `NWK_SET_TX_POWER` −24…+20 dBm ([Transmit power](#transmit-power-nwk_set_tx_power)) |
 | NV | NVM3 at `0x0817_6000..0x0817_E000` | journals at `0x0815_8000..0x0818_0000`: the first boot finds NVM3 page headers (or no valid security record) and erases the whole window |
-| IEEE | EZSP EUI-64 `B0E8E8FFFE5D4D03` on the probed unit | `MFG_CUSTOM_EUI_64` if programmed, else DEVINFO: the same IEEE as stock either way |
+| IEEE | EZSP EUI-64 of the probed unit (from DEVINFO) | `MFG_CUSTOM_EUI_64` if programmed, else DEVINFO: the same IEEE as stock either way |
 | CTUNE | `MODXOCAL` → `MFG_CTUNE` → 100 | the same order; value and source logged at boot |
 | host UART | EUSART1 PC01/PC02, 115 200, no flow control | USART0 on PC01/PC02 at 115 200; the LDMA receiver uses the USART0 request, independent of the pins |
 
@@ -1510,8 +1509,8 @@ First run on a unit (one Dongle Max, image from `e96cd867`, build ID
 bootloader, kept the stock IEEE (DEVINFO EUI-64; the unit has neither
 `MFG_CUSTOM_EUI_64` nor `MFG_CTUNE` programmed, so CTUNE came from
 `MODXOCAL` or the default), ran 22 minutes at 460 800 Bd without a reset,
-and took the hub's restore of the unit's EmberZNet backup (channel 20, the
-network key, NWK counter from 153 428, one child, no link keys). An end
+and took the hub's restore of the unit's EmberZNet backup (the
+network key, the NWK counter, one child, no link keys). An end
 device's NWK-secured rejoins were received and decrypted, so reception at
 38.4 MHz works. Its Trust Center then denied each rejoin and dropped the
 child: an EmberZNet backup lists devices without keys (the stack derives
@@ -1525,7 +1524,7 @@ offset remain open for the next run.
 
 Second run (build `0907cfddf5e63609` from `0607d319`, reported by the hub's
 HIL run, with sniffer): boot log `NV journals preserved`, `HFXO 38400000 Hz
-CTUNE 100 (BoardDefault), TX 10 dBm, IEEE B0E8E8FFFE5D4D03 (Devinfo)`. The
+CTUNE 100 (BoardDefault), TX 10 dBm, IEEE … (Devinfo)`. The
 radio works both ways at 38.4 MHz: Link Status at −33 dBm / LQI 236 at the
 sniffer, responses decrypted and MAC-ACKed by the device. The sleepy end
 device's secured rejoin still failed, for a MAC reason:
@@ -1675,7 +1674,7 @@ simulated chip stream; we have not measured it on these radios. So:
   settles the real figure.
 
 **Hardware run (BRD4187A NCP, WSTK VCOM 115 200, `hubctl` `network/set_tx_power`).**
-The run used channel 25 and ZCL reads to the EK2703A Router, about 27 NCP
+The run used a test network and ZCL reads to the EK2703A Router, about 27 NCP
 frames per level. The table gives the nRF52840 sniffer's median RSSI of the
 NCP's frames (source 0x0000) and the WSTK AEM peak current of the NCP's TX
 bursts. The Router's frames, sent at a constant power, stayed at −37/−38 dBm

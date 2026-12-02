@@ -120,7 +120,7 @@ bootloader enforces downgrade protection.
 
 ## Validation
 
-Hardware: one PCA10059 dongle (USB serial `7E2F90FB8DD40A98`) on 2026-11-14,
+Hardware: one PCA10059 dongle on 2026-11-14,
 flashed through its Open DFU bootloader. The image was `0.1.0`, built from
 this directory.
 
@@ -129,11 +129,11 @@ this directory.
     same VID:PID, product string and serial as Nordic's firmware.
   - `version` probe: hwlab told the new firmware apart from Nordic's (which
     answered `version: command not found`).
-  - Sniffing on channel 15 through hwlab's unchanged capture path: 641 frames
-    in 21 s from PAN 0xDFE9, including ACKs, with RSSI, LQI and µs
+  - Sniffing on the lab ZHA network's channel through hwlab's unchanged
+    capture path: 641 frames in 21 s from that network, including ACKs, with RSSI, LQI and µs
     timestamps; tshark decoded them.
-  - Transmit on channel 15 inside a capture: one beacon request (`sent`,
-    FCS `6e21`). Within 3–130 ms twelve PAN 0xDFE9 routers answered with
+  - Transmit on that channel inside a capture: one beacon request (`sent`).
+    Within 3–130 ms twelve routers of that network answered with
     beacons, so independent receivers got the frame. The echoed frame
     appeared in the pcapng as an outbound packet.
 - **Firmware report only:** transmit on channel 26 (3 frames `sent`, FCS

@@ -321,7 +321,7 @@ existing lines, so panic locations do not move).
   `EdStop`, `EdCoexReject`) are not enabled as interrupts, so a coexistence
   abort surfaces as the caller's timeout.
 - **Hardware:** ESP32-C6 DevKit (2026-11-18): a 16-channel scan at
-  `scan_duration` 3 completed and formation picked channel 16. ED values
+  `scan_duration` 3 completed and formation picked the quietest channel. ED values
   were not compared against a reference instrument.
 
 ## External (PTA) coexistence hooks and priorities (`ieee802154-extcoex`)

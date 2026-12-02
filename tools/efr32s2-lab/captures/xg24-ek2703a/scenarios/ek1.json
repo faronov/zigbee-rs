@@ -1,6 +1,4 @@
 {
- "uart": "cu.usbmodem0004403781041",
- "jlink": "440378104",
  "name": "mg24-ek-cap1",
  "duration": "420s",
  "out": "~/.hwlab/artifacts/mg24-ek2703a/ek1",

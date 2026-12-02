@@ -334,7 +334,7 @@ HAL's `FlashWindow` bound.
 | Router need | ST MAC 1.24.0 | Evidence |
 |---|---|---|
 | Router start (`PANCoordinator = FALSE`, BO = SO = 15) | supported | on air: ZHA lists the node as Router; Link Status every ~15 s |
-| Address filtering (short + extended address, PAN ID) | PIB | on air: joined as `0xC1E6` with the factory EUI-64 |
+| Address filtering (short + extended address, PAN ID) | PIB | on air: joined with the factory EUI-64 |
 | Data, ACK, CSMA, retries | supported | on air: ACK ~2 ms after TX; 1 + 3 retries on no-ACK |
 | Relay of broadcasts, route discovery (RREQ/RREP) | NWK-layer | on air |
 | Beacon on Beacon Request | autonomous (CPU2); payload from `macBeaconPayload` | **not yet observed on air** |
@@ -468,7 +468,7 @@ The dongle image comes from `examples/wb55-dongle-router`. To load it:
 
 ## Validation status
 
-The stack runs on one DK, joined to a ZHA network on channel 15.
+The stack runs on one DK, joined to the lab ZHA network.
 Hardware runs observed:
 
 - active scan;
@@ -495,8 +495,8 @@ The CI job also checks that the image contains the router symbols
 (`tools/check-role-symbols.sh parent`) and the AES1 backend, and that it
 links no software AES.
 
-AES1 hardware crypto on the Nucleo-WB55 (FUS 1.2.0, MAC 1.24.0, ZHA
-network on channel 15):
+AES1 hardware crypto on the Nucleo-WB55 (FUS 1.2.0, MAC 1.24.0, the lab
+ZHA network):
 
 - the `lab-aes-kat` image passed the full `zigbee_crypto::kat` suite on
   AES1 at start-up and resumed the existing network;
@@ -517,7 +517,7 @@ but have not been run on hardware with it.
 
 HSE tuning on the Nucleo-WB55 (2026-11-21):
 
-- the OTP holds one id-0 record (BD address 00:80:E1:05:13:55,
+- the OTP holds one id-0 record (the board's BD address,
   `hse_tuning` 20); `RCC_HSECR` read 0x30 (HSETUNE 0) under the old image
   and after a reset, and 0x1430 (HSETUNE 20) after the new image booted;
 - the image logged `HSE tuning 20 from OTP (was 0, reads 1/1)` on four
@@ -571,7 +571,7 @@ The sound level is uncalibrated.
 
 Channel-access failures:
 
-- On channel 15, which overlaps Wi-Fi channels 1–5, a live router with 23
+- On the lab ZHA network's channel, which overlaps several Wi-Fi channels, a live router with 23
   neighbours counted 53 channel-access failures in about 11 000 confirmed
   transmissions (≈0.5 %).
 - The count did not grow during a 3-minute passive watch.
@@ -587,7 +587,7 @@ Open hardware gates:
 
 None of these has been observed on air yet.
 
-A 30-minute run with an nRF52840 sniffer on channel 15 ended with these
+A 30-minute run with an nRF52840 sniffer on the same channel ended with these
 counters:
 
 - 442 MAC transmissions confirmed, 0 no-ACK, 8 channel-access failures;

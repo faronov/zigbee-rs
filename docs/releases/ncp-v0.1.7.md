@@ -16,14 +16,15 @@ version string, the build ID and the build date.
   - **Update keeping the network.** The release `.hex` was programmed over
     the commissioned 0.1.6 NCP after a verified flash backup: 114 pages
     from `0x00000`, the NV window `0xD8000..0x100000` untouched. The NCP
-    logged "NV journals preserved" and resumed PAN 0xE957 on channel 19.
-    Its NWK frame counter moved to the next reservation (50,541 before the
-    update; 52,037 of 52,224 after 41 minutes) and was never reused.
+    logged "NV journals preserved" and resumed its network on its channel.
+    Its NWK frame counter moved to the next reservation (after 41 minutes
+    it was still below the reservation's limit) and was never reused.
   - **Hosts.** `tools/zrhp-host` smoke before and after the update, 0 bad
     frames. zigbee-rs-hub with `write_chunk` (#149 of the hub, 64-byte
-    writes) resumed the network in 130 ms and moved it 19 → 11 → 19.
+    writes) resumed the network in 130 ms, moved it to another channel and back.
   - **End device.** A factory-new TI CC2530 (LG-ESL29, cc2530-zigbee
-    firmware) joined on channel 11 and was interviewed. It answered 300 of
+    firmware) joined while the network was on the other channel and was
+    interviewed. It answered 300 of
     300 ZCL reads in 13 minutes (667 secured frames) and confirmed its
     removal (Mgmt_Leave). `nwk_replay_rejects` (`0x0304`) stayed 0. So did
     `mac_rx_retransmissions` (`0x0230`): the link was good this time (LQI
@@ -33,8 +34,8 @@ version string, the build ID and the build date.
     high water 33,072 B of 76,156 B.
 - **SONOFF Dongle Max** (EFR32MG24 Dongle-M image, hub 0.4.4):
   - **Update** from `0.1.6-rc.1` through the hub's NCP update (Gecko
-    bootloader) in 100 s. The network (channel 20, PAN 0xE2E9) and its
-    sleepy ESP32-C6 child were kept; no restore was needed.
+    bootloader) in 100 s. The network and its sleepy ESP32-C6
+    child were kept; no restore was needed.
   - **Stability.** 32 minutes without a hub or NCP restart; the child
     stayed available, the host link error counters did not move, and
     `0x0230` and `nwk_replay_rejects` stayed 0.
@@ -229,7 +230,7 @@ the platform reports TX power steps (−40…+8 dBm), radio counters
     (automatic on Linux, `--write-chunk 64` elsewhere) or `MSDDisable`.
   - In the same lab the NCP's frames reached the CC2530 end device less
     reliably (66 % acknowledged) than the device's frames reached the NCP
-    (96–97 %), on channel 11 next to Wi-Fi channel 1. Not attributed yet:
+    (96–97 %), on a Zigbee channel next to the lab's Wi-Fi channel. Not attributed yet:
     a comparison with a reference coordinator is pending.
 - **Images** (release candidate against the 0.1.6 release, with the MAC
   retransmission filter): ESP32-C6 app −1,168 B, ESP32-H2 Thread BR

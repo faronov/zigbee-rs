@@ -69,7 +69,7 @@ Earlier XT-ZB1 images produced hardware evidence for:
 
 - cold ACAL/KCAL/ROSCAL/RCCAL;
 - channel selection, CCA/ED, RX, and TX;
-- steering and association on channel 15;
+- steering and association on the lab ZHA network's channel;
 - indirect polling and Transport-Key reception;
 - ZHA interview, Configure Reporting, TCLK exchange, and live reports.
 
