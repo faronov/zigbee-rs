@@ -2,7 +2,7 @@
  "name": "mg24-railtest-cap2",
  "duration": "400s",
  "out": "~/.hwlab/artifacts/mg24-brd4187a/cap2",
- "sniffer": "7E2F90FB8DD40A98",
+ "sniffer": "$EFR32_LAB_SNIFFER",
  "dump_ms_per_block": 250,
  "steps": [
   [

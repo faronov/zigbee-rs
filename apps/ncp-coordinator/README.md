@@ -96,17 +96,17 @@ rotation commands.
 ## Hardware status
 
 * ESP32-C6 DevKit, USB-Serial-JTAG (hwlab, 2026-11-18): link,
-  negotiate/info/echo/status/LOG/DIAG, `NWK_FORM` (channel 16, joining
+  negotiate/info/echo/status/LOG/DIAG, `NWK_FORM` (joining
   closed), `NWK_INIT` resume after reset with forward-only counters.
 * ESP32-H2 on the ESP Thread Border Router board, UART 460 800 through the
   S3 bridge (2026-11-18, IDF v5.5.1 rollback bootloader, 4 MB A/B table):
-  smoke (echo RTT ≈ 5.6 ms), `NWK_FORM` (PAN 0x1C06, channel 17), reset +
+  smoke (echo RTT ≈ 5.6 ms), `NWK_FORM`, reset +
   `NWK_INIT` resume with forward-only counters (gates H2/H8 subset).
 * Same board, this image (2026-11-19): boots with the esp-alloc heap in
   `dram2_seg`; the new image resumed the network the previous image formed
   (NV format unchanged); `TBL_STATS`/`TBL_SYNC`/`TBL_READ` (empty table);
-  `BKP_EXPORT` (6 records, END verified) → reset → `BKP_RESTORE` (counters
-  3072/4096 → 13072/14096 with margins 10 000) → reset → `NWK_INIT` resumed
+  `BKP_EXPORT` (6 records, END verified) → reset → `BKP_RESTORE` (NWK/APS
+  counters raised by the 10 000 margins) → reset → `NWK_INIT` resumed
   the restored network with forward-only counters.
 * FW_* A/B on the same H2 (`dev-unsigned-fw` builds 0.1.0 → 0.1.1, 702 KB,
   512 B writes, ≈ 30 s at 460 800): staged in `ota_1`, verified, activated;
@@ -116,7 +116,7 @@ rotation commands.
   reset. Signed (envelope) images and the 10-minute trial-window expiry were
   not run on hardware.
 * Device join on the same H2 (2026-11-19, ESP32-C6 `esp32c6-sensor` SED,
-  NCP-only permit join closed at the first join, sniffer on channel 17):
+  NCP-only permit join closed at the first join, sniffer on the network's channel):
   association, Transport-Key (default TCLK), Request-Key → unique TCLK →
   Verify-Key → Confirm-Key, `EVT_DEVICE_JOINED`/`EVT_DEVICE_AUTHORIZED`
   (result 1, unique key); Active_EP, Basic read (`Zigbee-RS`,

@@ -83,7 +83,7 @@ Requires `tc32-1.98.1-20261003-31a272` at
 # Default pinned toolchain
 scripts/tlsr8258.sh build
 
-# Local ZHA RX control on channel 15
+# Local ZHA RX control on the lab ZHA network's channel
 scripts/tlsr8258.sh build control
 
 # Active scan / association / stress

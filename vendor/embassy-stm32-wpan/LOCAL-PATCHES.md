@@ -37,5 +37,5 @@ defect. Drop this copy once an embassy release carries equivalent fixes and
 
 Hardware evidence: before the patch the coprocessor answered the first active
 scan with a 185-octet confirm and the CPU1 mailbox stalled (reset loop); with
-the patch the STM32WB5MM-DK parsed nine PAN 0xDFE9 beacons, associated, and
+the patch the STM32WB5MM-DK parsed nine beacons of the lab ZHA network, associated, and
 was interviewed by ZHA as a router.

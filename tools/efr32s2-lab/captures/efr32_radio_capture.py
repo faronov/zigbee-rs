@@ -139,6 +139,14 @@ def _q(text: str) -> str:
     return json.dumps(text)
 
 
+def _device(sc: dict, key: str, default: str) -> str:
+    """A lab device from the scenario, or from the environment variable named by `default`."""
+    value = os.path.expandvars(sc.get(key, default))
+    if "$" in value:
+        raise SystemExit(f"scenario has no {key!r}; set {default.lstrip('$')}")
+    return value
+
+
 def cmd_experiment(args: argparse.Namespace) -> int:
     """Emit an hwlab experiment from a scenario JSON.
 
@@ -151,17 +159,20 @@ def cmd_experiment(args: argparse.Namespace) -> int:
     with open(args.scenario) as f:
         sc = json.load(f)
     out = os.path.expanduser(sc["out"])
+    vcom = _device(sc, "uart", "$EFR32_LAB_VCOM")
+    jlink = _device(sc, "jlink", "$EFR32_LAB_JLINK")
     lines = [
         f"name: {sc['name']}",
         f"duration: {sc.get('duration', '300s')}",
         "devices:",
-        f"  vcom: {{plugin: uart, device: {sc.get('uart', 'cu.usbmodem0004402062861')},"
+        f"  vcom: {{plugin: uart, device: {vcom},"
         " baud: 115200, lines: true}",
-        f"  dbg: {{plugin: jlink, device: \"{sc.get('jlink', '440206286')}\","
+        f"  dbg: {{plugin: jlink, device: \"{jlink}\","
         f" target: {sc.get('target', 'EFR32MG24BXXXF1536')}, control: true}}",
     ]
     if "sniffer" in sc:
-        lines.append(f"  inj: {{plugin: nrf802154, device: {sc['sniffer']}, control: true}}")
+        sniffer = _device(sc, "sniffer", "$EFR32_LAB_SNIFFER")
+        lines.append(f"  inj: {{plugin: nrf802154, device: {sniffer}, control: true}}")
     lines.append("steps:")
     t_ms = int(sc.get("start_ms", 1500))
     gap = int(sc.get("cli_gap_ms", 400))

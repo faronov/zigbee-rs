@@ -1067,8 +1067,7 @@ does too. The plan below is kept as it was executed.
 
 ### Device and lab facts (checked read-only)
 
-- **Device.** ZHA's XT-ZB1 is IEEE `7c:b9:4c:61:98:b9:00:00`, NWK
-  `0xE8E2`. It runs the **router** role image:
+- **Device.** ZHA's XT-ZB1 (one lab board). It runs the **router** role image:
   - model `XT-ZB1-Router`, mains-powered;
   - endpoint 1 with only Basic and Identify, and **no OTA client
     cluster**;
@@ -1250,7 +1249,7 @@ results below.
 
 ### Results (2026-11-08)
 
-One XT-ZB1 (BL702, MAC `0000b998614cb97c`, ZHA NWK `0xE8E2`), the v2
+One XT-ZB1 (BL702, joined to ZHA), the v2
 loader built from this branch: overwrite, one P-256 production key, 3
 trial boots, 16 s watchdog. **Lab-tested on one board**; this is not a
 production rollout.
@@ -1258,7 +1257,7 @@ production rollout.
 | step | result |
 |---|---|
 | ISP #1 | Full-flash readback kept as the recovery image. The N `-full.bin` was programmed and verified, slot 2 was blanked, and the journal was left untouched. First boot: `bl702-boot: v2`, then `app v0.2.0+0`, with no trial lines |
-| Commission | The sensor replaced the router entry at `0xE8E2` with one re-pair, as planned |
+| Commission | The sensor replaced the router entry with one re-pair, as planned |
 | OTA 0.2.0→0.2.1 through ZHA | `installing update` to `update installed` took 6.10 s, and 7.86 s from `v2` to the jump. Then `trial boot 1`, `app v0.2.1+0`, rejoin and confirm. An RTS reset afterwards booted with **no** `trial boot` line, so the confirm persisted |
 | Soak 0.2.2 through ZHA | Installed by the loader, and then cycled every 16.3 s by itself |
 | Power cuts | Two manual sessions: **46 verified cuts, 0 failures** (accepted by the user; see below) |
@@ -1331,11 +1330,11 @@ primary in 1.55–1.56 s.
     within the 120 s fast-poll window after a reset or rejoin (see
     [Reaching a sleepy device](./ota.md#reaching-a-sleepy-device)).
 - **Throughput.** OTA ran at about 77–120 B/s (48 B blocks through
-  parent `0x43FD`), so a 238 KB image took about 33 minutes.
+  its parent), so a 238 KB image took about 33 minutes.
 
 ### Results (2026-11-09/10): refusals, trial expiry, resume
 
-These runs used the same XT-ZB1 (`0xE8E2`, parent `0x43FD`), the v2 loader
+These runs used the same XT-ZB1 (same parent), the v2 loader
 and test-only diagnostic images. Every image went out through ZHA
 `update.install`, started inside the 120 s fast-poll window after a reset.
 No ISP session was used.
@@ -1363,7 +1362,7 @@ No ISP session was used.
   ZHA, it booted with `trial boot 1` and then `[ota] LAB: image confirm
   skipped`. Three RTS resets gave `trial boot 2`, `trial boot 3` and then
   `image unconfirmed`, as did every later reset. In overwrite mode the
-  loader kept booting 0.2.8, which rejoined as `0xE8E2` each time. A
+  loader kept booting 0.2.8, which rejoined with its address each time. A
   normal 0.2.9 then installed over it and confirmed.
 
 The loader's own `update rejected: downgrade` and unknown-key paths are
@@ -1375,7 +1374,7 @@ power-cut soak was also declined. Each frame-counter reservation covers
 only a handful of journal records.
 
 **Radio.** From about 22:24 on 2026-11-09, bursts of MAC NoAck and route
-errors via parent `0x43FD` (RSSI about −83 dBm) aborted downloads at the
+errors via its parent (RSSI about −83 dBm) aborted downloads at the
 server three times, which is the environment, not the firmware. The retries
 completed.
 
@@ -1385,8 +1384,8 @@ completed.
 
 ### MG22 results (2026-11-09)
 
-One EFR32MG22C224F512IM40 on a BRD4183A radio board in a WSTK (J-Link
-440206286, SWD through hwlab). The loader is the `efr32mg22-devkit` build
+One EFR32MG22C224F512IM40 on a BRD4183A radio board in a WSTK (its J-Link,
+SWD through hwlab). The loader is the `efr32mg22-devkit` build
 from this branch (9,536 B): overwrite, one P-256 key, 3 trial boots, 8 s
 watchdog request (`PERSEL` 11). The application is
 `examples/efr32mg22-sensor` with `sed,zrs-boot` (234,164 B). Every test
@@ -1398,8 +1397,8 @@ over-the-air (ZHA OTA) delivery into the secondary slot is not yet tested.
 | step | result |
 |---|---|
 | Preparation | DEVINFO read: EFR32MG22C224, 512 KiB flash and 32 KiB RAM. Full 512 KiB backup (two identical reads, SHA-256 `6d7b5b3b…`) and the user-data page saved. The main flash was erased and the loader written at `0x0` |
-| First boot | Unpadded 0.1.0 written at `0x4000`. Loader → application: banner, then a scan of PAN `0xDFE9`. Fresh persistence |
-| ZHA join | Joined the home network as `0x8C8F` under the existing device entry (`Zigbee-RS EFR32MG22-Sensor`). Interview and reporting set up (3 of 3 reports configured) |
+| First boot | Unpadded 0.1.0 written at `0x4000`. Loader → application: banner, then a scan for the home network. Fresh persistence |
+| ZHA join | Joined the home network under the existing device entry (`Zigbee-RS EFR32MG22-Sensor`). Interview and reporting set up (3 of 3 reports configured) |
 | Upgrade 0.1.0→0.1.1 | Padded image written to the secondary over SWD. After the reset the primary header read 0.1.1 and the trial log `Done, Attempt`. The secondary header and magic were erased. The application printed `valid security journal preserved`, then resumed on the network with no re-pair |
 | Trial expiry | Three more resets: the log stopped at `Done` + 3 `Attempt` (`trial_boots`), and each later boot kept starting the image with its journal (overwrite mode: the image stays and is reported unconfirmed) |
 | Downgrade 0.0.9 | Refused. The primary stayed 0.1.1, the log was unchanged, and the request (secondary header and magic) was dropped |
@@ -1428,7 +1427,7 @@ Notes:
 
 ### MG22 OTA confirm results (2026-11-09)
 
-The same board was used, still joined as `0x8C8F`. It started with the
+The same board was used, still joined with the same address. It started with the
 loader and 0.1.3 (`NoOta`). The application under test was
 `examples/efr32mg22-sensor` with `sed,zrs-boot` and the OTA receive
 path, built with `EFR32MG22_OTA_VERSION_OVERRIDE=0.2.0` (a TEST-ONLY
@@ -1442,7 +1441,7 @@ signed). It was signed with the options above plus `--pad --version
 | Backup | Full 512 KiB, two identical reads, SHA-256 `70f166ba…`. Decoded: loader present, primary 0.1.3, secondary header erased, trial log `Done, Attempt` (0.1.3 never confirmed), journal in use |
 | Stage | Padded 0.2.0 programmed at `0x40000..0x7C000` only (30 sectors written and read back). The loader and journal sectors were not in the programmed range |
 | Install and banner | After the reset, VCOM printed `MG22 app 0.2.0 (TEST-ONLY version): loader Own, OTA 0x1234/0x0022 file 0x25000200` |
-| Rejoin | ZHA kept the same device entry: nwk `0x8C8F`, available, LQI 112. A report arrived about 70 s after the reset, with no availability gap and no re-pair |
+| Rejoin | ZHA kept the same device entry and address, available, LQI 112. A report arrived about 70 s after the reset, with no availability gap and no re-pair |
 | Confirm | The primary trailer log read `Done (0x6000), Attempt (0xC000), Confirmed (0xA000)`. The app appended the confirm record after the rejoin |
 | Post-state | Backup SHA-256 `9cd8c870…`. Loader bytes unchanged. Primary equals the signed image (header, payload and the 151-byte TLV). Secondary header and trailer sectors erased. Journal grew from 1,547 to 1,785 non-`0xFF` bytes (persistence continued). Reports continued after the SWD session |
 
@@ -1464,8 +1463,8 @@ ZHA created no update entity after the SWD upgrade to 0.2.0 (see
 
 The interview recorded output cluster `0x0019`, and ZHA created
 `update.zigbee_rs_efr32mg22_sensor_firmware` with installed version
-`0x25000200`. The board is now NWK `0x9F38` (40760), still IEEE
-`08:6b:d7:ff:fe:c3:90:12`; the sensor entity IDs were kept.
+`0x25000200`. The board now has a new NWK address, still the same
+IEEE; the sensor entity IDs were kept.
 
 **Images.** All were built from the rebased branch, with the
 `sed,zrs-boot` feature set and a version override, then signed:
@@ -1537,7 +1536,7 @@ Each later run followed the same procedure:
   - Shortly before, it had rejoined on its marginal link (RSSI −81 dBm)
     and repeated announces with identical TSNs.
 - **Attempt 2:** started only after HA logged the first frame from
-  `0x9F38` after the reset.
+  the board after the reset.
   - **Download:** about 25 min.
   - **Result:** HA reported `Status.FAILURE`. zigpy reports that when the
     Upgrade End exchange fails, not only on a device status.
@@ -1548,7 +1547,7 @@ Each later run followed the same procedure:
     - the primary was still 0.2.1 and the trial log was unchanged.
 
 **Final state.**
-- **Board:** NWK `0x9F38`, running TEST-ONLY 0.2.1 (confirmed). The
+- **Board:** the same MG22, running TEST-ONLY 0.2.1 (confirmed). The
   secondary slot holds an unrequested 0.1.9 image, which the loader
   ignores and the next accepted download overwrites.
 - **HA:** `/config/zigpy_ota` restored to its original four files
@@ -1587,11 +1586,11 @@ it. Expect one extra reboot from any SWD read of an idle MG22. Build with
 
 **Board.**
 - Waveshare ESP32-H2-Zero on USB, reached through the hwlab `espusbjtag`
-  probe `10:51:DB:63:BB:2E`. This is the first real-hardware use of that
+  probe. This is the first real-hardware use of that
   probe's H2 flash path; the H2 profile was listed as simulation-only.
 - Console: `/dev/cu.usbmodem141101`.
 - Secure boot and flash encryption are off.
-- Joined to the home ZHA network as NWK `0x3FBB` (unchanged by the
+- Joined to the home ZHA network (its address unchanged by the
   campaign).
 
 **Backup.** A full 4 MiB backup was taken before any write, SHA-256
@@ -1623,15 +1622,15 @@ The H2 stays awake on USB ("native USB session vetoes PMU sleep"). An
 active OTA session holds fast poll.
 
 **Run A, attempt 1: aborted by the server, not by the device.**
-- **Rejoin after reset:** the old parent `0x1F0F` did not answer, so the
-  device rejoined via `0x43FD` with the same address.
-- **Parent loss:** at 41% (offset 170,064, 22 min in), polls to `0x43FD`
+- **Rejoin after reset:** the old parent did not answer, so the
+  device rejoined via another router with the same address.
+- **Parent loss:** at 41% (offset 170,064, 22 min in), polls to that router
   failed and the staged rejoin ran:
   - the secure rejoin failed;
-  - the Trust Center rejoin via `0x4A76` was accepted but delivered no
+  - the Trust Center rejoin via the ZBT-1 was accepted but delivered no
     key;
   - a 14.7 s backoff followed;
-  - the secure rejoin via `0x43FD` then succeeded.
+  - the secure rejoin via an IKEA router then succeeded.
 - **Abort:** the device re-announced, and zigpy aborted with
   `Status.TIMEOUT`.
 - **Device side:** `Server aborted the download at offset 170064; keeping
@@ -1646,7 +1645,7 @@ active OTA session holds fast poll.
   - `Server says upgrade NOW`;
   - `otadata sector 1 -> seq 2 (slot 1)`;
   - reboot, then `Loaded app from partition at offset 0x200000`;
-  - resumed as `0x3FBB` with no rejoin;
+  - resumed its address with no rejoin;
   - `running image confirmed`.
 - **HA:** `installed_version 0x00020001`.
 - **JTAG:** `otadata` sector 0 had seq 1 (VALID); sector 1 had seq 2,
@@ -1682,7 +1681,7 @@ active OTA session holds fast poll.
   (1,269 NoAck, 12 replays).
 
 **Final state.**
-- **Board:** H2 `0x3FBB` running TEST-ONLY 0.2.1 from `ota_1`
+- **Board:** the H2 running TEST-ONLY 0.2.1 from `ota_1`
   (confirmed).
   - `ota_1` is byte-identical to run A's inner image.
   - After the run, `ota_0` held run C's refused 0.1.9 inner image, which
@@ -1712,8 +1711,8 @@ active OTA session holds fast poll.
 ### ZBT-1 results (2026-11-11)
 
 The device is one Home Assistant Connect ZBT-1 (EFR32MG21A020F1024IM32,
-J-Link 89732290, SWD through hwlab). It is a live router in the home ZHA
-network as `0x4A76` and stayed joined throughout. Before the test it ran
+on a J-Link, SWD through hwlab). It is a live router in the home ZHA
+network and stayed joined throughout. Before the test it ran
 a direct-linked zigbee-rs router at `0x4000`, with the Nabu Casa Gecko
 Bootloader at `0x0..0x4000`.
 
@@ -1736,16 +1735,16 @@ Bootloader at `0x0..0x4000`.
 
 | step | result |
 |---|---|
-| Preparation | Read-only identification (VTref 3.31 V, Gecko present, stock NVM3 leftover at `0x74000..0x7E000`, journals in use at `0xF4000+`). Full 1 MiB backup read twice, identical, SHA-256 `35a92f2b…`. The journal gate (`products/ha-connect-zbt1/tests/backup_compat.rs` on the backup, read-only flash view) passed: `0x4A76`, PAN `0xDFE9`, channel 15, NWK and TCLK counter reservations present, APS tables empty |
+| Preparation | Read-only identification (VTref 3.31 V, Gecko present, stock NVM3 leftover at `0x74000..0x7E000`, journals in use at `0xF4000+`). Full 1 MiB backup read twice, identical, SHA-256 `35a92f2b…`. The journal gate (`products/ha-connect-zbt1/tests/backup_compat.rs` on the backup, read-only flash view) passed: address, PAN and channel present, NWK and TCLK counter reservations present, APS tables empty |
 | Install | Erased `0x4000..0x7E000` only (61 sectors, including the stock NVM3 leftover). Wrote loader plus signed 0.1.0 at `0x4000`. The Gecko region (`0x0..0x4000`, SHA-256 `c84f5462…`) was re-read unchanged |
-| First boot | Loader → application, `trial permanent` (SWD-written primary), `valid security journal preserved`, `router online: addr=0x4A76 ch=15 pan=0xDFE9`. No re-pair; the children rejoined or re-parented as after any router reboot |
+| First boot | Loader → application, `trial permanent` (SWD-written primary), `valid security journal preserved`, `router online: addr=… ch=… pan=…`. No re-pair; the children rejoined or re-parented as after any router reboot |
 | Upgrade 0.1.0→0.1.1 | Padded image staged in the secondary over SWD. After the reset: `trial testing 1`, then `trial confirm: testing 1 -> confirmed` 0.9 s after online. The secondary's first sector and trailer were erased |
 | Downgrade 0.1.0 | Refused: 0.1.1 stayed `confirmed`, and the request was dropped (secondary first sector and trailer erased). Reset to banner took ≈8.4 s, against ≈2.9 s for a plain reset |
 | Wrong key (0.1.4, throw-away P-256) | Refused in the same way. The primary and Gecko were unchanged |
 | Trial expiry (0.1.2, no confirm) | Installed as `testing 1`, then `testing 2` and `testing 3` on the next resets. Later resets kept booting 0.1.2 with the log stopped at 3 attempts (overwrite mode: reported unconfirmed, not reverted). The router was online with the journal preserved on every boot |
 | Final 0.1.2→0.1.3 | Installed `testing 1` → `confirmed`. A plain reset then showed `trial confirmed` |
 | Watchdog | With the application running, `WDOG0` read `EN` = 0 and `CFG` = `0x000B0000` (`PERSEL` 11, left by the loader). There was no reset over more than 120 s of uptime. `EN` = 1 was not sampled during a loader run on this board (see MG22). The slowest loader path seen (the refusal, ≈5.4 s over a plain boot) stays under the 14.9 s minimum period |
-| Retention | The final backup (SHA-256 `03971523…`) passed the journal gate again: same identity, and the counter reservations only moved forward (NWK `0x56800`→`0x59C00`, TCLK `0x1900D`→`0x1C40D`). Gecko and loader bytes were unchanged. The primary equals the 0.1.3 image except the trial-log sector. ZHA shows `0x4A76` available with the same IEEE and two sleepy children |
+| Retention | The final backup (SHA-256 `03971523…`) passed the journal gate again: same identity, and the counter reservations only moved forward (NWK and TCLK). Gecko and loader bytes were unchanged. The primary equals the 0.1.3 image except the trial-log sector. ZHA shows the router available with the same IEEE and two sleepy children |
 
 Notes:
 
@@ -1776,11 +1775,11 @@ ZBT-1 was observed.
 
 | step | result |
 |---|---|
-| Preparation | Full backup read twice, identical, SHA-256 `d7305f91…`. Journal gate passed: `0x4A76`, PAN `0xDFE9`, channel 15, NWK counter limit `0x68400`, TCLK `0x1C80D`, 2 children, APS empty. Gecko `c84f5462…` and the v1 loader in place; `0xF0000..0xF4000` erased |
+| Preparation | Full backup read twice, identical, SHA-256 `d7305f91…`. Journal gate passed: address, PAN, channel, NWK and TCLK counter limits, 2 children, APS empty. Gecko `c84f5462…` and the v1 loader in place; `0xF0000..0xF4000` erased |
 | Install | Erased `0x4000..0xF4000` (120 sectors, verified 0xFF). Programmed the v2 loader (16 KiB, SHA-256 `97496ec6…`) at `0x4000` and signed 0.2.0 (`7fc4e168…`) at `0x8000`; both read back and compared |
-| First boot | `loader Own`, `trial permanent 0`, `valid security journal preserved`, `Resume: addr=0x4A76 PAN=0xDFE9 ch=15`, `0 GP proxy table entries restored`, `router online` 93 ms after reset. The 60 s summary printed `GP proxy entries 0 \| forwards sent 0 cancelled 0`. No rejoin; the two children re-parented after `Parent_annce` |
+| First boot | `loader Own`, `trial permanent 0`, `valid security journal preserved`, `Resume: addr=… PAN=… ch=…`, `0 GP proxy table entries restored`, `router online` 93 ms after reset. The 60 s summary printed `GP proxy entries 0 \| forwards sent 0 cancelled 0`. No rejoin; the two children re-parented after `Parent_annce` |
 | Upgrade 0.2.0→0.2.1 | Padded 0.2.1 (`2e5aa167…`, 475,136 B, ends at `0xF0000`) staged in the secondary over SWD. After the reset: `trial testing 1`, then `trial confirm: testing 1 -> confirmed` 1.7 s after boot. Reset to banner ≈10.5 s (install copy) |
-| Retention | Final backup `28f41b72…` passed the journal gate: same identity, counters forward only (NWK `0x68400`→`0x69000`, TCLK `0x1C80D`→`0x1D40D`). Gecko and the v2 loader unchanged; the primary equals the padded 0.2.1 except the trial-log sector `0x7A000`; secondary first sector and trailer erased; the GP window is still erased. ZHA shows `0x4A76` available (last seen 17:27 EET) |
+| Retention | Final backup `28f41b72…` passed the journal gate: same identity, counters forward only (NWK and TCLK). Gecko and the v2 loader unchanged; the primary equals the padded 0.2.1 except the trial-log sector `0x7A000`; secondary first sector and trailer erased; the GP window is still erased. ZHA shows the router available (last seen 17:27 EET) |
 
 Board state: v2 loader plus confirmed TEST-ONLY 0.2.1 loader-linked
 router with GP. Restore rule unchanged: never write `0x0..0x4000` or
@@ -1793,7 +1792,7 @@ Upgrade only. The wrong-key and downgrade refusals were proven on the H2
 writer; they were not repeated on the C6.
 
 **Board.**
-- ESP32-C6 DevKit on USB, hwlab `espusbjtag` probe `60:55:F9:F6:96:88`;
+- ESP32-C6 DevKit on USB, hwlab `espusbjtag` probe;
   console `/dev/cu.usbmodem14601`. Secure boot and flash encryption are
   off.
 - Initial state: unsigned `esp32c6-sensor` 0.1.0 (light sleep), not
@@ -1816,10 +1815,10 @@ light-sleep image. Default builds are unchanged.
 
 **Join.** Programming `ota_0` with no `otadata` or `zbnv` write gave a
 fresh join:
-- First permit window: joined as `0x9CD9` and received the NWK key, but
+- First permit window: joined and received the NWK key, but
   Verify-Key got no Confirm-Key. The device left with
   `TrustCenterLinkKeyExchangeFailure`, as designed.
-- Second window: joined as `0xFA41` via `0x4A76` (LQI 216), Confirm-Key
+- Second window: joined via the ZBT-1 router (LQI 216), Confirm-Key
   SUCCESS, ZHA interview complete. Endpoint 1 lists output cluster
   `0x0019`, and ZHA created the update entity with `installed_version
   0x00020000`.
@@ -1828,21 +1827,21 @@ fresh join:
 `ndmreset`, `update_entity` and `update.install` inside the 60 s fast-poll
 window).
 
-**Attempt 1: aborted by the server.** At 22.5% (offset 96,288), parent
-`0x4A76` (the ZBT-1) stopped acknowledging while it was being reflashed
-for unrelated work. The device rejoined via `0x1F0F` with the same address,
+**Attempt 1: aborted by the server.** At 22.5% (offset 96,288), the parent
+(the ZBT-1) stopped acknowledging while it was being reflashed
+for unrelated work. The device rejoined via router A with the same address,
 and zigpy aborted on the re-announce. Device log: `Server aborted the
 download at offset 96288; keeping staged data`. Same pattern as the H2
 attempt 1.
 
 **Attempt 2: no downlink.** After the reset the device resumed under
-`0x1F0F`. Its uplink reached HA (`0xFA41 → 0x1F0F → 0x43FD → 0x0000`), but
+router A. Its uplink reached HA (device → router A → router B → coordinator), but
 every APS ACK timed out, and the install failed within about 13 s. A 100 s
-sniff on channel 15 showed no frame with NWK destination `0xFA41`, while
-the coordinator still reached `0x1F0F` through `0x43FD`. The device's
-parent-loss rejoin chose `0x1F0F` again each time. About 15 min later,
+sniff showed no frame with the device as NWK destination, while
+the coordinator still reached router A through router B. The device's
+parent-loss rejoin chose router A again each time. About 15 min later,
 downlink worked on the same parent without any intervention: a sniff
-showed `0x0000 → 0x43FD → 0x1F0F → 0xFA41`, and ZHA attribute reads
+showed coordinator → router B → router A → device, and ZHA attribute reads
 answered. The cause was not established; a stale coordinator route
 towards the old parent is a hypothesis, not a finding.
 
@@ -1850,10 +1849,10 @@ towards the old parent is a hypothesis, not a finding.
 - **Download:** install issued 17:39:56, 100% at 18:23:10 (about 43 min,
   about 2.3%/min).
 - **Parent changes during the download:** two "polls to parent failing"
-  secure rejoins, both keeping `0xFA41` and the staged data:
-  1. at about 11%, via `0x1F0F` (depth 2, LQI 156);
-  2. at about 15%, via `0x4A76` (no rejoin response after 9 attempts),
-     then via `0xD586` (depth 4, LQI 184), accepted.
+  secure rejoins, both keeping its address and the staged data:
+  1. at about 11%, via router A (depth 2, LQI 156);
+  2. at about 15%, via the ZBT-1 (no rejoin response after 9 attempts),
+     then via an IKEA router (depth 4, LQI 184), accepted.
 
   zigpy did not abort either time.
 - **Link counters** (two console captures covering the download): 109 MAC
@@ -1865,19 +1864,18 @@ towards the old parent is a hypothesis, not a finding.
   - `otadata sector 1 -> seq 2 (slot 1)`;
   - reboot, then `Loaded app from partition at offset 0x200000`;
   - `OTA boot check: Ok(PendingVerify { slot: 1 })`;
-  - `Resume: addr=0xFA41 … parent=0xD586`, no rejoin;
+  - `Resume: addr=… parent=…`, no rejoin;
   - `running image confirmed` 11 s after the reboot.
 - **HA:** `installed_version 0x00020001`.
 - **JTAG `otadata`:** sector 0 seq 1, state 2 (VALID); sector 1 seq 2,
   state 2 (VALID).
 - **Second reset:** boots `0x200000` with `Ok(Confirmed)`, version 131073,
-  resumes as `0xFA41`.
-- **Frame counters (sniffer):** outgoing NWK counter 93,187 before the
-  upgrade and 113,664 after the reboot, forward only (the reserved block
-  was skipped).
+  resumes with its address.
+- **Frame counters (sniffer):** the outgoing NWK counter moved forward
+  across the reboot by more than 20,000 (the reserved block was skipped).
 
 **Final state.**
-- **Board:** C6 `0xFA41`, parent `0xD586`, running confirmed TEST-ONLY
+- **Board:** the C6, under the IKEA router, running confirmed TEST-ONLY
   0.2.1 from `ota_1`. `ota_0` keeps the signed 0.2.0 base.
 - **HA:** `/config/zigpy_ota` restored to its original four files (SHA-256
   checked), and the ZHA entry reloaded. The only remaining C6 file offers
@@ -1888,13 +1886,13 @@ power loss during staging or install, and rollback of an unconfirmed
 image.
 
 **Observations (not fixed here; tracked separately):**
-- **IEEE byte order.** The eFuse MAC is `60:55:F9:F6:96:88`, but the NIB
-  logs `[62, 55, F9, FF, FE, F6, 96, 88]` and ZHA shows
-  `88:96:f6:fe:ff:f9:55:62`. The OUI is at the low end and the first octet
+- **IEEE byte order.** For an eFuse MAC `A0:B1:C2:D3:E4:F5` (illustrative
+  values), the NIB logs `[A2, B1, C2, FF, FE, D3, E4, F5]` and ZHA shows
+  `f5:e4:d3:fe:ff:c2:b1:a2`. The OUI is at the low end and the first octet
   has its universal/local bit set. The H2 shows the same pattern.
 - **Rejoin parent choice.** Rejoin prefers the shallowest parent and does
   not avoid the parent that just failed. In attempt 2 the device kept
-  rejoining via `0x1F0F` while that path delivered no downlink.
+  rejoining via router A while that path delivered no downlink.
 - **`NoShortAddress` label.** A MAC `NoAck` to the parent surfaces as an
   NWK `RouteError` and then as `ZCL frame send failed: NoShortAddress`.
   The label does not describe the cause.

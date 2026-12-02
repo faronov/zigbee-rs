@@ -45,23 +45,23 @@ and host-tested only; the hardware evidence below predates it.
 The IEEE address equals ESP-IDF `esp_read_mac(ESP_MAC_IEEE802154)`, the
 value `esp-zigbee-sdk` uses: base-MAC OUI, the two eFuse `MAC_EXT` bytes,
 then the base-MAC NIC (`zigbee_mac::esp_identity`). With base MAC
-`60:55:F9:F6:96:88` and `MAC_EXT` `ff:fe` a coordinator shows
-`60:55:f9:ff:fe:f6:96:88`. `MAC_EXT` is copied verbatim like ESP-IDF does;
+`A0:B1:C2:D3:E4:F5` (illustrative) and `MAC_EXT` `ff:fe` a coordinator shows
+`a0:b1:c2:ff:fe:d3:e4:f5`. `MAC_EXT` is copied verbatim like ESP-IDF does;
 a part with the field unprogrammed (the C6 lab board reads `00:00`) shows
-`60:55:f9:00:00:f6:96:88`. The U/L bit is not changed. The stack stores
+`a0:b1:c2:00:00:d3:e4:f5`. The U/L bit is not changed. The stack stores
 the address in over-the-air order (least-significant octet first).
 
 Images before `esp-ieee-order` byte-reversed this address and flipped the
-U/L bit (ZHA showed `88:96:f6:fe:ff:f9:55:62`). After the update every ESP
+U/L bit (ZHA showed `f5:e4:d3:fe:ff:c2:b1:a2` for the example above). After the update every ESP
 binary, including the default SED, compares the persisted EUI-64 with the
 eFuse one before the node starts. On a mismatch it clears the network
 state, keeps the outgoing frame-counter reservations, and joins as a new
 device. Remove the old entry from the coordinator and re-pair.
 
-Lab evidence (ESP32-C6 v0.0, base MAC `60:55:F9:F6:96:88`, `MAC_EXT`
-`00:00`): the old ZHA entry `88:96:f6:fe:ff:f9:55:62` was removed, and the
+Lab evidence (ESP32-C6 v0.0, `MAC_EXT`
+`00:00`): the old, byte-reversed ZHA entry was removed, and the
 fixed default SED, flashed into `ota_0` over its retained journal, joined
-as `60:55:f9:00:00:f6:96:88` (NWK `0x6330`). The ZHA interview and reporting
+with the eFuse-order EUI-64 (OUI, `00:00`, NIC). The ZHA interview and reporting
 setup completed, and after a reset the node resumed under the same EUI-64
 without clearing its state. The ESP32-H2 images share the code path but have
 not been re-paired on hardware.
@@ -666,7 +666,7 @@ artifacts without enforcing artificial regression budgets; physical OTA-slot
 and other layout checks remain mandatory.
 
 Lab C6 sensor and router images can restrict steering to one channel with
-`ZIGBEE_LAB_CHANNEL=17 cargo +nightly-2026-08-01 build …`. Then a factory-new
+`ZIGBEE_LAB_CHANNEL=<channel> cargo +nightly-2026-08-01 build …`. Then a factory-new
 bench sensor cannot join another network that is open for joining on an
 earlier channel. A value outside 11–26 fails the build. Without the variable
 the image scans all 2.4 GHz channels, as before.
@@ -832,18 +832,18 @@ flash backup; the original application can be restored from it.
 
 | check | result | hwlab session |
 |---|---|---|
-| boot | the espflash 4.5.0 C5 bootloader at `0x2000` loaded the router from `ota_0` (`chip revision: v1.0`, `ota_seq=1`); the image printed its EUI-64 `30:ED:A0:FF:FE:E4:6A:48` (eFuse `MAC_EXT` `ff:fe`) and opened a factory-new journal | `2026-11-18T181417Z-esp32c5-router-boot` |
-| 802.15.4 TX/RX | network steering sent Beacon Requests and received the beacons of 14 routers of the lab ZHA network (PAN `0xDFE9`, channel 15, LQI 31–175) and 3 on channel 20; every candidate was rejected only because permit-join was closed | same |
-| join and interview | joined the ZHA network (PAN `0xDFE9`) as Router `0xF020` under parent `0x43FD` while permit join was open; ZHA shows `Zigbee-RS ESP32-C5-Router`, Router, Mains, endpoint 1 Range Extender (Basic, Identify), node descriptor complete. Secured NWK frames decrypt, so Transport-Key was received. No console capture was running during the join itself (the image joined on its own retry), so the association and key exchange are inferred from the outcome | ZHA device registry, read-only |
+| boot | the espflash 4.5.0 C5 bootloader at `0x2000` loaded the router from `ota_0` (`chip revision: v1.0`, `ota_seq=1`); the image printed its EUI-64 (eFuse `MAC_EXT` `ff:fe`) and opened a factory-new journal | `2026-11-18T181417Z-esp32c5-router-boot` |
+| 802.15.4 TX/RX | network steering sent Beacon Requests and received the beacons of 14 routers of the lab ZHA network (LQI 31–175) and 3 of another lab network; every candidate was rejected only because permit-join was closed | same |
+| join and interview | joined the ZHA network as a Router under an IKEA parent while permit join was open; ZHA shows `Zigbee-RS ESP32-C5-Router`, Router, Mains, endpoint 1 Range Extender (Basic, Identify), node descriptor complete. Secured NWK frames decrypt, so Transport-Key was received. No console capture was running during the join itself (the image joined on its own retry), so the association and key exchange are inferred from the outcome | ZHA device registry, read-only |
 | router operation before the reset | `neighbours 19 children 0 routes 3`, `tx 848 tx-err 9 deferred 92 ack-tx 23 no-ack 10`; relayed NWK broadcasts and sent one GP Commissioning Notification as proxy | `2026-11-18T190024Z-esp32c5-router-join` (tail before the reset) |
-| reset/resume | after a debug-module system reset: `persistence migration: JournalPresent`, `Resume: addr=0xF020 PAN=0xDFE9 ch=15 parent=0x43FD`, `Router operation restored`, online without rejoin; ZHA `last_seen` advanced (21:02:03) with the same NWK address; 22 neighbours within 3 min | `2026-11-18T190024Z-esp32c5-router-join`, `2026-11-18T190533Z-esp32c5-router-after-resume2` |
-| TxAck watchdog image (default-on `ieee802154-tx-ack-watchdog`, branch `esp-radio-ack-watchdog`) | `ota_0` reprogrammed over the joined state (backup `esp-flash-204017-8192K-a69d4504d98c`): `JournalPresent`, `Resume: addr=0xF020 PAN=0xDFE9 ch=15 parent=0x43FD`, `Router operation restored`, no rejoin; over ~5 min 16 neighbours, `tx 62 tx-err 1 no-ack 0`, 67 frames from `0xF020` on air (all broadcasts). No unicast reached the router in the window, so the auto-ACK path itself — and a watchdog recovery — was not exercised | `2026-11-19T145709Z-esp32c5-router-ackwd-flash-resume` |
+| reset/resume | after a debug-module system reset: `persistence migration: JournalPresent`, `Resume: addr=… PAN=… ch=… parent=…`, `Router operation restored`, online without rejoin; ZHA `last_seen` advanced (21:02:03) with the same NWK address; 22 neighbours within 3 min | `2026-11-18T190024Z-esp32c5-router-join`, `2026-11-18T190533Z-esp32c5-router-after-resume2` |
+| TxAck watchdog image (default-on `ieee802154-tx-ack-watchdog`, branch `esp-radio-ack-watchdog`) | `ota_0` reprogrammed over the joined state (after a full backup): `JournalPresent`, `Resume: addr=… PAN=… ch=… parent=…`, `Router operation restored`, no rejoin; over ~5 min 16 neighbours, `tx 62 tx-err 1 no-ack 0`, 67 frames from the router on air (all broadcasts). No unicast reached the router in the window, so the auto-ACK path itself — and a watchdog recovery — was not exercised | `2026-11-19T145709Z-esp32c5-router-ackwd-flash-resume` |
 
 Not yet shown on the C5: a captured association/Transport-Key exchange,
 children and Frame Pending (`data-req 0`), unicast relaying for another
 node, GP TempMaster timing, the status LED colours, OTA and any power
 measurement. Observation: repeated copies of one GPDF-tunnel broadcast
-from `0x9879` are logged as `[NWK] Frame counter replay` and dropped
+from a GPD alias are logged as `[NWK] Frame counter replay` and dropped
 (not yet compared with the C6/H2 routers).
 
 ## Hardware validation
@@ -868,16 +868,16 @@ evidence. Removing artificial size budgets does not close those hardware gates.
 #### RF link figures on the Thread BR board (2026-11-27)
 
 ESP32-H2-MINI-1 rev v0.1 (PCB antenna, no RF switch or FEM) running the
-ZRHP NCP, coordinator of PAN `0x1C06` on channel 17, hub `tbr-hub` 0.4.0.
+ZRHP NCP, coordinator of the lab hub's network, hub `tbr-hub` 0.4.0.
 Reference: the hwlab nRF52840 dongle (zigbee-rs radio lab) at a fixed spot.
 It transmitted a beacon (PAN `0xABCD`) at a set power while the hub ran an
-active scan of channel 17 (the H2 reports the beacon's RSSI), and it
+active scan of its channel (the H2 reports the beacon's RSSI), and it
 received the H2's Link Status and beacons (the H2 answered its Beacon
 Requests). Nothing was moved between the runs.
 
 | measurement | NCP 0.1.2 release | with RSSI compensation | sessions |
 |---|---|---|---|
-| H2-reported RSSI of the nRF beacon at −20 / −8 / 0 / +8 dBm | −75 / −63 / −57 / −48 dBm (LQI 79 / 117 / 137 / 165) | −65 / −53 / −47 / −38 dBm (LQI 111 / 149 / 168 / 197) | `2026-11-27T203145Z-h2rf-before-sweep-ch17`, `2026-11-27T205138Z-h2rf-after-sweep-ch17` |
+| H2-reported RSSI of the nRF beacon at −20 / −8 / 0 / +8 dBm | −75 / −63 / −57 / −48 dBm (LQI 79 / 117 / 137 / 165) | −65 / −53 / −47 / −38 dBm (LQI 111 / 149 / 168 / 197) | `2026-11-27T203145Z-h2rf-before-sweep`, `2026-11-27T205138Z-h2rf-after-sweep` |
 | nRF RSSI of the H2 at 20 / 9 / 0 / −12 dBm (`network/set_tx_power`, index 15 / 11 / 8 / 4) | −32 / −41 / −49 / −60.5 dBm | 9 dBm: −41 dBm (TX path unchanged) | same |
 | compensation applied | — | 10 dB: all four points moved by exactly +10 dB (the hub did not forward the NCP's boot log line) | same |
 
@@ -892,8 +892,7 @@ received frame by 10 dB. NCP 0.1.2 and current master have the same RF
 code apart from PTA arbitration. The fixed image (current master plus the
 compensation) was programmed into `ota_0` in place through the S3 bridge
 (`hub rom`, hwlab `esprom`; full H2 backup
-`esprom-flash-esp32h2-744dbd641ece-4096K-70a8dd86b0c5` first); the hub
-resumed PAN `0x1C06` on channel 17 with its device record.
+first); the hub resumed its network with its device record.
 
 These figures predate the PHY temperature tracking (they were taken at
 room temperature on an image that never tracked). The H2's
@@ -928,8 +927,8 @@ Open. What a run has to show, in increasing cost:
 
 The quickest non-disruptive run is step 1 on a C6 DevKit with the `c6-usj`
 NCP image (`cargo run -p zrhp-host -- --hwlab uart/<port> smoke --form`,
-then the LOG endpoint). The Thread BR board's H2 is the lab coordinator of
-PAN `0x1C06`; reflashing it interrupts that network, so it belongs to the
+then the LOG endpoint). The Thread BR board's H2 is the lab hub's
+coordinator; reflashing it interrupts that network, so it belongs to the
 release regression run, after the C6 smoke.
 
 ### ESP32-C6
@@ -943,11 +942,11 @@ a ZHA upgrade from 0.2.0 to 0.2.1 on one DevKit
 ([results](../advanced/bootloader.md#esp32-c6-signed-zha-ota-2026-11-13)):
 
 - about 43 min download of a 419,640 B container; two parent-loss rejoins
-  during the download kept `0xFA41` and the staged data;
+  during the download kept its address and the staged data;
 - verification, `otadata` switch, reboot into `ota_1`;
 - `PendingVerify`, then `running image confirmed` after resuming without a
   rejoin;
-- forward-only outgoing NWK frame counter (93,187 before, 113,664 after).
+- forward-only outgoing NWK frame counter.
 
 An earlier attempt was aborted by zigpy when the parent was reflashed. A
 second failed because downlink to the device was missing for about 15 min
@@ -958,14 +957,14 @@ H2 only.
 
 Observations from the run, tracked separately:
 
-- ZHA shows the IEEE address byte-reversed (`88:96:f6:fe:ff:f9:55:62` for
-  eFuse MAC `60:55:F9:F6:96:88`); the H2 shows the same pattern.
+- ZHA shows the IEEE address byte-reversed (see the IEEE address section
+  above); the H2 shows the same pattern.
 - Rejoin picks the shallowest parent and does not avoid the parent that
   just failed.
 - A MAC `NoAck` to the parent is logged as `ZCL frame send failed:
   NoShortAddress`.
 
-Role images on an ESP32-C6 DevKit (hwlab, ZHA coordinator, channel 15):
+Role images on an ESP32-C6 DevKit (hwlab, ZHA coordinator, lab network):
 
 | role | result | hwlab sessions |
 |---|---|---|
@@ -983,18 +982,18 @@ the ACK-request bit was read from the wrong FCF octet. As a result, no
 received frame took the auto-ACK path. The Frame Pending hook never ran, and
 the receive path restarted RX during the hardware ACK turnaround.
 
-ESP32-H2 router (4 MiB DevKit, ZHA channel 15, joined as `0xA17F`), with the
+ESP32-H2 router (4 MiB DevKit, joined to the lab ZHA network), with the
 `ieee802154-fcf-offsets` patch:
 
 | check | result | hwlab sessions |
 |---|---|---|
 | before the patch | a ZBT-1 (EFR32MG21) router picked the H2 as parent. Association succeeded, but the H2 never acknowledged the first Data Request (`Join failed: DeviceNotFound`); the H2 counted `data-req 0` | `2026-11-03T061048Z-h2assoc-repro2` |
-| joins through the H2 | 3 of 3 fresh ZBT-1 joins associated on the first attempt via `0xA17F` (`0x9420`, `0x9421`, `0x9422`). Each received Transport-Key on the first poll, then ZDO descriptors, Basic/Identify reads and TCLK Verify/Confirm-Key. The H2 counters reached `data-req 3 fp-acks 3` with `tx-err 0` | `2026-11-03T063725Z-h2assoc-fix-verify1`, `2026-11-03T064553Z-h2assoc-fix-verify2`, `2026-11-03T065319Z-h2assoc-fix-verify3` |
+| joins through the H2 | 3 of 3 fresh ZBT-1 joins associated on the first attempt via the H2. Each received Transport-Key on the first poll, then ZDO descriptors, Basic/Identify reads and TCLK Verify/Confirm-Key. The H2 counters reached `data-req 3 fp-acks 3` with `tx-err 0` | `2026-11-03T063725Z-h2assoc-fix-verify1`, `2026-11-03T064553Z-h2assoc-fix-verify2`, `2026-11-03T065319Z-h2assoc-fix-verify3` |
 | Identify | a ZHA Identify (5 s) toggled `identifying` true→false | `2026-11-03T065319Z-h2assoc-fix-verify3` |
-| reset/resume | after a SoC reset the H2 resumed with 15 neighbours and child `0x9422` restored; the child stayed online without rejoining | `2026-11-03T070153Z-h2assoc-fix-resume`, `2026-11-03T070425Z-h2assoc-fix-resume2` |
+| reset/resume | after a SoC reset the H2 resumed with 15 neighbours and its child restored; the child stayed online without rejoining | `2026-11-03T070153Z-h2assoc-fix-resume`, `2026-11-03T070425Z-h2assoc-fix-resume2` |
 
 ESP32-C6 sensor (SED, 30 s long poll) joining the ESP32-H2 ZRHP NCP on the
-Thread BR board (PAN `0x1C06`, channel 17, 2026-11-19, branch
+Thread BR board (the lab hub's network, 2026-11-19, branch
 `sed-join-fixes`):
 
 | check | result | hwlab sessions |
@@ -1030,7 +1029,7 @@ Empty polls fell from 6.8 to 3.0 per minute.
 The same run showed recovery: while the NCP was unreachable (bridge
 reflash), the sensor's polls failed and it fell back to secure rejoins
 (extended-source fallback on). After the NCP came back, a reset sensor
-rejoined at once as `0x01F7` and kept reporting.
+rejoined at once and kept reporting.
 
 Restored sleepy child after an NCP restart (branch
 `ncp-poll-estimate-restore`, 2026-11-20). In 4 rounds: a factory-new C6
@@ -1047,8 +1046,7 @@ host tests are the discriminating evidence.
 Network-activity fast poll (2026-11-28, `df05d3c0`, the activity windows
 of `SensorPolicy::activity_fast_ms`, see the power guide). The ESP32-C6
 light-sleep sensor (5 s long poll, OTA version 3) is a sleepy child
-(`0x12D2`) of the EFR32MG24 ZRHP NCP on the SONOFF Dongle Max (channel 20,
-PAN `0xE2E9`, hub 0.4.1). Each image went into `ota_0` only (network state
+of the EFR32MG24 ZRHP NCP on the SONOFF Dongle Max (hub 0.4.1). Each image went into `ota_0` only (network state
 kept, verified esprom backups first), the sensor was reset and resumed
 silently, and the hub reinterviewed it 150 s later (8 requests; its
 configure step was unchanged and skipped):

@@ -34,7 +34,7 @@
 | ESP32-H2 router example `green-power` + 8 KiB `zbnv` journal at 0x3F8000 | lab-tested on hardware (2026-11-12) | Waveshare ESP32-H2-Zero, app-only flash over the shipped router (joined state kept, no rejoin): Proxy Commissioning Mode, Commissioning Notification tunnelled to ZHA, Pairing → proxy table entry persisted, groupcast Notification decoded by ZHA, table restored after reset without re-pairing (§6.1) |
 | `efr32s2-hal::trng` (MG22 CRYPTOACC BA431 TRNG: GSDK init, conditioning KAT, health-failure reinit) | implemented | host model tests; lab bin `s2-trng` built, not run |
 | `apps/gpd` (`gpd-app`): provisioning, `GpdJournal`, beacon scan for a permit-join network, unidirectional commissioning, L3 Multi-Cluster Reports and switch commands, CCA backoff | implemented | host tests: sink-side decode of commissioning (key unwrap), reports and Toggle; counter never reused across reboot; failed reservation transmits nothing; journal rollover / interrupted write / CRC fallback |
-| `products/efr32mg22-gpd` + `examples/efr32mg22-gpd` (bins `efr32mg22-gpd-sensor`, `efr32mg22-gpd-switch`) | sensor lab-tested on hardware (2026-11-11) | BRD4183A, direct to the ZHA sink (no proxy): TRNG key, L3 commissioning on channel 15, reports every 60.09 s decrypted by ZHA, counter resumed at 16 after reset (was 9) and accepted, EM2 floor ~8 µA, ~11 µA mean between reports, ~0.21 mC per report incl. LED/VCOM. Switch lab-tested the same day with a separate SrcID (0x7A6B9879) and journal: commissioned, Off/On/Toggle events in HA every 30 s (`lab-switch-cycle` build), counter resumed at 16 after reset and accepted. Re-flashing the sensor resumed its own SrcID (counter 80) and ZHA accepted it. Battery reporting (IADC0 AVDD, 331f8ea) lab-tested on hardware 2026-11-13: 3355 mV → 34 × 100 mV, 200 half-% (WSTK 3.3 V); HA shows 3.4 V / 100 % (§6.4) |
+| `products/efr32mg22-gpd` + `examples/efr32mg22-gpd` (bins `efr32mg22-gpd-sensor`, `efr32mg22-gpd-switch`) | sensor lab-tested on hardware (2026-11-11) | BRD4183A, direct to the ZHA sink (no proxy): TRNG key, L3 commissioning on the ZHA network's channel, reports every 60.09 s decrypted by ZHA, counter resumed at the next reservation after reset and accepted, EM2 floor ~8 µA, ~11 µA mean between reports, ~0.21 mC per report incl. LED/VCOM. Switch lab-tested the same day with a separate SrcID and journal: commissioned, Off/On/Toggle events in HA every 30 s (`lab-switch-cycle` build), counter resumed at the next reservation after reset and accepted. Re-flashing the sensor resumed its own SrcID and counter and ZHA accepted it. Battery reporting (IADC0 AVDD, 331f8ea) lab-tested on hardware 2026-11-13: 3355 mV → 34 × 100 mV, 200 half-% (WSTK 3.3 V); HA shows 3.4 V / 100 % (§6.4) |
 | ZHA quirk `tools/zha-quirks/zigbee_rs_gp.py` | lab-tested | loaded by a ZHA config-entry reload (no HA restart) on HA 2026.11; temperature/humidity entities; battery voltage/percentage entities (331f8ea) deployed 2026-11-13 and showing 3.4 V / 100 %; switch event entity with `off`/`on`/`toggle` |
 | Default-on in every router (`router` = `router-core` + `green-power`) with a product-owned Proxy Table partition: ESP32-C6/H2 (`zbnv` 0x3F8000), nRF52840 (0xF8000), nRF52833 (0x78000), EFR32MG21 (0x70000), ZBT-1 (0xF0000), STM32WB5MM-DK (0x080CF000), BL702 (0xF7000), TLSR8258 (0x6E000), mock-light (RAM store) | implemented | every image builds and passes its layout and stack gates; product host tests with and without `green-power`; hardware: ESP32-H2-Zero forwarding (§6); ZBT-1 `zrs-boot` boots with the proxy running, empty table, no forwarding observed (§4.1). The other targets compile only |
 | Timed-TX capability (`zigbee-mac/timed-tx`): `RadioPhy::TIMED_TX` / `transmit_at`, `PhyRxFrame::rx_end_us`, `PhyError::Missed`, `MacDriver::timed_tx_supported` / `transmit_raw_at`; ESP backend with an RX_DONE timestamp (vendored esp-radio `ieee802154-rx-timestamp`) | implemented, opt-in | host tests (SoftMac timed payload, mock timed TX); ESP32-H2 lab-tested on air 2026-11-14: reply preamble 19,998–20,007 µs after the end of the GPDF in 4 of 5, 20,222 µs in 1, after calibrating `TIMED_TX_START_LEAD_US` to 425 µs (§6.8). ESP32-C6 not measured |
@@ -501,7 +501,7 @@ same sector:
   path only.
 - Compatibility: the full-record format is unchanged, so the GP
   partitions already written by the earlier firmware (H2-Zero, ZBT-1
-  0x4A76) load as-is and start taking counter records. Older firmware
+  router) load as-is and start taking counter records. Older firmware
   ignores `ZBGC` units and never writes over them (it only uses fully
   erased slots).
 - Downgrade caveat: an older image restores only the full record's
@@ -645,17 +645,17 @@ Design notes:
   press BTN0.
 - BTN0 long press (sensor) is hardware-proven (2026-11-12): held ~5 s by
   the user → `[GPD] long press: recommission` → scan → commissioned on
-  channel 15 in 2.5 s with the same SrcID, key and journal, LED0 lit while
-  scanning. The three commissioning GPDFs used counters 1176–1178 and the
-  next report used 1179 (no reuse). BTN0 is the WSTK button labelled
+  the network's channel in 2.5 s with the same SrcID, key and journal, LED0 lit while
+  scanning. The three commissioning GPDFs used three consecutive counters and the
+  next report used the one after them (no reuse). BTN0 is the WSTK button labelled
   **PB0**; PB1 does nothing in this firmware.
 - NWK alias: zigpy gives a GPD the NWK `derive_alias(SrcID)` (the low 16
   bits). The first switch identity used a salt that only changed the high
-  16 bits, so sensor and switch on one chip shared alias 0x9879. zigpy
+  16 bits, so sensor and switch on one chip shared one alias. zigpy
   tolerates alias collisions (GP spec A.3.6.3.3) and both worked; the salt
   now differs in both halves for new identities (a host test checks the
   aliases differ). Persisted SrcIDs are never re-derived.
-- Open: one sensor report (fc 5, first hardware run) never reached ZHA
+- Open: one sensor report (an early one in the first hardware run) never reached ZHA
   while all others did; the ZHA reload window does not explain it. To be
   checked with an over-the-air capture.
 - ZHA: identity 0x6D6B / 0xF300 (DeviceID 0x33) and 0x6D6B / 0xF400
@@ -1266,8 +1266,7 @@ Which layers each platform can take, based on the current numbers in
 | EFR32MG1 TRÅDFRI | sensor, above former budget | n/a | n/a | n/a | Possible |
 
 **First proxy router for hardware testing:** the **TLSR8258 TB-04 router**.
-It is already joined to the user's ZHA (nwk 0x045B,
-`a4:c1:38:36:39:33:4e:a7`), lab-tested, and the hardware is free. Its RAM is
+It is already joined to the user's ZHA, lab-tested, and the hardware is free. Its RAM is
 the tightest of the routers, so it is the most demanding place to measure
 Proxy Basic. Fallback: an ESP32-C6/H2 router, which has plenty of room but
 is not visible in hwlab right now.
@@ -1304,7 +1303,7 @@ GP stays off where the router does not link on master (EFR32MG22,
 CC2340R5, PB-03F, PHY6222, EFR32MG1). The ZBT-1 `zrs-boot` loader build
 has GP since loader layout version 2 (signed image 385,871 B in the
 465,664 B cap, `.bss` 41,232 B, stack 56,048 B). On 2026-11-13 it was
-installed on the lab ZBT-1 (router `0x4A76`): loader boot, journal and
+installed on the lab ZBT-1 router: loader boot, journal and
 network resumed, GP proxy started with an empty table, and a 0.2.0→0.2.1
 upgrade through the shrunk slots confirmed (see the bootloader chapter,
 "ZBT-1 layout v2 with Green Power"). No GPD was paired to it, so
@@ -1657,9 +1656,9 @@ used by other work is not touched.
 
 ### 6.1 Results: ESP32-H2-Zero proxy (2026-11-12)
 
-The proxy ran on the Waveshare ESP32-H2-Zero router (NWK 0x8C23, PAN
-0xDFE9, channel 15). The coordinator is EZSP (bellows), HA 2026.11.0,
-zigpy 2.4.1. The GPD was the MG22 sensor (SrcID 0x293C9879, level 3).
+The proxy ran on the Waveshare ESP32-H2-Zero router in the user's ZHA
+network. The coordinator is EZSP (bellows), HA 2026.11.0,
+zigpy 2.4.1. The GPD was the MG22 sensor (level 3).
 All times are EET.
 
 - **Image:** `cargo build --release --locked --no-default-features
@@ -1672,7 +1671,7 @@ All times are EET.
   Bootloader, partition table, otadata, ota_1 and `zbnv` were unchanged.
   The GP window 0x3F8000–0x3FA000 read back all 0xFF (empty) before
   pairing.
-- **Boot:** resumed NWK 0x8C23 with no association or rejoin;
+- **Boot:** resumed its NWK address with no association or rejoin;
   `0 GP proxy table entries restored`.
 - **Proxy Commissioning Mode:** each `zha.permit` produced
   `[GP] proxy commissioning mode entered` in the same second.
@@ -1680,9 +1679,9 @@ All times are EET.
     log line (fixed since, see below).
   - The router LED follows the NWK permit-join timer, which ends at the
     same time.
-- **Commissioning Notification:** zigpy received a CN for 0x293C9879 with
-  `gpp_short_addr=0x8C23` at 16:53:20.018. The router logged the matching
-  CN TX, broadcast with alias source 0x9879 and the derived alias sequence.
+- **Commissioning Notification:** zigpy received a CN for the sensor with
+  `gpp_short_addr` = the proxy's address at 16:53:20.018. The router logged the matching
+  CN TX, broadcast with the alias source and the derived alias sequence.
 - **Pairing:**
   - 16:59:51.9: the GPD logged the BTN0 long press. It was commissioned
     at 16:59:54.4.
@@ -1690,27 +1689,27 @@ All times are EET.
     commissioning GPDF, using commissioned groupcast to group 0x0B84.
   - Each Pairing produced `GP proxy table saved`. The window holds three
     committed 1 KiB records, generations 0–2, each with the `ZBGP` magic,
-    the network EPID, the SrcID, group 0x0B84 and counters 1176–1178.
+    the network EPID, the SrcID, group 0x0B84 and the three counters.
   - Every Pairing wrote a new record, even when only the counter changed
     (fixed since, see below).
-- **Operational forwarding:** the router matched every report (fc
-  1179–1188) to the entry and logged `[GP] GPDF … Notification`.
-  - Its groupcast GP Notification reached zigpy at 17:05:21.314 (fc 1184)
-    and 17:06:21.436 (fc 1185). The 17:06:21.436 frame is attributed by an
+- **Operational forwarding:** the router matched every report (ten
+  in a row) to the entry and logged `[GP] GPDF … Notification`.
+  - Its groupcast GP Notification reached zigpy at 17:05:21.314 and
+    17:06:21.436. The 17:06:21.436 frame is attributed by an
     exact match with the router's TX at 17:06:21.252: APS counter 0, ZCL
-    tsn 1, alias 0x9879 and seq 0x94. The 17:05:21.314 frame (APS counter
+    tsn 1, the alias and seq 0x94. The 17:05:21.314 frame (APS counter
     3, ZCL tsn 4) is consistent with the router's pre-reset counters
     (its last CN used APS counter 2 and ZCL tsn 3).
   - zigpy decoded both as MultiClusterReporting and updated the HA
     entities.
-  - In the other cycles, IKEA proxies (0x1AA4, 0x7B65) tunnelled the same
+  - In the other cycles, two IKEA proxies tunnelled the same
     GPDF within the 15 ms D_min. Our pending forward was then cancelled by
     the duplicate rule (A.3.5.2.1), so no APS TX was logged. This mesh
     therefore cannot attribute every report to a single proxy.
   - The coordinator also hears the GPD directly, so an HA update alone does
     not prove forwarding.
 - **Persistence:** after a debug-module system reset at 17:05:33 the
-  router resumed NWK 0x8C23 and logged `1 GP proxy table entries
+  router resumed its NWK address and logged `1 GP proxy table entries
   restored`. It forwarded the next report at 17:06:21 (above) with no
   Commissioning or Pairing traffic.
 - **Not covered:**
@@ -1745,7 +1744,7 @@ All times are EET.
 Same network, router and GPD as 6.1. Times are EET. hwlab session
 `2026-11-12T194925Z-gp-h2-ce7e806-flash-sniff` recorded three streams for
 55 min (21:49:25–22:44:25): the router UART, the GPD VCOM, and an nRF52840
-running the nRF 802.15.4 sniffer on channel 15.
+running the nRF 802.15.4 sniffer on the network's channel.
 
 - **Image and flash:** `app.bin` 515,136 B, sha256 `f8b4c7b6…cb95`.
   - Written to ota_0 only (0x10000–0x8E000, 126 sectors) against a fresh
@@ -1753,25 +1752,23 @@ running the nRF 802.15.4 sniffer on channel 15.
   - An independent readback of 515,136 B from 0x10000 matched the sha.
   - Bootloader, partition table, otadata, ota_1 and `zbnv` were not
     written.
-- **Boot (21:50:24):** resumed NWK 0x8C23 with parent 0x4A76 and no rejoin;
+- **Boot (21:50:24):** resumed its NWK address and parent with no rejoin;
   `1 GP proxy table entries restored`.
-- **Attribution on air:** every proxy's GP Notification carries alias
-  source 0x9879, so the MAC source of the radius-30 copy identifies the
+- **Attribution on air:** every proxy's GP Notification carries the alias
+  source, so the MAC source of the radius-30 copy identifies the
   originating proxy.
   - **Coverage:** 57 GPDFs between boot and the end of the capture: 54
-    data frames (fc 1469–1478 and 1482–1525) and 3 commissioning frames.
+    data frames and 3 commissioning frames.
   - **Final router counters:** `forwards sent 12 cancelled 45`, and
     12 + 45 = 57.
-  - **Our sends:** the 12 sends are 11 data Notifications (fc 1469, 1470,
-    1493, 1496, 1498, 1501, 1503, 1515, 1521, 1523, 1524) plus one
-    Commissioning Notification. Each one was seen on air from MAC 0x8C23,
-    28–43 ms after the GPDF. For fc 1493 the sniffer missed our radius-30
+  - **Our sends:** the 12 sends are 11 data Notifications plus one
+    Commissioning Notification. Each one was seen on air from our router's
+    MAC address, 28–43 ms after the GPDF. For one of them the sniffer missed our radius-30
     original. The router's TX log at 22:11:54.540 and our own relays of that
     sequence (below) attribute it.
   - **Our cancellations:** for each of the 45 cancelled frames another
-    proxy originated a copy first, usually IKEA 0x1AA4 at +8–20 ms. While
-    commissioning mode was open, routers 0xD586, 0x43FD, 0x1F0F, 0xF94D and
-    0x04F8 also originated copies.
+    proxy originated a copy first, usually an IKEA proxy at +8–20 ms. While
+    commissioning mode was open, five other routers also originated copies.
   - **Race:** in 5 of our 11 data sends another proxy's copy was on air
     first, 17–37 ms after the GPDF, while ours went out at 29–38 ms. Our
     transmission was already committed, so the duplicate rule could not
@@ -1791,9 +1788,9 @@ running the nRF 802.15.4 sniffer on channel 15.
     replacement, and 0.23 s after `Permit joining: duration=0`.
 - **Re-commissioning (PB0 long press):**
   - The GPD logged `long press: recommission` at 22:00:41.375 and
-    `commissioned on channel 15` at 22:00:43.877.
-  - It sent three Commissioning GPDFs (MAC seq 132–134, GPD counters
-    1479–1481).
+    `commissioned on channel …` at 22:00:43.877.
+  - It sent three Commissioning GPDFs (MAC seq 132–134, three consecutive GPD
+    counters).
   - Our router logged all three. Its Commissioning Notifications for the
     first two were cancelled by other proxies' copies. It sent the third at
     22:00:43.894: NWK dst 0xFFFD, alias seq 122 (MAC 134 − 12), radius 30.
@@ -1802,12 +1799,12 @@ running the nRF 802.15.4 sniffer on channel 15.
     Pairings from 0x0000.
 - **Pairing write skip:** none of the three Pairings wrote a record.
   - Before the press, the GP window held generations 16–20; the newest was
-    gen 20 with counter 1469.
-  - The Pairing counters (≤ 1481) were within the 16-value stride (the default then). The next
-    record was the stride checkpoint: gen 21, counter 1485, at 22:03:53.644.
-  - Later checkpoints followed at counter 1501 (22:19:55) and counter 1517
-    (22:35:57).
-  - The final window holds gens 16–23, at counters 1402, 1418, …, 1517.
+    gen 20.
+  - The Pairing counters were within the 16-value stride (the default then). The next
+    record was the stride checkpoint: gen 21, 16 counter values after gen 20, at 22:03:53.644.
+  - Later checkpoints followed every 16 counter values (22:19:55 and
+    22:35:57).
+  - The final window holds gens 16–23, 16 counter values apart.
   - In the 6.1 run the same three Pairings had written three records.
 - **HA:** the GP sensor entities kept updating (temperature at 22:42:57,
   humidity at 22:45:58).
@@ -1834,8 +1831,8 @@ running the nRF 802.15.4 sniffer on channel 15.
   - **Alias sequence offset (corrected 2026-11-13):** the IKEA frames
     with alias seq MAC − 12 are **Commissioning Notifications** (cmd 0x04,
     broadcast without a group), for which −12 is the correct offset; they
-    are not operational Notifications. In the 6.3 re-check IKEA 0x1AA4 and
-    0x7B65 sent only Commissioning Notifications for our GPD, so every
+    are not operational Notifications. In the 6.3 re-check the two IKEA proxies
+    sent only Commissioning Notifications for our GPD, so every
     operational Notification on the air was ours. Our commissioned-groupcast
     offset is −13; EmberZNet (GSDK 4.5, certified) uses −9 for that case
     (`EMBER_GP_NOTIFICATION_COMMISSIONED_GROUPCAST_SEQUENCE_NUMBER_OFFSET`).
@@ -1874,23 +1871,23 @@ running the nRF 802.15.4 sniffer on channel 15.
   ce7e806 image: `.text` +172, `.rodata` +72, `.data`/`.bss` +0.
 - **Hardware re-check (2026-11-13, 00:19–00:44 EET):**
   - App-only flash of `4a2a89ad…c996` to ota_0 at 0x10000 (126 sectors up
-    to 0x8E000), read back and sha-verified. Boot at 00:20:01 resumed NWK
-    0x8C23 (PAN 0xDFE9, channel 15, parent 0x4A76) without a rejoin and
+    to 0x8E000), read back and sha-verified. Boot at 00:20:01 resumed its NWK
+    address and parent without a rejoin and
     restored 1 GP proxy table entry.
-  - 25-minute capture: router log, GPD VCOM and the nRF52840 sniffer on
-    channel 15 (`2026-11-12T221855Z-gp-h2-99ebba6-flash-sniff`).
-  - **No echo relays:** 0x8C23 sent no radius-28/29 copy of any
+  - 25-minute capture: router log, GPD VCOM and the nRF52840 sniffer
+    (`2026-11-12T221855Z-gp-h2-99ebba6-flash-sniff`).
+  - **No echo relays:** our router sent no radius-28/29 copy of any
     operational Notification (cmd 0x00); before the fix every forward had up
     to 4 radius-28 echoes. Its only radius-28/29 frames are ordinary relays
     of other proxies' Commissioning Notifications (cmd 0x04).
-  - **Groupcast addressing:** all 77 frames from 0x8C23 carrying our alias
+  - **Groupcast addressing:** all 77 frames from our router carrying our alias
     went to NWK 0xFFFD; all 29 operational Notifications carried APS group
     0x0B84, radius 30.
   - **Copies per forward:** 12 forwards on the air, 1–4 radius-30 copies
     each (29 in total, mean 2.4) about 510 ms apart. These are passive-ack
     retries within `nwkMaxBroadcastRetries` = 3 (R22 default): the router
     stops early once every router neighbour has relayed, otherwise it
-    retries. Neighbour relays (0x1AA4, 0x43FD, 0x4A76, 0x670B, 0xD586, …)
+    retries. Neighbour relays (the IKEA proxies, the ZBT-1 and other routers)
     now count as passive acks. Retries continue when a router neighbour,
     for example the weakly linked coordinator, is not heard relaying.
   - **Counters vs air:** 24 GPDFs from 00:20:08 to 00:43:10. The router's
@@ -1918,10 +1915,10 @@ running the nRF 802.15.4 sniffer on channel 15.
     (6 sectors, 0x0–0xC000), read back sha-verified. 0x70000, 0x78000 and
     0x7C000–0x80000 read back identical to the backup; 0x74000 differs only
     by the GPD's own counter reservations after the reboots.
-  - VCOM 08:42:56 EET: `Resumed SrcID 0x293C9879 counter 2160 channel 15`
-    (the old image's last report was fc 2131; each boot reserves 16), then
-    `report fc 2160 … Some(3355) mV Some(200) half-%`. A second boot at
-    08:43:01 (probe readback) resumed at 2176 and read 3354 mV. No
+  - VCOM 08:42:56 EET: `Resumed SrcID … counter … channel …` (above the
+    old image's last report; each boot reserves 16), then
+    `report fc … Some(3355) mV Some(200) half-%`. A second boot at
+    08:43:01 (probe readback) resumed 16 higher and read 3354 mV. No
     re-commissioning.
   - Quirk deployed to `/config/custom_zha_quirks`, ZHA config entry
     reloaded at 08:45:26 (no HA restart). 08:46:02: Battery 100 % and
@@ -1939,7 +1936,7 @@ running the nRF 802.15.4 sniffer on channel 15.
     Commissioning Notification 12, derived groupcast exact; it sets
     `apsFrame->sequence` to the same value.
   - IKEA (air, `2026-11-12T221855Z`): 66 radius-30 Commissioning
-    Notifications from 0x1AA4/0x7B65 all have APS counter = alias NWK
+    Notifications from the two IKEA proxies all have APS counter = alias NWK
     seq = MAC − 12. Ours (29 operational Notifications) had our own APS
     counter.
   - Fix: `alias_seq::COMMISSIONED_GROUPCAST` = 9, and an alias frame's APS
@@ -1953,21 +1950,21 @@ running the nRF 802.15.4 sniffer on channel 15.
     `.text` +20 B, `.rodata`/`.data`/`.bss` unchanged.
   - **On hardware (2026-11-13, H2-Zero, 1a58ca8):** app-only flash of
     `63b74365…` to ota_0 (0x10000–0x8E000; fresh backup `c3fc8f77…`),
-    readback sha matched. Boot at 09:04:49 EET resumed 0x8C23 (PAN 0xDFE9,
-    ch 15) without rejoin and restored 1 GP proxy entry. 14-minute capture
+    readback sha matched. Boot at 09:04:49 EET resumed its address
+    without rejoin and restored 1 GP proxy entry. 14-minute capture
     (`2026-11-13T070350Z-gp-h2-1a58ca8-flash-sniff`, router log + GPD VCOM
     + nRF52840 sniffer):
-    - Every radius-30 frame from 0x8C23 for SrcID 0x293C9879 had
+    - Every radius-30 frame from our router for the sensor had
       NWK seq = APS counter = GPDF MAC seq − 9 (151→142 … 162→153), dst
       0xFFFD.
-    - 12 GPDFs (fc 2199–2210) forwarded; the router's 09:17:49 summary read
-      `forwards sent 12 cancelled 0`. fc 2197 arrived during programming and
-      fc 2198 during the readback; neither was forwarded. No other proxy
+    - 12 GPDFs forwarded; the router's 09:17:49 summary read
+      `forwards sent 12 cancelled 0`. The two GPDFs before them arrived
+      during programming and the readback; neither was forwarded. No other proxy
       originated a Notification for this GPD.
-    - No radius-28 echo from 0x8C23. 16 radius-30 copies for 12 forwards:
+    - No radius-28 echo from our router. 16 radius-30 copies for 12 forwards:
       9 forwards had 1 copy, 3 had 2–3 copies about 515 ms apart. In those
-      3 cycles every neighbour except 0x43FD (the next hop) relayed within
-      110 ms, and 0x43FD relayed only after the retry. These are
+      3 cycles every neighbour except the next hop (an IKEA router) relayed
+      within 110 ms, and the next hop relayed only after the retry. These are
       spec-conforming passive-ack retries; before the echo fix the mean was
       2.4 copies.
     - HA temperature changed every 60 s from 09:04:04 to 09:18:06 with no
@@ -1977,13 +1974,13 @@ running the nRF 802.15.4 sniffer on channel 15.
 
 - Master 42f37b5 derives the ESP32-H2 EUI-64 like ESP-IDF. The H2-Zero
   router (app `203f6d2f…3d84`, app only at 0x10000, otadata erased, full
-  backup first) booted with EUI-64 `10:51:db:ff:fe:63:b8:cd`. The
+  backup first) booted with the ESP-IDF EUI-64. The
   identity guard discarded the old network state, and the router joined
-  as NWK 0x07A3 at 00:06:24 EET with an empty Proxy Table.
+  with a new NWK address at 00:06:24 EET with an empty Proxy Table.
 - 00:07:34 EET: ZHA permit-join put the proxy into commissioning mode
   (254 s window, later "replaced" by each renewal).
-- 00:13:49 EET: after a PB0 press the GPD (same SrcID, counter 3105 →
-  3109) sent its Commissioning Request; zigpy sent three GP Pairings and
+- 00:13:49 EET: after a PB0 press the GPD (same SrcID, next counters)
+  sent its Commissioning Request; zigpy sent three GP Pairings and
   reported the device commissioned.
 - 00:15:00 EET: `GP proxy entries 1`. The GPD's reports then arrived as
   paired-mode Notifications (00:15:39, 00:16:39), and each one was
@@ -1991,32 +1988,32 @@ running the nRF 802.15.4 sniffer on channel 15.
   sent stayed at 7). HA kept updating temperature, humidity, battery
   (100 %) and voltage (3.4 V).
 - The proxy also relays Commissioning Notifications about every minute
-  for SrcID 0x0CC35D9F, an already paired EfektaLab BGT1 that keeps
+  for an already paired EfektaLab BGT1 that keeps
   sending commissioning frames (to investigate in M6).
 
 ### 6.6 On-air replay and bad-MIC injection (2026-11-14)
 
 The nRF52840 dongle running zigbee-rs-radio-lab 0.1.0 transmitted two
-frames on channel 15 (hwlab `PacketInjection.transmit`, no CCA or ACK,
+frames on the network's channel (hwlab `PacketInjection.transmit`, no CCA or ACK,
 0 dBm). The sniffer, H2-Zero console, GPD console and zigpy debug log
 were recorded together in hwlab session
 `2026-11-14T103808Z-m3-replay-badmic`. Proxies under test: the H2-Zero
-(0x07A3) and the ZBT-1 (0x4A76). Both had 0x293C9879 in their Proxy
+and the ZBT-1. Both had the sensor in their Proxy
 Table and both forwarded every genuine report as originators
-(radius 30). The live GPD counter was 3852…3857.
+(radius 30). The live GPD counter was N…N+5.
 
 | EET | Frame | Expected drop |
 |---|---|---|
-| 12:40:34.606 | Captured GPDF replayed byte for byte: counter 2197, MAC seq 149, valid MIC | `Stale` |
-| 12:42:34.102 | Same frame with counter 3932 (live + 77), MAC seq 92 and the last MIC byte flipped | `AuthFailed` |
+| 12:40:34.606 | Captured older GPDF replayed byte for byte: counter below N, MAC seq 149, valid MIC | `Stale` |
+| 12:42:34.102 | Same frame with counter N+80 (live + 77), MAC seq 92 and the last MIC byte flipped | `AuthFailed` |
 
 Results:
 
 - **Proxies.** Within 3 s of either injected frame, nothing on air
-  carried NWK source alias 0x9879: no Notification from the H2-Zero, the
+  carried the NWK source alias: no Notification from the H2-Zero, the
   ZBT-1, the IKEA proxies or any relay. Every genuine report in the same
   run (12:39:03 to 12:44:04, one a minute) was followed by forwards from
-  0x4A76 and 0x07A3 within about 30 ms. The H2-Zero logged
+  the ZBT-1 and the H2-Zero within about 30 ms. The H2-Zero logged
   `[GP] GPDF … Notification` only for the six genuine frames, and its
   `forwards sent` count rose by exactly one a minute (501 → 506). Drop
   reasons are logged at `debug` and are not in this `info` build.
@@ -2024,8 +2021,8 @@ Results:
   `gpepIncomingMessageHandler` or a `Received a GP packet` line. The EZSP
   NCP filtered them before the host. HA sensor states changed only at
   the genuine report times (`:03` to `:04` past each minute).
-- **No counter poisoning.** Counter 3932 was not taken from the bad-MIC
-  frame. The next genuine reports (3856, 3857) were forwarded by both
+- **No counter poisoning.** Counter N+80 was not taken from the bad-MIC
+  frame. The next genuine reports (N+4, N+5) were forwarded by both
   proxies and accepted by zigpy, and HA kept updating.
 - The radio-lab TX audit log has a request and a result record for both
   frames. The FCS the radio appended matched the original capture
@@ -2081,7 +2078,7 @@ Open hardware gates:
 2. Full bidirectional commissioning of the MG22 GPD into ZHA through the
    H2-Zero, with the coordinator and other proxies unable to answer.
    *Partial, accepted 2026-11-14 (§6.9): the H2's reply timing on air
-   (gate 1) plus the MG22 commissioned into ZHA through IKEA 0x43FD as
+   (gate 1) plus the MG22 commissioned into ZHA through an IKEA router as
    TempMaster (gate 2b). Commissioning through our H2 as TempMaster is
    not hardware-proven; no relocation retest is planned.*
 3. ~~Reports after commissioning and a GPD reset (counter and key
@@ -2089,22 +2086,22 @@ Open hardware gates:
 
 ### 6.8 M4 on air: the TempMaster race (2026-11-14)
 
-Setup: H2-Zero (0x07A3) app-only flashed with the
+Setup: H2-Zero app-only flashed with the
 `green-power-bidirectional` image of 30d8f74 (joined state and proxy table
 kept); the nRF52840 radio-lab dongle injects an rxAfterTx Commissioning
-GPDF (test SrcID 0x7E57B1D1, RxOnCapability) on channel 15 during
+GPDF (test SrcID 0x7E57B1D1, RxOnCapability) on the network's channel during
 a ZHA permit-join and captures the air. Decoded with the network key.
 
 Findings with the 30d8f74 proxy:
 
 - **−40 dBm injection.** The H2 entered proxy commissioning mode and
   tunnelled a Commissioning Notification with the bidirectional bit and
-  its own NWK address, but at +109 ms. IKEA VINDSTYRKA 0xD586 (not
-  bidirectional) forwarded at +70 ms. zigpy appointed 0xD586 as
+  its own NWK address, but at +109 ms. An IKEA VINDSTYRKA (not
+  bidirectional) forwarded at +70 ms. zigpy appointed the VINDSTYRKA as
   TempMaster, so the H2 (correctly) dropped its queued reply.
 - **0 dBm injection.** The coordinator heard the GPDF directly; zigpy sent
   one GP Response with TempMaster 0x0000 at +43 ms and another naming
-  ZBT-1 0x4A76; the H2 forwarded at +106 ms.
+  the ZBT-1; the H2 forwarded at +106 ms.
 
 Causes:
 
@@ -2132,7 +2129,7 @@ Causes:
 **After the fix (86d2c24, same setup, −20 dBm injection; the H2 reports
 RSSI −56 dBm, Link quality 3).** The H2 forwards first in every cycle,
 41–42 ms after the GPDF (32 ms Dmin_b + ~10 ms processing); zigpy
-appoints 0x07A3 as TempMaster; the H2 queues the GP Response and answers
+appoints the H2 as TempMaster; the H2 queues the GP Response and answers
 the next rxAfterTx GPDF with a Commissioning Reply GPDF (15 B, NWK FC
 0x8C, ext FC 0x80, command 0xF0, options 0x00 as zigpy echoes level 0).
 
@@ -2171,16 +2168,16 @@ duplicate when rxAfterTx = 0 (M1 behaviour).
 ### 6.9 M4 gates 2 and 3: MG22 bidirectional GPD into ZHA (2026-11-14)
 
 Setup: MG22 BRD4183A flashed with the `bidirectional,lab-tx-power`
-sensor (SrcID 0x293C9879, L3, key type 4). The MG22 cannot be moved away
+sensor (L3, key type 4). The MG22 cannot be moved away
 from the coordinator, so the lab build transmits at −25 dBm (07db74a,
 never in a default image). At that power the coordinator no longer hears
-the MG22 directly; IKEA 0x43FD hears it at about −86 dBm (Link quality 1),
-ZBT-1 0x4A76 earlier, and the H2-Zero only at about −90 dBm (Link
+the MG22 directly; an IKEA router hears it at about −86 dBm (Link quality 1),
+the ZBT-1 earlier, and the H2-Zero only at about −90 dBm (Link
 quality 0). The H2 runs the `green-power-bidirectional` image; nRF52840
-radio-lab captures channel 15.
+radio-lab captures the network's channel.
 
 **Attempt 1 (PB0, receive window 19–23 ms after the GPDF end).** zigpy
-appointed the first notifier, IKEA 0x43FD, as TempMaster (the H2
+appointed the first notifier, the IKEA router, as TempMaster (the H2
 forwarded at ~111 ms, last). IKEA's Commissioning Reply started 27.93 ms
 after the start of the GPDF, outside the GPD's window, so the GPD ended
 with `NoCommissioningReply`. The failed long-press recommissioning also
@@ -2200,29 +2197,29 @@ was widened. Our proxy's reply (20 ms after the end ≈ 21.8 ms after the
 start) is inside the spec window and unchanged.
 
 **Attempt 2 (jlink reset with permit join open; an uncommissioned GPD
-commissions at boot).** zigpy again chose IKEA 0x43FD. IKEA sent the
+commissions at boot).** zigpy again chose the IKEA router. IKEA sent the
 Commissioning Reply (MPDU 15 B, options 0x98: level 3, key type 4, no
 key) 25.25 ms after the start of the second Commissioning GPDF. The GPD
-accepted it and sent Success (fc 4434) 27.3 ms after that GPDF and logged
-`commissioned on channel 15` 3.3 s after boot. zigpy logged `Sent GP
+accepted it and sent Success 27.3 ms after that GPDF and logged
+`commissioned on channel …` 3.3 s after boot. zigpy logged `Sent GP
 Pairing` and `GP device commissioned`.
 
 **Lost reports after commissioning: a zigpy bug.** The proxies forwarded
-the second Commissioning GPDF 70–130 ms late (0x4A76, 0x07A3), after the
+the second Commissioning GPDF 70–130 ms late (the ZBT-1, the H2-Zero), after the
 Success. zigpy's `_process_commissioning` created a new pending device
 from it and sent another Response. While permit join stays open,
-`gp_packet_received` sends GPDFs to the pending device, so reports fc
-4435–4439 never reached the ZHA entities. From fc 4440, after permit join
+`gp_packet_received` sends GPDFs to the pending device, so the next five reports
+never reached the ZHA entities. From the sixth, after permit join
 closed, the entities updated (25.85 °C, 50.5 %). zigpy should ignore a
 Commissioning GPDF from a GPD it just paired with the same key and an
 outgoing counter below the registered one. This is to be fixed upstream
-together with the TempMaster election. BGT1 0x0CC35D9F's repeated
+together with the TempMaster election. The BGT1's repeated
 commissioning (M6) may be related.
 
 **Gate 3 (jlink reset of the commissioned GPD, no permit join).** The GPD
-logged `Resumed SrcID 0x293C9879 counter 4448 channel Some(15)`; the last
-pre-reset report was fc ≤ 4442, so the journal skipped ahead. It reported
-at once and every 60 s. ZHA accepted fc 4448 and fc 4449 (humidity
+logged `Resumed SrcID … counter … channel Some(…)`, above the last
+pre-reset report, so the journal skipped ahead. It reported
+at once and every 60 s. ZHA accepted the first two reports (humidity
 entity updated at 19:53:40 and 19:54:40 UTC; device `last_seen` current).
 The proxies, including the H2, kept forwarding.
 
@@ -2256,9 +2253,9 @@ batched floor.
 Image b1f78b1 `router,waveshare-h2-zero,combo-light` (app sha
 `e47e479f…358ecb`, no TempMaster, batched counters) written to `ota_0`
 with hwlab (verified full backup sha `ea45a640…98578f8`, `zbnv` kept). The
-router resumed as NWK 0x07A3 with its child and 2 Proxy Table entries
+router resumed its NWK address with its child and 2 Proxy Table entries
 (an old proxy-only journal restored by the sink-capable firmware). ZHA
-removed it (Leave: GP tables cleared), it rejoined as 0x7C87 and the ZHA
+removed it (Leave: GP tables cleared), it rejoined with a new address and the ZHA
 interview found endpoint 1 as On/Off Light (0x0100, servers 0x0000,
 0x0003, 0x0006): `light.zigbee_rs_esp32_h2_router` and a power-on
 behaviour select. `light.turn_on` from HA lit the warm white LED.
@@ -2269,10 +2266,10 @@ behaviour select. `light.turn_on` from HA lit the warm white LED.
   with the light on, alternated blue and warm white) for over 20 minutes.
   Fixed 2026-11-16: a locally opened window ends after 180 s.
 - **MG22 sensor (bidirectional build) did not commission.** Its
-  Commissioning GPDFs (0x293C9879, channel 15) were heard directly; the
+  Commissioning GPDFs were heard directly; the
   sink dropped them (`NoTempMaster`: the image had no TempMaster) and
-  answered the copy tunnelled by the ZBT-1 router (0x4A76) with a
-  Commissioning Reply through 0x4A76, which cannot transmit in the GPD's
+  answered the copy tunnelled by the ZBT-1 router with a
+  Commissioning Reply through the ZBT-1, which cannot transmit in the GPD's
   rxAfterTx window. ZHA commissioned the GPD in parallel (GP Response
   `0x06` seen, our proxy logged it as unsupported without the TempMaster).
   Fixed by adding `green-power-bidirectional` to `combo-light`; not yet
@@ -2280,7 +2277,7 @@ behaviour select. `light.turn_on` from HA lit the warm white LED.
 - **MG22 switch (unidirectional build) commissioned directly.** The MG22
   was reflashed with the `efr32mg22-gpd-switch` build (hwlab, verified
   backup sha `d95a6ed6…329f05`; the sensor's identity journal at 0x74000
-  kept). Switch SrcID 0x7A6B9879, alias 0x9879: `GP sink Commissioned {
+  kept). Switch with its own SrcID and the sensor's alias: `GP sink Commissioned {
   device_id: 2 }`, `CommissioningLeft(FirstPairing)`, GP Pairing and the
   alias Device_annce broadcast, journal saved, `GP sink entries 1`. ZHA
   (permit join open) paired the same switch; HA shows "zigbee-rs GP switch"
@@ -2289,8 +2286,8 @@ behaviour select. `light.turn_on` from HA lit the warm white LED.
   to endpoint 1`, each followed by an OnOff attribute report to the
   coordinator; HA's light state followed (8 toggles from Off end Off,
   last change 17:31:01.78). Our proxy also tunnelled each press to ZHA.
-  Proxies using the same alias 0x9879 as the sensor caused NWK
-  `Frame counter replay from 0x9879` and, in the press burst,
+  Proxies using the same alias as the sensor caused NWK
+  `Frame counter replay from <alias>` and, in the press burst,
   `Broadcast transaction table full` warnings; no press was lost.
 - **Power cycle.** After USB power off/on the router restored 1 proxy and
   1 sink entry. Presses afterwards reached ZHA (button event 17:37:43)
@@ -2303,9 +2300,9 @@ behaviour select. `light.turn_on` from HA lit the warm white LED.
 **2026-11-16/17, image 47dc602** (`combo-light` with the TempMaster and
 adaptive counters; app sha `61a7857a…9d6eaa`, hwlab app-only write after a
 verified full backup sha `2b9a9737…352b1c`, `zbnv` kept). The router
-resumed as 0x7C87 with 1 Proxy and 1 Sink Table entry (the journal from
+resumed its address with 1 Proxy and 1 Sink Table entry (the journal from
 b1f78b1, no exact flags: restored batched) and ZHA kept the On/Off Light.
-Sessions in `~/.hwlab/sessions/2026-11-17T154805Z-h2zero-recommission-switch`,
+hwlab sessions `…154805Z-h2zero-recommission-switch`,
 `…155517Z-h2zero-adaptive-after-powercycle`,
 `…160144Z-h2zero-boot-window-timeout`.
 
@@ -2323,8 +2320,8 @@ Sessions in `~/.hwlab/sessions/2026-11-17T154805Z-h2zero-recommission-switch`,
   J-Link program step reported `Failed to init DAP` after writing (the GPD
   sleeps in EM2); a read-back showed the complete new image and both
   identity journals (0x70000, 0x74000) byte-identical to the backup, and
-  `flash verify` passed. After a reset the GPD resumed SrcID 0x293C9879,
-  counter 7072, channel none (not commissioned).
+  `flash verify` passed. After a reset the GPD resumed its SrcID and
+  counter, channel none (not commissioned).
 - **Bidirectional sensor directly into the sink: not exercised**
   (2026-11-17, session `…161149Z-h2zero-sink-bidi-sensor`, H2-Zero and
   MG22 logs). BOOT opened the sink window at 18:43:07.27 (`window_s:
@@ -2362,7 +2359,7 @@ Sessions in `~/.hwlab/sessions/2026-11-17T154805Z-h2zero-recommission-switch`,
   sink unchanged; non-combo images identical apart from panic Location
   words). Image 9e9c430 (app sha `8858ab55…6d2833`, 563,160 B flash /
   70,692 B `.bss`, +296 / +8) flashed with hwlab (backup sha
-  `4ae5a109…5031fa`, `zbnv` kept); the router resumed as 0x7C87 with 1
+  `4ae5a109…5031fa`, `zbnv` kept); the router resumed its address with 1
   proxy and 1 sink entry.
 - **Re-test with 9e9c430: the reply survived zigpy but missed every
   instant** (session `…175942Z-h2zero-tempmaster-fix-retest`). Five
@@ -2384,9 +2381,9 @@ Sessions in `~/.hwlab/sessions/2026-11-17T154805Z-h2zero-recommission-switch`,
   - 1558.130 `not sent: TransactionExpired: built +4326 us, due +20000 us,
     done +19912 us`;
   - 1558.663 `sent (15 B): built +1932 us, done +20707 us`; MG22
-    `commissioned on channel 15 (LQI 153)` at 1558.703; H2-Zero
+    `commissioned on channel … (LQI 153)` at 1558.703; H2-Zero
     `sink …: Commissioned`, `GP sink Commissioned { gpd_id:
-    SrcId(691837049), device_id: 51 }`, `CommissioningLeft(FirstPairing)`,
+    SrcId(…), device_id: 51 }`, `CommissioningLeft(FirstPairing)`,
     GP Pairing, alias Device_annce, journal saved.
   - First report 1571.4: `sink …: PassedThrough`, `GP sink GpdCommand {
     … command_id: 162 }` (0xA2 Multi-Cluster Reporting), MG22 `report …
@@ -2468,15 +2465,15 @@ Sessions in `~/.hwlab/sessions/2026-11-17T154805Z-h2zero-recommission-switch`,
     70,924 B `.bss` (+5,050 / +232). Flash erases still mask interrupts
     (esp-storage), so a journal write during the 20 ms countdown can still
     delay a reply. Flashed with hwlab 2026-11-17 (backup sha
-    `8b14e36d…0cedfd`, app sha `26fbc349…da2fbf`, `zbnv` kept); resumed as
-    0x7C87 with its 4 GP journal entries.
+    `8b14e36d…0cedfd`, app sha `26fbc349…da2fbf`, `zbnv` kept); resumed its
+    address with its 4 GP journal entries.
 - **Three rounds with 7b2d6ca: PASSED 3 of 3** (2026-11-17, session
   `…202955Z-h2zero-radio-reply-3round`, rounds at capture 1919–1926,
   2099–2106 and 2295–2303 s). Each round: `CommissioningReplySent` on the
   GPD's first Commissioning GPDF; on its second, `TempMaster GPDF sent by
   the radio (15 B): on air +20069 us after the GPDF`; MG22 `commissioned on
-  channel 15` (LQI 165 / 143 / 159); sink `Commissioned { gpd_id:
-  SrcId(691837049), device_id: 51 }`, `CommissioningLeft(FirstPairing)`. No
+  channel …` (LQI 165 / 143 / 159); sink `Commissioned { gpd_id:
+  SrcId(…), device_id: 51 }`, `CommissioningLeft(FirstPairing)`. No
   `not sent` line in any round. The blue blink after commissioning was
   ZHA's 90 s permit-join window, as expected. **Bidirectional direct
   commissioning into the combo sink, with the combo as its own
@@ -2510,9 +2507,9 @@ on endpoint 1. Toggle → On is observable: repeated Toggles leave the light
 on. `lab-gp-translation-remove` removes the translation. Neither is a
 product image.
 
-Setup: H2-Zero combo light 0x7C87 (PAN 0xDFE9, channel 15), full backup
-`318a05a0…19a4` (its Sink Table already held the MG22 switch 0x7A6B9879
-and the sensor 0x293C9879); MG22 (J-Link 440206286) backup `acfcdbd1…da74`,
+Setup: H2-Zero combo light in the user's ZHA network, full backup
+`318a05a0…19a4` (its Sink Table already held the MG22 switch
+and the sensor); MG22 (on its J-Link) backup `acfcdbd1…da74`,
 then `efr32mg22-gpd-switch` with `lab-switch-cycle` (Off, On, Toggle every
 30 s). App-only flashes (H2 `ota_0`, MG22 0x0–0x70000); `zbnv` and the GPD
 journals were never written by the programmer. Evidence: H2 and MG22
@@ -2523,31 +2520,31 @@ the light's state history in HA (read only). The sniffer was in use by
 another session on the same channel, so there is no air capture.
 
 - **Migration:** the lab image resumed on the network written by the
-  previous firmware (`Resume: addr=0x7C87 … ch=15`), loaded 2 sink and 3
+  previous firmware (`Resume: addr=… ch=…`), loaded 2 sink and 3
   proxy entries and an empty Translation Table.
 - **Configuration:** `sink cmd 0x09 from 0xFFFE: Commissioned` (Extend of
-  the existing entry: DerivedGroupcast, level 3, counter 112), then the
-  translation `{ SrcId(0x7A6B9879), cmd 0x22 → ep 1, 0x0104/0x0006 cmd 0x01,
+  the existing entry: DerivedGroupcast, level 3), then the
+  translation `{ SrcId(…), cmd 0x22 → ep 1, 0x0104/0x0006 cmd 0x01,
   payload Fixed([]) }`; `GP proxy table saved`. The journal's new sink
   record (generation 0xA2) carries the translation section flag (byte 7 =
   0x02) next to the previous record (0xA1), read back from a later full
   backup.
-- **Translation:** the switch's frames fc 128–133: Off → `cmd 0x00`, On →
-  `cmd 0x01`, Toggle → `cmd 0x01 to endpoint 1` (fc 130 and 133). HA:
+- **Translation:** six frames of the switch: Off → `cmd 0x00`, On →
+  `cmd 0x01`, Toggle → `cmd 0x01 to endpoint 1` (both Toggles). HA:
   on 22:11:54, off 22:12:54, on 22:13:24; no change at either Toggle.
 - **Reset:** after a system reset the hook found the translation already
   restored (`translations 1, Toggle translation present true`) and sent
-  nothing; Toggles fc 136 and 139 still became `cmd 0x01`. The first GPDF
-  1.3 s after boot (fc 134) was accepted.
+  nothing; the next two Toggles still became `cmd 0x01`. The first GPDF
+  1.3 s after boot was accepted.
 - **Removal:** `lab-gp-translation-remove` (TT Update remove) left
-  `translations 0`; Toggles fc 148 and 151 went back to the built-in
+  `translations 0`; the next two Toggles went back to the built-in
   `cmd 0x02` (HA: off at 22:22:56 after On at 22:22:26). The new record
   (0xA3) has no translation section.
 - **Restore:** the original `ota_0` bytes and the original MG22 app
   region were programmed back (read-back verified). The previous combo
   firmware resumed on the journal (2 sink entries, 3 proxy entries, as
-  before the test); the MG22 sensor resumed SrcID 0x293C9879 at counter
-  10192 (10144 before the test), so neither GPD journal was rolled back.
+  before the test); the MG22 sensor resumed its SrcID at a counter
+  above the one before the test, so neither GPD journal was rolled back.
 
 The hook that ran on hardware kept its once-per-boot state in a struct
 field; the committed hook keeps it in a static so the production
@@ -2564,8 +2561,8 @@ firmware reading a journal that still holds a translation section
 Goal: the GP binding end to end over the air: the hub's path (ZRHP host →
 NCP → GP Pairing Configuration / Translation Table Update on endpoint 242)
 configures a sink it does not run, and a real GPD then drives the sink's
-light through the translation. Everything ran in the NCP's lab network
-(PAN 0x1C06, channel 17); the user's ZHA network was not touched.
+light through the translation. Everything ran in the NCP's lab network;
+the user's ZHA network was not touched.
 
 Setup:
 
@@ -2573,30 +2570,31 @@ Setup:
   (`esp32h2,transport-uart,thread-br-h2,rtscts-reserved-lines`, 921 600
   with RTS/CTS), app-only write to `ota_0` through the S3 bridge after a
   full backup (two identical reads, `ef81f503…ccb`); it resumed its network
-  (`Resuming formed PAN=0x1C06 ch=17`).
+  (`Resuming formed PAN=… ch=…`).
 - **Sink:** the ESP32-C6 DevKit, the new lab `combo-light` router image of
   `examples/esp32c6-sensor` (`router` + the product's GP Combo light with
   the Translation Table; no BOOT commissioning window) built with
-  `ZIGBEE_LAB_CHANNEL=17` (the router image now honours it too). Backup
+  `ZIGBEE_LAB_CHANNEL` set to the lab network's channel (the router image
+  now honours it too). Backup
   `44d31b8e…ab17`. The role change cleared its network state as designed
   (`cleared network state: role changed`, counter limits kept); it joined
-  through an NCP-only permit join as router 0x00A4. Lab image 600,704 B
+  through an NCP-only permit join as a router. Lab image 600,704 B
   as an app image (`.text` 508,232, `.bss` 71,944) against 539,120 B
   (`.text` 450,450, `.bss` 68,372) for the C6 `router` image, which stays
   byte-identical to master in every allocated section; so do the MG22
   sensor and switch images without `lab-gpd-channel`.
 - **GPD:** the MG22 switch (`efr32mg22-gpd-switch`, `lab-switch-cycle` +
-  the new `lab-gpd-channel` with `ZIGBEE_LAB_CHANNEL=17`: every frame on
-  channel 17, journal untouched, so the switch's commissioned channel 15
-  stays as it was). Backup `9b311b26…d560`. Its key and counter were never
+  the new `lab-gpd-channel` with `ZIGBEE_LAB_CHANNEL`: every frame on
+  the lab network's channel, journal untouched, so the switch's
+  commissioned channel stays as it was). Backup `9b311b26…d560`. Its key and counter were never
   given to the C6 by commissioning: the C6 learned them only from the
   Pairing Configuration.
 - **Host:** `tools/zrhp-host --serial … --baud 921600 smoke --form
-  --gp-sink 0x00A4 --gp-src 0x7A6B9879 --gp-pair KEY:150 --gp-translate
+  --gp-sink <router> --gp-src <srcid> --gp-pair KEY:COUNTER --gp-translate
   22:01:0006:01 --gp-tables --gp-watch 100` (key read from the H2-Zero's
   Sink Table backup into a local file, never logged).
 - **Evidence:** C6 and MG22 console logs, the NCP's logs over ZRHP, and the
-  nRF sniffer on channel 17 (hwlab session `…072911Z-gp-phaseb-air-ch17`).
+  nRF sniffer on the lab network's channel (hwlab session `…072911Z-gp-phaseb-air`).
 
 Results:
 
@@ -2605,25 +2603,25 @@ Results:
   (`EVT_GP_REMOTE_STATUS` after 82 ms); `GP_TRANSLATION_UPDATE` add Toggle
   → ep 1 On/Off On → SUCCESS (83 ms); `GP_REMOTE_SINK_TABLE_REQUEST` by
   GPD ID → `EVT_GP_REMOTE_SINK_TABLE` with the entry (derived groupcast,
-  level 3, key present, counter 150; 48 ms); `GP_TRANSLATION_REQUEST` →
+  level 3, key present, the given counter; 48 ms); `GP_TRANSLATION_REQUEST` →
   `EVT_GP_REMOTE_TRANSLATION_TABLE` with the translation (48 ms). On air:
   each command, its APS ACK and the Default Response or table response.
-- **Translation:** the switch's frames fc 176–178: Off → `cmd 0x00`, On →
-  `cmd 0x01`, Toggle (fc 178) → `cmd 0x01 to endpoint 1`; the C6 reported
+- **Translation:** the switch's next three frames: Off → `cmd 0x00`, On →
+  `cmd 0x01`, Toggle → `cmd 0x01 to endpoint 1`; the C6 reported
   OnOff = 1 to the NCP. Each GPDF seen twice on air (the GPD's repeat).
 - **Reset:** after a system reset the C6 resumed (`1 GP proxy table
-  entries restored`: the sink record) and Toggles fc 181 and 184 still
+  entries restored`: the sink record) and the next two Toggles still
   became `cmd 0x01`.
 - **Remove translation:** `GP_TRANSLATION_UPDATE` remove → SUCCESS; the
   Translation Table Response is NOT_FOUND (0x8B, total 0); the sink entry
-  remains (counter 184); Toggle fc 187 → built-in `cmd 0x02`.
+  remains (counter updated); the next Toggle → built-in `cmd 0x02`.
 - **Remove GPD:** `GP_PAIRING_CONFIGURATION` Remove GPD → SUCCESS,
   `Decommissioned`; Sink and Translation Table Requests → NOT_FOUND;
-  On fc 189 and Toggle fc 190 were no longer delivered.
+  the next On and Toggle were no longer delivered.
 - **Restore:** C6 back to its sensor image (original `ota_0` bytes; it
-  rejoined through an NCP-only permit join as 0x00A4); MG22 back to the
-  sensor app (read-back identical to the original, resumed SrcID
-  0x293C9879 at counter 10800, 10752 before). The BR H2 keeps the master
+  rejoined through an NCP-only permit join); MG22 back to the
+  sensor app (read-back identical to the original, resumed its SrcID
+  at a counter above the one before). The BR H2 keeps the master
   NCP.
 
 Wireshark 4.1 and master mark every GP Pairing Configuration with
@@ -2643,46 +2641,46 @@ only; backups before every write, every device restored afterwards
 except the Thread BR board's H2, which keeps the merged NCP as its
 standard image.
 
-**Window A (user's ZHA network, channel 15).**
+**Window A (user's ZHA network).**
 
-- **H2-Zero combo light (0x7C87):** full backup `136fb657…`, app-only
+- **H2-Zero combo light:** full backup `136fb657…`, app-only
   write of the merged `combo-light` to `ota_0`. It resumed on the network
-  (`Resume: addr=0x7C87 PAN=0xDFE9 ch=15`), loaded its journal (2 sink and
+  (`Resume: addr=… PAN=… ch=…`), loaded its journal (2 sink and
   3 proxy entries) and derived `[GP] sink InvolveTC false after
   CentralizedDefaultKey join` (gpsSecurityLevel bit 3 from the persisted
-  join kind). The MG22 switch (`lab-switch-cycle`) Off/On/Toggle fc
-  208–212 were translated to the light (`cluster 0x0006 cmd 0x00/0x01/0x02
+  join kind). The MG22 switch (`lab-switch-cycle`) Off/On/Toggle
+  frames were translated to the light (`cluster 0x0006 cmd 0x00/0x01/0x02
   to endpoint 1`). The previous production `ota_0` was written back and
   resumed on the same journal.
 - **Remote proxy only:** not achievable on this bench. With the MG22 at
   −25 dBm (`lab-tx-power`) the H2-Zero still heard every GPDF directly;
-  the sniffer showed CC2652P 0x6D6B among the relays of the GP
+  the sniffer showed the CC2652P router among the relays of the GP
   Notifications, but the sink acted on its direct copy. Needs physical
   separation.
 
-**Window B (Thread BR board, NCP network PAN 0x1C06, channel 17).**
+**Window B (Thread BR board, the NCP's lab network).**
 
 - **NCP:** H2 backup (two identical esptool reads through the S3 bridge,
   `0dcfeeae…`), merged master NCP written to `ota_0`; it resumed the formed
   network, capabilities `0xD683B8` (bit 23, the active scan). The S3 was
   switched to bridge mode for the window and back to hub mode at the end
-  (`hub: session Ready`, PAN 0x1C06 ch 17).
+  (`hub: session Ready`, same network).
 - **C6 (router image + `router-app/green-power-pairing-search`,
-  `ZIGBEE_LAB_CHANNEL=17`):** backup `fef1141f…`. Its old journal still
-  held the sleepy-child identity 0x93B2, so the NCP queued unicasts to it
+  `ZIGBEE_LAB_CHANNEL`):** backup `fef1141f…`. Its old journal still
+  held its sleepy-child identity, so the NCP queued unicasts to it
   indirectly (a Proxy Table Request never went on air); after erasing its
   `zbnv` it joined as a router through an NCP-only permit join.
 - **`GP_REMOTE_PROXY_TABLE_REQUEST`:** NOT_FOUND (`0x8B`) with the empty
   table, the entry after the search; answered in 47 ms.
 - **Pairing Search:** the MG22 switch (`lab-switch-cycle` +
-  `lab-gpd-channel`, channel 17) was imported into the NCP sink with
+  `lab-gpd-channel`) was imported into the NCP sink with
   `GP_SINK_TABLE_PUT` (no GP Pairing broadcast). The C6 proxy, without an
-  entry, broadcast a Pairing Search (APS frame of 9 octets from 0x93B2 to
+  entry, broadcast a Pairing Search (APS frame of 9 octets from the C6 to
   0xFFFD in the NCP log); the NCP sink answered 7 ms later with a unicast
   GP Pairing (ZCL `19 19 01`, server → client); the C6's Proxy Table went
   from 0 to 1 entry and it tunnelled every later GPDF (GP Notifications
-  under alias 0x9879).
-- **`GP_SEND_PAIRING`:** AddSink to 0x93B2 accepted and applied; RemoveGPD
+  under the GPD's alias).
+- **`GP_SEND_PAIRING`:** AddSink to the C6 accepted and applied; RemoveGPD
   of the GPD in the NCP's own Sink Table refused with `CONFLICT`, as
   specified.
 - **Broadcast Pairing Configuration:** `GP_PAIRING_CONFIGURATION` Extend
@@ -2693,9 +2691,9 @@ standard image.
   derived group (no "send GP Pairing" flag was set), so a sink reached
   only through a group notification was not exercised.
 - **Restore:** the GPD was removed from the NCP sink (`GP_SINK_REMOVE`),
-  the C6 got its full backup back and rejoined as the sleepy child 0x93B2
+  the C6 got its full backup back and rejoined as a sleepy child
   (reports reached the NCP), the MG22 its original app region (journals
-  kept; the sensor resumed SrcID 0x293C9879 at counter 13440).
+  kept; the sensor resumed its SrcID and counter).
 
 Tooling: `tools/zrhp-host` gained `--gp-group`, `--gp-config-dst`,
 `--gp-proxy-table`, `--gp-send-pairing`, `--gp-ncp-put` and

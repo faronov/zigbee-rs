@@ -91,7 +91,7 @@ firmware gets the `PacketInjection` capability.
 **Capture** is unchanged:
 
 ```sh
-hwlab sniffer capture --channel 15 --duration 10s
+hwlab sniffer capture --channel <channel> --duration 10s
 ```
 
 **Transmit** is a dangerous operation and needs `--yes` (MCP: `confirm`).
@@ -133,8 +133,8 @@ Hardware: one PCA10059 on 2026-11-14.
 |---|---|
 | Layout accepted by the Open DFU bootloader; same USB identity and serial | hardware |
 | hwlab firmware detection, Nordic and radio lab | hardware |
-| Sniffing on channel 15: PAN 0xDFE9 frames with RSSI, LQI and µs time | hardware |
-| Transmit on channel 15 | hardware: a beacon request drew beacons from twelve independent routers within 3–130 ms |
+| Sniffing on the lab ZHA network's channel: its frames with RSSI, LQI and µs time | hardware |
+| Transmit on that channel | hardware: a beacon request drew beacons from twelve independent routers within 3–130 ms |
 | Transmit on channel 26 | firmware report only (no second receiver on that channel) |
 | `cca`, `ack`, power ≠ 0 dBm, long bursts, abort | host-tested only |
 | hwlab `dfu_program` | simulator-tested; the real dongle was flashed with the same DFU code in a standalone tool after the plugin call stalled |

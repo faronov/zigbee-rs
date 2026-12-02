@@ -360,7 +360,7 @@ TB-04 images, all on the hand-written MAC, produced hardware evidence for:
 - router join, durable restart, Link Status, and NWK relay.
 
 The `SoftMacCore` images were then run on one TB-04 against Home Assistant ZHA
-(channel 15) through the hwlab SWire programmer:
+(the lab network) through the hwlab SWire programmer:
 
 | image | hardware result |
 |---|---|
@@ -400,7 +400,7 @@ retries.
 NWK broadcast and RREQ relays are now scheduled instead of waited out inline
 (see the broadcast relay schedule in [NWK](../core-concepts/nwk.md)), so the
 router loop keeps draining this queue during jitter and retry intervals. The
-same router resumed as 0x565F without a new association, and Identify worked.
+same router resumed its address without a new association, and Identify worked.
 32 minutes after the reset, it had received 46,429 valid frames with 55
 overflows (0.12 %, all outright), no evictions, and high-water 16. The image
 it replaced had run for days and lost 744 of 30,524 valid frames (2.44 %, 13
@@ -438,14 +438,14 @@ much between the soaks for a like-for-like loss comparison.
 
 #### Soak with sniffer correlation (2026-11-19)
 
-The production image with ACK withholding ran for 2 h 59 min as 0x045B
-(PAN 0xDFE9, channel 15) with no child and no commissioning. Its identity was
+The production image with ACK withholding ran for 2 h 59 min in the lab ZHA
+network with no child and no commissioning. Its identity was
 read over SWire from the HAL ACK filter (PAN, short address and the EUI-64
-that ZHA lists for the device), and it was on air sending Link Status as
-0x045B. hwlab polled the HAL counters over SWire throughout. The queue
+that ZHA lists for the device), and it was on air sending Link Status from
+that address. hwlab polled the HAL counters over SWire throughout. The queue
 overflow word was read about every 14 ms, so each overflow is timed to within
 about ±65 ms of the sniffer clock; that offset was calibrated from the
-router's own transmissions. An nRF52840 sniffer captured channel 15 at the
+router's own transmissions. An nRF52840 sniffer captured the network's channel at the
 same time: 139,005 frames, about 13 per second. The router was found about
 one second after a restart at the first SWire access. It resumed from its
 journal without a new association, and the counter-based reboot check stayed

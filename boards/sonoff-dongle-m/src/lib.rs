@@ -31,7 +31,7 @@
 //! - Read-only probe of a unit (stock firmware, through the ESP32): Gecko
 //!   Bootloader v2.04.02 (menu `1. upload gbl / 2. run / 3. ebl info`),
 //!   entered with GPIO12 high during a GPIO15 reset; EmberZNet 7.4.5.0,
-//!   EZSP 13; EZSP EUI-64 `B0E8E8FFFE5D4D03`. Whether that EUI is the
+//!   EZSP 13; an EZSP EUI-64. Whether that EUI is the
 //!   DEVINFO one or an `MFG_CUSTOM_EUI_64` token was not read; the NCP
 //!   follows EmberZNet's precedence either way
 //!   (`efr32s2_hal::devinfo::ieee_address`).

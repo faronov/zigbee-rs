@@ -4,8 +4,8 @@
 //! **`zbdongle-p`** — Sonoff ZBDongle-P (ITead "Zigbee 3.0 USB Dongle
 //! Plus"): CC2652P1F (7x7 mm RGZ, 352 KiB flash, 80 KiB SRAM, +20 dBm PA)
 //! behind a CP2102 USB-UART bridge. Identified on the lab unit over the ROM
-//! bootloader (FCFG1 wafer 0xBB41, `USER_ID.PA` = 1, 44 x 8 KiB flash,
-//! EUI-64 00:12:4B:00:20:CD:1D:7D) and from its shipped CCFG.
+//! bootloader (FCFG1 wafer 0xBB41, `USER_ID.PA` = 1, 44 x 8 KiB flash)
+//! and from its shipped CCFG.
 //!
 //! **`cc2652p7-dongle`** — a CC2652P7 dongle wired the same way (UART0 on
 //! DIO12/DIO13, backdoor DIO15, LAUNCHXL-CC1352P-2-style RF path). No such
