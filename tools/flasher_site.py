@@ -23,7 +23,9 @@ partitions, `<board>.erase.json` erases the chip first). A board marked
 `"web_install": false` (the SONOFF Dongle Max of the hub releases: ESP Web
 Tools' erase would wipe its stock firmware) gets neither: the page lists it
 with its install steps and the release's download links, its images are
-not copied and no ESP Web Tools manifest exists for it. `resolve` decides
+not copied and no ESP Web Tools manifest exists for it (`"usb_erase": true`,
+the hub's HMG-01 Plus lite images: its USB lines erase the chip after the
+backup). `resolve` decides
 whether the site must be rebuilt (the release set changed) and on which base
 (the revision and CI run of the live site); `live` prints the live base.
 """
@@ -135,6 +137,9 @@ def validate_manifest(manifest: dict, tag: str) -> None:
             check_file(fw.get("file"), f"{tag}/{bid}/fw_update", offset=False)
         if not isinstance(board.get("web_install", True), bool):
             raise SiteError(f"{tag}/{bid}: web_install must be true or false")
+        # A board without web install whose USB install erases the chip after the backup (the page's lines).
+        if not isinstance(board.get("usb_erase", False), bool):
+            raise SiteError(f"{tag}/{bid}: usb_erase must be true or false")
         steps = board.get("install_steps")
         if steps is not None and (not isinstance(steps, list) or not all(isinstance(x, str) for x in steps)):
             raise SiteError(f"{tag}/{bid}: install_steps must be a list of strings")

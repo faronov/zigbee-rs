@@ -340,18 +340,24 @@
   }
 
   // Install steps and esptool lines of a board without web install: the parts in their write order,
-  // each at its offset; never an erase, never a merged image.
+  // each at its offset. No erase, unless the board asks for one after the backup (`usb_erase`: the
+  // HMG-01 Plus's lite edition starts from an empty chip); never a merged image otherwise.
   function manualInstall(board) {
     const chip = board.chip || board.chip_family.toLowerCase().replace('-', '');
     const parts = board.flash.map((role) => board.files.find((f) => f.role === role));
+    const erase = board.usb_erase === true;
     const lines = [`esptool --chip ${chip} --port <PORT> read-flash 0 ALL backup.bin   # first: keep it private`,
+      ...(erase ? [`esptool --chip ${chip} --port <PORT> erase-flash   # after the backup only`] : []),
       ...parts.map((f) => `esptool --chip ${chip} --port <PORT> write-flash ${hex(f.offset)} ${f.name}`)];
     const kept = (board.preserved || []).map((p) => `<code>${esc(p.name)}</code> at ${hex(p.offset)} (${esc(p.what)})`).join('; ');
-    return `<div class="danger"><strong>Not installed from this page.</strong> ESP Web Tools can erase the whole chip,
-        which destroys this board's stock firmware and factory data. Download the files (step 2) and install them as
-        below.</div>
+    const why = erase
+      ? `The install erases the whole chip, the board's current firmware and settings with it: back the flash up
+        first, it is the only way back.`
+      : `ESP Web Tools can erase the whole chip, which destroys this board's stock firmware and factory data.`;
+    return `<div class="danger"><strong>Not installed from this page.</strong> ${why} Download the files (step 2)
+        and install them as below.</div>
       <ol>${(board.install_steps || []).map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
-      <p class="muted" style="font-size:.85rem;margin-bottom:0">Over USB, one command per part, in this order:</p>
+      <p class="muted" style="font-size:.85rem;margin-bottom:0">Over USB, one command ${erase ? 'per step' : 'per part'}, in this order:</p>
       <pre>${esc(lines.join('\n'))}</pre>
       ${kept ? `<p class="muted" style="font-size:.85rem">Left untouched: ${kept}.</p>` : ''}`;
   }

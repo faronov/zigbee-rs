@@ -149,6 +149,10 @@ class FlasherSiteTests(unittest.TestCase):
         bad["boards"][1]["web_install"] = "no"
         with self.assertRaisesRegex(SITE.SiteError, "web_install must be true or false"):
             SITE.validate_manifest(bad, tag)
+        bad = json.loads(json.dumps(m))
+        bad["boards"][1]["usb_erase"] = "yes"
+        with self.assertRaisesRegex(SITE.SiteError, "usb_erase must be true or false"):
+            SITE.validate_manifest(bad, tag)
 
     def test_keeps_the_newest_releases_and_skips_releases_without_manifest(self):
         out, index = self.fetch([
