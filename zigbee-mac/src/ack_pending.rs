@@ -254,8 +254,8 @@ fn read_u16(frame: &[u8], offset: usize) -> Option<u16> {
 mod tests {
     use super::*;
 
-    const PAN: u16 = 0xDFE9;
-    const CHILD_EXT: [u8; 8] = [0x7C, 0xB9, 0x4C, 0x61, 0x92, 0x3A, 0x00, 0x00];
+    const PAN: u16 = 0x5A3C;
+    const CHILD_EXT: [u8; 8] = [0x7C, 0xB9, 0x4C, 0x0D, 0x0E, 0x0F, 0x00, 0x00];
 
     fn short(address: u16) -> MacAddress {
         MacAddress::Short(PanId(PAN), ShortAddress(address))
@@ -349,8 +349,8 @@ mod tests {
         // Association Request from the BL702 -> TLSR8258 parent capture:
         // source PAN 0xFFFF and command ID 0x01.
         let association_request = [
-            0x23, 0xC8, 0x9F, 0xE9, 0xDF, 0xDF, 0xF8, 0xFF, 0xFF, 0x7C, 0xB9, 0x4C, 0x61, 0x92,
-            0x3A, 0x00, 0x00, 0x01, 0x80,
+            0x23, 0xC8, 0x9F, 0x3C, 0x5A, 0x1F, 0x6E, 0xFF, 0xFF, 0x7C, 0xB9, 0x4C, 0x0D, 0x0E,
+            0x0F, 0x00, 0x00, 0x01, 0x80,
         ];
         assert_eq!(data_request_source(&association_request), None);
         let mut table = AckPendingTable::<4>::new();
@@ -406,17 +406,17 @@ mod tests {
         }
         // Two polls queued before the task reads them: the stale one
         // (FP = 0) and the next one (FP = 1, the response armed meanwhile).
-        log.record(short(0x12D2), 7, false);
-        log.record(short(0x12D2), 8, true);
-        assert_eq!(log.take(&short(0x12D2), 7), Some(false));
-        assert_eq!(log.take(&short(0x12D2), 8), Some(true));
+        log.record(short(0x3C5B), 7, false);
+        log.record(short(0x3C5B), 8, true);
+        assert_eq!(log.take(&short(0x3C5B), 7), Some(false));
+        assert_eq!(log.take(&short(0x3C5B), 8), Some(true));
         // A MAC retransmission (same sequence) with the same decision is
         // matched in order.
-        log.record(short(0x12D2), 9, true);
-        log.record(short(0x12D2), 9, true);
-        assert_eq!(log.take(&short(0x12D2), 9), Some(true));
-        assert_eq!(log.take(&short(0x12D2), 9), Some(true));
-        assert_eq!(log.take(&short(0x12D2), 9), None);
+        log.record(short(0x3C5B), 9, true);
+        log.record(short(0x3C5B), 9, true);
+        assert_eq!(log.take(&short(0x3C5B), 9), Some(true));
+        assert_eq!(log.take(&short(0x3C5B), 9), Some(true));
+        assert_eq!(log.take(&short(0x3C5B), 9), None);
     }
 
     /// A retransmitted poll whose two ACKs differ: the first copy cannot be
@@ -426,19 +426,19 @@ mod tests {
     fn poll_ack_log_never_guesses_between_retransmissions() {
         let mut log = PollAckLog::<4>::new();
         // Both copies dequeued.
-        log.record(short(0x12D2), 9, false);
-        log.record(short(0x12D2), 9, true);
-        assert_eq!(log.take(&short(0x12D2), 9), None);
-        assert_eq!(log.take(&short(0x12D2), 9), Some(true));
+        log.record(short(0x3C5B), 9, false);
+        log.record(short(0x3C5B), 9, true);
+        assert_eq!(log.take(&short(0x3C5B), 9), None);
+        assert_eq!(log.take(&short(0x3C5B), 9), Some(true));
         // The first copy was dropped by the radio queue: the one dequeued
         // (the retransmission, FP = 1) is not given the first ACK's FP = 0.
-        log.record(short(0x12D2), 10, false);
-        log.record(short(0x12D2), 10, true);
+        log.record(short(0x3C5B), 10, false);
+        log.record(short(0x3C5B), 10, true);
         log.record(short(0x0003), 3, false);
-        assert_eq!(log.take(&short(0x12D2), 10), None);
+        assert_eq!(log.take(&short(0x3C5B), 10), None);
         // The lingering record is discarded with the next poll's match.
         assert_eq!(log.take(&short(0x0003), 3), Some(false));
-        assert_eq!(log.take(&short(0x12D2), 10), None);
+        assert_eq!(log.take(&short(0x3C5B), 10), None);
     }
 
     #[test]

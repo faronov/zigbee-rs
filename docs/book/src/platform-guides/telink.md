@@ -482,7 +482,7 @@ Class by class:
   overflows. A frame addressed to the router that reaches a full queue holding
   any broadcast evicts that broadcast and counts as evicted, so no frame
   addressed to the router was dropped or had its ACK withheld. On air, the
-  sniffer saw 18 transmissions to 0x045B. All 4 ACKed frames the router had to
+  sniffer saw 18 transmissions to the router. All 4 ACKed frames the router had to
   relay were forwarded. Of the 6 ACKed frames addressed to the router itself,
   2 got a visible NWK reply. The other 4 are encrypted, and they may be
   one-way traffic.
@@ -502,16 +502,16 @@ Class by class:
 
 The frames the router did not ACK did not come from the queue:
 
-- 0x670B routed through 0x045B, but none of its 7 transmissions (11
-  frames) to the router was ACKed. The router's own 4 attempts to 0x670B
-  also got no ACK.
-- One retry from 0x4304 started 0.8 ms after the router's own transmission
+- One device routed through the router, but none of its 7 transmissions
+  (11 frames) to the router was ACKed. The router's own 4 attempts to that
+  device also got no ACK.
+- One retry from another node started 0.8 ms after the router's own transmission
   ended, and the router did not ACK it.
 - On the transmit side, 4 of the 14 ACKs the sniffer saw for router unicasts
   did not stop the router's retries. One transmission used all 4 attempts
   even though the last three were ACKed on air.
 
-The 0x670B link is weak in both directions. The last two items come from the
+That device's link is weak in both directions. The last two items come from the
 CSMA-CA defect described in the next section, which is now fixed. The
 ACK-withholding path still needs a test in which frames addressed to the
 router reach a full queue, through a child or injected traffic.
@@ -563,8 +563,8 @@ paths are unchanged (router 14,568 B, ED 19,112 B, sensor 20,644 B). Inlining
 the helper into the CSMA loop would have pushed the sensor and ED rejoin
 stack chains over their gates, so it stays out of line.
 
-The production image with the fix (no lab log) then ran for 39 minutes as
-0x045B after an application-only reflash. It resumed from its journals
+The production image with the fix (no lab log) then ran for 39 minutes at
+its previous address after an application-only reflash. It resumed from its journals
 without a new association. With a capture on the same channel, it received
 25,080 valid frames, with 15 queue overflows (all broadcasts, none
 evicted), no withheld ACK and 1 channel-access failure in 1,160
@@ -582,14 +582,14 @@ It fired once in 16 minutes of soak and was not adopted.
 
 #### Imm-ACK turnaround and a joiner that gives up (2026-11-21)
 
-An STM32WB55 (ST CPU2 MAC) often failed to join through 0x045B. The
+An STM32WB55 (ST CPU2 MAC) often failed to join through the TB-04 router. The
 router's imm-ACK to the joiner's Data Requests, while an Association
 Response was pending for it, started 216-274 us after the end of the
 frame. Sniffer timestamps put other routers in the same network at
-190-199 us, and 0x045B itself at 142-147 us for every other frame.
+190-199 us, and the TB-04 router itself at 142-147 us for every other frame.
 The WB55 accepted ACKs up to 199 us and discarded those from 216 us. It
 kept polling, then associated with another parent. Its MAC still
-acknowledged 0x045B's Association Response, so 0x045B reported the
+acknowledged the router's Association Response, so the router reported the
 device to the Trust Center at an address the device never used. The
 Trust Center then routed the Transport-Key and later the unique TCLK
 there, and Request-Key timed out.
@@ -612,7 +612,7 @@ next to the other vendors and inside aTurnaroundTime (192 us).
 Turnaround measured from the end of the sniffer's own injected frame
 (about 44 us later than for a received frame):
 
-| frame to 0x045B | base | fixed |
+| frame to the router | base | fixed |
 |---|---:|---:|
 | Association Request | 186.5 us (n=14) | 227 us (n=13) |
 | Data | 187 us (n=15) | 227 us (n=15) |
@@ -641,9 +641,9 @@ step.
 
 The fixed router was then checked with the Nucleo-WB55 itself. The
 Nucleo's journals were erased before each attempt and permit-join was
-opened on 0x045B only. There were 10 fresh joins (7 with the WB55's
+opened on the TB-04 router only. There were 10 fresh joins (7 with the WB55's
 hardware AES image, 3 with software AES), 14 associations in total,
-counting re-associations. All 14 went through 0x045B. The router ACKed
+counting re-associations. All 14 went through it. The router ACKed
 the WB55's polls 178-187 us after the frame (median 183 us), always with
 FP=1, and the WB55 never moved to another parent. One of 15 polls got no
 ACK; the WB55's retry 1.8 ms later was ACKed. Every join delivered the
@@ -652,19 +652,19 @@ network key, and every join ended with Confirm-Key SUCCESS.
 Four of the 14 associations still waited 15 s for the unique TCLK,
 then left and associated again. All four had the same pattern:
 
-- 0x045B gave the WB55 the short address it had held before the
+- The router gave the WB55 the short address it had held before the
   journal erase. A parent reuses the address of an IEEE address still
   in its neighbor table (`handle_child_association`).
-- The WB55 sent its Request-Key straight to another vendor's router
-  (0x43FD or 0xD586). That router MAC-ACKed it and never relayed it.
+- The WB55 sent its Request-Key straight to one of two other vendors'
+  routers. That router MAC-ACKed it and never relayed it.
 
 Every other association reached the Trust Center. With a reused
-address and Request-Key routed through 0x045B or 0x7D2D, it got through
+address and Request-Key routed through the TB-04 router or one other router, it got through
 3 of 3 times. With a new address it got through 6 of 6 times, once only
-on the second try, after 0xF020 did not relay the first. Erasing the journals resets
+on the second try, after another router did not relay the first. Erasing the journals resets
 the WB55's outgoing NWK frame counter. Those routers evidently keep the
 incoming counter of a neighbor under its short address, so they treat
-frames from the old address as replays. 0x045B relays them, because a
+frames from the old address as replays. The TB-04 router relays them, because a
 new association resets its replay state for the child. This is not
 caused by the ACK path. A real device that loses its NV after a factory
 reset can hit it too. The WB55 recovers on its own by leaving and
@@ -679,17 +679,17 @@ The `lab-rejoin-trigger` feature (off in production) exposes
 rejoin, and `0x02004A52` a Trust Center rejoin through
 `ZigbeeNode::trust_center_rejoin`. The cell records the result, the NWK frame
 counter and reservation limit, counter regressions, the NWK rejoin stage and
-the BDB key-wait counters. It was tested on the TB-04 router (0x045B, parent
-0x43FD, ZHA with the bellows/EZSP coordinator):
+the BDB key-wait counters. It was tested on the TB-04 router (ZHA with the bellows/EZSP
+coordinator):
 
 | request | result |
 |---|---|
-| secured rejoin | resumed 0x045B; ZCL probe 45/45 |
-| TC rejoin, default ZHA policy | parent accepts the unsecured Rejoin Request, but the TC sends no Transport Key; the 10 s key wait fails, the persisted security is restored and the secured retry recovers 0x045B |
-| TC rejoin inside a node-scoped 30 s `zha.permit` | Transport Key (NWK-unsecured, APS-secured) accepted by the unsecured RX gate and installed; resumed 0x045B; ZCL probe 28/28 |
+| secured rejoin | resumed its address; ZCL probe 45/45 |
+| TC rejoin, default ZHA policy | parent accepts the unsecured Rejoin Request, but the TC sends no Transport Key; the 10 s key wait fails, the persisted security is restored and the secured retry recovers its address |
+| TC rejoin inside a node-scoped 30 s `zha.permit` | Transport Key (NWK-unsecured, APS-secured) accepted by the unsecured RX gate and installed; resumed its address; ZCL probe 28/28 |
 
 In every case the NWK frame counter only increased. Two later reboots (a lab
-image, then the production image) resumed 0x045B from the security state
+image, then the production image) resumed its address from the security state
 persisted after the TC rejoin, with no new association or key exchange. The
 coordinator did not rotate the key, so this does not cover a rejoin that
 delivers a new key sequence number.

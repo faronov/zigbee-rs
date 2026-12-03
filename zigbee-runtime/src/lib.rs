@@ -17031,7 +17031,7 @@ mod parent_router_tests {
         router.mac_mut().set_timed_tx(true);
         router.mac_mut().set_time_micros(RX_END_US + 900);
         // A Response appointing another proxy queues nothing.
-        let other = gp_response(0x4A76);
+        let other = gp_response(0x5B1C);
         assert!(block_on(router.process_incoming(&other, &mut [])).is_none());
         assert!(block_on(router.process_incoming(&gpdf(1), &mut [])).is_none());
         assert!(router.mac().timed_tx_history().is_empty());
@@ -17422,7 +17422,7 @@ mod parent_router_tests {
         use zigbee_gp::security::{self, DEFAULT_TC_LINK_KEY, Direction};
         use zigbee_gp::types::{GpdId, KeyType, SecurityLevel};
 
-        const SRC: u32 = 0x293C_9879;
+        const SRC: u32 = 0x6A2B_3E41;
         const KEY: [u8; 16] = [0x5D; 16];
         const RX_END_US: u32 = 4_000_000;
         let gpd = GpdId::SrcId(SRC);
@@ -17447,7 +17447,7 @@ mod parent_router_tests {
                     level: SecurityLevel::Encrypted,
                     key_type: KeyType::IndividualKey,
                     key: Some((wrapped.key, Some(u32::from_le_bytes(wrapped.mic)))),
-                    outgoing_counter: Some(7072),
+                    outgoing_counter: Some(6000),
                 }),
                 app_info: None,
             };
@@ -17599,7 +17599,7 @@ mod parent_router_tests {
         use zigbee_gp::security::{self, DEFAULT_TC_LINK_KEY, Direction};
         use zigbee_gp::types::{GpdId, KeyType, SecurityLevel};
 
-        const SRC: u32 = 0x293C_9879;
+        const SRC: u32 = 0x6A2B_3E41;
         const KEY: [u8; 16] = [0x5D; 16];
         let gpd = GpdId::SrcId(SRC);
         // Unprotected Commissioning GPDF carrying a TC-LK-protected key, as
@@ -17625,7 +17625,7 @@ mod parent_router_tests {
                     level: SecurityLevel::Encrypted,
                     key_type: KeyType::IndividualKey,
                     key: Some((wrapped.key, Some(u32::from_le_bytes(wrapped.mic)))),
-                    outgoing_counter: Some(7072),
+                    outgoing_counter: Some(6000),
                 }),
                 app_info: None,
             };
@@ -17765,7 +17765,7 @@ mod parent_router_tests {
         use zigbee_gp::types::{GpdId, KeyType, SecurityLevel, derive_alias};
         use zigbee_zcl::clusters::on_off::OnOffCluster;
 
-        const SRC: u32 = 0x7A6B_9879;
+        const SRC: u32 = 0x7C1D_3E41;
         const KEY: [u8; 16] = [
             0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD,
             0xCE, 0xCF,

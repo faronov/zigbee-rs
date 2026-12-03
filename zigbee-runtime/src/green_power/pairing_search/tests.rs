@@ -23,7 +23,7 @@ const PROXY: ShortAddress = ShortAddress(0x0001);
 const PROXY_IEEE: IeeeAddress = [1, 2, 3, 4, 5, 6, 7, 8];
 const SINK_IEEE: IeeeAddress = [0x44; 8];
 const NETWORK_KEY: [u8; 16] = [0x55; 16];
-const SRC: u32 = 0x7A6B_9879;
+const SRC: u32 = 0x7C1D_3E41;
 const KEY: [u8; 16] = [0xC5; 16];
 
 fn block_on<F: Future>(future: F) -> F::Output {

@@ -365,7 +365,7 @@ pub fn payload_length_byte(payload: &ZclPayload) -> u8 {
 mod tests {
     use super::*;
 
-    const GPD: GpdId = GpdId::SrcId(0x7A6B_9879);
+    const GPD: GpdId = GpdId::SrcId(0x7C1D_3E41);
 
     fn update(action: u8, records: &[TranslationRecord<'_>], buf: &mut [u8]) -> usize {
         TranslationTableUpdate::encode(&GPD, action, records, buf).unwrap()

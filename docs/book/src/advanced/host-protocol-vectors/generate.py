@@ -718,18 +718,18 @@ def build_messages():
     add("gp_sink_commissioning_enter", EP_ZIGBEE, K_REQUEST, GP_SINK_COMMISSIONING, 0x0108,
         struct.pack("<BBH", 1, 0x01, 254), "enter, involve proxies, 254 s (zigpy permit)")
     gpd_key = bytes.fromhex("c0c1c2c3c4c5c6c7c8c9cacbcccdcecf")
-    sink_rec = gp_sink_record(0x293C9879, 0x02, 0x0B84, gpd_key, 4448)
+    sink_rec = gp_sink_record(0x6A2B3E41, 0x02, 0x0B84, gpd_key, 2000)
     add("evt_gp_commissioned", EP_ZIGBEE, K_EVENT, EVT_GP_COMMISSIONED, 0x0016,
-        struct.pack("<BIBB", 0, 0x293C9879, 0x02, 0x02) + sink_rec,
-        "SrcID 0x293c9879 commissioned; R_GP_SINK record (key present: export allowed)",
+        struct.pack("<BIBB", 0, 0x6A2B3E41, 0x02, 0x02) + sink_rec,
+        "SrcID 0x6a2b3e41 commissioned; R_GP_SINK record (key present: export allowed)",
         {"record_hex": hx(sink_rec)})
     add("evt_gp_frame_toggle", EP_ZIGBEE, K_EVENT, EVT_GP_FRAME, 0x0017,
-        struct.pack("<BBBIBBIBBBHBbBB", 1, 1, 0, 0x293C9879, 0x02, 0x22, 4449, 3, 4, 0x02,
+        struct.pack("<BBBIBBIBBBHBbBB", 1, 1, 0, 0x6A2B3E41, 0x02, 0x22, 2001, 3, 4, 0x02,
                     0xFFFF, 0xFF, -48, 220, 0),
         "direct GPDF accepted by the NCP sink: Toggle, decrypted, passed through")
-    # Remote GP provisioning (7.11): pair SrcID 0x7a6b9879 on the combo light
-    # 0x7c87 and retarget its Toggle.
-    pairing_config = (struct.pack("<HBBIBBBHBBB", 0x7C87, 0x0A, 0, 0x7A6B9879, 0x02, 1, 0x0D,
+    # Remote GP provisioning (7.11): pair SrcID 0x7c1d3e41 on the combo light
+    # 0x6a1d and retarget its Toggle.
+    pairing_config = (struct.pack("<HBBIBBBHBBB", 0x6A1D, 0x0A, 0, 0x7C1D3E41, 0x02, 1, 0x0D,
                                   0, 0, 3, 4) + gpd_key + struct.pack("<I", 10)
                       + b"\x00" + b"\xfe" + b"\x00" + struct.pack("<BHH", 0, 0, 0)
                       + b"\x00" + b"\x00" + b"\x00")
@@ -737,7 +737,7 @@ def build_messages():
         pairing_config,
         "Replace + send GP Pairing, derived groupcast, level 3 individual key, counter 10, "
         "paired endpoints 0xFE (sink derives), no application information",
-        {"dst": "0x7c87", "actions": 0x0A, "communication_mode": 1, "flags": 0x0D,
+        {"dst": "0x6a1d", "actions": 0x0A, "communication_mode": 1, "flags": 0x0D,
          "paired": 0xFE})
     add("gp_remote_rsp", EP_ZIGBEE, K_RESPONSE, GP_PAIRING_CONFIGURATION, 0x0109, b"\x00\x05",
         "accepted; ZCL TSN 5 (EVT_APS_DATA_CONFIRM and EVT_GP_REMOTE_STATUS follow)",
@@ -746,30 +746,30 @@ def build_messages():
     step_derived = gp_translation(0x32, 1, 0x0008, 0x06, payload_len=0xFE)
     move_to_level = gp_translation(0x21, 2, 0x0008, 0x04, payload=bytes([0x80, 0x0A, 0x00]))
     add("gp_translation_update", EP_ZIGBEE, K_REQUEST, GP_TRANSLATION_UPDATE, 0x010A,
-        struct.pack("<HBBIB", 0x7C87, 0, 0, 0x7A6B9879, 3) + toggle_off + step_derived
+        struct.pack("<HBBIB", 0x6A1D, 0, 0, 0x7C1D3E41, 3) + toggle_off + step_derived
         + move_to_level,
         "Add: Toggle -> ep 1 Off; Step Up -> ep 1 Step with On/Off, payload derived (0xFE); "
         "On -> ep 2 Move to Level with On/Off 0x80 in 1 s",
-        {"dst": "0x7c87", "action": 0, "translations": 3})
+        {"dst": "0x6a1d", "action": 0, "translations": 3})
     add("gp_send_pairing", EP_ZIGBEE, K_REQUEST, GP_SEND_PAIRING, 0x010B,
-        struct.pack("<HBBIBBB", 0xFFFD, 0x01 | 0x08 | 0x10 | 0x40, 0, 0x7A6B9879, 3, 3, 4)
-        + ieee_wire("0102030405060708") + struct.pack("<HHBI", 0x7C87, 0, 0x02, 10) + gpd_key
+        struct.pack("<HBBIBBB", 0xFFFD, 0x01 | 0x08 | 0x10 | 0x40, 0, 0x7C1D3E41, 3, 3, 4)
+        + ieee_wire("0102030405060708") + struct.pack("<HHBI", 0x6A1D, 0, 0x02, 10) + gpd_key
         + struct.pack("<HB", 0, 0),
-        "GP Pairing broadcast: AddSink, lightweight unicast to 0x7c87, key and counter",
+        "GP Pairing broadcast: AddSink, lightweight unicast to 0x6a1d, key and counter",
         {"dst": "0xfffd", "flags": 0x59, "communication_mode": 3})
     add("gp_translation_request", EP_ZIGBEE, K_REQUEST, GP_TRANSLATION_REQUEST, 0x010C,
-        struct.pack("<HB", 0x7C87, 0), "Translation Table from index 0 (unicast only)")
+        struct.pack("<HB", 0x6A1D, 0), "Translation Table from index 0 (unicast only)")
     add("gp_remote_sink_table_request", EP_ZIGBEE, K_REQUEST, GP_REMOTE_SINK_TABLE_REQUEST,
-        0x010D, struct.pack("<HBBI", 0x7C87, 0xFF, 0, 0x7A6B9879),
-        "Sink Table entry of SrcID 0x7a6b9879 (index 0xFF: by GPD ID)")
+        0x010D, struct.pack("<HBBI", 0x6A1D, 0xFF, 0, 0x7C1D3E41),
+        "Sink Table entry of SrcID 0x7c1d3e41 (index 0xFF: by GPD ID)")
     add("evt_gp_remote_status", EP_ZIGBEE, K_EVENT, EVT_GP_REMOTE_STATUS, 0x0018,
-        struct.pack("<HBBB", 0x7C87, 5, 0x09, 0x00),
+        struct.pack("<HBBB", 0x6A1D, 5, 0x09, 0x00),
         "Default Response SUCCESS to the GP Pairing Configuration with TSN 5")
-    tt_records = [gp_translation_record(0x7A6B9879, toggle_off),
-                  gp_translation_record(0x7A6B9879, step_derived)]
+    tt_records = [gp_translation_record(0x7C1D3E41, toggle_off),
+                  gp_translation_record(0x7C1D3E41, step_derived)]
     add("evt_gp_remote_translation_table", EP_ZIGBEE, K_EVENT, EVT_GP_REMOTE_TRANSLATION_TABLE,
         0x0019,
-        struct.pack("<HBBBBBB", 0x7C87, 6, 0x00, 2, 0, 0, len(tt_records)) + b"".join(tt_records),
+        struct.pack("<HBBBBBB", 0x6A1D, 6, 0x00, 2, 0, 0, len(tt_records)) + b"".join(tt_records),
         "GP Translation Table Response: 2 of 2 entries from index 0 as R_GP_TRANSLATION records",
         {"records_hex": [hx(r) for r in tt_records]})
     # Report 0 of 2 of a multi-sensor GPD: Temperature Measurement server,

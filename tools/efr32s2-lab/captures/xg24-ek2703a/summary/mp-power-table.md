@@ -1,6 +1,6 @@
 # MP-PA power programming (EK2703A, RAIL setPower sweep, idle after setPower)
 
-Decoded from `raw/ek2.tar.xz` and RAILtest's `getPower` replies (session
+Decoded from the `ek2` campaign and RAILtest's `getPower` replies (session
 `2026-11-26T172524Z-mg24-ek-cap2`). `RAC.PACTRL` stays 0 and `MODEM.PADEBUG` 0;
 RAIL programs the level into `MODEM.RAMPLEV` (all three bytes) and switches
 `MODEM.RAMPCTRL` with it. The `power` column is RAIL's PA-curve estimate.

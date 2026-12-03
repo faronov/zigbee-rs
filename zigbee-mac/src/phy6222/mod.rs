@@ -404,8 +404,8 @@ mod tests {
         // nRF sniffer capture, channel 15: ZHA coordinator beacon answering
         // a PB-03F beacon request (FCS stripped by the sniffer).
         let beacon = [
-            0x00, 0x80, 0x9E, 0xE9, 0xDF, 0x00, 0x00, 0xFF, 0xCF, 0x00, 0x00, 0x00, 0x22, 0x84,
-            0xB1, 0x4C, 0xC0, 0x1E, 0xA6, 0xC7, 0xAA, 0x20, 0xFF, 0xFF, 0xFF, 0x00,
+            0x00, 0x80, 0x9E, 0x3C, 0x5A, 0x00, 0x00, 0xFF, 0xCF, 0x00, 0x00, 0x00, 0x22, 0x84,
+            0x66, 0x77, 0x08, 0x19, 0x2A, 0x3B, 0x4C, 0x5D, 0xFF, 0xFF, 0xFF, 0x00,
         ];
         let pd = parse_beacon(15, &beacon, 200).unwrap();
         assert_eq!(pd.zigbee_beacon.protocol_id, 0);
@@ -414,7 +414,7 @@ mod tests {
         assert_eq!(pd.lqi, 200);
         assert_eq!(
             pd.coord_address,
-            MacAddress::Short(PanId(0xDFE9), ShortAddress(0x0000))
+            MacAddress::Short(PanId(0x5A3C), ShortAddress(0x0000))
         );
         // A MAC-only beacon carries no Zigbee payload and is not a network.
         assert!(parse_beacon(15, &beacon[..11], 200).is_none());
@@ -423,13 +423,13 @@ mod tests {
     #[test]
     fn public_addr_record_matches_sdk_byte_order() {
         // Ai-Thinker PB-03F factory record at flash 0x4000 (BD_ADDR
-        // 24:42:E3:5F:6D:04 per SDK `LL_Init`).
-        let mac = public_addr_record_ble_address([0xE3, 0x5F, 0x6D, 0x04, 0x24, 0x42]).unwrap();
-        assert_eq!(mac, [0x04, 0x6D, 0x5F, 0xE3, 0x42, 0x24]);
-        // EUI-64 24:42:E3:FF:FE:5F:6D:04, little-endian on air.
+        // 24:42:E3:7A:8B:9C per SDK `LL_Init`).
+        let mac = public_addr_record_ble_address([0xE3, 0x7A, 0x8B, 0x9C, 0x24, 0x42]).unwrap();
+        assert_eq!(mac, [0x9C, 0x8B, 0x7A, 0xE3, 0x42, 0x24]);
+        // EUI-64 24:42:E3:FF:FE:7A:8B:9C, little-endian on air.
         assert_eq!(
             ble_address_to_eui64(mac),
-            [0x04, 0x6D, 0x5F, 0xFE, 0xFF, 0xE3, 0x42, 0x24]
+            [0x9C, 0x8B, 0x7A, 0xFE, 0xFF, 0xE3, 0x42, 0x24]
         );
         assert_eq!(public_addr_record_ble_address([0xFF; 6]), None);
         assert_eq!(public_addr_record_ble_address([0x00; 6]), None);
@@ -452,13 +452,13 @@ mod tests {
             enc(0x24),
             enc(0x42),
             enc(0xE3),
-            enc(0x5F),
-            enc(0x6D),
-            enc(0x04),
+            enc(0x7A),
+            enc(0x8B),
+            enc(0x9C),
         ];
         assert_eq!(
             chip_maddr_ble_address(&words),
-            Some([0x04, 0x6D, 0x5F, 0xE3, 0x42, 0x24])
+            Some([0x9C, 0x8B, 0x7A, 0xE3, 0x42, 0x24])
         );
         let mut partial = words;
         partial[3] = 0xFFFF_FFFF;

@@ -144,19 +144,19 @@ pub enum ChipMismatch {
 mod tests {
     use super::*;
 
-    /// Words read over the ROM bootloader from the lab Sonoff ZBDongle-P
-    /// (CC2652P, `~/.hwlab/artifacts/cc2652p-00124b0020cd1d7d-backup`).
+    /// Words as the ROM bootloader reads them from a Sonoff ZBDongle-P
+    /// (CC2652P; made-up EUI-64).
     #[test]
     fn decodes_the_lab_cc2652p() {
-        let id = Identity::decode(0x3BB4_102F, 0x3202_F000, 0x2C, 0x20CD_1D7D, 0x0012_4B00);
+        let id = Identity::decode(0x3BB4_102F, 0x3202_F000, 0x2C, 0xA1B2_C3D4, 0x0012_4B00);
         assert_eq!(id.wafer_id, 0xBB41);
         assert_eq!(id.pg_rev, 3);
         assert!(id.high_pa);
         assert!(!id.sub_ghz);
         assert_eq!(id.package, 2);
         assert_eq!(id.flash_size, 352 * 1024);
-        // 00:12:4B:00:20:CD:1D:7D, least significant byte first on air.
-        assert_eq!(id.eui64, [0x7D, 0x1D, 0xCD, 0x20, 0x00, 0x4B, 0x12, 0x00]);
+        // 00:12:4B:00:A1:B2:C3:D4, least significant byte first on air.
+        assert_eq!(id.eui64, [0xD4, 0xC3, 0xB2, 0xA1, 0x00, 0x4B, 0x12, 0x00]);
         #[cfg(all(feature = "family-x2", feature = "high-pa"))]
         assert_eq!(id.check_compiled(), Ok(()));
     }

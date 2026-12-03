@@ -1311,8 +1311,8 @@ mod tests {
     /// of that frame's ACK (every enabled entry is pending).
     #[test]
     fn decoder_reads_the_appended_source_match_of_each_frame() {
-        // Data Request 0x12D2 -> 0x0000 (PAN 0x1A62, PAN-ID compression, AR).
-        let poll = [0x63, 0x88, 0x42, 0x62, 0x1A, 0x00, 0x00, 0xD2, 0x12, 0x04];
+        // Data Request 0x3C5B -> 0x0000 (PAN 0x1A62, PAN-ID compression, AR).
+        let poll = [0x63, 0x88, 0x42, 0x62, 0x1A, 0x00, 0x00, 0x5B, 0x3C, 0x04];
 
         // FP = 0 poll: nothing armed, no match.
         let (info, _) = decode(&poll, -61, 0x2A, 0xFF);
@@ -1369,21 +1369,21 @@ mod tests {
 
     #[test]
     fn acked_unicast_classification() {
-        // Data, AR, PAN-ID compression, short dst 0x6D6B / short src.
+        // Data, AR, PAN-ID compression, short dst 0x4B3A / short src.
         assert!(acked_unicast(&[
-            0x61, 0x88, 1, 0xE9, 0xDF, 0x6B, 0x6D, 0, 0
+            0x61, 0x88, 1, 0x3C, 0x5A, 0x3A, 0x4B, 0, 0
         ]));
         // Same without AR.
         assert!(!acked_unicast(&[
-            0x41, 0x88, 1, 0xE9, 0xDF, 0x6B, 0x6D, 0, 0
+            0x41, 0x88, 1, 0x3C, 0x5A, 0x3A, 0x4B, 0, 0
         ]));
         // Broadcast destination never requests an ACK.
         assert!(!acked_unicast(&[
-            0x61, 0x88, 1, 0xE9, 0xDF, 0xFF, 0xFF, 0, 0
+            0x61, 0x88, 1, 0x3C, 0x5A, 0xFF, 0xFF, 0, 0
         ]));
         // Extended destination with AR.
         assert!(acked_unicast(&[
-            0x61, 0xCC, 1, 0xE9, 0xDF, 0, 0, 0, 0, 0, 0, 0, 0
+            0x61, 0xCC, 1, 0x3C, 0x5A, 0, 0, 0, 0, 0, 0, 0, 0
         ]));
         assert!(!acked_unicast(&[0x61]));
     }

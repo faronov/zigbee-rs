@@ -90,7 +90,7 @@ mod tests {
 
     /// MAC: data, short broadcast destination, no source (as GPDs send).
     const MAC: [u8; 7] = [0x01, 0x08, 0x2A, 0xFF, 0xFF, 0xFF, 0xFF];
-    const SRC: u32 = 0x293C_9879;
+    const SRC: u32 = 0x6A2B_3E41;
 
     fn gpdf(nwk_fc: u8, ext: u8, src: u32) -> heapless::Vec<u8, 32> {
         let mut f = heapless::Vec::new();

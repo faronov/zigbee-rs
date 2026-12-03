@@ -11,9 +11,9 @@ use crate::types::cmd;
 use zigbee_crypto::{AesKey, SoftwareAesProvider};
 
 const KEY: AesKey = [0x5A; 16];
-const SRC: u32 = 0x7A6B_9879;
+const SRC: u32 = 0x7C1D_3E41;
 const GPD: GpdId = GpdId::SrcId(SRC);
-const OWN: u16 = 0x7C87;
+const OWN: u16 = 0x6A1D;
 const CT: u16 = 0x0000;
 const OWN_IEEE: crate::types::IeeeAddress = [1, 2, 3, 4, 5, 6, 7, 8];
 const LIGHT: u8 = 1;

@@ -12,7 +12,7 @@ use crate::security;
 use crate::types::{GpdId, KeyType, SecurityLevel, cmd};
 use zigbee_crypto::SoftwareAesProvider;
 
-const OWN: u16 = 0x4A76;
+const OWN: u16 = 0x5B1C;
 const PROXY: u16 = 0x1111;
 
 type S = Sink<4, 4>;

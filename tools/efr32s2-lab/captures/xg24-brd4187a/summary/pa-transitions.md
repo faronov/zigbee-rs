@@ -1,6 +1,6 @@
 # RAIL HP-PA transitions (BRD4187A, GSDK 4.5.0 RAILtest, channel 26)
 
-Decoded from `raw/sampler2.tar.xz`: `railtest-sampler/app.c` starts one
+Decoded from the `sampler2` campaign: `railtest-sampler/app.c` starts one
 RAIL transmission (30-byte frame, `setTxTransitions idle idle`) and samples
 seven registers in a tight loop (one sample per ~11 us at 39 MHz HCLK),
 recording a row only when a value changes. Times are from `RAIL_StartTx`.

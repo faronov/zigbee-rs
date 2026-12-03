@@ -9,9 +9,9 @@ use zigbee_zrhp::types::Ieee;
 
 fn request() -> GpPairingConfiguration<'static> {
     GpPairingConfiguration {
-        dst: 0x7C87,
+        dst: 0x6A1D,
         actions: 0x0A,
-        gpd_id: ZGpdId::SrcId(0x7A6B_9879),
+        gpd_id: ZGpdId::SrcId(0x7C1D_3E41),
         device_id: 0x02,
         communication_mode: 1,
         flags: pairing_config_flags::SECURITY
@@ -41,7 +41,7 @@ fn pairing_configuration_maps_to_the_gp_command() {
     let n = pairing_configuration(&request(), &mut out).unwrap();
     let pc = PairingConfiguration::decode(&out[..n]).unwrap();
     assert_eq!(pc.actions, 0x0A);
-    assert_eq!(pc.gpd_id, GpdId::SrcId(0x7A6B_9879));
+    assert_eq!(pc.gpd_id, GpdId::SrcId(0x7C1D_3E41));
     assert_eq!(pc.communication_mode, CommunicationMode::DerivedGroupcast);
     assert_eq!(pc.frame_counter, Some(10));
     let s = pc.security.unwrap();
@@ -123,8 +123,8 @@ fn invalid_pairing_configurations_are_refused() {
         Ok(Destination::Broadcast(0xFFFD))
     );
     assert_eq!(
-        destination(0x7C87, 0x0000, true),
-        Ok(Destination::Nwk(0x7C87))
+        destination(0x6A1D, 0x0000, true),
+        Ok(Destination::Nwk(0x6A1D))
     );
 }
 
@@ -136,12 +136,12 @@ fn send_pairing_maps_flags_and_sink_addressing() {
             | send_pairing_flags::KEY
             | send_pairing_flags::FRAME_COUNTER
             | send_pairing_flags::MAC_SEQ_CAPABLE,
-        gpd_id: ZGpdId::SrcId(0x7A6B_9879),
+        gpd_id: ZGpdId::SrcId(0x7C1D_3E41),
         communication_mode: 3,
         security_level: 3,
         key_type: 4,
         sink_ieee: Ieee([1, 2, 3, 4, 5, 6, 7, 8]),
-        sink_nwk: 0x7C87,
+        sink_nwk: 0x6A1D,
         sink_group: 0,
         device_id: 0x02,
         frame_counter: 10,
@@ -155,7 +155,7 @@ fn send_pairing_maps_flags_and_sink_addressing() {
         p.sink,
         PairingSink::Unicast {
             ieee: [1, 2, 3, 4, 5, 6, 7, 8],
-            nwk: 0x7C87
+            nwk: 0x6A1D
         }
     );
     assert_eq!(

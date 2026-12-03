@@ -38,8 +38,10 @@ programming and the RSSI offset. This tool keeps that work reproducible.
     38.4 MHz PHY (``captures/dongle-m-stock``). The GBL is only read.
 
 The RAILtest image, the GSDK and the register map stay outside the
-repository (lab-only tools under the Silicon Labs licence). Only our own
-measurements, the raw register dumps, are committed next to this script.
+repository (lab-only tools under the Silicon Labs licence). The raw register
+dumps are not committed either: the frame-controller and DEVINFO blocks carry
+addresses of the lab's devices and of nearby networks. Each capture directory
+keeps their SHA-256 (``manifest.json``) and the decoded summaries.
 """
 
 from __future__ import annotations

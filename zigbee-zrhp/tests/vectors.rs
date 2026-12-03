@@ -599,7 +599,7 @@ fn message_vectors() {
             }
             "evt_gp_commissioned" => {
                 let e: EvtGpCommissioned = rt(&m, &whole);
-                assert_eq!(e.gpd_id, GpdId::SrcId(0x293C_9879));
+                assert_eq!(e.gpd_id, GpdId::SrcId(0x6A2B_3E41));
                 let mut buf = [0u8; 64];
                 let n = zigbee_zrhp::codec::encode_into(&e.record, &mut buf).unwrap();
                 assert_eq!(hex(&buf[..n]), fields.at("record_hex").str());
@@ -612,11 +612,11 @@ fn message_vectors() {
                     (2, 0x0B84, 3, 4)
                 );
                 assert!(s.key.is_some());
-                assert_eq!(s.frame_counter, 0x1160);
+                assert_eq!(s.frame_counter, 2000);
             }
             "evt_gp_frame_toggle" => {
                 let e: EvtGpFrame = rt(&m, &whole);
-                assert_eq!(e.gpd_id, GpdId::SrcId(0x293C_9879));
+                assert_eq!(e.gpd_id, GpdId::SrcId(0x6A2B_3E41));
                 assert_eq!(
                     (e.origin, e.result, e.command_id, e.proxy_nwk, e.rssi),
                     (1, 1, 0x22, 0xFFFF, -48)
@@ -627,7 +627,7 @@ fn message_vectors() {
                 let r: GpPairingConfiguration = rt(&m, &whole);
                 assert_eq!(r.dst, fields.at("dst").int() as u16);
                 assert_eq!(r.actions as u64, fields.at("actions").u64());
-                assert_eq!(r.gpd_id, GpdId::SrcId(0x7A6B_9879));
+                assert_eq!(r.gpd_id, GpdId::SrcId(0x7C1D_3E41));
                 assert_eq!(
                     r.communication_mode as u64,
                     fields.at("communication_mode").u64()
@@ -672,22 +672,22 @@ fn message_vectors() {
                     fields.at("communication_mode").u64()
                 );
                 assert_eq!(r.sink_ieee, ieee_be("0102030405060708"));
-                assert_eq!((r.sink_nwk, r.frame_counter), (0x7C87, 10));
+                assert_eq!((r.sink_nwk, r.frame_counter), (0x6A1D, 10));
             }
             "gp_translation_request" => {
                 let r: GpTranslationRequest = rt(&m, &whole);
-                assert_eq!((r.dst, r.start_index), (0x7C87, 0));
+                assert_eq!((r.dst, r.start_index), (0x6A1D, 0));
             }
             "gp_remote_sink_table_request" => {
                 let r: GpRemoteSinkTableRequest = rt(&m, &whole);
-                assert_eq!((r.dst, r.index), (0x7C87, 0xFF));
-                assert_eq!(r.gpd_id, GpdId::SrcId(0x7A6B_9879));
+                assert_eq!((r.dst, r.index), (0x6A1D, 0xFF));
+                assert_eq!(r.gpd_id, GpdId::SrcId(0x7C1D_3E41));
             }
             "evt_gp_remote_status" => {
                 let e: EvtGpRemoteStatus = rt(&m, &whole);
                 assert_eq!(
                     (e.src_nwk, e.zcl_tsn, e.command_id, e.zcl_status),
-                    (0x7C87, 5, 0x09, 0)
+                    (0x6A1D, 5, 0x09, 0)
                 );
             }
             "evt_gp_remote_translation_table" => {
@@ -702,7 +702,7 @@ fn message_vectors() {
                     let Record::GpTranslation(t) = record else {
                         panic!("not R_GP_TRANSLATION")
                     };
-                    assert_eq!(t.gpd_id, GpdId::SrcId(0x7A6B_9879));
+                    assert_eq!(t.gpd_id, GpdId::SrcId(0x7C1D_3E41));
                 }
             }
             "evt_gp_app_description" => {

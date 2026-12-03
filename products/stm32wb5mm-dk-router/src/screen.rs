@@ -315,8 +315,8 @@ mod tests {
     fn online() -> NetworkSnapshot {
         NetworkSnapshot {
             state: State::Online,
-            short_address: 0xC1E6,
-            pan_id: 0xDFE9,
+            short_address: 0x4C3B,
+            pan_id: 0x5A3C,
             channel: 15,
             extended_pan_id: [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
             parent: Some((0x0000, 255)),
@@ -342,8 +342,8 @@ mod tests {
         assert_eq!(
             text(&lines),
             [
-                "ZR ONLINE 0xC1E6",
-                "PAN 0xDFE9 ch 15",
+                "ZR ONLINE 0x4C3B",
+                "PAN 0x5A3C ch 15",
                 "X 1122334455667788",
                 "par 0x0000 lqi 255",
                 "nb 3 ch 1 rt 2",
@@ -358,7 +358,7 @@ mod tests {
         assert_eq!(
             text(&lines),
             [
-                "TRAFFIC  0xC1E6",
+                "TRAFFIC  0x4C3B",
                 "tx ok 442",
                 "noack 0 cca 8 o 0",
                 "ind 4/5 rxdrop 1",

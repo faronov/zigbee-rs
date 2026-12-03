@@ -277,7 +277,7 @@ not redundant):
   - measured dwell remains within a few hundred 24 MHz ticks of
     `0x32A000`.
 - tc32-45 association: first logical attempt succeeded, status `0`, assigned
-  short address `0x575E`, 16/16 post-association polls ACKed, and 1/1
+  a short address, 16/16 post-association polls ACKed, and 1/1
   short-addressed unicast ACKed.
 - Large-image stress after the TX→RX and CSMA fixes:
   - association succeeded on the first logical attempt;

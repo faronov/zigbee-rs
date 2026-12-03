@@ -1471,7 +1471,7 @@ fn keyless(ieee: [u8; 8], nwk: u16, child: bool) -> Vec<u8> {
 #[test]
 fn restoring_an_ezsp_backup_derives_the_hashed_link_keys() {
     setup!(ncp, host, port, platform, pipe, log, now, exchange);
-    let form = host.request(&form_request(0x9BBF, 1 << 20));
+    let form = host.request(&form_request(0x4D2E, 1 << 20));
     exchange!();
     assert_eq!(host.response(form).status(), 0);
     let begin = host.request(&BkpExportBegin { flags: 0x03 });
@@ -1495,7 +1495,7 @@ fn restoring_an_ezsp_backup_derives_the_hashed_link_keys() {
         &stream,
         &[
             tlv(&Record::EzspHashedTclk(EZSP_ROOT)),
-            keyless(DEVICE_IEEE, 0x12D2, true),
+            keyless(DEVICE_IEEE, 0x3C5B, true),
             keyless(ROUTER_IEEE, 0x5D01, false),
         ],
     );
@@ -1520,7 +1520,7 @@ fn restoring_an_ezsp_backup_derives_the_hashed_link_keys() {
 
     // Both devices are known with the key their EmberZNet Trust Center
     // derived for them; the child keeps its parent and address.
-    for (ieee, nwk, child) in [(DEVICE_IEEE, 0x12D2, true), (ROUTER_IEEE, 0x5D01, false)] {
+    for (ieee, nwk, child) in [(DEVICE_IEEE, 0x3C5B, true), (ROUTER_IEEE, 0x5D01, false)] {
         let view = (0..)
             .map_while(|index| port.device(index))
             .find(|view| view.ieee == ieee)
@@ -1606,7 +1606,7 @@ fn a_keyless_restored_child_is_known_without_a_root() {
     exchange!();
     assert_eq!(host.response(leave).status(), 0);
 
-    let backup = with_records(&stream, &[keyless(DEVICE_IEEE, 0x12D2, true)]);
+    let backup = with_records(&stream, &[keyless(DEVICE_IEEE, 0x3C5B, true)]);
     let restore = host.request(&BkpRestoreBegin {
         flags: 0,
         nwk_margin: 0,
@@ -1629,7 +1629,7 @@ fn a_keyless_restored_child_is_known_without_a_root() {
     let view = port.device(0).expect("restored child");
     assert_eq!(
         (view.ieee, view.nwk, view.child),
-        (DEVICE_IEEE, Some(0x12D2), Some((0x80, 8)))
+        (DEVICE_IEEE, Some(0x3C5B), Some((0x80, 8)))
     );
     assert_eq!(view.link, None);
     assert!(port.device(1).is_none(), "listed once");
@@ -3549,7 +3549,7 @@ fn exported_link(stream: &[u8], ieee: [u8; 8]) -> Option<(Vec<u8>, u8, u8)> {
 fn a_legacy_device_keeps_the_global_key_through_backup_and_restore() {
     use zigbee_bdb::trust_center::{TrustCenterKeyAttributes, TrustCenterKeyOrigin};
     const GLOBAL: [u8; 16] = *b"ZigBeeAlliance09";
-    const LEGACY: [u8; 8] = [0xC7, 0x42, 0xEE, 0x22, 0x00, 0x4B, 0x12, 0x00];
+    const LEGACY: [u8; 8] = [0x5D, 0x5C, 0x5B, 0x5A, 0x00, 0x4B, 0x12, 0x00];
     const BOGUS: [u8; 8] = [0x31; 8];
     setup!(ncp, host, port, platform, pipe, log, now, exchange);
     let form = host.request(&form_request(0x5EA7, 1 << 15));

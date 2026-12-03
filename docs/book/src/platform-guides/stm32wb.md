@@ -521,7 +521,7 @@ HSE tuning on the Nucleo-WB55 (2026-11-21):
   `hse_tuning` 20); `RCC_HSECR` read 0x30 (HSETUNE 0) under the old image
   and after a reset, and 0x1430 (HSETUNE 20) after the new image booted;
 - the image logged `HSE tuning 20 from OTP (was 0, reads 1/1)` on four
-  boots, resumed at 0x97CC without a rescan and kept answering ZHA reads.
+  boots, resumed at its address without a rescan and kept answering ZHA reads.
   An earlier build that checked only one read-back logged a rejection on
   one boot although a debugger then read HSETUNE 20; the HAL now polls;
 - Link Status timing over two 30-minute captures, against the host clock:

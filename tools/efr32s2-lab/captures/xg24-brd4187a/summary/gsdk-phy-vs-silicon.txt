@@ -2,7 +2,7 @@
 # sl_rail_ieee802154_config_{39,38M4}MHz.c, Copyright 2019 Silicon Laboratories Inc.,
 # SPDX-License-Identifier: Zlib.
 # GSDK 4.5.0 sl_rail_ieee802154_config_39MHz.c applied to the register-map reset values,
-# compared with the captured RX state on channel 26 (raw/cap1.tar.xz, rx-ch26).
+# compared with the captured RX state on channel 26 (campaign cap1, rx-ch26).
 # Differences are per-state (RX analog values), per-channel (SRCCHF, DIGMIXCTRL;
 # GSDK holds the channel-11 values), or set by RAIL at run time (AGC.CTRL0/1
 # RSSI shift, FRC.CTRL/WCNTCMP0, ADFSM0, SYNTH.LPFCTRL2RX/TX, RAC.SYNTHREGCTRL,

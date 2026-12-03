@@ -219,8 +219,7 @@ impl Ccfg {
 mod tests {
     use super::*;
 
-    /// The CCFG read from the lab Sonoff ZBDongle-P (Z-Stack image,
-    /// `cc2652p-00124b0020cd1d7d-backup/backup.json`).
+    /// The CCFG read from the lab Sonoff ZBDongle-P (Z-Stack image).
     const SONOFF_ZBDONGLE_P: [u32; WORDS] = [
         0x0180_0000,
         0xFFC0_0010,

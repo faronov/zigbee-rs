@@ -578,7 +578,7 @@ mod tests {
     /// longest frame, and refilling the frame clears the flag.
     #[test]
     fn the_poll_ack_flag_rides_in_the_length_byte() {
-        let poll = [0x63, 0x88, 0x42, 0x62, 0x1A, 0x00, 0x00, 0xD2, 0x12, 0x04];
+        let poll = [0x63, 0x88, 0x42, 0x62, 0x1A, 0x00, 0x00, 0x5B, 0x3C, 0x04];
         let mut frame = PhyRxFrame::from_slice(&poll, 200).unwrap();
         assert!(!frame.acked_without_frame_pending());
         frame.set_acked_without_frame_pending(true);

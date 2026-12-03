@@ -1172,8 +1172,8 @@ mod tests {
 
     const PAN: u16 = 0x1A62;
     const OWN_SHORT: u16 = 0x0000;
-    const OWN_EXT: u64 = 0x842E_14FF_FE40_AB35;
-    const CHILD_EXT: u64 = 0x086B_D7FF_FEC3_9012;
+    const OWN_EXT: u64 = 0x842E_14FF_FE10_1112;
+    const CHILD_EXT: u64 = 0x086B_D7FF_FE44_5566;
 
     fn filter() -> AckFilter {
         AckFilter {
@@ -1472,14 +1472,14 @@ mod tests {
         let f = filter();
         let mut table = FpTable::EMPTY;
         let mut q = empty_queue();
-        let child = FpAddress::Short(0x12D2);
-        interrupt_keeps(&mut q, &poll_short(0x12D2), &f, &table);
+        let child = FpAddress::Short(0x3C5B);
+        interrupt_keeps(&mut q, &poll_short(0x3C5B), &f, &table);
         // The response is queued after that ACK, before the stack reads
         // the stale poll.
         table.set(child, true).unwrap();
-        interrupt_keeps(&mut q, &poll_short(0x12D2), &f, &table);
-        assert_eq!(next_poll(&mut q), Some((0x12D2, true)));
-        assert_eq!(next_poll(&mut q), Some((0x12D2, false)));
+        interrupt_keeps(&mut q, &poll_short(0x3C5B), &f, &table);
+        assert_eq!(next_poll(&mut q), Some((0x3C5B, true)));
+        assert_eq!(next_poll(&mut q), Some((0x3C5B, false)));
         // Address 0 is a valid child.
         interrupt_keeps(&mut q, &poll_short(0x0000), &f, &table);
         assert_eq!(next_poll(&mut q), Some((0x0000, true)));
@@ -1494,7 +1494,7 @@ mod tests {
         assert_eq!(q.pop(&mut out), Some((len, 0xC4u8 as i8, 0)));
         // Frames that are not polls never carry the flag: a data frame
         // (ACKed with FP = 0) and a broadcast (no ACK).
-        let mut data = poll_short(0x12D2);
+        let mut data = poll_short(0x3C5B);
         data[0] = 0x61;
         interrupt_keeps(&mut q, &data, &f, &table);
         let broadcast = [0x41, 0x88, 0x01, 0x62, 0x1A, 0xFF, 0xFF, 0x01, 0x7C, 0x08];

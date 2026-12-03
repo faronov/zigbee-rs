@@ -1040,7 +1040,7 @@ mod tests {
             command_id: 0x20,
             payload: Some(&[]),
             proxy_info: ProxyInfo::Link {
-                gpp_short: 0x045B,
+                gpp_short: 0x5C06,
                 link: GppGpdLink(0xC0 | 20),
             },
         };

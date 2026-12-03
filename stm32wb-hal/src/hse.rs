@@ -298,8 +298,8 @@ mod tests {
     use super::*;
 
     /// The Nucleo-WB55 (MB1355C) lab board's factory OTP, read over SWD:
-    /// one id-0 record, BD address 00:80:E1:05:13:55, `hse_tuning` 0x14.
-    const NUCLEO_RECORD: [u8; 8] = [0x55, 0x13, 0x05, 0xE1, 0x80, 0x00, 0x14, 0x00];
+    /// one id-0 record, BD address 00:80:E1:A1:B2:C3, `hse_tuning` 0x14.
+    const NUCLEO_RECORD: [u8; 8] = [0xC3, 0xB2, 0xA1, 0xE1, 0x80, 0x00, 0x14, 0x00];
 
     fn erased() -> [u8; OTP_SIZE] {
         [0xFF; OTP_SIZE]
@@ -317,7 +317,7 @@ mod tests {
             find_id0(&otp),
             Ok(OtpId0 {
                 offset: 0,
-                bd_address: [0x55, 0x13, 0x05, 0xE1, 0x80, 0x00],
+                bd_address: [0xC3, 0xB2, 0xA1, 0xE1, 0x80, 0x00],
                 hse_tuning: 0x14,
             })
         );
@@ -332,7 +332,7 @@ mod tests {
         put(
             &mut otp,
             2,
-            [0x55, 0x13, 0x05, 0xE1, 0x80, 0x00, 0x18, 0x00],
+            [0xC3, 0xB2, 0xA1, 0xE1, 0x80, 0x00, 0x18, 0x00],
         );
         put(&mut otp, 3, [9, 9, 9, 9, 9, 9, 9, 0x02]);
         let record = find_id0(&otp).unwrap();
@@ -362,7 +362,7 @@ mod tests {
         put(
             &mut otp,
             0,
-            [0x55, 0x13, 0x05, 0xE1, 0x80, 0x00, 0x14, 0x01],
+            [0xC3, 0xB2, 0xA1, 0xE1, 0x80, 0x00, 0x14, 0x01],
         );
         put(&mut otp, 1, [0, 0, 0, 0, 0, 0, 0, 0xFE]);
         assert_eq!(find_id0(&otp), Err(OtpError::NoId0Record));

@@ -1176,11 +1176,11 @@ mod tests {
         // An extended-source association poll, as an STM32WB55 sends it while
         // its Association Response is pending at this router.
         let mut table = AckPendingTable::new();
-        let candidate = [0x9A, 0x78, 0x1B, 0x00, 0x26, 0xE1, 0x80, 0x00];
+        let candidate = [0x6F, 0x5E, 0x4D, 0x3C, 0x26, 0xE1, 0x80, 0x00];
         table
             .set(
                 AckPendingAddress::Short {
-                    pan_id: 0xDFE9,
+                    pan_id: 0x5A3C,
                     address: 0x1234,
                 },
                 true,
@@ -1189,14 +1189,14 @@ mod tests {
         table
             .set(
                 AckPendingAddress::Extended {
-                    pan_id: 0xDFE9,
+                    pan_id: 0x5A3C,
                     address: candidate,
                 },
                 true,
             )
             .unwrap();
         let mut poll = [0u8; 16];
-        poll[..7].copy_from_slice(&[0x63, 0xC8, 0x2C, 0xE9, 0xDF, 0x5B, 0x04]);
+        poll[..7].copy_from_slice(&[0x63, 0xC8, 0x2C, 0x3C, 0x5A, 0x06, 0x5C]);
         poll[7..15].copy_from_slice(&candidate);
         poll[15] = frame::CMD_ID_DATA_REQUEST;
         assert!(table.data_request_pending(&poll));
@@ -1218,9 +1218,9 @@ mod tests {
         assert!(!table.frame_pending(&longer));
         // A short-source poll never matches an extended entry, nor the
         // reverse.
-        let short_poll = frame::data_request_associated_short(5, 0xDFE9, 0x045B, 0x1234);
+        let short_poll = frame::data_request_associated_short(5, 0x5A3C, 0x5C06, 0x1234);
         assert!(table.frame_pending(&short_poll));
-        let short_miss = frame::data_request_associated_short(6, 0xDFE9, 0x045B, 0x9A78);
+        let short_miss = frame::data_request_associated_short(6, 0x5A3C, 0x5C06, 0x5E6F);
         assert!(!table.frame_pending(&short_miss));
     }
 
@@ -1256,19 +1256,19 @@ mod tests {
         let mut table = AckPendingTable::new();
         let child = AckPendingAddress::Short {
             pan_id: 0x1A62,
-            address: 0x12D2,
+            address: 0x3C5B,
         };
-        let stale = frame::data_request_associated_short(0x10, 0x1A62, 0x0000, 0x12D2);
+        let stale = frame::data_request_associated_short(0x10, 0x1A62, 0x0000, 0x3C5B);
         // Polled before the Rejoin Response was queued: FP = 0, recorded.
         assert_eq!(table.poll_ack(&stale), Some(false));
         table.set(child, true).unwrap();
-        let next = frame::data_request_associated_short(0x11, 0x1A62, 0x0000, 0x12D2);
+        let next = frame::data_request_associated_short(0x11, 0x1A62, 0x0000, 0x3C5B);
         assert_eq!(table.poll_ack(&next), Some(true));
         // Another child's poll stays FP = 0; non-polls are not decisions.
         let other = frame::data_request_associated_short(0x12, 0x1A62, 0x0000, 0x3344);
         assert_eq!(table.poll_ack(&other), Some(false));
         assert_eq!(
-            table.poll_ack(&frame::data_frame_short(0x13, 0x1A62, 0x0000, 0x12D2)),
+            table.poll_ack(&frame::data_frame_short(0x13, 0x1A62, 0x0000, 0x3C5B)),
             None
         );
         let mut secured = next;
@@ -1284,7 +1284,7 @@ mod tests {
 
     #[test]
     fn the_poll_flag_rides_in_the_length_byte_through_the_queue() {
-        let poll = frame::data_request_associated_short(0x10, 0x1A62, 0x0000, 0x12D2);
+        let poll = frame::data_request_associated_short(0x10, 0x1A62, 0x0000, 0x3C5B);
         let mut flagged = ReceivedFrame::new(&poll, 0xF0, -40);
         assert!(!flagged.acked_without_frame_pending());
         flagged.add_poll_flag(POLL_ACKED_WITHOUT_FRAME_PENDING);
@@ -1300,7 +1300,7 @@ mod tests {
         // keeps its own flag (nothing per child, nothing per slot).
         let mut queue = RxQueue::new();
         let next = ReceivedFrame::new(
-            &frame::data_request_associated_short(0x11, 0x1A62, 0x0000, 0x12D2),
+            &frame::data_request_associated_short(0x11, 0x1A62, 0x0000, 0x3C5B),
             0xF0,
             -40,
         );
@@ -1337,8 +1337,8 @@ mod tests {
         // an extended Data Request, an Association Request has source PAN
         // 0xffff and command ID 0x01.
         let association_request = [
-            0x23, 0xC8, 0x9F, 0xE9, 0xDF, 0xDF, 0xF8, 0xFF, 0xFF, 0x7C, 0xB9, 0x4C, 0x61, 0x92,
-            0x3A, 0x00, 0x00, 0x01, 0x80,
+            0x23, 0xC8, 0x9F, 0x3C, 0x5A, 0x1F, 0x6E, 0xFF, 0xFF, 0x7C, 0xB9, 0x4C, 0x0D, 0x0E,
+            0x0F, 0x00, 0x00, 0x01, 0x80,
         ];
         assert_eq!(data_request_source(&association_request), None);
 
@@ -1346,8 +1346,8 @@ mod tests {
         table
             .set(
                 AckPendingAddress::Extended {
-                    pan_id: 0xDFE9,
-                    address: [0x7C, 0xB9, 0x4C, 0x61, 0x92, 0x3A, 0x00, 0x00],
+                    pan_id: 0x5A3C,
+                    address: [0x7C, 0xB9, 0x4C, 0x0D, 0x0E, 0x0F, 0x00, 0x00],
                 },
                 true,
             )

@@ -22,7 +22,7 @@ fn sink() -> S {
         security_level: 0x00,
         ..SinkConfig::default()
     });
-    s.set_own_address(0x4A76, [1, 2, 3, 4, 5, 6, 7, 8], 0x1A62);
+    s.set_own_address(0x5B1C, [1, 2, 3, 4, 5, 6, 7, 8], 0x1A62);
     s.set_operational_channel(15);
     s
 }

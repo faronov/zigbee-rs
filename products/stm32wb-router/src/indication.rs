@@ -105,7 +105,7 @@ mod tests {
         let mut indicator = StatusIndicator::new(&STATUS_PALETTE, 0);
         let online = |identifying| RouterStatus::Online {
             archetype: NodeArchetype::ParentRouter,
-            short_address: 0xC1E6,
+            short_address: 0x4C3B,
             identifying,
         };
         indicator.set_status(online(true), 0);

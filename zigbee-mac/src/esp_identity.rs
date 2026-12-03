@@ -3,14 +3,14 @@
 //! which `esp-zigbee-sdk` uses as the device's IEEE address:
 //!
 //! ```text
-//! base MAC   60:55:F9:F6:96:88          (eFuse BLK1 MAC, bits 47..0)
+//! base MAC   60:55:F9:0A:0B:0C          (eFuse BLK1 MAC, bits 47..0; example)
 //! MAC_EXT          xx:yy                (eFuse BLK1 bits 63..56, 55..48)
-//! EUI-64     60:55:F9:xx:yy:F6:96:88    (OUI first, no U/L bit change)
+//! EUI-64     60:55:F9:xx:yy:0A:0B:0C    (OUI first, no U/L bit change)
 //! ```
 //!
 //! ESP-IDF inserts `MAC_EXT` verbatim. Espressif documents it as `ff:fe` by
 //! default, but parts with an unprogrammed field read `00:00` (the C6 lab
-//! board does), and ESP-IDF then reports `60:55:f9:00:00:f6:96:88`. This
+//! board does), and ESP-IDF then reports `60:55:f9:00:00:0a:0b:0c`. This
 //! module copies that behaviour instead of inventing a substitute, so a
 //! zigbee-rs image and an esp-zigbee-sdk image present the same identity.
 //!
@@ -47,26 +47,26 @@ mod tests {
 
     #[test]
     fn esp32c6_lab_board_matches_esp_idf_with_oui_first() {
-        // EFUSE_RD_MAC_SYS_0/1 read back from the C6 lab board over JTAG:
-        // bytes 88 96 f6 f9 55 60 00 00 (base MAC 60:55:F9:F6:96:88,
+        // EFUSE_RD_MAC_SYS_0/1 as the C6 lab board reads them over JTAG
+        // (example values): bytes 0c 0b 0a f9 55 60 00 00 (base MAC 60:55:F9:0A:0B:0C,
         // MAC_EXT unprogrammed).
-        let ieee = ieee_from_efuse_mac_words(0xF9F6_9688, 0x0000_6055);
-        // ESP-IDF esp_read_mac(ESP_MAC_IEEE802154): 60:55:f9:00:00:f6:96:88.
-        assert_eq!(display(ieee), 0x6055_F900_00F6_9688);
+        let ieee = ieee_from_efuse_mac_words(0xF90A_0B0C, 0x0000_6055);
+        // ESP-IDF esp_read_mac(ESP_MAC_IEEE802154): 60:55:f9:00:00:0a:0b:0c.
+        assert_eq!(display(ieee), 0x6055_F900_000A_0B0C);
         // Over the air the least-significant octet goes first.
-        assert_eq!(ieee, [0x88, 0x96, 0xF6, 0x00, 0x00, 0xF9, 0x55, 0x60]);
-        // The pre-fix derivation showed 88:96:f6:fe:ff:f9:55:62 in ZHA:
+        assert_eq!(ieee, [0x0C, 0x0B, 0x0A, 0x00, 0x00, 0xF9, 0x55, 0x60]);
+        // The pre-fix derivation showed 0c:0b:0a:fe:ff:f9:55:62 in ZHA:
         // byte-reversed, U/L bit flipped and a hard-coded ff:fe.
-        assert_ne!(display(ieee), 0x8896_F6FE_FFF9_5562);
+        assert_ne!(display(ieee), 0x0C0B_0AFE_FFF9_5562);
     }
 
     #[test]
     fn factory_mac_ext_ff_fe_follows_the_oui() {
-        // ESP32-H2 base MAC 10:51:DB:63:B8:CD with MAC_EXT ff:fe burned:
+        // ESP32-H2 base MAC 10:51:DB:1A:2B:3C with MAC_EXT ff:fe burned:
         // BLK1 bits 63..56 = 0xFF, bits 55..48 = 0xFE.
-        let ieee = ieee_from_efuse_mac_words(0xDB63_B8CD, 0xFFFE_1051);
-        assert_eq!(display(ieee), 0x1051_DBFF_FE63_B8CD);
-        assert_eq!(ieee, [0xCD, 0xB8, 0x63, 0xFE, 0xFF, 0xDB, 0x51, 0x10]);
+        let ieee = ieee_from_efuse_mac_words(0xDB1A_2B3C, 0xFFFE_1051);
+        assert_eq!(display(ieee), 0x1051_DBFF_FE1A_2B3C);
+        assert_eq!(ieee, [0x3C, 0x2B, 0x1A, 0xFE, 0xFF, 0xDB, 0x51, 0x10]);
     }
 
     #[test]
