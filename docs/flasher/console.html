@@ -59,8 +59,9 @@
     <h2>Which port</h2>
     <p style="margin:0">While tbr-hub (or tbr-bridge) runs, the Thread Border Router board's S3 USB port (USB2) shows
       <strong>two serial ports</strong> of the device "Thread BR H2 bridge" (manufacturer zigbee-rs-hub, USB ID
-      303A:4002). <strong>The second one is the console.</strong> The port picker shows only Espressif devices
-      (tick <em>all ports</em> below to see others):</p>
+      303A:4002). <strong>The second one is the console.</strong> The port picker shows Espressif devices and the
+      usual USB-serial bridges of ESP32 gateways (CH340/CH9102, CP210x, FTDI: the HMG-01 Plus, the Dongle Max, whose
+      only port is the console); tick <em>all ports</em> below to see others:</p>
     <ul style="margin:.4rem 0">
       <li><strong>Windows:</strong> two entries "Thread BR H2 bridge (COMx)" or "USB Serial Device (COMx)"
         ("Устройство с последовательным интерфейсом USB"); the console is usually the <em>higher</em> COM number.
@@ -68,6 +69,9 @@
       <li><strong>macOS:</strong> <code>cu.usbmodem…3</code> (console) and <code>cu.usbmodem…1</code>;
         <strong>Linux:</strong> the higher <code>/dev/ttyACM…</code>.</li>
       <li>The first port is the bridge to the H2 (bridge mode) or the JSON API (hub mode): not a console.</li>
+      <li><strong>Gateways</strong> (the hub's lite edition on the HamGeek HMG-01 Plus: "USB-SERIAL CH340"; the SONOFF
+        Dongle Max: "CP2102N USB to UART Bridge"): the board's only port is the console, at 115 200 Bd. A gateway has
+        no bridge or hub mode; <em>Reboot</em> sends <code>restart</code>.</li>
       <li><strong>"USB JTAG/serial debug unit"</strong> (303A:1001) is the S3's own USB-Serial-JTAG: the chip is in its
         ROM loader or still booting (the ROM prints <code>ESP-ROM:esp32s3-…</code>), or the hub handed the USB port
         over (<code>s3 usj</code>, a 1 200 bps touch, the flasher). A booting hub replaces it within seconds by its
@@ -97,7 +101,7 @@
     </div>
     <div class="row">
       <button data-cmd="help" disabled>help</button>
-      <button data-cmd="mode" disabled>mode</button>
+      <button data-cmd="mode" id="mode-cmd" disabled>mode</button>
       <button data-cmd="hub status" disabled>hub status</button>
       <button data-cmd="wifi" disabled>wifi</button>
       <button id="token" disabled>Read token</button>
@@ -112,8 +116,11 @@
   <section class="card">
     <h2>Set up Wi-Fi</h2>
     <p style="margin:0">Stores the credentials on the hub (<code>wifi set</code>), switches it to hub mode if it boots as
-      the bridge (<code>mode hub</code>, the S3 reboots and the page reconnects), waits for an address and reads the API
-      token. The password is only sent to the device: it is not stored by this page, not kept in the history and masked
+      the bridge (the S3: <code>mode hub</code>, the S3 reboots and the page reconnects; a gateway has no such mode),
+      waits for an address and reads the API token. On a gateway (HMG-01 Plus, Dongle Max) whose firmware speaks
+      Improv Serial (hub releases after 0.5.0) the web flasher's <em>Connect to Wi-Fi</em> step right after the
+      install does the same: the easier way. From the same releases on, a hub without a network also opens its
+      setup access point <code>zrh-&lt;board&gt;-XXXX</code> after 30 s. The password is only sent to the device: it is not stored by this page, not kept in the history and masked
       in the terminal and the log.</p>
     <div class="row" style="margin-top:.7rem">
       <label class="field">SSID<input id="ssid" autocomplete="off" spellcheck="false" disabled></label>
@@ -122,7 +129,7 @@
     </div>
     <p class="muted" style="font-size:.85rem;margin:.5rem 0 0">The console takes printable ASCII only and splits on
       spaces: the SSID must not contain spaces, the password not start or end with one or contain two in a row
-      (set such networks later in the hub's web UI). 2.4 GHz networks only (ESP32-S3).</p>
+      (set such networks later in the hub's web UI). 2.4 GHz networks only (ESP32, ESP32-S3).</p>
     <div id="wifi-result"></div>
   </section>
 
@@ -139,8 +146,13 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const BAUD = 115200;
   const ESPRESSIF = 0x303a, USJ_PID = 0x1001, HUB_PID = 0x4002;
+  // The USB-serial bridges of ESP32 gateways and DevKits: WCH CH340/CH9102 (the HMG-01 Plus's CH340C), Silicon Labs
+  // CP210x (the SONOFF Dongle Max's CP2102N), FTDI. The port picker offers them with Espressif's own ports.
+  const UART_BRIDGES = [0x1a86, 0x10c4, 0x0403];
+  const PORT_FILTERS = [ESPRESSIF, ...UART_BRIDGES].map((usbVendorId) => ({usbVendorId}));
   const kindOf = (p) => {
     const i = p.getInfo();
+    if (UART_BRIDGES.includes(i.usbVendorId)) return 'uart';
     if (i.usbVendorId !== ESPRESSIF) return 'other';
     return i.usbProductId === USJ_PID ? 'usj' : i.usbProductId === HUB_PID ? 'hub' : 'espressif';
   };
@@ -153,6 +165,10 @@
 
   let port = null, reader = null, writer = null, reading = null;
   let isConsole = false, mode = null;
+  // A gateway's console (the hub's lite edition on the HMG-01 Plus, the Dongle Max: firmware/gateway): one image,
+  // no bridge/hub mode (`mode` is an unknown command there), `restart` instead of `s3 reset`, and `wifi` answers
+  // `ethernet: …` and `wifi: up <ip>` (the S3: `wifi: up, ws://<ip>/api`).
+  let gateway = false;
   let log = '';                // terminal text, already masked
   let hold = null;             // {secret, text}: incoming text held back until the secret can be masked
   let waiters = [];            // command() callbacks fed with every received chunk
@@ -222,7 +238,9 @@
     await p.open({baudRate: BAUD});
     // USB-Serial-JTAG resets the chip on RTS without DTR: release RTS first, then DTR. The hub's TinyUSB ports keep
     // their lines untouched (the first port maps DTR/RTS to the H2's EN/BOOT in bridge mode).
-    if (kindOf(p) === 'usj') {
+    // A USB-serial bridge's DTR/RTS drive the ESP32's EN and GPIO0 (esptool's auto-reset): released the same way, so
+    // the chip runs (and is not held in reset or sent to its ROM loader).
+    if (kindOf(p) === 'usj' || kindOf(p) === 'uart') {
       try { await p.setSignals({requestToSend: false}); await p.setSignals({dataTerminalReady: false}); } catch { /* unsupported */ }
     }
     port = p;
@@ -300,8 +318,13 @@
   }
 
   async function readMode() {
-    const m = (await command('mode')).reply.match(/mode (Hub|Bridge)(?: \(once\))?, persisted (None|Some\((Hub|Bridge)\))/);
+    const {reply} = await command('mode');
+    const m = reply.match(/mode (Hub|Bridge)(?: \(once\))?, persisted (None|Some\((Hub|Bridge)\))/);
     mode = m ? m[1] : null;
+    // The gateway names the word (`unknown command "mode"`); the S3 bridge app does not and keeps `s3 reset`.
+    gateway = !m && /unknown command "mode"/.test(reply);
+    $('mode-cmd').classList.toggle('hidden', gateway);
+    $('reboot').textContent = gateway ? 'Reboot' : 'Reboot S3';
     const persisted = m ? (m[3] || 'none (bridge by default)') : null;
     // Offered whenever hub mode is not the persisted one (bridge, or `mode hub once`).
     $('hub-mode').classList.toggle('hidden', !m || m[3] === 'Hub');
@@ -323,6 +346,7 @@
           ? 'This is the S3\'s USB-Serial-JTAG ("USB JTAG/serial debug unit") and the chip is booting or sits in its ROM loader. A booting hub switches to its two "Thread BR H2 bridge" ports within seconds: click Connect again and pick the second one. If nothing else appears, the chip is in the ROM loader: press RESET (without BOOT).'
           : 'This is the S3\'s USB-Serial-JTAG ("USB JTAG/serial debug unit"), not the hub console: the hub handed the USB port over (s3 usj, a 1200 bps touch, the flasher) or the chip waits in its ROM loader. Press RESET (without BOOT), then connect to the second "Thread BR H2 bridge" port.')
         : kind === 'hub' ? 'No console prompt: this is the hub\'s first port (H2 bridge or JSON API). Disconnect and pick the other "Thread BR H2 bridge" port (Windows: the other COM number, usually the higher one).'
+        : kind === 'uart' ? 'No console prompt on this USB-serial port yet: a gateway prints its boot log for a few seconds first (and may have reset when the port opened); click Connect again. A ZRHP NCP DevKit has no text console.'
         : 'No console prompt on this port. On the Thread BR board pick the second "Thread BR H2 bridge" port; if the board was just booting, click Connect again.', 'warn');
       enable();
       return false;
@@ -336,7 +360,7 @@
   async function connect() {
     let p;
     try {
-      p = await navigator.serial.requestPort($('all-ports').checked ? {} : {filters: [{usbVendorId: ESPRESSIF}]});
+      p = await navigator.serial.requestPort($('all-ports').checked ? {} : {filters: PORT_FILTERS});
     } catch (e) {
       setStatus(`No port selected: ${e.message}`);
       return;
@@ -409,6 +433,11 @@
     return null;
   }
 
+  // The hub's address in a `wifi` reply: the S3's `wifi: up, ws://<ip>/api`, a gateway's `wifi: up <ip>` or, its
+  // uplink while Wi-Fi is the fallback (off while Ethernet has an address), `ethernet: up <ip>`. [ip, via
+  // Ethernet], or null.
+  const wifiAddress = (reply, gw) => { const m = reply.match(/up, ws:\/\/([0-9.]+)\/api/) || reply.match(/wifi: up ([0-9.]+)/); if (m) return [m[1], false]; const e = gw && reply.match(/ethernet: up ([0-9.]+)/); return e ? [e[1], true] : null; };
+
   function result(html, cls = 'note') {
     $('wifi-result').innerHTML = `<div class="${cls}">${html}</div>`;
   }
@@ -446,7 +475,7 @@
       if (!/stored/.test(set.reply)) { result(`The hub did not store them: <code>${esc(set.reply || 'no reply')}</code>`, 'danger-box'); return; }
 
       const {persisted} = await readMode();
-      if (mode !== 'Hub') {
+      if (!gateway && mode !== 'Hub') {
         result(`The hub runs as the USB bridge (persisted mode: ${esc(persisted || 'unknown')}), which has no Wi-Fi.
           Switching to hub mode with <code>mode hub</code>: the setting is kept, the S3 reboots, its USB ports disappear
           for a few seconds and this page reopens the console (keep the cable in)…`);
@@ -462,14 +491,14 @@
         }
       }
 
-      result('Waiting for the Wi-Fi connection…');
-      let ip = null, last = '';
+      result(gateway ? 'Waiting for the network (a gateway starts Wi-Fi 10 s after Ethernet has no address)…'
+        : 'Waiting for the Wi-Fi connection…');
+      let ip = null, viaEth = false, last = '';
       for (let i = 0; i < 30 && !ip; i++) {
         await sleep(i ? 2000 : 500);
         if (!isConsole) break;
         last = (await command('wifi')).reply;
-        const m = last.match(/up, ws:\/\/([0-9.]+)\/api/);
-        if (m) ip = m[1];
+        [ip, viaEth] = wifiAddress(last, gateway) || [null, false];
       }
       if (!ip) {
         result(`No Wi-Fi address yet: <code>${esc(last || 'no reply')}</code>. Check the SSID and password
@@ -478,7 +507,8 @@
       }
       const token = await readToken();
       const url = `http://${ip}/` + (token ? `#token=${encodeURIComponent(token)}` : '');
-      result(`Hub online at <strong>${esc(ip)}</strong>.<br>Open the hub: <a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>
+      result(`Hub online at <strong>${esc(ip)}</strong>${viaEth ? ` (Ethernet; the Wi-Fi credentials are stored for when
+        Ethernet has no address)` : ''}.<br>Open the hub: <a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>
         ${token ? '' : '<br>No API token yet (it is created at the first hub boot): press <em>Read token</em> later.'}
         <br><span class="muted">The link carries the API token; the hub page keeps it in that browser. Home Assistant's
         zigbee-rs-hub integration needs the same address and token.</span>`, 'ok');
@@ -511,14 +541,16 @@
     if (!(await switchToHub())) setStatus('The S3 rebooted; click Connect and pick the console port again.', 'warn');
   });
   $('reboot').addEventListener('click', async () => {
-    if (!confirm('Reboot the S3? The console disconnects and comes back after the boot.')) return;
+    if (!confirm(gateway ? 'Reboot the hub? Its console comes back after the boot.'
+      : 'Reboot the S3? The console disconnects and comes back after the boot.')) return;
     const info = port.getInfo();
     expectReboot = true;
-    await command('s3 reset', {timeout: 2000}).catch(() => {});
+    await command(gateway ? 'restart' : 's3 reset', {timeout: 2000}).catch(() => {});
     await Promise.race([reading || Promise.resolve(), sleep(10000)]);
     const back = port ? await identify() : await reconnect(info);
     expectReboot = false;
-    if (!back) setStatus('The S3 rebooted; click Connect and pick the console port again.', 'warn');
+    if (!back) setStatus(gateway ? 'The hub rebooted; click Connect if its console does not answer.'
+      : 'The S3 rebooted; click Connect and pick the console port again.', 'warn');
   });
   $('clear').addEventListener('click', () => { log = ''; $('term').textContent = ''; });
   $('download').addEventListener('click', () => {

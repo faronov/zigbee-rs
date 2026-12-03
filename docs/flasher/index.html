@@ -126,8 +126,10 @@
       </div>
       <div id="console-box" class="hidden note">
         After the install: <a href="./console/"><strong>serial console and Wi-Fi setup</strong></a> in the browser
-        (hub mode, Wi-Fi credentials, API token and the hub's address), on the second of the hub's two USB serial
-        ports.
+        (hub mode, Wi-Fi credentials, API token and the hub's address), on the hub's console port: the second of
+        the S3's two USB serial ports, or a gateway's only one (its USB-serial bridge, 115 200 Bd). A gateway
+        whose firmware speaks Improv Serial (hub releases after 0.5.0) is set up right in the install dialog
+        (<em>Connect to Wi-Fi</em>): the easier way.
       </div>
       <div id="detect-box" class="hidden note">
         <p style="margin-top:0">This board comes with different flash sizes and PSRAM types: an image for a larger flash
@@ -362,6 +364,22 @@
       ${kept ? `<p class="muted" style="font-size:.85rem">Left untouched: ${kept}.</p>` : ''}`;
   }
 
+  // Boards installed only with an erase (`erase_only`: the HMG-01 Plus lite images, the full image at 0x0): the
+  // backup comes first, over USB, as the board's own USB steps say.
+  function eraseOnlyText(board) {
+    const chip = board.chip || board.chip_family.toLowerCase().replace('-', '');
+    const steps = board.install_steps || [];
+    return `<div class="danger"><strong>Back up first: the install erases the whole chip.</strong> The board's current
+        firmware and its settings go with it; the backup is the only way back. Over USB, before you install: read
+        the flash twice and compare the two files (no output from <code>cmp</code>, "no differences encountered" from
+        <code>fc /b</code> on Windows); keep one, it holds the settings, so keep it private.
+        <pre>${esc([`esptool --chip ${chip} --port <PORT> read-flash 0 ALL backup-a.bin`,
+          `esptool --chip ${chip} --port <PORT> read-flash 0 ALL backup-b.bin`,
+          'cmp backup-a.bin backup-b.bin        # Windows: fc /b backup-a.bin backup-b.bin'].join('\n'))}</pre>
+        Then install below: the erase, then the full image at 0x0.</div>
+      ${steps.length ? `<details><summary>The same over USB, and what comes next</summary><ol>${steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol></details>` : ''}`;
+  }
+
   function render() {
     const {entry, product, release, r} = current();
     $('layout-box').classList.toggle('hidden', !entry.group);
@@ -381,7 +399,8 @@
       }
     }
     $('layout-change').innerHTML = layoutChange;
-    const forced = !!layoutChange;
+    const eraseOnly = board.erase_only === true;
+    const forced = !!layoutChange || eraseOnly;
     $('erase').disabled = forced;
     $('erase').checked = forced || userErase;
     const erase = $('erase').checked;
@@ -420,7 +439,8 @@
 
     const text = PRODUCT_TEXT[product.product] || PRODUCT_TEXT['zrhp-ncp'];
     const kept = (board.preserved || []).map((p) => `<code>${esc(p.name)}</code> at ${hex(p.offset)} (${esc(p.what)})`).join('; ');
-    $('mode-text').innerHTML = (erase ? text.erase : text.keep) + (kept && !erase ? `<p class="muted" style="font-size:.85rem">Kept: ${kept}.</p>` : '');
+    $('mode-text').innerHTML = eraseOnly ? eraseOnlyText(board)
+      : (erase ? text.erase : text.keep) + (kept && !erase ? `<p class="muted" style="font-size:.85rem">Kept: ${kept}.</p>` : '');
 
     $('connect-steps').innerHTML = [board.connect, ...(board.connect_steps || [])].filter(Boolean).map((s) => `<li>${esc(s)}</li>`).join('') +
       (manual ? '' : '<li>If no port appears or the connection fails: hold BOOT, press and release RESET, release BOOT, then try again.</li>');

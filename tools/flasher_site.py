@@ -23,9 +23,13 @@ partitions, `<board>.erase.json` erases the chip first). A board marked
 `"web_install": false` (the SONOFF Dongle Max of the hub releases: ESP Web
 Tools' erase would wipe its stock firmware) gets neither: the page lists it
 with its install steps and the release's download links, its images are
-not copied and no ESP Web Tools manifest exists for it (`"usb_erase": true`,
-the hub's HMG-01 Plus lite images: its USB lines erase the chip after the
-backup). `resolve` decides
+not copied and no ESP Web Tools manifest exists for it. A board with
+`"usb_erase": true` whose `flash` is the full image at 0x0 (the hub's
+HMG-01 Plus lite images) installs **with an erase only**: whatever its
+`web_install` (0.5.0's manifest says false, from before this rule), it gets
+the erase manifest alone (`erase_only` in releases.json; the page forces
+the erase and keeps its backup advice), its USB lines erase the chip after
+the backup. `resolve` decides
 whether the site must be rebuilt (the release set changed) and on which base
 (the revision and CI run of the live site); `live` prints the live base.
 """
@@ -143,11 +147,24 @@ def validate_manifest(manifest: dict, tag: str) -> None:
         steps = board.get("install_steps")
         if steps is not None and (not isinstance(steps, list) or not all(isinstance(x, str) for x in steps)):
             raise SiteError(f"{tag}/{bid}: install_steps must be a list of strings")
+        improv = board.get("improv")
+        if improv is not None and (not isinstance(improv, dict) or not isinstance(improv.get("wait_time", 0), int)
+                                   or not isinstance(improv.get("firmware", ""), str)):
+            raise SiteError(f"{tag}/{bid}: improv must be {{firmware, wait_time}}")
+
+
+def erase_only(board: dict) -> bool:
+    """Installed only with an erase: the whole flash image at 0x0 after the backup (`usb_erase`, a
+    `flash` of the full image alone: the hub's HMG-01 Plus lite images)."""
+    files = board.get("files", {})
+    return (board.get("usb_erase") is True and board.get("flash") == ["full"]
+            and files.get("full", {}).get("offset") == 0)
 
 
 def web_install(board: dict) -> bool:
-    """False: listed with its install steps, never installed through ESP Web Tools."""
-    return board.get("web_install", True) is not False
+    """False: listed with its install steps, never installed through ESP Web Tools. An erase-only board
+    is installed whatever its `web_install`."""
+    return board.get("web_install", True) is not False or erase_only(board)
 
 
 def esp_web_tools_manifest(manifest: dict, board: dict, erase: bool) -> dict:
@@ -275,7 +292,7 @@ def cmd_fetch(args: argparse.Namespace) -> None:
                         if len(data) != item["size"] or hashlib.sha256(data).hexdigest() != item["sha256"]:
                             raise SiteError(f"{tag}: {item['name']} does not match release-manifest.json")
                         target.write_bytes(data)
-                for mode in ("update", "erase"):
+                for mode in ("erase",) if erase_only(board) else ("update", "erase"):
                     name = f"{board['id']}.{mode}.json"
                     (directory / name).write_text(json.dumps(
                         esp_web_tools_manifest(manifest, board, mode == "erase"), indent=2) + "\n")
@@ -286,6 +303,7 @@ def cmd_fetch(args: argparse.Namespace) -> None:
             boards.append({
                 **{k: v for k, v in board.items() if k not in ("files", "fw_update")},
                 "web_install": web_install(board),
+                "erase_only": erase_only(board),
                 "files": files,
                 "fw_update": fw and {**fw, "download": downloads.get(fw["file"]["name"])},
                 "manifests": manifests,
@@ -335,6 +353,8 @@ def cmd_check(args: argparse.Namespace) -> None:
                         raise SiteError(f"{release['tag']}/{board['id']}: ESP Web Tools manifest for a board "
                                         "without web install")
                     continue
+                if board.get("erase_only") and set(board["manifests"]) != {"erase"}:
+                    raise SiteError(f"{release['tag']}/{board['id']}: an erase-only board with an update manifest")
                 for mode, rel in board["manifests"].items():
                     path = root / rel
                     manifest = json.loads(path.read_text())

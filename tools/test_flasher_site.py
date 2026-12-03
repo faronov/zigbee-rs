@@ -1,4 +1,5 @@
 import hashlib
+import subprocess
 import importlib.util
 import json
 from pathlib import Path
@@ -86,6 +87,28 @@ def hub_release_with_dongle(tag, version, *, published):
     return tag, (m, assets, pre, published)
 
 
+def hub_release_with_lite(tag, version, *, published, web_install=False, improv=None):
+    """A hub release with the HMG-01 Plus lite image: the full image at 0x0 after an erase (`usb_erase`); 0.5.0's
+    manifest says `web_install: false` (from before erase-only installs)."""
+    tag, (m, assets, pre, published) = release(tag, version, published=published)
+    m["product"], m["name"] = "zigbee-rs-hub", "zigbee-rs hub"
+    lite = {"full": (0x0, b"\xe9lite-full" + b"\xff" * 64), "app": (0xF0000, b"\xe9lite-app")}
+    files = {role: {"name": f"zrh-lite-znp-{version}-{role}.bin", "offset": off, "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest()} for role, (off, data) in lite.items()}
+    board = {
+        "id": "hmg01-plus-znp", "title": "HamGeek HMG-01 Plus", "product": "zigbee-rs-hub", "firmware": "zrh-lite-znp",
+        "chip": "esp32", "chip_family": "ESP32", "flash_size": "4MB", "layout": "lite-4mb",
+        "app_version": f"zrh-lite-znp-{version}", "experimental": True, "web_install": web_install, "usb_erase": True,
+        "install_steps": ["Back up the whole flash first."], "files": files, "flash": ["full"], "fw_update": None,
+    }
+    if improv is not None:
+        board["improv"] = improv
+    m["boards"].append(board)
+    assets.update({files[role]["name"]: data for role, (_, data) in lite.items()})
+    assets["release-manifest.json"] = json.dumps(m).encode()
+    return tag, (m, assets, pre, published)
+
+
 class FlasherSiteTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -153,6 +176,76 @@ class FlasherSiteTests(unittest.TestCase):
         bad["boards"][1]["usb_erase"] = "yes"
         with self.assertRaisesRegex(SITE.SiteError, "usb_erase must be true or false"):
             SITE.validate_manifest(bad, tag)
+
+    def test_usb_erase_board_installs_with_an_erase_only(self):
+        # 0.5.0's manifest (web_install false) and a later one (true) install the same way: the erase manifest alone.
+        for web, improv in ((False, None), (True, {"firmware": "zrh-lite-znp", "wait_time": 20})):
+            with self.subTest(web_install=web):
+                out, index = self.fetch([hub_release_with_lite("ncp-v0.5.0", "0.5.0", published="2026-12-01T10:00:00Z",
+                                                               web_install=web, improv=improv)])
+                lite = index["products"][0]["releases"][0]["boards"][1]
+                self.assertIs(lite["web_install"], True)
+                self.assertIs(lite["erase_only"], True)
+                self.assertEqual(set(lite["manifests"]), {"erase"})
+                erase = json.loads((out / lite["manifests"]["erase"]).read_text())
+                # A name no running firmware reports and no prompt: ESP Web Tools always erases first.
+                self.assertFalse(erase["new_install_prompt_erase"])
+                self.assertTrue(erase["name"].endswith("(erase)"))
+                self.assertEqual(erase["builds"], [{"chipFamily": "ESP32", "parts": [{"path": "zrh-lite-znp-0.5.0-full.bin", "offset": 0}]}])
+                self.assertEqual(erase["new_install_improv_wait_time"], 20 if improv else 0)
+                self.assertTrue((out / "releases/ncp-v0.5.0/zrh-lite-znp-0.5.0-full.bin").is_file())
+                self.assertFalse((out / "releases/ncp-v0.5.0/hmg01-plus-znp.update.json").exists())
+                self.assertIs(index["products"][0]["releases"][0]["boards"][0]["erase_only"], False)
+                SITE.cmd_check(mock.Mock(dir=str(out)))
+                # An update manifest for it (one without the erase) fails the check.
+                index["products"][0]["releases"][0]["boards"][1]["manifests"]["update"] = lite["manifests"]["erase"]
+                (out / "releases.json").write_text(json.dumps(index))
+                with self.assertRaisesRegex(SITE.SiteError, "erase-only board with an update manifest"):
+                    SITE.cmd_check(mock.Mock(dir=str(out)))
+        # Only the full image at 0x0 makes a board erase-only; the Dongle Max stays without web install.
+        self.assertFalse(SITE.erase_only({"usb_erase": True, "flash": ["app"], "files": {"app": {"offset": 0xF0000}}}))
+        self.assertFalse(SITE.web_install({"web_install": False, "flash": ["app"], "files": {}}))
+        tag, (m, *_rest) = hub_release_with_lite("ncp-v0.5.0", "0.5.0", published="2026-12-01T10:00:00Z", improv={"wait_time": "20"})
+        with self.assertRaisesRegex(SITE.SiteError, "improv must be"):
+            SITE.validate_manifest(m, tag)
+
+    def test_pages_install_erase_only_boards_and_see_usb_serial_bridges(self):
+        page = (ROOT / "docs/flasher/index.html").read_text()
+        # The erase is forced for an erase-only board and its backup advice shown instead of keep/erase.
+        self.assertIn("const eraseOnly = board.erase_only === true;", page)
+        self.assertIn("const forced = !!layoutChange || eraseOnly;", page)
+        self.assertIn("Back up first: the install erases the whole chip.", page)
+        console = (ROOT / "docs/flasher/console.html").read_text()
+        # The port picker offers Espressif's ports and the common USB-serial bridges (CH340/CH9102, CP210x, FTDI).
+        self.assertIn("const UART_BRIDGES = [0x1a86, 0x10c4, 0x0403];", console)
+        self.assertIn("const PORT_FILTERS = [ESPRESSIF, ...UART_BRIDGES]", console)
+        self.assertIn("{filters: PORT_FILTERS}", console)
+        self.assertNotIn("{filters: [{usbVendorId: ESPRESSIF}]}", console)
+        # The backup the erase-only install asks for: twice, then compared.
+        for want in ("read-flash 0 ALL backup-a.bin", "read-flash 0 ALL backup-b.bin", "cmp backup-a.bin backup-b.bin",
+                     "fc /b backup-a.bin backup-b.bin"):
+            self.assertIn(want, page)
+
+    def test_console_sets_up_a_gateway(self):
+        console = (ROOT / "docs/flasher/console.html").read_text()
+        # A gateway's console (no `mode` command): no hub-mode switch, `restart` to reboot.
+        self.assertIn("gateway = !m && /unknown command \"mode\"/.test(reply);", console)
+        self.assertIn("if (!gateway && mode !== 'Hub') {", console)
+        self.assertIn("command(gateway ? 'restart' : 's3 reset'", console)
+        line = next(l.strip() for l in console.splitlines() if l.strip().startswith("const wifiAddress"))
+        js = line + """
+const eq=(a,b)=>{a=JSON.stringify(a);b=JSON.stringify(b);if(a!==b)throw new Error(a+" != "+b)};
+eq(wifiAddress("wifi: up, ws://192.0.2.10/api\\r\\n", false), ["192.0.2.10", false]);
+eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: up 192.0.2.11\\r\\n", true), ["192.0.2.11", false]);
+eq(wifiAddress("ethernet: up 192.0.2.12\\r\\nwifi: off (Ethernet up)\\r\\n", true), ["192.0.2.12", true]);
+eq(wifiAddress("ethernet: up 192.0.2.12\\r\\n", false), null);
+eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: connecting to \\"home\\"\\r\\n", true), null);
+"""
+        try:
+            run = subprocess.run(["node", "-e", js], capture_output=True, text=True)
+        except FileNotFoundError:
+            self.skipTest("node is not installed")
+        self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_keeps_the_newest_releases_and_skips_releases_without_manifest(self):
         out, index = self.fetch([
