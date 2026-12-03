@@ -104,7 +104,7 @@ On 2026-11-13 a signed TEST-ONLY build (`light-sleep,signed-ota`, built with
 - `slot 1 verified`, `otadata` sector 1 seq 2, reboot into `ota_1`;
 - pending verify, then `running image confirmed` after the resume, with no
   rejoin;
-- the same NWK address `0xFA41` and forward-only frame counters.
+- the same NWK address and forward-only frame counters.
 
 Details and observations are in
 [the bootloader results](../../docs/book/src/advanced/bootloader.md#esp32-c6-signed-zha-ota-2026-11-13).

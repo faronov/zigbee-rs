@@ -514,8 +514,8 @@ mod tests {
         let mut state = PersistentSecurityState::empty();
         state.commissioned = true;
         state.extended_pan_id = [0xE2; 8];
-        state.pan_id = 0x9BBF;
-        state.ieee_address = [0x03, 0x4D, 0x5D, 0xFE, 0xFF, 0xE8, 0xE8, 0xB0];
+        state.pan_id = 0x4D2E;
+        state.ieee_address = [0x0C, 0x0B, 0x0A, 0xFE, 0xFF, 0xE8, 0xE8, 0xB0];
         state.channel = 25;
         // The coordinator of the network it formed.
         state.short_address = 0x0000;

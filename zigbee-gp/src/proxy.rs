@@ -3111,28 +3111,28 @@ mod tests {
     fn repeated_pairing_does_not_rewrite_the_table() {
         const S: u32 = DEFAULT_COUNTER_PERSIST_STRIDE;
         // ZHA sends the same GP Pairing for every commissioning GPDF.
-        let mut p = batched_proxy(1176);
-        let fx = pair(&mut p, &zha_pairing(1176));
+        let mut p = batched_proxy(1000);
+        let fx = pair(&mut p, &zha_pairing(1000));
         assert!(fx.groups.is_empty());
         assert!(!p.take_dirty(), "identical pairing");
         // Counter-only changes follow the persistence stride.
-        pair(&mut p, &zha_pairing(1177));
-        pair(&mut p, &zha_pairing(1178));
+        pair(&mut p, &zha_pairing(1001));
+        pair(&mut p, &zha_pairing(1002));
         assert!(!p.take_dirty(), "counter +2");
-        assert_eq!(p.entries()[0].frame_counter, 1178);
-        pair(&mut p, &zha_pairing(1176 + S - 1));
+        assert_eq!(p.entries()[0].frame_counter, 1002);
+        pair(&mut p, &zha_pairing(1000 + S - 1));
         assert!(!p.take_dirty(), "counter +stride-1");
-        pair(&mut p, &zha_pairing(1176 + S));
+        pair(&mut p, &zha_pairing(1000 + S));
         assert!(p.take_dirty(), "counter +stride since the last write");
-        pair(&mut p, &zha_pairing(1176 + S + 1));
+        pair(&mut p, &zha_pairing(1000 + S + 1));
         assert!(!p.take_dirty(), "stride restarts at the written value");
         // GPDFs and Pairings share the stride.
         let mut aes = SoftwareAesProvider;
-        let raw = secure_off(1176 + 2 * S - 1, false);
+        let raw = secure_off(1000 + 2 * S - 1, false);
         let f = parse(&raw, 0, None).unwrap();
         p.on_gpdf(&mut aes, &f, GppGpdLink(0), 0);
         assert!(!p.take_dirty(), "GPDF +stride-1");
-        pair(&mut p, &zha_pairing(1176 + 2 * S));
+        pair(&mut p, &zha_pairing(1000 + 2 * S));
         assert!(p.take_dirty(), "pairing completes the stride");
     }
 

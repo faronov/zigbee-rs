@@ -11,7 +11,7 @@ fn request() -> GpPairingConfiguration<'static> {
     GpPairingConfiguration {
         dst: 0x7C87,
         actions: 0x0A,
-        gpd_id: ZGpdId::SrcId(0x7A6B_9879),
+        gpd_id: ZGpdId::SrcId(0x7C1D_3E41),
         device_id: 0x02,
         communication_mode: 1,
         flags: pairing_config_flags::SECURITY
@@ -41,7 +41,7 @@ fn pairing_configuration_maps_to_the_gp_command() {
     let n = pairing_configuration(&request(), &mut out).unwrap();
     let pc = PairingConfiguration::decode(&out[..n]).unwrap();
     assert_eq!(pc.actions, 0x0A);
-    assert_eq!(pc.gpd_id, GpdId::SrcId(0x7A6B_9879));
+    assert_eq!(pc.gpd_id, GpdId::SrcId(0x7C1D_3E41));
     assert_eq!(pc.communication_mode, CommunicationMode::DerivedGroupcast);
     assert_eq!(pc.frame_counter, Some(10));
     let s = pc.security.unwrap();
@@ -136,7 +136,7 @@ fn send_pairing_maps_flags_and_sink_addressing() {
             | send_pairing_flags::KEY
             | send_pairing_flags::FRAME_COUNTER
             | send_pairing_flags::MAC_SEQ_CAPABLE,
-        gpd_id: ZGpdId::SrcId(0x7A6B_9879),
+        gpd_id: ZGpdId::SrcId(0x7C1D_3E41),
         communication_mode: 3,
         security_level: 3,
         key_type: 4,

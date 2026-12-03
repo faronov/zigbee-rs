@@ -21,7 +21,7 @@ use crate::role::Router;
 
 const ROUTER_IEEE: IeeeAddress = [1, 2, 3, 4, 5, 6, 7, 8];
 const NETWORK_KEY: [u8; 16] = [0x55; 16];
-const SRC: u32 = 0x293C_9879;
+const SRC: u32 = 0x6A2B_3E41;
 const RX_END_US: u32 = 4_000_000;
 
 fn block_on<F: Future>(future: F) -> F::Output {

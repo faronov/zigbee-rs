@@ -453,7 +453,7 @@ mod tests {
     #[test]
     fn journals_without_translations_keep_the_old_format_and_migrate() {
         let mut live = sink();
-        pair(&mut live, 0x7A6B_9879, (0xFE, &[]));
+        pair(&mut live, 0x7C1D_3E41, (0xFE, &[]));
         let mut store = journal(empty_flash());
         store.store(&snapshot(&live)).unwrap();
         let (flash, record) = record(store);
@@ -482,10 +482,10 @@ mod tests {
     #[test]
     fn translations_and_paired_endpoints_round_trip() {
         let mut live = sink();
-        pair(&mut live, 0x7A6B_9879, (0xFE, &[]));
+        pair(&mut live, 0x7C1D_3E41, (0xFE, &[]));
         pair(&mut live, 0x1111_2222, (2, &[2, 3]));
         pair(&mut live, 0x3333_4444, (0, &[]));
-        translate(&mut live, 0x7A6B_9879, 2, 0x02);
+        translate(&mut live, 0x7C1D_3E41, 2, 0x02);
         translate(&mut live, 0x1111_2222, 3, 0x00);
         let mut store = journal(empty_flash());
         store.store(&snapshot(&live)).unwrap();
@@ -520,8 +520,8 @@ mod tests {
     #[test]
     fn translation_changes_are_structural_counter_changes_are_not() {
         let mut live = sink();
-        pair(&mut live, 0x7A6B_9879, (0xFE, &[]));
-        translate(&mut live, 0x7A6B_9879, 2, 0x02);
+        pair(&mut live, 0x7C1D_3E41, (0xFE, &[]));
+        translate(&mut live, 0x7C1D_3E41, 2, 0x02);
         let mut journal = journal(empty_flash());
         let first = snapshot(&live);
         journal.store(&first).unwrap();
@@ -530,7 +530,7 @@ mod tests {
         moved.frame_counter = 500;
         let mut bumped = sink();
         bumped.restore(moved).unwrap();
-        translate(&mut bumped, 0x7A6B_9879, 2, 0x02);
+        translate(&mut bumped, 0x7C1D_3E41, 2, 0x02);
         journal.store(&snapshot(&bumped)).unwrap();
         let mut flash = journal.into_storage();
         let mut slot = [0u8; 4];
@@ -540,7 +540,7 @@ mod tests {
         let loaded = load(&mut journal);
         assert_eq!(loaded.translation_tail(), first.translation_tail());
         // Another translation: a full pair in the next slots.
-        translate(&mut bumped, 0x7A6B_9879, 2, 0x00);
+        translate(&mut bumped, 0x7C1D_3E41, 2, 0x00);
         journal.store(&snapshot(&bumped)).unwrap();
         let mut flash = journal.into_storage();
         let mut magic = [0u8; 4];
@@ -556,12 +556,12 @@ mod tests {
     #[test]
     fn interrupted_write_keeps_the_previous_translations() {
         let mut live = sink();
-        pair(&mut live, 0x7A6B_9879, (0xFE, &[]));
-        translate(&mut live, 0x7A6B_9879, 2, 0x02);
+        pair(&mut live, 0x7C1D_3E41, (0xFE, &[]));
+        translate(&mut live, 0x7C1D_3E41, 2, 0x02);
         let mut journal = journal(empty_flash());
         let first = snapshot(&live);
         journal.store(&first).unwrap();
-        translate(&mut live, 0x7A6B_9879, 2, 0x01);
+        translate(&mut live, 0x7C1D_3E41, 2, 0x01);
         let mut flash = journal.into_storage();
         flash.programs_left = Some(1);
         let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
@@ -579,8 +579,8 @@ mod tests {
     #[test]
     fn unknown_sections_are_ignored() {
         let mut live = sink();
-        pair(&mut live, 0x7A6B_9879, (0xFE, &[]));
-        translate(&mut live, 0x7A6B_9879, 2, 0x02);
+        pair(&mut live, 0x7C1D_3E41, (0xFE, &[]));
+        translate(&mut live, 0x7C1D_3E41, 2, 0x02);
         let snapshot = snapshot(&live);
         let tail = snapshot.translation_tail();
         let mut record = [0xFFu8; GP_PROXY_JOURNAL_SLOT_SIZE];

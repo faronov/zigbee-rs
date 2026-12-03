@@ -32,8 +32,8 @@ use zigbee_gp::types::GpdId;
 use super::App;
 use esp32_zigbee_devkit_product as product;
 
-/// The lab GPD: the EFR32MG22 GP switch.
-const GPD: GpdId = GpdId::SrcId(0x7A6B_9879);
+/// The lab GPD (the EFR32MG22 GP switch): set its SrcID here before building.
+const GPD: GpdId = GpdId::SrcId(0x7C1D_3E41);
 /// GPD Toggle.
 const GPD_TOGGLE: u8 = 0x22;
 /// Let the stack resume and restore the GP journal first (seconds after

@@ -1177,8 +1177,8 @@ mod tests {
     fn association_request_uses_unassociated_source_pan() {
         let frame = build_association_request(
             0x42,
-            &MacAddress::Short(PanId(0xDFE9), ShortAddress(0x0000)),
-            &[0x29, 0x34, 0x36, 0x39, 0x33, 0x4E, 0x55, 0x02],
+            &MacAddress::Short(PanId(0x5A3C), ShortAddress(0x0000)),
+            &[0x29, 0x24, 0x23, 0x22, 0x21, 0x4E, 0x55, 0x02],
             &CapabilityInfo {
                 rx_on_when_idle: false,
                 allocate_address: true,
@@ -1189,7 +1189,7 @@ mod tests {
         assert_eq!(
             frame.as_slice(),
             [
-                0x23, 0xC8, 0x42, 0xE9, 0xDF, 0x00, 0x00, 0xFF, 0xFF, 0x29, 0x34, 0x36, 0x39, 0x33,
+                0x23, 0xC8, 0x42, 0x3C, 0x5A, 0x00, 0x00, 0xFF, 0xFF, 0x29, 0x24, 0x23, 0x22, 0x21,
                 0x4E, 0x55, 0x02, 0x01, 0x80,
             ]
         );
@@ -1362,7 +1362,7 @@ mod tests {
     fn parses_full_zigbee_beacon_at_correct_payload_offset() {
         let frame = [
             0x00, 0x80, 0x55, // beacon + sequence
-            0xE9, 0xDF, 0x2D, 0x7D, // source PAN and coordinator
+            0x3C, 0x5A, 0x4B, 0x3C, // source PAN and coordinator
             0xFF, 0xCF, // superframe
             0x00, // no GTS
             0x00, // no pending addresses
@@ -1375,7 +1375,7 @@ mod tests {
         let descriptor = parse_beacon(15, &frame, 200).unwrap();
         assert_eq!(
             descriptor.coord_address,
-            MacAddress::Short(PanId(0xDFE9), ShortAddress(0x7D2D))
+            MacAddress::Short(PanId(0x5A3C), ShortAddress(0x3C4B))
         );
         assert_eq!(descriptor.zigbee_beacon.protocol_id, 0);
         assert_eq!(descriptor.zigbee_beacon.stack_profile, 2);
@@ -1409,9 +1409,9 @@ mod tests {
 
     #[test]
     fn address_filter_accepts_our_unicast_and_broadcasts() {
-        let our_pan = PanId(0xDFE9);
-        let our_short = ShortAddress(0x167E);
-        let our_ieee: IeeeAddress = [0x62, 0x55, 0xF9, 0xFF, 0xFE, 0xF6, 0x96, 0x88];
+        let our_pan = PanId(0x5A3C);
+        let our_short = ShortAddress(0x2E71);
+        let our_ieee: IeeeAddress = [0x62, 0x55, 0xF9, 0xFF, 0xFE, 0x0A, 0x0B, 0x0C];
 
         for accepted in [
             MacAddress::Short(our_pan, our_short),
@@ -1428,7 +1428,7 @@ mod tests {
         }
 
         for rejected in [
-            MacAddress::Short(our_pan, ShortAddress(0x1F0F)),
+            MacAddress::Short(our_pan, ShortAddress(0x3F1A)),
             // These are Zigbee NWK broadcasts, not MAC broadcasts.
             MacAddress::Short(our_pan, ShortAddress(0xFFFD)),
             MacAddress::Short(our_pan, ShortAddress(0xFFFC)),
@@ -1444,18 +1444,18 @@ mod tests {
 
     #[test]
     fn unassociated_node_does_not_claim_short_broadcast_as_unicast() {
-        let our_ieee: IeeeAddress = [0x62, 0x55, 0xF9, 0xFF, 0xFE, 0xF6, 0x96, 0x88];
+        let our_ieee: IeeeAddress = [0x62, 0x55, 0xF9, 0xFF, 0xFE, 0x0A, 0x0B, 0x0C];
         // While unassociated macShortAddress is 0xFFFF; that must not turn
         // every 0xFFFF-addressed frame into a "unicast for us" match, and the
         // IEEE-addressed association response must still be accepted.
         assert!(frame_is_for_us(
-            &MacAddress::Extended(PanId(0xDFE9), our_ieee),
+            &MacAddress::Extended(PanId(0x5A3C), our_ieee),
             PanId(0xFFFF),
             ShortAddress(0xFFFF),
             &our_ieee,
         ));
         assert!(!frame_is_for_us(
-            &MacAddress::Short(PanId(0xDFE9), ShortAddress(0x0001)),
+            &MacAddress::Short(PanId(0x5A3C), ShortAddress(0x0001)),
             PanId(0xFFFF),
             ShortAddress(0xFFFF),
             &our_ieee,
@@ -1467,12 +1467,12 @@ mod tests {
         // The MAC writes IeeeAddress verbatim into the addressing fields, and
         // esp-radio hands Config::ext_addr to the radio via to_be_bytes(), so
         // the two must be identical byte sequences.
-        let ieee: IeeeAddress = [0x62, 0x55, 0xF9, 0xFF, 0xFE, 0xF6, 0x96, 0x88];
+        let ieee: IeeeAddress = [0x62, 0x55, 0xF9, 0xFF, 0xFE, 0x0A, 0x0B, 0x0C];
         assert_eq!(ieee_address_as_be_word(&ieee).to_be_bytes(), ieee);
 
         let request = build_association_request(
             0x01,
-            &MacAddress::Short(PanId(0xDFE9), ShortAddress(0x0000)),
+            &MacAddress::Short(PanId(0x5A3C), ShortAddress(0x0000)),
             &ieee,
             &CapabilityInfo::default(),
         );

@@ -2401,7 +2401,7 @@ pub(crate) mod tests {
         use zigbee_gp::types::{CommunicationMode, cmd};
 
         type P = Proxy<GP_PROXY_TABLE_ENTRIES, 4>;
-        const SRC: u32 = 0x293C_9879;
+        const SRC: u32 = 0x6A2B_3E41;
         const KEY: [u8; 16] = [0x5C; 16];
         const S: u32 = DEFAULT_COUNTER_PERSIST_STRIDE;
         // Batched persistence only (exact writes are covered separately).

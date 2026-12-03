@@ -152,7 +152,7 @@ Reference: ESP-IDF **v5.5.1** `esp_ieee802154_dev.c`:
 Unconditional fix, no cargo feature: the old behaviour can wedge the
 radio permanently.
 
-- **Observed:** a master router on ESP32-H2 (0xB67A, hwlab session
+- **Observed:** a master router on ESP32-H2 (hwlab session
   `2026-11-02T150137Z-esp32h2-router-master-txbusy-baseline`) became deaf
   and mute while running.
   - Every transmission was refused as `Busy` (tx +20 / tx-err +20 per
@@ -208,7 +208,7 @@ commit `10e48dd74837bae4be663a7d1825d12875363727`). The readers moved to
     instead, issuing `RxStart` and moving the RX buffer during the
     hardware ACK turnaround — the same restart that aborts an automatic ACK
     in the section above.
-- **Observed:** an ESP32-H2 router (0xA17F) did not acknowledge a joiner's
+- **Observed:** an ESP32-H2 router did not acknowledge a joiner's
   first extended-source Data Request after its Association Request. The
   ZBT-1 joiner reported `Join failed: DeviceNotFound` (MAC NoAck) and
   joined through another router. hwlab session

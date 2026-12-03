@@ -1880,9 +1880,9 @@ fn child_polls_are_capped_globally() {
 // ── Legacy devices: no link-key exchange (config `tc_require_key_exchange`) ──
 
 /// A Tuya-style router (its EUI-64, on-air byte order).
-const ROUTER_IEEE: [u8; 8] = [0x5C, 0xB3, 0xFE, 0xDF, 0xAC, 0x38, 0xC1, 0xA4];
+const ROUTER_IEEE: [u8; 8] = [0xB5, 0xB4, 0xB3, 0xB2, 0xB1, 0x38, 0xC1, 0xA4];
 /// A SONOFF SNZB-01 (Z-Stack HA 1.2): it never requests a link key.
-const LEGACY_IEEE: [u8; 8] = [0xC7, 0x42, 0xEE, 0x22, 0x00, 0x4B, 0x12, 0x00];
+const LEGACY_IEEE: [u8; 8] = [0x5D, 0x5C, 0x5B, 0x5A, 0x00, 0x4B, 0x12, 0x00];
 
 /// An APS command from `router` to the NCP, APS-secured with `link_key`
 /// (data key, extended nonce) and NWK-secured with the network key.

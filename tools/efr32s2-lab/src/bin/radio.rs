@@ -19,7 +19,7 @@ use efr32s2_hal::{
 };
 
 const CHANNEL: u8 = 15;
-const DEFAULT_PAN: u16 = 0xDFE9;
+const DEFAULT_PAN: u16 = 0x5A3C;
 
 fn hex(buf: &[u8]) -> Hex<'_> {
     Hex(buf)

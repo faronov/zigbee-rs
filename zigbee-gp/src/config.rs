@@ -888,13 +888,13 @@ mod tests {
     use super::*;
 
     /// gecko_sdk-shaped GP Pairing Configuration: Replace + send GP Pairing,
-    /// SrcID 0x7A6B9879, pre-commissioned groupcast to 0x0B84 (derived
+    /// SrcID 0x7C1D3E41, pre-commissioned groupcast to 0x0B84 (derived
     /// alias), radius 0, level 3 individual key, counter 0x10, paired
     /// endpoint 1, application information with manufacturer and model.
     const PAIRING_CONFIG: [u8; 46] = [
         0x0A, // actions: replace | send GP Pairing
         0x10, 0x06, // options: SrcID, pre-commissioned groupcast, security, app info
-        0x79, 0x98, 0x6B, 0x7A, // SrcID
+        0x41, 0x3E, 0x1D, 0x7C, // SrcID
         0x02, // DeviceID: on/off switch
         0x01, 0x84, 0x0B, 0xFF, 0xFF, // 1 group: 0x0B84, alias 0xFFFF
         0x00, // groupcast radius
@@ -914,7 +914,7 @@ mod tests {
         let pc = PairingConfiguration::decode(&PAIRING_CONFIG).unwrap();
         assert_eq!(pc.action(), pairing_action::REPLACE);
         assert!(pc.send_gp_pairing());
-        assert_eq!(pc.gpd_id, GpdId::SrcId(0x7A6B_9879));
+        assert_eq!(pc.gpd_id, GpdId::SrcId(0x7C1D_3E41));
         assert_eq!(
             pc.communication_mode,
             CommunicationMode::CommissionedGroupcast
@@ -1007,12 +1007,12 @@ mod tests {
         assert_eq!(&out[..n], &raw);
     }
 
-    /// GP Translation Table Update, Add, SrcID 0x7A6B9879, two translations:
+    /// GP Translation Table Update, Add, SrcID 0x7C1D3E41, two translations:
     /// Toggle → endpoint 2 Level Control Move to Level (with On/Off) fixed
     /// payload, Off → endpoint 1 On/Off derived; index 0xFF as GP 1.1 sends.
     const TT_UPDATE: [u8; 33] = [
         0x40, 0x00, // options: SrcID, Add, 2 translations
-        0x79, 0x98, 0x6B, 0x7A, // SrcID
+        0x41, 0x3E, 0x1D, 0x7C, // SrcID
         0xFF, 0x22, 0x02, 0x04, 0x01, 0x08, 0x00, 0x04, 0x03, 0x80, 0x0A, 0x00, // T1
         0xFF, 0x20, 0x01, 0x04, 0x01, 0x06, 0x00, 0x00, 0xFE, // T2
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // padding replaced below
@@ -1022,7 +1022,7 @@ mod tests {
     fn translation_table_update_round_trips() {
         let raw = &TT_UPDATE[..27];
         let u = TranslationTableUpdate::decode(raw).unwrap();
-        assert_eq!(u.gpd_id, GpdId::SrcId(0x7A6B_9879));
+        assert_eq!(u.gpd_id, GpdId::SrcId(0x7C1D_3E41));
         assert_eq!(
             (u.action, u.len(), u.additional_info),
             (tt_action::ADD, 2, false)

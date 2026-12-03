@@ -306,7 +306,7 @@ mod tests {
     use super::*;
     use zigbee_types::ShortAddress;
 
-    const PAN: PanId = PanId(0xDFE9);
+    const PAN: PanId = PanId(0x5A3C);
     const IEEE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
     fn filter() -> PhyAddressFilter {
@@ -353,7 +353,7 @@ mod tests {
         pending.set(MacAddress::Extended(PAN, child), true).unwrap();
         // Command, AR, PAN compression, dst short, src extended.
         let mut frame = [0u8; 16];
-        frame[..9].copy_from_slice(&[0x63, 0xC8, 3, 0xE9, 0xDF, 0x34, 0x12, 9, 9]);
+        frame[..9].copy_from_slice(&[0x63, 0xC8, 3, 0x3C, 0x5A, 0x34, 0x12, 9, 9]);
         frame[9..15].copy_from_slice(&[9; 6]);
         frame[15] = 0x04;
         assert_eq!(
@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn broadcasts_are_queued_but_never_acknowledged() {
         let pending = PendingTable::new();
-        let frame = [0x41, 0x88, 5, 0xE9, 0xDF, 0xFF, 0xFF, 0x00, 0x00, 0xAA];
+        let frame = [0x41, 0x88, 5, 0x3C, 0x5A, 0xFF, 0xFF, 0x00, 0x00, 0xAA];
         assert_eq!(
             classify(&frame, Some(&filter()), &pending),
             RxClass::Queue { ack: None }
@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn beacons_and_promiscuous_are_retained_without_ack() {
         let pending = PendingTable::new();
-        let beacon = [0x00, 0x80, 1, 0xE9, 0xDF, 0x00, 0x00, 0xFF, 0xCF];
+        let beacon = [0x00, 0x80, 1, 0x3C, 0x5A, 0x00, 0x00, 0xFF, 0xCF];
         let other = data_request(0x5678, 1);
         assert_eq!(
             classify(&beacon, Some(&filter()), &pending),
@@ -575,7 +575,7 @@ mod tests {
         assert!(!take(&slot).acked_without_frame_pending());
         // An Association Request from an EUI-64 (command 0x01).
         let mut association = [0u8; 19];
-        association[..9].copy_from_slice(&[0x23, 0xC8, 3, 0xE9, 0xDF, 0x34, 0x12, 0xFF, 0xFF]);
+        association[..9].copy_from_slice(&[0x23, 0xC8, 3, 0x3C, 0x5A, 0x34, 0x12, 0xFF, 0xFF]);
         association[9..17].copy_from_slice(&[9; 8]);
         association[17] = 0x01;
         association[18] = 0x8E;

@@ -23,8 +23,6 @@ only.
 | DEVINFO | IR word at 0x248/0x24C = 0x813A816E, but RAIL does not apply it. The HP ramp bytes at 0x250 are erased. |
 | flash as delivered | Factory demo at 0x0800_0000..0x0801_8000, no bootloader. Verified backup: a full J-Link flash read kept by hwlab |
 
-The raw DEVINFO and USERDATA pages are in `raw/devinfo.tar.xz`.
-
 ## Reference program
 
 GSDK 4.5.0 `rail_soc_railtest`, generated with `slc … --with brd2703a`
@@ -37,7 +35,10 @@ GSDK 4.5.0 `rail_soc_railtest`, generated with `slc … --with brd2703a`
 - `app.c` is the lab sampler.
 - The VCOM is EUSART0 PA5/PA6 without flow control.
 
-## Campaigns (`raw/*.tar.xz`, hashes in `manifest.json`)
+## Campaigns (hashes in `manifest.json`)
+
+As for the BRD4187A, the raw dumps are not in the repository; capture them
+with `scenarios/*.json` (see [reproducing](../xg24-brd4187a/README.md#method)).
 
 | archive | content |
 |---|---|

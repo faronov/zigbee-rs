@@ -19,7 +19,7 @@ use crate::primitives::*;
 use crate::{MacDriver, MacError, ParentMacDriver, PlatformServices};
 
 const IEEE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
-const PAN: PanId = PanId(0xDFE9);
+const PAN: PanId = PanId(0x5A3C);
 
 /// Owned record of a request seen by the transport.
 #[derive(Debug, Clone, PartialEq, Eq)]

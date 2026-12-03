@@ -18,7 +18,7 @@ mod tests {
 
     #[test]
     fn programmed_factory_identity_is_preserved() {
-        let programmed = [0x7c, 0xb9, 0x4c, 0x61, 0x92, 0x3a, 0, 0];
+        let programmed = [0x7c, 0xb9, 0x4c, 0x0d, 0x0e, 0x0f, 0, 0];
         assert_eq!(ieee_address(programmed), programmed);
     }
 

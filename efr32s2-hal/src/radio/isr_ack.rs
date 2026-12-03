@@ -1172,8 +1172,8 @@ mod tests {
 
     const PAN: u16 = 0x1A62;
     const OWN_SHORT: u16 = 0x0000;
-    const OWN_EXT: u64 = 0x842E_14FF_FE40_AB35;
-    const CHILD_EXT: u64 = 0x086B_D7FF_FEC3_9012;
+    const OWN_EXT: u64 = 0x842E_14FF_FE10_1112;
+    const CHILD_EXT: u64 = 0x086B_D7FF_FE44_5566;
 
     fn filter() -> AckFilter {
         AckFilter {

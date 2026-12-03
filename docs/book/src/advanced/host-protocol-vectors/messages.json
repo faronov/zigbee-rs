@@ -403,12 +403,12 @@
     "kind": 2,
     "msg_id": "0x0a82",
     "tid": 22,
-    "note": "SrcID 0x293c9879 commissioned; R_GP_SINK record (key present: export allowed)",
+    "note": "SrcID 0x6a2b3e41 commissioned; R_GP_SINK record (key present: export allowed)",
     "fields": {
-      "record_hex": "0b23000079983c290202840bffff090304c0c1c2c3c4c5c6c7c8c9cacbcccdcecf6011000000"
+      "record_hex": "0b230000413e2b6a0202840bffff090304c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd007000000"
     },
-    "payload_hex": "0079983c2902020b23000079983c290202840bffff090304c0c1c2c3c4c5c6c7c8c9cacbcccdcecf6011000000",
-    "message_hex": "80820a16002d000079983c2902020b23000079983c290202840bffff090304c0c1c2c3c4c5c6c7c8c9cacbcccdcecf6011000000"
+    "payload_hex": "00413e2b6a02020b230000413e2b6a0202840bffff090304c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd007000000",
+    "message_hex": "80820a16002d0000413e2b6a02020b230000413e2b6a0202840bffff090304c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd007000000"
   },
   {
     "name": "evt_gp_frame_toggle",
@@ -418,8 +418,8 @@
     "tid": 23,
     "note": "direct GPDF accepted by the NCP sink: Toggle, decrypted, passed through",
     "fields": {},
-    "payload_hex": "01010079983c29022261110000030402ffffffd0dc00",
-    "message_hex": "80800a1700160001010079983c29022261110000030402ffffffd0dc00"
+    "payload_hex": "010100413e2b6a0222d1070000030402ffffffd0dc00",
+    "message_hex": "80800a17001600010100413e2b6a0222d1070000030402ffffffd0dc00"
   },
   {
     "name": "gp_pairing_configuration",
@@ -435,8 +435,8 @@
       "flags": 13,
       "paired": 254
     },
-    "payload_hex": "877c0a0079986b7a02010d0000000304c0c1c2c3c4c5c6c7c8c9cacbcccdcecf0a00000000fe000000000000000000",
-    "message_hex": "00080a09012f00877c0a0079986b7a02010d0000000304c0c1c2c3c4c5c6c7c8c9cacbcccdcecf0a00000000fe000000000000000000"
+    "payload_hex": "877c0a00413e1d7c02010d0000000304c0c1c2c3c4c5c6c7c8c9cacbcccdcecf0a00000000fe000000000000000000",
+    "message_hex": "00080a09012f00877c0a00413e1d7c02010d0000000304c0c1c2c3c4c5c6c7c8c9cacbcccdcecf0a00000000fe000000000000000000"
   },
   {
     "name": "gp_remote_rsp",
@@ -463,8 +463,8 @@
       "action": 0,
       "translations": 3
     },
-    "payload_hex": "877c000079986b7a03220104010600000032010401080006fe2102040108000403800a00",
-    "message_hex": "000a0a0a012400877c000079986b7a03220104010600000032010401080006fe2102040108000403800a00"
+    "payload_hex": "877c0000413e1d7c03220104010600000032010401080006fe2102040108000403800a00",
+    "message_hex": "000a0a0a012400877c0000413e1d7c03220104010600000032010401080006fe2102040108000403800a00"
   },
   {
     "name": "gp_send_pairing",
@@ -478,8 +478,8 @@
       "flags": 89,
       "communication_mode": 3
     },
-    "payload_hex": "fdff590079986b7a0303040807060504030201877c0000020a000000c0c1c2c3c4c5c6c7c8c9cacbcccdcecf000000",
-    "message_hex": "00090a0b012f00fdff590079986b7a0303040807060504030201877c0000020a000000c0c1c2c3c4c5c6c7c8c9cacbcccdcecf000000"
+    "payload_hex": "fdff5900413e1d7c0303040807060504030201877c0000020a000000c0c1c2c3c4c5c6c7c8c9cacbcccdcecf000000",
+    "message_hex": "00090a0b012f00fdff5900413e1d7c0303040807060504030201877c0000020a000000c0c1c2c3c4c5c6c7c8c9cacbcccdcecf000000"
   },
   {
     "name": "gp_translation_request",
@@ -498,10 +498,10 @@
     "kind": 0,
     "msg_id": "0x0a0c",
     "tid": 269,
-    "note": "Sink Table entry of SrcID 0x7a6b9879 (index 0xFF: by GPD ID)",
+    "note": "Sink Table entry of SrcID 0x7c1d3e41 (index 0xFF: by GPD ID)",
     "fields": {},
-    "payload_hex": "877cff0079986b7a",
-    "message_hex": "000c0a0d010800877cff0079986b7a"
+    "payload_hex": "877cff00413e1d7c",
+    "message_hex": "000c0a0d010800877cff00413e1d7c"
   },
   {
     "name": "evt_gp_remote_status",
@@ -523,12 +523,12 @@
     "note": "GP Translation Table Response: 2 of 2 entries from index 0 as R_GP_TRANSLATION records",
     "fields": {
       "records_hex": [
-        "0c0d000079986b7a2201040106000000",
-        "0c0d000079986b7a32010401080006fe"
+        "0c0d0000413e1d7c2201040106000000",
+        "0c0d0000413e1d7c32010401080006fe"
       ]
     },
-    "payload_hex": "877c0600020000020c0d000079986b7a22010401060000000c0d000079986b7a32010401080006fe",
-    "message_hex": "80880a19002800877c0600020000020c0d000079986b7a22010401060000000c0d000079986b7a32010401080006fe"
+    "payload_hex": "877c0600020000020c0d0000413e1d7c22010401060000000c0d0000413e1d7c32010401080006fe",
+    "message_hex": "80880a19002800877c0600020000020c0d0000413e1d7c22010401060000000c0d0000413e1d7c32010401080006fe"
   },
   {
     "name": "evt_gp_app_description",

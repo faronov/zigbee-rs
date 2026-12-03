@@ -18,8 +18,7 @@ measurement, captured 2026-11-26 with
 | DEVINFO HP-PA ramp levels | 0x0FE08250..0x0FE0825B = `D6 D5 D5 D5 D5 D4 D3 D3 D2 D2 D1 D0`, one byte per slice 1..12. RAIL programs this byte into `MODEM.RAMPLEV`. |
 | `RAC.RFLOCK0` | 0x00060000 at boot, set by the SE (0/10 dBm PAs locked on this OPN); never written |
 
-GSDK lists BRD4187A as an A020 part, but this unit carries a B220. The raw
-DEVINFO page and the (erased) USERDATA page are in `raw/devinfo.tar.xz`.
+GSDK lists BRD4187A as an A020 part, but this unit carries a B220.
 
 Before anything was written, the board's flash was backed up and verified
 (a full J-Link flash read kept by hwlab).
@@ -58,17 +57,23 @@ Peripheral blocks are read through their **non-secure** aliases
 read of the secure alias raises an SMU fault that hangs RAILtest. Radio
 blocks (0xB8xx_xxxx, BUFC 0xBA00_0000) are read directly.
 
-To reproduce the decoded tables:
+The raw dumps are not in the repository. Their frame-controller and DEVINFO
+blocks hold the addresses of the lab's devices and of nearby networks.
+`manifest.json` keeps the SHA-256 of each campaign archive. To reproduce the
+decoded tables, capture a campaign on your own board and reduce it:
 
 ```sh
-mkdir -p /tmp/xg24 && for a in raw/*.tar.xz; do tar xJf "$a" -C /tmp/xg24; done
-python3 ../efr32_radio_capture.py reduce --capture /tmp/xg24/cap1 \
+python3 ../efr32_radio_capture.py experiment scenarios/cap1.json -o cap1.yaml
+hwlab run --yes cap1.yaml   # dumps into the scenario's "out" directory
+python3 ../efr32_radio_capture.py reduce --capture ~/.hwlab/artifacts/mg24-brd4187a/cap1 \
     idle-ch26 rx-ch26 tone-ch26-p0 tone-ch26-p100 tone-ch26-p200
 ```
 
 `reduce` needs a local GSDK 4.5.0 for the register map (`--gsdk`).
+`efr32_radio_capture.py manifest <dir>` lists the SHA-256 of every dump.
+Values that depend on the die (calibrations, DEVINFO) differ between boards.
 
-## Campaigns (`raw/*.tar.xz`, hashes in `manifest.json`)
+## Campaigns (hashes in `manifest.json`)
 
 | archive | content |
 |---|---|

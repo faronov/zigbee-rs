@@ -1471,7 +1471,7 @@ fn keyless(ieee: [u8; 8], nwk: u16, child: bool) -> Vec<u8> {
 #[test]
 fn restoring_an_ezsp_backup_derives_the_hashed_link_keys() {
     setup!(ncp, host, port, platform, pipe, log, now, exchange);
-    let form = host.request(&form_request(0x9BBF, 1 << 20));
+    let form = host.request(&form_request(0x4D2E, 1 << 20));
     exchange!();
     assert_eq!(host.response(form).status(), 0);
     let begin = host.request(&BkpExportBegin { flags: 0x03 });
@@ -3549,7 +3549,7 @@ fn exported_link(stream: &[u8], ieee: [u8; 8]) -> Option<(Vec<u8>, u8, u8)> {
 fn a_legacy_device_keeps_the_global_key_through_backup_and_restore() {
     use zigbee_bdb::trust_center::{TrustCenterKeyAttributes, TrustCenterKeyOrigin};
     const GLOBAL: [u8; 16] = *b"ZigBeeAlliance09";
-    const LEGACY: [u8; 8] = [0xC7, 0x42, 0xEE, 0x22, 0x00, 0x4B, 0x12, 0x00];
+    const LEGACY: [u8; 8] = [0x5D, 0x5C, 0x5B, 0x5A, 0x00, 0x4B, 0x12, 0x00];
     const BOGUS: [u8; 8] = [0x31; 8];
     setup!(ncp, host, port, platform, pipe, log, now, exchange);
     let form = host.request(&form_request(0x5EA7, 1 << 15));

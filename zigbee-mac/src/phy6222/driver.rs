@@ -1747,14 +1747,14 @@ mod tests {
     #[test]
     fn interrupt_ack_decision_matches_shared_policy() {
         use zigbee_types::{PanId, ShortAddress};
-        const OURS: [u8; 8] = [0x04, 0x6D, 0x5F, 0xFE, 0xFF, 0xE3, 0x42, 0x24];
-        const OTHER: [u8; 8] = [0x04, 0x6D, 0x5F, 0xFE, 0xFF, 0xE3, 0x42, 0x25];
+        const OURS: [u8; 8] = [0x9C, 0x8B, 0x7A, 0xFE, 0xFF, 0xE3, 0x42, 0x24];
+        const OTHER: [u8; 8] = [0x9C, 0x8B, 0x7A, 0xFE, 0xFF, 0xE3, 0x42, 0x25];
         let filters = [
-            (0xDFE9, 0x6976),
-            (0xDFE9, 0xFFFF),
-            (0xDFE9, 0xFFFE),
+            (0x5A3C, 0x1D7E),
+            (0x5A3C, 0xFFFF),
+            (0x5A3C, 0xFFFE),
             (0xFFFF, 0xFFFF),
-            (0xFFFF, 0x6976),
+            (0xFFFF, 0x1D7E),
         ];
         let mut checked = 0;
         let mut acked = 0;
@@ -1768,7 +1768,7 @@ mod tests {
             for frame_type in 0..8u16 {
                 for ar in [false, true] {
                     for dst_mode in 0..4u16 {
-                        for dst_pan in [0xDFE9u16, 0x1234, 0xFFFF] {
+                        for dst_pan in [0x5A3Cu16, 0x1234, 0xFFFF] {
                             for dst in 0..5 {
                                 let fc = frame_type
                                     | if ar { 1 << 5 } else { 0 }
@@ -1780,7 +1780,7 @@ mod tests {
                                 frame[2] = 0x5A;
                                 frame[3..5].copy_from_slice(&dst_pan.to_le_bytes());
                                 match dst {
-                                    0 => frame[5..7].copy_from_slice(&0x6976u16.to_le_bytes()),
+                                    0 => frame[5..7].copy_from_slice(&0x1D7Eu16.to_le_bytes()),
                                     1 => frame[5..7].copy_from_slice(&0xFFFFu16.to_le_bytes()),
                                     2 => frame[5..7].copy_from_slice(&0x1111u16.to_le_bytes()),
                                     3 => frame[5..13].copy_from_slice(&OURS),

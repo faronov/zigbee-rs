@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn custom_eui_token_wins_unless_erased() {
         assert_eq!(custom_eui64_from_token([0xFF; 8]), None);
-        let custom = [0x03, 0x4D, 0x5D, 0xFE, 0xFF, 0xE8, 0xE8, 0xB0];
+        let custom = [0x0C, 0x0B, 0x0A, 0xFE, 0xFF, 0xE8, 0xE8, 0xB0];
         assert_eq!(custom_eui64_from_token(custom), Some(custom));
         // Partially programmed is still programmed (GSDK compares all 8).
         let mut partial = [0xFF; 8];
@@ -202,10 +202,10 @@ mod tests {
 
     #[test]
     fn eui64_is_little_endian_low_word_first() {
-        // EUI64H:EUI64L = 0x588E81FF:FE6F2C29 (illustrative value).
+        // EUI64H:EUI64L = 0x588E81FF:FE0D0E0F (illustrative value).
         assert_eq!(
-            eui64_from_words(0xFE6F_2C29, 0x588E_81FF),
-            [0x29, 0x2C, 0x6F, 0xFE, 0xFF, 0x81, 0x8E, 0x58]
+            eui64_from_words(0xFE0D_0E0F, 0x588E_81FF),
+            [0x0F, 0x0E, 0x0D, 0xFE, 0xFF, 0x81, 0x8E, 0x58]
         );
     }
 }

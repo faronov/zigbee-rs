@@ -1014,19 +1014,19 @@ mod tests {
     #[test]
     fn filter_registers_match_rcl_single_pan_auto_ack_setup() {
         let registers = filter_registers(&FrameFilter {
-            pan_id: 0xDFE9,
+            pan_id: 0x5A3C,
             short_addr: 0xA661,
-            // Over-the-air order of EUI 00:12:4b:00:30:d2:99:c8.
-            ext_addr: [0xC8, 0x99, 0xD2, 0x30, 0x00, 0x4B, 0x12, 0x00],
+            // Over-the-air order of EUI 00:12:4b:00:30:11:22:33.
+            ext_addr: [0x33, 0x22, 0x11, 0x30, 0x00, 0x4B, 0x12, 0x00],
             promiscuous: false,
         });
 
         assert_eq!(registers.pib, PIB_PANMODE_SINGLE);
-        assert_eq!(registers.pan_id, 0xDFE9);
+        assert_eq!(registers.pan_id, 0x5A3C);
         assert_eq!(registers.short_addr, 0xA661);
         // RCL writes `(uint32_t) localExtAddr` and `localExtAddr >> 32` of the
         // little-endian 64-bit address.
-        assert_eq!(registers.ext_addr_low, 0x30D2_99C8);
+        assert_eq!(registers.ext_addr_low, 0x3011_2233);
         assert_eq!(registers.ext_addr_high, 0x0012_4B00);
         // maxFrameVersion 1, auto-ACK by the PBE, no auto-pend, FP = 0.
         assert_eq!(registers.ffopt0, 0x0104);

@@ -7241,7 +7241,7 @@ mod tests {
     #[test]
     #[cfg(all(feature = "router", feature = "green-power"))]
     fn a_neighbours_relay_of_an_alias_broadcast_is_its_passive_ack() {
-        const ALIAS: ShortAddress = ShortAddress(0x9879);
+        const ALIAS: ShortAddress = ShortAddress(0x3E41);
         let mut router = node(DeviceType::Router, OUR_ADDR);
         neighbour_with_cost(&mut router, PEER, 1);
         router.set_tx_alias(ALIAS, 0x6E);
@@ -10432,7 +10432,7 @@ mod tests {
     #[cfg(feature = "router")]
     const MOVED_NEW: ShortAddress = ShortAddress(0xD724);
     #[cfg(feature = "router")]
-    const MOVED_IEEE: IeeeAddress = [0xA7, 0x4E, 0x33, 0x39, 0x36, 0x38, 0xC1, 0xA4];
+    const MOVED_IEEE: IeeeAddress = [0x05, 0x04, 0x03, 0x02, 0x01, 0x38, 0xC1, 0xA4];
     #[cfg(feature = "router")]
     const BEYOND: ShortAddress = ShortAddress(0xE8E2);
 
@@ -14555,7 +14555,7 @@ mod tests {
     #[cfg(feature = "router")]
     const BEHIND_PEER: ShortAddress = ShortAddress(0x23D9);
     #[cfg(feature = "router")]
-    const BEHIND_PEER_IEEE: IeeeAddress = [0xC7, 0x42, 0xEE, 0x22, 0x00, 0x4B, 0x12, 0x00];
+    const BEHIND_PEER_IEEE: IeeeAddress = [0x5D, 0x5C, 0x5B, 0x5A, 0x00, 0x4B, 0x12, 0x00];
 
     /// R22 §3.4.1.1/§3.4.1.2: a MAC broadcast to the NWK address of all
     /// routers and the coordinator (0xFFFC), carrying the originator's IEEE
@@ -14567,7 +14567,7 @@ mod tests {
     #[cfg(feature = "router")]
     fn an_originated_route_request_follows_r22() {
         let mut tc = node(DeviceType::Coordinator, ShortAddress::COORDINATOR);
-        tc.nib.ieee_address = [0x39, 0xAB, 0xF7, 0xFE, 0xFF, 0xF9, 0x55, 0x60];
+        tc.nib.ieee_address = [0x4E, 0x3D, 0x2C, 0xFE, 0xFF, 0xF9, 0x55, 0x60];
         tc.update_address_map(BEHIND_PEER, BEHIND_PEER_IEEE);
         let id = block_on(tc.discover_route(BEHIND_PEER)).expect("the discovery starts");
 

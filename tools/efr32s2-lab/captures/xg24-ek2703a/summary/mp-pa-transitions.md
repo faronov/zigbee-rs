@@ -1,6 +1,6 @@
 # RAIL MP-PA (10 dBm) transitions (EK2703A, GSDK 4.5.0 RAILtest, channel 26)
 
-Decoded from `raw/sampler.tar.xz` with the same sampler as the BRD4187A capture
+Decoded from the `sampler` campaign with the same sampler as the BRD4187A capture
 (`../xg24-brd4187a/railtest-sampler/app.c`): one 30-byte RAIL transmission
 (`setTxTransitions idle idle`, TX FIFO refilled before each run), seven
 registers sampled every ~12 us at 39 MHz HCLK, a row per change. Times from
