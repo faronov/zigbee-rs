@@ -157,7 +157,10 @@ impl PollLimiter {
         oldest
     }
 
-    fn take_token(tokens: &mut u8, refill_ms: &mut u32, now_ms: u32) -> bool {
+    /// Take one token of a bucket of [`GLOBAL_BURST`] refilled with one
+    /// token every [`GLOBAL_REFILL_MS`] (also the `EVT_ROUTE_RECORD`
+    /// budget, [`crate::route_record`]).
+    pub(crate) fn take_token(tokens: &mut u8, refill_ms: &mut u32, now_ms: u32) -> bool {
         let earned = now_ms.wrapping_sub(*refill_ms) / GLOBAL_REFILL_MS;
         if earned != 0 {
             let total = u32::from(*tokens).saturating_add(earned);

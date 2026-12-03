@@ -63,6 +63,11 @@ pub mod caps {
     /// [`super::host_caps::CHILD_POLL_EVENTS`]; `child_poll_interval_ms`
     /// ([`super::config::CHILD_POLL_INTERVAL_MS`]) tunes them.
     pub const CHILD_POLL_EVENTS: u64 = 1 << 25;
+    /// `EVT_ROUTE_RECORD`: the Route Records the NCP accepts as a
+    /// concentrator, at most one per device per discovery period unless its
+    /// path changed, sent once the host sets
+    /// [`super::host_caps::ROUTE_RECORD_EVENTS`].
+    pub const ROUTE_RECORD_EVENTS: u64 = 1 << 26;
 }
 
 /// Host capability bits (`host_caps`, 8.8).
@@ -78,6 +83,9 @@ pub mod host_caps {
     /// The host consumes `EVT_CHILD_POLL` (only an NCP with
     /// [`super::caps::CHILD_POLL_EVENTS`] sends it).
     pub const CHILD_POLL_EVENTS: u64 = 1 << 4;
+    /// The host consumes `EVT_ROUTE_RECORD` (only an NCP with
+    /// [`super::caps::ROUTE_RECORD_EVENTS`] sends it).
+    pub const ROUTE_RECORD_EVENTS: u64 = 1 << 5;
 }
 
 /// Capacity IDs (6.6).

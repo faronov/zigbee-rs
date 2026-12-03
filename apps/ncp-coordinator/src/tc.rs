@@ -58,7 +58,7 @@ use crate::port::{
 };
 use crate::port::{
     ConcentratorSetting, DeviceView, LinkView, NetworkImage, RestoredChild, RestoredKey,
-    SourceRouteView,
+    RouteRecord, RouteRecordCounts, SourceRouteView,
 };
 use zigbee_mac::{MacDriver as _, PlatformServices as _};
 
@@ -1130,6 +1130,64 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
             ieee,
             ack_frame_pending: poll.ack_frame_pending,
         })
+    }
+
+    fn route_records_supported(&self) -> bool {
+        zigbee_nwk::routing::CONCENTRATOR_SUPPORTED
+    }
+
+    fn set_route_records(&mut self, enabled: bool) {
+        self.app
+            .device_mut()
+            .aps_mut()
+            .nwk_mut()
+            .set_host_route_records(enabled);
+    }
+
+    fn take_route_record(&mut self) -> Option<RouteRecord> {
+        if !self.running {
+            return None;
+        }
+        let record = self
+            .app
+            .device_mut()
+            .aps_mut()
+            .nwk_mut()
+            .take_host_route_record()?;
+        let source = record.source;
+        let ieee = self
+            .app
+            .device()
+            .aps()
+            .nwk()
+            .find_ieee_by_short(source)
+            .or_else(|| self.app.tc_ieee_by_short(source.0));
+        Some(RouteRecord {
+            nwk: source.0,
+            ieee,
+            relays: record.relays.iter().map(|relay| relay.0).collect(),
+        })
+    }
+
+    fn route_record_unsent(&mut self, nwk: u16) {
+        self.app
+            .device_mut()
+            .aps_mut()
+            .nwk_mut()
+            .host_route_record_unsent(ShortAddress(nwk));
+    }
+
+    fn take_route_record_counts(&mut self) -> RouteRecordCounts {
+        let (suppressed, dropped) = self
+            .app
+            .device_mut()
+            .aps_mut()
+            .nwk_mut()
+            .take_host_route_record_counts();
+        RouteRecordCounts {
+            suppressed: u32::from(suppressed),
+            dropped: u32::from(dropped),
+        }
     }
 
     fn take_child_polls_dropped(&mut self) -> u32 {

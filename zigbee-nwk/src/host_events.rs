@@ -19,6 +19,16 @@
 //! bounded queue (`NwkLayer::take_host_poll`): the host learns that a
 //! sleepy child is awake (ZRHP `EVT_CHILD_POLL`, rate-limited by the NCP).
 //!
+//! A concentrator (`concentrator`) also records the Route Records it
+//! accepts, for a host that asked for them
+//! ([`NwkLayer::set_host_route_records`], ZRHP `EVT_ROUTE_RECORD`): at most
+//! one per device per discovery period (`max_interval_secs` of the
+//! concentrator, 60 s when periodic MTORRs are off) unless its path
+//! changed, the report time kept in the device's source-route entry
+//! ([`crate::routing::SourceRouteEntry::report_age`]). Routers send a Route
+//! Record after every MTORR, so without the limit every device would cost
+//! an event per period.
+//!
 //! Without the feature [`HostNwkEvents`] is zero-sized and the recording
 //! hooks expand to nothing, so other images are unchanged.
 
@@ -39,6 +49,23 @@ pub const HOST_DEPARTURE_QUEUE_LEN: usize = 16;
 /// oldest poll is dropped: the newest says more about who is awake.
 #[cfg(feature = "host-passthrough")]
 pub const HOST_POLL_QUEUE_LEN: usize = 8;
+
+/// Route Records held until the composition root drains them (after every
+/// stack step). When full, the oldest is dropped and its device's next
+/// Route Record is due again.
+#[cfg(all(feature = "host-passthrough", feature = "concentrator"))]
+pub const HOST_ROUTE_RECORD_QUEUE_LEN: usize = 4;
+
+/// A Route Record this concentrator accepted, for the host.
+#[cfg(all(feature = "host-passthrough", feature = "concentrator"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NwkRouteRecord {
+    /// The device whose path it records (the Route Record's NWK source).
+    pub source: ShortAddress,
+    /// The relays in Route Record order: the first nearest the device, the
+    /// last this concentrator's neighbour; empty for a neighbour.
+    pub relays: heapless::Vec<ShortAddress, { crate::routing::MAX_SOURCE_ROUTE_RELAYS }>,
+}
 
 /// One MAC Data Request of a child of this node.
 #[cfg(feature = "host-passthrough")]
@@ -87,6 +114,20 @@ pub(crate) struct HostNwkEvents {
     polls: heapless::Deque<NwkChildPoll, HOST_POLL_QUEUE_LEN>,
     #[cfg(feature = "host-passthrough")]
     polls_dropped: u16,
+    #[cfg(all(feature = "host-passthrough", feature = "concentrator"))]
+    route_records: HostRouteRecords,
+}
+
+/// The Route Record queue of [`HostNwkEvents`].
+#[cfg(all(feature = "host-passthrough", feature = "concentrator"))]
+struct HostRouteRecords {
+    enabled: bool,
+    queue: heapless::Deque<NwkRouteRecord, HOST_ROUTE_RECORD_QUEUE_LEN>,
+    /// Not due (within the device's interval, path unchanged), since the
+    /// last [`NwkLayer::take_host_route_record_counts`].
+    suppressed: u16,
+    /// Due but lost to a full queue, since the last take.
+    dropped: u16,
 }
 
 impl HostNwkEvents {
@@ -100,6 +141,13 @@ impl HostNwkEvents {
             polls: heapless::Deque::new(),
             #[cfg(feature = "host-passthrough")]
             polls_dropped: 0,
+            #[cfg(all(feature = "host-passthrough", feature = "concentrator"))]
+            route_records: HostRouteRecords {
+                enabled: false,
+                queue: heapless::Deque::new(),
+                suppressed: 0,
+                dropped: 0,
+            },
         }
     }
 
@@ -171,13 +219,20 @@ impl<M: MacDriver> NwkLayer<M> {
         core::mem::take(&mut self.host_events.dropped)
     }
 
-    /// Forget recorded departures and polls (the network was left or
-    /// reset).
+    /// Forget recorded departures, polls and Route Records (the network
+    /// was left or reset). Whether Route Records are recorded stays.
     pub fn clear_host_departures(&mut self) {
         self.host_events.queue.clear();
         self.host_events.dropped = 0;
         self.host_events.polls.clear();
         self.host_events.polls_dropped = 0;
+        #[cfg(feature = "concentrator")]
+        {
+            let records = &mut self.host_events.route_records;
+            records.queue.clear();
+            records.suppressed = 0;
+            records.dropped = 0;
+        }
     }
 
     /// Record a MAC Data Request from `source` if it is a child of this
@@ -205,5 +260,86 @@ impl<M: MacDriver> NwkLayer<M> {
     /// Child polls lost because the queue was full, since the last call.
     pub fn take_host_polls_dropped(&mut self) -> u16 {
         core::mem::take(&mut self.host_events.polls_dropped)
+    }
+
+    /// Record accepted Route Records for the host (a host that asked for
+    /// them is attached) or not. Off by default; turning it off forgets the
+    /// queued ones.
+    #[cfg(feature = "concentrator")]
+    pub fn set_host_route_records(&mut self, enabled: bool) {
+        let records = &mut self.host_events.route_records;
+        records.enabled = enabled;
+        if !enabled {
+            records.queue.clear();
+        }
+    }
+
+    /// Record the Route Record of `source` (already stored in the source
+    /// route table) if it is due: its path `changed`, no host got it yet,
+    /// or the discovery period passed since its last report.
+    #[cfg(feature = "concentrator")]
+    pub(crate) fn host_note_route_record(
+        &mut self,
+        source: ShortAddress,
+        relays: &[ShortAddress],
+        changed: bool,
+    ) {
+        if !self.host_events.route_records.enabled {
+            return;
+        }
+        let interval = match self.concentrator.config() {
+            Some(config) if config.max_interval_secs != 0 => config.max_interval_secs,
+            _ => crate::routing::CONCENTRATOR_MAX_INTERVAL_SECS,
+        };
+        if !self
+            .source_route_table
+            .take_report_due(source, interval, changed)
+        {
+            let records = &mut self.host_events.route_records;
+            records.suppressed = records.suppressed.saturating_add(1);
+            return;
+        }
+        let mut record = NwkRouteRecord {
+            source,
+            relays: heapless::Vec::new(),
+        };
+        // The source route table refused longer paths already.
+        for relay in relays {
+            let _ = record.relays.push(*relay);
+        }
+        if self.host_events.route_records.queue.is_full()
+            && let Some(lost) = self.host_events.route_records.queue.pop_front()
+        {
+            self.source_route_table.mark_unreported(lost.source);
+            let records = &mut self.host_events.route_records;
+            records.dropped = records.dropped.saturating_add(1);
+        }
+        let _ = self.host_events.route_records.queue.push_back(record);
+    }
+
+    /// Oldest recorded Route Record (`host-passthrough`, `concentrator`).
+    #[cfg(feature = "concentrator")]
+    pub fn take_host_route_record(&mut self) -> Option<NwkRouteRecord> {
+        self.host_events.route_records.queue.pop_front()
+    }
+
+    /// The host did not get the Route Record of `source` taken with
+    /// [`Self::take_host_route_record`] (a full link queue, no budget): the
+    /// device's next Route Record is due again.
+    #[cfg(feature = "concentrator")]
+    pub fn host_route_record_unsent(&mut self, source: ShortAddress) {
+        self.source_route_table.mark_unreported(source);
+    }
+
+    /// `(suppressed, dropped)` Route Records since the last call:
+    /// suppressed within a device's interval with its path unchanged,
+    /// dropped from a full queue.
+    #[cfg(feature = "concentrator")]
+    pub fn take_host_route_record_counts(&mut self) -> (u16, u16) {
+        let records = &mut self.host_events.route_records;
+        (
+            core::mem::take(&mut records.suppressed),
+            core::mem::take(&mut records.dropped),
+        )
     }
 }

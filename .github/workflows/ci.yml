@@ -143,6 +143,9 @@ jobs:
       # source-match result as its ACK's Frame Pending decision.
       - run: cargo test -p zigbee-mac --features cc26x2,cc26x2-hal/cc2652p --lib cc26x2 --locked
       - run: cargo test -p zigbee-nwk --features router,host-passthrough --locked
+      # Route Records for the host (`EVT_ROUTE_RECORD`): a concentrator
+      # with host events, as every NCP image builds it.
+      - run: cargo test -p zigbee-nwk --features concentrator,host-passthrough --locked
       # NCP sleepy-destination timing: adaptive indirect hold (NWK) and the
       # matching APS ACK wait.
       - run: cargo test -p zigbee-nwk --features router,adaptive-indirect --locked

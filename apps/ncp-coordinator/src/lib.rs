@@ -47,6 +47,7 @@ pub mod platform;
 pub mod port;
 pub mod radio;
 pub mod retry;
+pub mod route_record;
 pub mod tables;
 pub mod tc;
 pub mod transport;

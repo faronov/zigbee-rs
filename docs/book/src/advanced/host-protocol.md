@@ -1164,7 +1164,8 @@ Capability bits (`u64`, NCP → host):
 | 20 | `GREEN_POWER_SINK` (combo sink, 7.11) | 21 | `PTA_COEX` (external 802.15.4/Wi-Fi coexistence wired and supported, 11.5) |
 | 22 | `UART_FLOW_CONTROL` (RTS/CTS active on this link) | 23 | `ACTIVE_SCAN` (`NWK_ACTIVE_SCAN`) |
 | 24 | `APS_GROUP_TABLE` (`TBL_READ`/`TBL_STATS` of table `0x0D`, `BKP_EXPORT_BEGIN` flags bit3, `APS_GROUP` restore; 8.5, 9.3–9.5) | 25 | `CHILD_POLL_EVENTS` (`EVT_CHILD_POLL` once the host sets `host_caps` bit4; config `0x000B`; 7.2) |
-| 26–63 | reserved | | |
+| 26 | `ROUTE_RECORD_EVENTS` (`EVT_ROUTE_RECORD` once the host sets `host_caps` bit5; 7.2) | 27 | reserved (install-key admissions, in review) |
+| 28–63 | reserved | | |
 
 Capacities (`{u8 id, u32 value}` list):
 
@@ -1309,7 +1310,7 @@ has RTS/CTS wired (`UART_FLOW_CONTROL` capability semantics, 11.5).
 | `0x0182` | `EVT_DEVICE_AUTHORIZED` | `u16 nwk, [8] ieee, u8 result (0 key delivered, 1 TCLK verified, 2 failed), u8 link_key_type` | event | E (`TrustCenterHostEvent::Authorized`: result 0 when the device first uses the network key it was sent (its first authenticated `Device_annce`, also relayed through its parent, or its Request-Key, whichever comes first; NCP 0.1.5 and later, before only a Request-Key that came first), 1/2 at the Verify-Key decision; `link_key_type` 0 global default TCLK, 1 a key of the device's own (unique, install-code or provisioned TCLK). A legacy device that never starts the link-key exchange gets result 0 only. Hosts may interview a device at result 0; they should not wait for 1) |
 | `0x0183` | `EVT_DEVICE_LEFT` | `u16 nwk, [8] ieee, u8 flags (bit0 rejoin, bit1 removed by TC, bit2 reported by parent), u8 reason (0 unknown, 1 NWK Leave heard by the NCP, 2 parent's Update-Device "device left", 3 Trust Center removal, 4 child of the NCP aged out)` | event | E (NWK Leave indications of neighbours with the rejoin bit and aged-out children: `NwkLayer::take_host_departure`; parent reports and removals: `TrustCenterHostEvent`; `ieee` all zero when unknown. A child of the NCP is reported once, from its Leave) |
 | `0x0184` | `EVT_ADDRESS_CHANGED` | `[8] ieee, u16 old_nwk, u16 new_nwk, u8 cause (0 announce, 1 conflict)` | event | P |
-| `0x0185` | `EVT_ROUTE_RECORD` | `u16 src_nwk, [8] src_ieee (0 if unknown), u8 n, n×u16 relays` (Route Record order: entry 0 is nearest the originator) | event | P (the NCP receives and stores Route Records as a concentrator, 7.2 `NWK_CONCENTRATOR`, but does not send this event yet; `DIAG_GET_SOURCE_ROUTES` reads the paths) |
+| `0x0185` | `EVT_ROUTE_RECORD` | `u16 src_nwk, [8] src_ieee (0 if unknown), u8 n, n×u16 relays` (Route Record order: entry 0 is nearest the originator, the last the NCP's neighbour; none for a neighbour) | event | E (capability bit 26, `host_caps` bit5; at most one per device per discovery period unless its path changed; below) |
 | `0x0186` | `EVT_NWK_STATUS` | `u16 dst, u8 nwk_status, u16 reporter` | event | P |
 | `0x0187` | `EVT_PAN_ID_CONFLICT` | `u16 conflicting_pan, u8 count` | event | P (`conflict.rs`) |
 | `0x0188` | `EVT_PERMIT_JOIN_STATE` | `u8 remaining_s` | event: the NCP's own permit-join window (0 closed, 255 no time limit). Sent when it opens or closes (host request, expiry, a `Mgmt_Permit_Joining_req` from the network), when it is re-armed (the remaining time grows), after every successful `NWK_PERMIT_JOIN`, and once per session while it is open. The per-second countdown is not sent. | E |
@@ -1406,6 +1407,52 @@ polled, so that a host holding frames for a silent device knows it is awake.
   the CC26x2 and nRF52 marks both ways), the NWK poll queue, and the NCP
   over a mock MAC (opt-in, fields, per-child interval, Frame Pending change,
   global cap, config, counters). No hardware run.
+
+**Route Record events (`EVT_ROUTE_RECORD`, capability bit 26).** While
+the NCP runs as a many-to-one concentrator (`NWK_CONCENTRATOR`), routers
+send it a Route Record before their next frame after each MTORR (a parent
+on behalf of its end-device child), listing the relays the frame passed.
+The NCP keeps the paths for its own source routing; `EVT_ROUTE_RECORD`
+also tells the host, which can draw each device's actual path to the
+coordinator (a network map) without asking anyone over the air.
+
+- **Opt-in.** The NCP announces bit 26 `ROUTE_RECORD_EVENTS`; it sends the
+  event only in a session whose `SYS_NEGOTIATE` set `host_caps` bit5
+  `ROUTE_RECORD_EVENTS` (8.8). Without such a host the stack records
+  nothing for it. Every negotiation starts afresh (full bucket, queued
+  records forgotten); a device whose last report a host got stays reported
+  until its interval passes or its path changes.
+- **Which records.** Every Route Record the NCP accepts as a concentrator:
+  one event per record, relays as received (Route Record order: the first
+  nearest the device, the last the NCP's neighbour; none for a
+  neighbour). Records the NCP refuses (more relays than it can source-route
+  over, `MAX_SOURCE_ROUTE_RELAYS` 8, malformed) and records while it is no
+  concentrator are not reported. `src_ieee` from the address map, the
+  neighbour table or the Trust Center table, all zero when none knows it.
+  At most 27 bytes; 34 with the message header.
+- **Rate limits.** A record is *due* when the device's path differs from
+  the one stored (a new device, another path; also a path learned from
+  another device's record, of a relay on it), when no host got the device's
+  path yet, or when the discovery period (`max_s` of `NWK_CONCENTRATOR`, 60 s
+  when periodic MTORRs are off) has passed since its last report. Others
+  are held back (counter `0x070C`): routers re-send their record after every
+  MTORR, so without the limit every device would cost an event per period.
+  The time of a device's last report lives in its source-route cache entry
+  (`report_age`, no extra RAM); a device evicted from the cache is new
+  again. A due record is sent if a global token is available (bucket of 16,
+  one token per 100 ms, as and besides `EVT_CHILD_POLL`'s) and the ZIGBEE
+  queue can still take a full-size `EVT_APS_DATA_INDICATION` after it; the
+  stack holds up to 4 between two service passes (the oldest is dropped when
+  full). A dropped record (`0x070D`) makes the device's next record due
+  again. Counters `0x070B`–`0x070D` (7.8).
+- **Host guidance.** A record is the device's current path to the
+  coordinator; keep the latest per device. The host never needs to send
+  relays (`HOST_SOURCE_ROUTES` is not advertised): the NCP source-routes
+  over the same path itself. Absence of events is not absence of a path:
+  `DIAG_GET_SOURCE_ROUTES` reads the NCP's paths.
+- **Validation.** Host-tested only: the NWK layer's per-device interval,
+  change detection, queue and opt-in, and the NCP over a mock MAC (opt-in,
+  capability, fields, interval, counters). No hardware run yet.
 
 ### 7.3 DATA (`0x02xx`, endpoint 2)
 
@@ -1812,6 +1859,9 @@ other kinds above stay reserved until a cheap source exists.
 | `0x0708` | `child_polls_dropped` | Due child polls not reported: no global token, no queue room, or the stack's poll queue overflowed | all |
 | `0x0709` | `stack_high_water` | Deepest use of the main stack since boot, in bytes, from the stack painted at reset. **Not zeroed** by `DIAG_RESET_COUNTERS` (the paint is not renewed) | CC26x2, nRF52840 |
 | `0x070A` | `stack_size` | Size of that stack region in bytes (constant) | CC26x2, nRF52840 |
+| `0x070B` | `route_record_events` | `EVT_ROUTE_RECORD` sent (7.2) | all |
+| `0x070C` | `route_records_suppressed` | Accepted Route Records not reported: within the device's discovery period, path unchanged | all |
+| `0x070D` | `route_records_dropped` | Due Route Records not reported: no global token, no queue room, or the stack's queue overflowed (the device's next record is due again) | all |
 
 ### 7.9 FIRMWARE (`0x08xx`, endpoint 4)
 
@@ -2508,6 +2558,7 @@ Host capability bits (`host_caps`):
 | 2 | `RETRY_CACHE`: the host uses 6.5 |
 | 3 | `GP_SHADOW`: the host mirrors NCP-sink GPDs into its own GP layer (7.11) |
 | 4 | `CHILD_POLL_EVENTS`: the host consumes `EVT_CHILD_POLL` (7.2; sent only by an NCP with capability bit 25) |
+| 5 | `ROUTE_RECORD_EVENTS`: the host consumes `EVT_ROUTE_RECORD` (7.2; sent only by an NCP with capability bit 26) |
 
 ### 8.9 ESP32-H2 NCP budget (decision 9)
 

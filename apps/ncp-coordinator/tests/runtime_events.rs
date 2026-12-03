@@ -51,8 +51,8 @@ use zigbee_zrhp::msg::diag::{
     DiagGetCounters, DiagGetCountersRsp, DiagGetSourceRoutes, DiagGetSourceRoutesRsp,
 };
 use zigbee_zrhp::msg::network::{
-    AckFramePending, EvtChildPoll, EvtPermitJoinState, NwkAddEndpoint, NwkConcentrator,
-    NwkLeaveReset, NwkPermitJoin,
+    AckFramePending, EvtChildPoll, EvtPermitJoinState, EvtRouteRecord, NwkAddEndpoint,
+    NwkConcentrator, NwkLeaveReset, NwkPermitJoin,
 };
 use zigbee_zrhp::msg::system::{
     ConfigValue, SysGetConfig, SysGetConfigRsp, SysNegotiateReq, SysNegotiateRsp, SysSetConfig,
@@ -2747,4 +2747,139 @@ fn a_new_network_announces_the_concentrator_again() {
         1,
         "the new network's MTORR"
     );
+}
+
+/// `(src_nwk, src_ieee, relays)` of every `EVT_ROUTE_RECORD` received.
+fn route_record_events(session: &mut Session) -> Vec<(ShortAddress, [u8; 8], Vec<u16>)> {
+    let mut out = Vec::new();
+    while let Some(event) = session.host.event(ids::EVT_ROUTE_RECORD) {
+        let event: EvtRouteRecord = event.raw().decode().unwrap();
+        out.push((
+            ShortAddress(event.src_nwk),
+            event.src_ieee.0,
+            event.relays.iter().collect(),
+        ));
+    }
+    out
+}
+
+/// `route_record_events`, `route_records_suppressed`,
+/// `route_records_dropped` (0x070B..=0x070D).
+fn route_record_counters(session: &mut Session, port: &mut TcPort<impl TcApp>) -> [u32; 3] {
+    let tid = session.host.request(&DiagGetCounters { group_mask: 0x40 });
+    session.exchange(port);
+    let response = session.host.response(tid);
+    let counters: DiagGetCountersRsp = response
+        .raw()
+        .decode_response::<DiagGetCountersRsp>()
+        .unwrap()
+        .body
+        .unwrap();
+    let value = |id| {
+        counters
+            .counters
+            .iter()
+            .find(|counter| counter.id == id)
+            .map(|counter| counter.value)
+            .unwrap_or_else(|| panic!("counter {id:#06x}"))
+    };
+    [value(0x070B), value(0x070C), value(0x070D)]
+}
+
+/// A Route Record of `source` with `relays` (Route Record order), as the
+/// NCP's neighbour `last_hop` hands it on.
+fn route_record_from<A: TcApp<Mac = MockMac>>(
+    port: &mut TcPort<A>,
+    key: &[u8; 16],
+    last_hop: ShortAddress,
+    source: ShortAddress,
+    relays: &[ShortAddress],
+    frame_counter: u32,
+) {
+    let mut payload = vec![NwkCommandId::RouteRecord as u8, relays.len() as u8];
+    for relay in relays {
+        payload.extend_from_slice(&relay.0.to_le_bytes());
+    }
+    receive(
+        port,
+        last_hop,
+        -55,
+        secured_nwk_frame(
+            key,
+            NwkFrameType::Command,
+            (source, ROUTER_IEEE),
+            ShortAddress::COORDINATOR,
+            frame_counter,
+            &payload,
+        ),
+    );
+}
+
+/// An opted-in host (`host_caps` bit5) gets `EVT_ROUTE_RECORD` for the
+/// Route Records the NCP accepts as a concentrator: the relays in Route
+/// Record order, the device's IEEE when the NCP knows it, at most one per
+/// device per discovery period (60 s) unless its path changed; the ones
+/// held back are counted. A host that did not opt in gets none.
+#[test]
+fn route_records_reach_an_opted_in_host_once_per_device_and_period() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let key = network_key(&port);
+    let (mut session, ncp_caps) =
+        Session::negotiated_with(&mut port, host_caps::ROUTE_RECORD_EVENTS);
+    assert_ne!(ncp_caps & caps::ROUTE_RECORD_EVENTS, 0, "capability bit 26");
+    if cfg!(feature = "compact") {
+        assert_eq!(
+            set_concentrator_config(&mut session, &mut port, &[2]),
+            Status::Success
+        );
+    }
+    let r1 = admitted_router(&mut port);
+    steps(&mut port, 2);
+
+    // The end device behind R2 and R1: relays nearest the device first.
+    route_record_from(&mut port, &key, r1, ED, &[R2, r1], 0x300);
+    session.exchange(&mut port);
+    assert_eq!(
+        route_record_events(&mut session),
+        [(ED, [0; 8], vec![R2.0, r1.0])],
+        "an IEEE the NCP does not know is sent as zero"
+    );
+    // R1's own record: a neighbour, no relays, its IEEE known.
+    route_record_from(&mut port, &key, r1, r1, &[], 0x301);
+    session.exchange(&mut port);
+    assert_eq!(
+        route_record_events(&mut session),
+        [(r1, ROUTER_IEEE, vec![])]
+    );
+
+    // The same path within the period: held back, counted.
+    route_record_from(&mut port, &key, r1, ED, &[R2, r1], 0x302);
+    session.exchange(&mut port);
+    assert!(route_record_events(&mut session).is_empty());
+    assert_eq!(route_record_counters(&mut session, &mut port), [2, 1, 0]);
+
+    // A new path at once.
+    route_record_from(&mut port, &key, r1, ED, &[r1], 0x303);
+    session.exchange(&mut port);
+    assert_eq!(
+        route_record_events(&mut session),
+        [(ED, [0; 8], vec![r1.0])]
+    );
+
+    // The same path once the period passed.
+    run_seconds(&mut port, 61);
+    route_record_from(&mut port, &key, r1, ED, &[r1], 0x304);
+    session.exchange(&mut port);
+    assert_eq!(route_record_events(&mut session).len(), 1);
+    assert_eq!(route_record_counters(&mut session, &mut port), [4, 1, 0]);
+
+    // A host that does not opt in: the capability is still announced, no
+    // events, nothing counted.
+    let (mut plain, ncp_caps) = Session::negotiated_with(&mut port, 0);
+    assert_ne!(ncp_caps & caps::ROUTE_RECORD_EVENTS, 0);
+    route_record_from(&mut port, &key, r1, ED, &[R2, r1], 0x305);
+    plain.exchange(&mut port);
+    assert!(route_record_events(&mut plain).is_empty());
+    assert_eq!(route_record_counters(&mut plain, &mut port), [0, 0, 0]);
 }
