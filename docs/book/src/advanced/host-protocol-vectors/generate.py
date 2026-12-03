@@ -148,6 +148,7 @@ NWK_PERMIT_JOIN, EVT_DEVICE_JOINED, EVT_ROUTE_RECORD = 0x0105, 0x0181, 0x0185
 EVT_CHILD_POLL = 0x018C
 APS_DATA_REQUEST, EVT_APS_DATA_INDICATION, EVT_APS_DATA_CONFIRM = 0x0201, 0x0280, 0x0281
 SEC_ADD_INSTALL_CODE, SEC_LOCK_KEY_EXPORT, EVT_FC_CHECKPOINT = 0x0403, 0x040A, 0x0483
+SEC_SET_INSTALL_KEY = 0x040B
 GP_SINK_CONFIG, GP_SINK_COMMISSIONING = 0x0A01, 0x0A03
 GP_PAIRING_CONFIGURATION, GP_SEND_PAIRING, GP_TRANSLATION_UPDATE = 0x0A08, 0x0A09, 0x0A0A
 GP_TRANSLATION_REQUEST, GP_REMOTE_SINK_TABLE_REQUEST = 0x0A0B, 0x0A0C
@@ -679,6 +680,25 @@ def build_messages():
     add("sec_add_install_code_rsp", EP_ZIGBEE, K_RESPONSE, SEC_ADD_INSTALL_CODE, 0x0105,
         b"\x00" + SILABS_INSTALL_KEY, "derived key returned for the host link-key store",
         {"derived_key": SILABS_INSTALL_KEY.hex()})
+    # Install-code admission keys (capability bit 27): the host derives the
+    # key from the code and hands it to the Trust Center with a lifetime.
+    add("sec_set_install_key", EP_ZIGBEE, K_REQUEST, SEC_SET_INSTALL_KEY, 0x0110,
+        ieee_wire("842e14fffe0a0b0c") + SILABS_INSTALL_KEY + struct.pack("<I", 3600),
+        "admission key derived from the install code above, for one hour",
+        {"ieee": "842e14fffe0a0b0c", "key": SILABS_INSTALL_KEY.hex(), "ttl_s": 3600})
+    add("sec_set_install_key_rsp", EP_ZIGBEE, K_RESPONSE, SEC_SET_INSTALL_KEY, 0x0110, b"\x00",
+        "entry added (or replaced: new key, new lifetime, not admitted yet)")
+    add("sec_set_install_key_remove", EP_ZIGBEE, K_REQUEST, SEC_SET_INSTALL_KEY, 0x0111,
+        ieee_wire("842e14fffe0a0b0c") + bytes(16) + struct.pack("<I", 0),
+        "ttl_s 0 removes the entry (the key is ignored); SUCCESS also when absent",
+        {"ieee": "842e14fffe0a0b0c", "ttl_s": 0})
+    add("sec_set_install_key_rsp_no_space", EP_ZIGBEE, K_RESPONSE, SEC_SET_INSTALL_KEY, 0x0112,
+        b"\x07", "NO_SPACE: install_key_table (capacity 22) entries already held")
+    add("nwk_permit_join_install_codes_only", EP_ZIGBEE, K_REQUEST, NWK_PERMIT_JOIN, 0x0113,
+        struct.pack("<BHB", 180, 0xFFFC, 0x03),
+        "180 s on all routers with TC significance, install codes only (bit1): a new join "
+        "needs an admission key or an install-code key",
+        {"duration_s": 180, "target": "0xfffc", "flags": 3})
     add("evt_fc_checkpoint", EP_ZIGBEE, K_EVENT, EVT_FC_CHECKPOINT, 0x0015,
         struct.pack("<BBII", 1, 1, 2012048, 7), "NWK domain, key seq 1, new durable limit")
     add("tbl_lookup_req", EP_TABLES, K_REQUEST, TBL_LOOKUP, 0x0001,

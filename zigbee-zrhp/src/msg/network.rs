@@ -105,9 +105,20 @@ wire_struct! {
         pub duration_s: u8,
         /// `0xFFFC` all routers + NCP, `0x0000` NCP only, else a router.
         pub target: u16,
-        /// Bit0 TC significance.
+        /// [`permit_join_flags`].
         pub flags: u8,
     }
+}
+
+/// `NWK_PERMIT_JOIN.flags`.
+pub mod permit_join_flags {
+    /// Trust Center significance.
+    pub const TC_SIGNIFICANCE: u8 = 0x01;
+    /// Install codes only: while this window is open, the Trust Center
+    /// admits a new join (association) only for a device with a
+    /// `SEC_SET_INSTALL_KEY` entry or an install-code key. Only with
+    /// capability [`INSTALL_KEYS`](crate::msg::system::caps::INSTALL_KEYS).
+    pub const INSTALL_CODES_ONLY: u8 = 0x02;
 }
 
 wire_struct! {
