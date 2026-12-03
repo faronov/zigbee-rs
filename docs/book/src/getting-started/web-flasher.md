@@ -38,6 +38,21 @@ Firmware* with `zrh-donglem-<version>-app.bin`) or esptool over USB:
 `zrh-donglem-<version>-otadata-ota1.bin` at 0x5D000 (`otadata` sector 1,
 selecting `ota_1`), each with its own `write-flash`, never an erase.
 
+## Boards installed with an erase only
+
+A board with `"usb_erase": true` whose `flash` is the full image at 0x0
+(the hub's **HamGeek HMG-01 Plus** lite images, `hmg01-plus` and
+`hmg01-plus-znp`) gets an install button with the erase only: the site
+writes the erase manifest alone (`erase_only` in `releases.json`, whatever
+the release manifest's `web_install`: 0.5.0's says `false`, from before
+this rule), the page ticks and locks *Erase the whole chip first* and shows,
+instead of the keep/erase text, the backup to make first over USB
+(`esptool … read-flash 0 ALL backup.bin`, twice) and the board's install
+steps. The erase removes the gateway's previous firmware (XZG) and its
+settings; the radio and the Zigbee network on it are not touched. A
+release whose firmware speaks Improv Serial (`improv` in the manifest)
+then offers *Connect to Wi-Fi*.
+
 ## Boards with several flash sizes
 
 An image for a larger flash than the chip has does not boot at all (the
@@ -83,9 +98,13 @@ terminal (Chrome or Edge, no other dependencies) for the hub's USB console:
   ("Thread BR H2 bridge", 303A:4002); the console is the **second** one
   (Windows: "Thread BR H2 bridge" or "USB Serial Device" / "Устройство с
   последовательным интерфейсом USB", usually the higher `COM`; macOS
-  `cu.usbmodem…3`; Linux the higher `ttyACM`). The picker lists only
-  Espressif devices unless *all ports* is ticked, which hides the PC's own
-  "Communications Port (COM1)". "USB JTAG/serial debug unit" (303A:1001) is
+  `cu.usbmodem…3`; Linux the higher `ttyACM`). The picker lists Espressif
+  devices and the usual USB-serial bridges of ESP32 gateways (WCH CH340 and
+  CH9102, Silicon Labs CP210x, FTDI: the HMG-01 Plus's CH340C, the Dongle
+  Max's CP2102N, whose single port is the console) unless *all ports* is
+  ticked, which hides the PC's own "Communications Port (COM1)". On a
+  bridge the page releases RTS, then DTR (esptool's auto-reset lines), so
+  the ESP32 runs. "USB JTAG/serial debug unit" (303A:1001) is
   the S3's USB-Serial-JTAG: the chip is booting (ROM banner
   `ESP-ROM:esp32s3-…`), waits in its ROM loader, or the hub handed the port
   over; the page says so and asks to reconnect to the hub's second port once
@@ -314,7 +333,8 @@ board's (DIO15, active low), write-protects a sector or is not valid at
 address 0, and an application that reaches the NV windows. Hub manifests add `components` (e.g. the bundled bridge version)
 and, once the hub speaks Improv Serial, `improv` (`firmware` name and wait
 time) for ESP Web Tools. A board with `"web_install": false` (default
-`true`) is never installed through ESP Web Tools; `flash` then lists the
+`true`) is never installed through ESP Web Tools (unless it is erase-only,
+above); `flash` then lists the
 parts in their USB write order, `install_steps` the instructions the page
 shows, `experimental` and `hardware_status` its state, and
 `stock_partition_table` (offset, size, SHA-256) the table the parts are

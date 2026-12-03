@@ -59,8 +59,9 @@
     <h2>Which port</h2>
     <p style="margin:0">While tbr-hub (or tbr-bridge) runs, the Thread Border Router board's S3 USB port (USB2) shows
       <strong>two serial ports</strong> of the device "Thread BR H2 bridge" (manufacturer zigbee-rs-hub, USB ID
-      303A:4002). <strong>The second one is the console.</strong> The port picker shows only Espressif devices
-      (tick <em>all ports</em> below to see others):</p>
+      303A:4002). <strong>The second one is the console.</strong> The port picker shows Espressif devices and the
+      usual USB-serial bridges of ESP32 gateways (CH340/CH9102, CP210x, FTDI: the HMG-01 Plus, the Dongle Max, whose
+      only port is the console); tick <em>all ports</em> below to see others:</p>
     <ul style="margin:.4rem 0">
       <li><strong>Windows:</strong> two entries "Thread BR H2 bridge (COMx)" or "USB Serial Device (COMx)"
         ("Устройство с последовательным интерфейсом USB"); the console is usually the <em>higher</em> COM number.
@@ -139,8 +140,13 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const BAUD = 115200;
   const ESPRESSIF = 0x303a, USJ_PID = 0x1001, HUB_PID = 0x4002;
+  // The USB-serial bridges of ESP32 gateways and DevKits: WCH CH340/CH9102 (the HMG-01 Plus's CH340C), Silicon Labs
+  // CP210x (the SONOFF Dongle Max's CP2102N), FTDI. The port picker offers them with Espressif's own ports.
+  const UART_BRIDGES = [0x1a86, 0x10c4, 0x0403];
+  const PORT_FILTERS = [ESPRESSIF, ...UART_BRIDGES].map((usbVendorId) => ({usbVendorId}));
   const kindOf = (p) => {
     const i = p.getInfo();
+    if (UART_BRIDGES.includes(i.usbVendorId)) return 'uart';
     if (i.usbVendorId !== ESPRESSIF) return 'other';
     return i.usbProductId === USJ_PID ? 'usj' : i.usbProductId === HUB_PID ? 'hub' : 'espressif';
   };
@@ -222,7 +228,9 @@
     await p.open({baudRate: BAUD});
     // USB-Serial-JTAG resets the chip on RTS without DTR: release RTS first, then DTR. The hub's TinyUSB ports keep
     // their lines untouched (the first port maps DTR/RTS to the H2's EN/BOOT in bridge mode).
-    if (kindOf(p) === 'usj') {
+    // A USB-serial bridge's DTR/RTS drive the ESP32's EN and GPIO0 (esptool's auto-reset): released the same way, so
+    // the chip runs (and is not held in reset or sent to its ROM loader).
+    if (kindOf(p) === 'usj' || kindOf(p) === 'uart') {
       try { await p.setSignals({requestToSend: false}); await p.setSignals({dataTerminalReady: false}); } catch { /* unsupported */ }
     }
     port = p;
@@ -323,6 +331,7 @@
           ? 'This is the S3\'s USB-Serial-JTAG ("USB JTAG/serial debug unit") and the chip is booting or sits in its ROM loader. A booting hub switches to its two "Thread BR H2 bridge" ports within seconds: click Connect again and pick the second one. If nothing else appears, the chip is in the ROM loader: press RESET (without BOOT).'
           : 'This is the S3\'s USB-Serial-JTAG ("USB JTAG/serial debug unit"), not the hub console: the hub handed the USB port over (s3 usj, a 1200 bps touch, the flasher) or the chip waits in its ROM loader. Press RESET (without BOOT), then connect to the second "Thread BR H2 bridge" port.')
         : kind === 'hub' ? 'No console prompt: this is the hub\'s first port (H2 bridge or JSON API). Disconnect and pick the other "Thread BR H2 bridge" port (Windows: the other COM number, usually the higher one).'
+        : kind === 'uart' ? 'No console prompt on this USB-serial port yet: a gateway prints its boot log for a few seconds first (and may have reset when the port opened); click Connect again. A ZRHP NCP DevKit has no text console.'
         : 'No console prompt on this port. On the Thread BR board pick the second "Thread BR H2 bridge" port; if the board was just booting, click Connect again.', 'warn');
       enable();
       return false;
@@ -336,7 +345,7 @@
   async function connect() {
     let p;
     try {
-      p = await navigator.serial.requestPort($('all-ports').checked ? {} : {filters: [{usbVendorId: ESPRESSIF}]});
+      p = await navigator.serial.requestPort($('all-ports').checked ? {} : {filters: PORT_FILTERS});
     } catch (e) {
       setStatus(`No port selected: ${e.message}`);
       return;
