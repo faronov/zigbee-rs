@@ -15,7 +15,7 @@ const KEY_C0: AesKey = [
 const GPD_KEY: AesKey = [0x5D; 16];
 const SRC: u32 = 0x1234_5678;
 const GPD: GpdId = GpdId::SrcId(SRC);
-const OWN: u16 = 0x4A76;
+const OWN: u16 = 0x5B1C;
 
 type S = Sink<4, 4>;
 

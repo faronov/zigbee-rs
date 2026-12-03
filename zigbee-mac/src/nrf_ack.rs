@@ -517,11 +517,11 @@ mod tests {
     /// their own decision while queued together.
     #[test]
     fn each_committed_poll_carries_its_own_ack_decision() {
-        let child = MacAddress::Short(PAN, ShortAddress(0x12D2));
+        let child = MacAddress::Short(PAN, ShortAddress(0x3C5B));
         let mut pending = PendingTable::new();
         let mut ring = [[0u8; 128]; 3];
 
-        let stale = data_request(0x12D2, 0x10);
+        let stale = data_request(0x3C5B, 0x10);
         assert_eq!(
             commit(&mut ring[0], &stale, &filter(), &pending),
             RxClass::Queue {
@@ -530,7 +530,7 @@ mod tests {
         );
         // The Rejoin Response is queued after that ACK.
         pending.set(child, true).unwrap();
-        let next = data_request(0x12D2, 0x11);
+        let next = data_request(0x3C5B, 0x11);
         assert_eq!(
             commit(&mut ring[1], &next, &filter(), &pending),
             RxClass::Queue {
@@ -552,7 +552,7 @@ mod tests {
         // Slot reuse: the armed child's poll replaces a flagged frame.
         commit(
             &mut ring[0],
-            &data_request(0x12D2, 0x13),
+            &data_request(0x3C5B, 0x13),
             &filter(),
             &pending,
         );
@@ -598,7 +598,7 @@ mod tests {
     fn every_acknowledged_poll_carries_its_decision_both_ways() {
         let child_ext = [0xC1; 8];
         let polls = [
-            data_request(0x12D2, 0x20).to_vec(),
+            data_request(0x3C5B, 0x20).to_vec(),
             crate::frames::build_data_request(
                 0x21,
                 &MacAddress::Short(PAN, ShortAddress(0x1234)),
@@ -607,7 +607,7 @@ mod tests {
             .to_vec(),
         ];
         let sources = [
-            MacAddress::Short(PAN, ShortAddress(0x12D2)),
+            MacAddress::Short(PAN, ShortAddress(0x3C5B)),
             MacAddress::Extended(PAN, child_ext),
         ];
         let mut slot = [0u8; 128];

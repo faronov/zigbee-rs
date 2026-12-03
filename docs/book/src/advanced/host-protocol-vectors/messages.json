@@ -429,14 +429,14 @@
     "tid": 265,
     "note": "Replace + send GP Pairing, derived groupcast, level 3 individual key, counter 10, paired endpoints 0xFE (sink derives), no application information",
     "fields": {
-      "dst": "0x7c87",
+      "dst": "0x6a1d",
       "actions": 10,
       "communication_mode": 1,
       "flags": 13,
       "paired": 254
     },
-    "payload_hex": "877c0a00413e1d7c02010d0000000304c0c1c2c3c4c5c6c7c8c9cacbcccdcecf0a00000000fe000000000000000000",
-    "message_hex": "00080a09012f00877c0a00413e1d7c02010d0000000304c0c1c2c3c4c5c6c7c8c9cacbcccdcecf0a00000000fe000000000000000000"
+    "payload_hex": "1d6a0a00413e1d7c02010d0000000304c0c1c2c3c4c5c6c7c8c9cacbcccdcecf0a00000000fe000000000000000000",
+    "message_hex": "00080a09012f001d6a0a00413e1d7c02010d0000000304c0c1c2c3c4c5c6c7c8c9cacbcccdcecf0a00000000fe000000000000000000"
   },
   {
     "name": "gp_remote_rsp",
@@ -459,12 +459,12 @@
     "tid": 266,
     "note": "Add: Toggle -> ep 1 Off; Step Up -> ep 1 Step with On/Off, payload derived (0xFE); On -> ep 2 Move to Level with On/Off 0x80 in 1 s",
     "fields": {
-      "dst": "0x7c87",
+      "dst": "0x6a1d",
       "action": 0,
       "translations": 3
     },
-    "payload_hex": "877c0000413e1d7c03220104010600000032010401080006fe2102040108000403800a00",
-    "message_hex": "000a0a0a012400877c0000413e1d7c03220104010600000032010401080006fe2102040108000403800a00"
+    "payload_hex": "1d6a0000413e1d7c03220104010600000032010401080006fe2102040108000403800a00",
+    "message_hex": "000a0a0a0124001d6a0000413e1d7c03220104010600000032010401080006fe2102040108000403800a00"
   },
   {
     "name": "gp_send_pairing",
@@ -472,14 +472,14 @@
     "kind": 0,
     "msg_id": "0x0a09",
     "tid": 267,
-    "note": "GP Pairing broadcast: AddSink, lightweight unicast to 0x7c87, key and counter",
+    "note": "GP Pairing broadcast: AddSink, lightweight unicast to 0x6a1d, key and counter",
     "fields": {
       "dst": "0xfffd",
       "flags": 89,
       "communication_mode": 3
     },
-    "payload_hex": "fdff5900413e1d7c0303040807060504030201877c0000020a000000c0c1c2c3c4c5c6c7c8c9cacbcccdcecf000000",
-    "message_hex": "00090a0b012f00fdff5900413e1d7c0303040807060504030201877c0000020a000000c0c1c2c3c4c5c6c7c8c9cacbcccdcecf000000"
+    "payload_hex": "fdff5900413e1d7c03030408070605040302011d6a0000020a000000c0c1c2c3c4c5c6c7c8c9cacbcccdcecf000000",
+    "message_hex": "00090a0b012f00fdff5900413e1d7c03030408070605040302011d6a0000020a000000c0c1c2c3c4c5c6c7c8c9cacbcccdcecf000000"
   },
   {
     "name": "gp_translation_request",
@@ -489,8 +489,8 @@
     "tid": 268,
     "note": "Translation Table from index 0 (unicast only)",
     "fields": {},
-    "payload_hex": "877c00",
-    "message_hex": "000b0a0c010300877c00"
+    "payload_hex": "1d6a00",
+    "message_hex": "000b0a0c0103001d6a00"
   },
   {
     "name": "gp_remote_sink_table_request",
@@ -500,8 +500,8 @@
     "tid": 269,
     "note": "Sink Table entry of SrcID 0x7c1d3e41 (index 0xFF: by GPD ID)",
     "fields": {},
-    "payload_hex": "877cff00413e1d7c",
-    "message_hex": "000c0a0d010800877cff00413e1d7c"
+    "payload_hex": "1d6aff00413e1d7c",
+    "message_hex": "000c0a0d0108001d6aff00413e1d7c"
   },
   {
     "name": "evt_gp_remote_status",
@@ -511,8 +511,8 @@
     "tid": 24,
     "note": "Default Response SUCCESS to the GP Pairing Configuration with TSN 5",
     "fields": {},
-    "payload_hex": "877c050900",
-    "message_hex": "80850a18000500877c050900"
+    "payload_hex": "1d6a050900",
+    "message_hex": "80850a180005001d6a050900"
   },
   {
     "name": "evt_gp_remote_translation_table",
@@ -527,8 +527,8 @@
         "0c0d0000413e1d7c32010401080006fe"
       ]
     },
-    "payload_hex": "877c0600020000020c0d0000413e1d7c22010401060000000c0d0000413e1d7c32010401080006fe",
-    "message_hex": "80880a19002800877c0600020000020c0d0000413e1d7c22010401060000000c0d0000413e1d7c32010401080006fe"
+    "payload_hex": "1d6a0600020000020c0d0000413e1d7c22010401060000000c0d0000413e1d7c32010401080006fe",
+    "message_hex": "80880a190028001d6a0600020000020c0d0000413e1d7c22010401060000000c0d0000413e1d7c32010401080006fe"
   },
   {
     "name": "evt_gp_app_description",

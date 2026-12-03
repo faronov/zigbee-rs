@@ -64,7 +64,7 @@ use zigbee_zrhp::types::Status;
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const IEEE: [u8; 8] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
-const PROXY: u16 = 0x4A76;
+const PROXY: u16 = 0x5B1C;
 const PROXY_IEEE: [u8; 8] = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
 const SRC: u32 = 0x7C1D_3E41;
 const GPD_KEY: [u8; 16] = [

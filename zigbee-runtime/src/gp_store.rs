@@ -2448,7 +2448,7 @@ pub(crate) mod tests {
         };
 
         let mut p = P::new(BATCHED);
-        p.set_own_nwk(0x8C23);
+        p.set_own_nwk(0x4E3D);
         let pairing = Pairing {
             gpd_id: GpdId::SrcId(SRC),
             add_sink: true,
@@ -2499,7 +2499,7 @@ pub(crate) mod tests {
         let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
         let snapshot = load(&mut journal).unwrap();
         let mut p = P::new(BATCHED);
-        p.set_own_nwk(0x8C23);
+        p.set_own_nwk(0x4E3D);
         for entry in snapshot.entries() {
             p.restore(entry.unwrap()).unwrap();
         }

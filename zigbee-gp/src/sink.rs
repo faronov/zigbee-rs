@@ -2457,7 +2457,7 @@ mod tests {
     ];
     const SRC: u32 = 0x1234_5678;
     const GPD: GpdId = GpdId::SrcId(SRC);
-    const OWN: u16 = 0x4A76;
+    const OWN: u16 = 0x5B1C;
     const OWN_IEEE: IeeeAddress = [1, 2, 3, 4, 5, 6, 7, 8];
     const ENDPOINT: u8 = 1;
 

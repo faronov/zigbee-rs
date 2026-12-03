@@ -1256,19 +1256,19 @@ mod tests {
         let mut table = AckPendingTable::new();
         let child = AckPendingAddress::Short {
             pan_id: 0x1A62,
-            address: 0x12D2,
+            address: 0x3C5B,
         };
-        let stale = frame::data_request_associated_short(0x10, 0x1A62, 0x0000, 0x12D2);
+        let stale = frame::data_request_associated_short(0x10, 0x1A62, 0x0000, 0x3C5B);
         // Polled before the Rejoin Response was queued: FP = 0, recorded.
         assert_eq!(table.poll_ack(&stale), Some(false));
         table.set(child, true).unwrap();
-        let next = frame::data_request_associated_short(0x11, 0x1A62, 0x0000, 0x12D2);
+        let next = frame::data_request_associated_short(0x11, 0x1A62, 0x0000, 0x3C5B);
         assert_eq!(table.poll_ack(&next), Some(true));
         // Another child's poll stays FP = 0; non-polls are not decisions.
         let other = frame::data_request_associated_short(0x12, 0x1A62, 0x0000, 0x3344);
         assert_eq!(table.poll_ack(&other), Some(false));
         assert_eq!(
-            table.poll_ack(&frame::data_frame_short(0x13, 0x1A62, 0x0000, 0x12D2)),
+            table.poll_ack(&frame::data_frame_short(0x13, 0x1A62, 0x0000, 0x3C5B)),
             None
         );
         let mut secured = next;
@@ -1284,7 +1284,7 @@ mod tests {
 
     #[test]
     fn the_poll_flag_rides_in_the_length_byte_through_the_queue() {
-        let poll = frame::data_request_associated_short(0x10, 0x1A62, 0x0000, 0x12D2);
+        let poll = frame::data_request_associated_short(0x10, 0x1A62, 0x0000, 0x3C5B);
         let mut flagged = ReceivedFrame::new(&poll, 0xF0, -40);
         assert!(!flagged.acked_without_frame_pending());
         flagged.add_poll_flag(POLL_ACKED_WITHOUT_FRAME_PENDING);
@@ -1300,7 +1300,7 @@ mod tests {
         // keeps its own flag (nothing per child, nothing per slot).
         let mut queue = RxQueue::new();
         let next = ReceivedFrame::new(
-            &frame::data_request_associated_short(0x11, 0x1A62, 0x0000, 0x12D2),
+            &frame::data_request_associated_short(0x11, 0x1A62, 0x0000, 0x3C5B),
             0xF0,
             -40,
         );

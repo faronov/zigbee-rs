@@ -344,7 +344,7 @@ mod tests {
             endpoint: Some(1),
             ..SinkConfig::default()
         });
-        sink.set_own_address(0x7C87, [1; 8], 0x1A62);
+        sink.set_own_address(0x6A1D, [1; 8], 0x1A62);
         sink
     }
 

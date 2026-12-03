@@ -406,17 +406,17 @@ mod tests {
         }
         // Two polls queued before the task reads them: the stale one
         // (FP = 0) and the next one (FP = 1, the response armed meanwhile).
-        log.record(short(0x12D2), 7, false);
-        log.record(short(0x12D2), 8, true);
-        assert_eq!(log.take(&short(0x12D2), 7), Some(false));
-        assert_eq!(log.take(&short(0x12D2), 8), Some(true));
+        log.record(short(0x3C5B), 7, false);
+        log.record(short(0x3C5B), 8, true);
+        assert_eq!(log.take(&short(0x3C5B), 7), Some(false));
+        assert_eq!(log.take(&short(0x3C5B), 8), Some(true));
         // A MAC retransmission (same sequence) with the same decision is
         // matched in order.
-        log.record(short(0x12D2), 9, true);
-        log.record(short(0x12D2), 9, true);
-        assert_eq!(log.take(&short(0x12D2), 9), Some(true));
-        assert_eq!(log.take(&short(0x12D2), 9), Some(true));
-        assert_eq!(log.take(&short(0x12D2), 9), None);
+        log.record(short(0x3C5B), 9, true);
+        log.record(short(0x3C5B), 9, true);
+        assert_eq!(log.take(&short(0x3C5B), 9), Some(true));
+        assert_eq!(log.take(&short(0x3C5B), 9), Some(true));
+        assert_eq!(log.take(&short(0x3C5B), 9), None);
     }
 
     /// A retransmitted poll whose two ACKs differ: the first copy cannot be
@@ -426,19 +426,19 @@ mod tests {
     fn poll_ack_log_never_guesses_between_retransmissions() {
         let mut log = PollAckLog::<4>::new();
         // Both copies dequeued.
-        log.record(short(0x12D2), 9, false);
-        log.record(short(0x12D2), 9, true);
-        assert_eq!(log.take(&short(0x12D2), 9), None);
-        assert_eq!(log.take(&short(0x12D2), 9), Some(true));
+        log.record(short(0x3C5B), 9, false);
+        log.record(short(0x3C5B), 9, true);
+        assert_eq!(log.take(&short(0x3C5B), 9), None);
+        assert_eq!(log.take(&short(0x3C5B), 9), Some(true));
         // The first copy was dropped by the radio queue: the one dequeued
         // (the retransmission, FP = 1) is not given the first ACK's FP = 0.
-        log.record(short(0x12D2), 10, false);
-        log.record(short(0x12D2), 10, true);
+        log.record(short(0x3C5B), 10, false);
+        log.record(short(0x3C5B), 10, true);
         log.record(short(0x0003), 3, false);
-        assert_eq!(log.take(&short(0x12D2), 10), None);
+        assert_eq!(log.take(&short(0x3C5B), 10), None);
         // The lingering record is discarded with the next poll's match.
         assert_eq!(log.take(&short(0x0003), 3), Some(false));
-        assert_eq!(log.take(&short(0x12D2), 10), None);
+        assert_eq!(log.take(&short(0x3C5B), 10), None);
     }
 
     #[test]

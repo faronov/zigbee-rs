@@ -486,8 +486,8 @@ fn mark_poll_ack(frame: &mut PhyRxFrame, info: &rf::RxInfo) {
 mod tests {
     use super::*;
 
-    /// Data Request from short 0x12D2 to the parent 0x0000 (PAN 0x1A62).
-    const POLL: [u8; 10] = [0x63, 0x88, 0x42, 0x62, 0x1A, 0x00, 0x00, 0xD2, 0x12, 0x04];
+    /// Data Request from short 0x3C5B to the parent 0x0000 (PAN 0x1A62).
+    const POLL: [u8; 10] = [0x63, 0x88, 0x42, 0x62, 0x1A, 0x00, 0x00, 0x5B, 0x3C, 0x04];
 
     fn info(len: usize, auto_acked: bool, source_matched: bool) -> rf::RxInfo {
         rf::RxInfo {

@@ -837,14 +837,14 @@ mod tests {
     fn each_queued_poll_carries_its_ack_decision() {
         let mut ring = RxRing::<4>::new();
         let mut fpt = FramePendingTable::<4>::new();
-        fpt.update(0x12D2, false);
+        fpt.update(0x3C5B, false);
         assert_eq!(
-            ring.queue_received(true, &fpt, fill(&poll(0x10, 0x12D2))),
+            ring.queue_received(true, &fpt, fill(&poll(0x10, 0x3C5B))),
             Some(true)
         );
-        fpt.update(0x12D2, true);
+        fpt.update(0x3C5B, true);
         assert_eq!(
-            ring.queue_received(true, &fpt, fill(&poll(0x11, 0x12D2))),
+            ring.queue_received(true, &fpt, fill(&poll(0x11, 0x3C5B))),
             Some(true)
         );
         // A child the table does not hold gets the hardware's FP = 1.
@@ -866,13 +866,13 @@ mod tests {
     fn only_auto_acknowledged_short_polls_are_marked() {
         let mut ring = RxRing::<4>::new();
         let mut fpt = FramePendingTable::<4>::new();
-        fpt.update(0x12D2, false);
+        fpt.update(0x3C5B, false);
         let mut out = PhyRxFrame::EMPTY;
         // Promiscuous receive (scan): the M154 acknowledged nothing.
-        ring.queue_received(false, &fpt, fill(&poll(1, 0x12D2)));
+        ring.queue_received(false, &fpt, fill(&poll(1, 0x3C5B)));
         assert!(ring.pop_into(&mut out) && !out.acked_without_frame_pending());
         // A data frame from that child is not a poll.
-        let mut data = poll(2, 0x12D2);
+        let mut data = poll(2, 0x3C5B);
         data[0] = 0x61;
         ring.queue_received(true, &fpt, fill(&data));
         assert!(ring.pop_into(&mut out) && !out.acked_without_frame_pending());

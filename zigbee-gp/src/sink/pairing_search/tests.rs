@@ -11,7 +11,7 @@ type S = Sink<4, 4>;
 
 fn paired(mode: CommunicationMode) -> S {
     let mut s = S::new(SinkConfig::default());
-    s.set_own_address(0x7C87, [1, 2, 3, 4, 5, 6, 7, 8], 0x1A62);
+    s.set_own_address(0x6A1D, [1, 2, 3, 4, 5, 6, 7, 8], 0x1A62);
     let mut e = SinkEntry::new(GPD);
     e.communication_mode = mode;
     e.device_id = 0x02;
@@ -99,7 +99,7 @@ fn no_answer_without_a_matching_pairing() {
         p.sink,
         PairingSink::Unicast {
             ieee: [1, 2, 3, 4, 5, 6, 7, 8],
-            nwk: 0x7C87
+            nwk: 0x6A1D
         }
     );
     // Malformed.

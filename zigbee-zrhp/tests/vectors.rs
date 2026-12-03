@@ -672,22 +672,22 @@ fn message_vectors() {
                     fields.at("communication_mode").u64()
                 );
                 assert_eq!(r.sink_ieee, ieee_be("0102030405060708"));
-                assert_eq!((r.sink_nwk, r.frame_counter), (0x7C87, 10));
+                assert_eq!((r.sink_nwk, r.frame_counter), (0x6A1D, 10));
             }
             "gp_translation_request" => {
                 let r: GpTranslationRequest = rt(&m, &whole);
-                assert_eq!((r.dst, r.start_index), (0x7C87, 0));
+                assert_eq!((r.dst, r.start_index), (0x6A1D, 0));
             }
             "gp_remote_sink_table_request" => {
                 let r: GpRemoteSinkTableRequest = rt(&m, &whole);
-                assert_eq!((r.dst, r.index), (0x7C87, 0xFF));
+                assert_eq!((r.dst, r.index), (0x6A1D, 0xFF));
                 assert_eq!(r.gpd_id, GpdId::SrcId(0x7C1D_3E41));
             }
             "evt_gp_remote_status" => {
                 let e: EvtGpRemoteStatus = rt(&m, &whole);
                 assert_eq!(
                     (e.src_nwk, e.zcl_tsn, e.command_id, e.zcl_status),
-                    (0x7C87, 5, 0x09, 0)
+                    (0x6A1D, 5, 0x09, 0)
                 );
             }
             "evt_gp_remote_translation_table" => {

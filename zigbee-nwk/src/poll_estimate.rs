@@ -181,7 +181,7 @@ impl Default for PollEstimates {
 mod tests {
     use super::*;
 
-    const CHILD: ShortAddress = ShortAddress(0x2D69);
+    const CHILD: ShortAddress = ShortAddress(0x3D7A);
 
     #[test]
     fn an_unknown_child_gets_the_default_hold() {

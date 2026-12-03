@@ -2478,7 +2478,7 @@ mod tests {
         const NEW_ADDRESS: ShortAddress = ShortAddress(0x1234);
         const DIRECT_ADDRESS: ShortAddress = ShortAddress(0x2345);
         const LATE_ADDRESS: ShortAddress = ShortAddress(0x3456);
-        const PARENT_ADDRESS: ShortAddress = ShortAddress(0xBA0F);
+        const PARENT_ADDRESS: ShortAddress = ShortAddress(0x6B2F);
 
         fn block_on<F: core::future::Future>(future: F) -> F::Output {
             use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -2742,7 +2742,7 @@ mod tests {
         const OLD_ADDRESS: ShortAddress = ShortAddress(0x07D6);
         const NEW_ADDRESS: ShortAddress = ShortAddress(0x1234);
         const OLD_PARENT_ADDRESS: ShortAddress = ShortAddress(0x0A0A);
-        const NEW_PARENT_ADDRESS: ShortAddress = ShortAddress(0xBA0F);
+        const NEW_PARENT_ADDRESS: ShortAddress = ShortAddress(0x6B2F);
 
         fn block_on<F: core::future::Future>(future: F) -> F::Output {
             use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -2882,7 +2882,7 @@ mod tests {
         const PARENT_IEEE: IeeeAddress = [0x00, 0x12, 0x4B, 0x00, 0x01, 0xAA, 0xBB, 0xCC];
         const OLD_ADDRESS: ShortAddress = ShortAddress(0x07D6);
         const NEW_ADDRESS: ShortAddress = ShortAddress(0x1234);
-        const PARENT_ADDRESS: ShortAddress = ShortAddress(0xBA0F);
+        const PARENT_ADDRESS: ShortAddress = ShortAddress(0x6B2F);
         const PAN_ID: PanId = PanId(0x5A3C);
 
         fn block_on<F: core::future::Future>(future: F) -> F::Output {

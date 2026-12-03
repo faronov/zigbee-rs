@@ -1311,8 +1311,8 @@ mod tests {
     /// of that frame's ACK (every enabled entry is pending).
     #[test]
     fn decoder_reads_the_appended_source_match_of_each_frame() {
-        // Data Request 0x12D2 -> 0x0000 (PAN 0x1A62, PAN-ID compression, AR).
-        let poll = [0x63, 0x88, 0x42, 0x62, 0x1A, 0x00, 0x00, 0xD2, 0x12, 0x04];
+        // Data Request 0x3C5B -> 0x0000 (PAN 0x1A62, PAN-ID compression, AR).
+        let poll = [0x63, 0x88, 0x42, 0x62, 0x1A, 0x00, 0x00, 0x5B, 0x3C, 0x04];
 
         // FP = 0 poll: nothing armed, no match.
         let (info, _) = decode(&poll, -61, 0x2A, 0xFF);

@@ -293,7 +293,7 @@ mod tests {
         let mut bdb = test_bdb();
         bdb.zdo_mut().aps_mut().nwk_mut().mac_mut().enqueue_rx(
             zigbee_mac::primitives::McpsDataIndication {
-                src_address: MacAddress::Short(PanId(0x1A62), ShortAddress(0x1EBD)),
+                src_address: MacAddress::Short(PanId(0x1A62), ShortAddress(0x1C2D)),
                 dst_address: MacAddress::Short(PanId(0x1A62), ShortAddress(0x6A30)),
                 lqi: 200,
                 payload: zigbee_mac::MacFrame::from_slice(&[0x08, 0x00]).unwrap(),
@@ -312,7 +312,7 @@ mod tests {
         bdb.zdo_mut().aps_mut().nwk_mut().set_rx_on_when_idle(false);
         bdb.zdo_mut().aps_mut().nwk_mut().mac_mut().enqueue_rx(
             zigbee_mac::primitives::McpsDataIndication {
-                src_address: MacAddress::Short(PanId(0x1A62), ShortAddress(0x1EBD)),
+                src_address: MacAddress::Short(PanId(0x1A62), ShortAddress(0x1C2D)),
                 dst_address: MacAddress::Short(PanId(0x1A62), ShortAddress::BROADCAST),
                 lqi: 200,
                 payload: zigbee_mac::MacFrame::from_slice(&[0x08, 0x00]).unwrap(),

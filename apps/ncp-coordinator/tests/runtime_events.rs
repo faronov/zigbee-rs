@@ -535,7 +535,7 @@ fn a_restored_child_without_a_key_is_admitted_on_its_secured_rejoin() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     formed_port!(port);
     let key = network_key(&port);
-    let child = ShortAddress(0x12D2);
+    let child = ShortAddress(0x3C5B);
     {
         let nwk = port.app_mut().device_mut().aps_mut().nwk_mut();
         assert!(nwk.restore_child(PEER_IEEE, child, false, true, false, 8));
@@ -634,7 +634,7 @@ fn a_restored_child_without_a_key_is_admitted_on_its_secured_rejoin() {
 
 /// The Dongle Max capture of a sleepy child's secured rejoin (hil107):
 ///
-/// 1. Rejoin Request (NWK-secured) from 0x12D2, MAC-ACKed;
+/// 1. Rejoin Request (NWK-secured) from 0x3C5B, MAC-ACKed;
 /// 2. its Data Requests 4 and 6.5 ms later are acknowledged with Frame
 ///    Pending = 0: the Rejoin Response is queued only ~15 ms after the
 ///    request, so the child turns its receiver off;
@@ -653,7 +653,7 @@ fn a_rejoin_response_queued_after_a_poll_was_acked_waits_for_the_next_poll() {
     formed_port!(port);
     let key = network_key(&port);
     let pan = pan(&port);
-    let child = ShortAddress(0x12D2);
+    let child = ShortAddress(0x3C5B);
     {
         let nwk = port.app_mut().device_mut().aps_mut().nwk_mut();
         assert!(nwk.restore_child(PEER_IEEE, child, false, true, false, 8));
@@ -731,7 +731,7 @@ fn a_rejoin_response_queued_after_a_poll_was_acked_waits_for_the_next_poll() {
     assert!(matches!(
         port.take_device_event(),
         Some(DeviceEvent::Joined {
-            nwk: 0x12D2,
+            nwk: 0x3C5B,
             join_type: joined::JOIN_SECURED_REJOIN,
             decision: joined::ADMITTED,
             ..
@@ -1398,7 +1398,7 @@ fn acked_unicasts_beyond_the_ack_table_are_busy_never_evicted() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     formed_port!(port);
     let key = network_key(&port);
-    let child = sleepy_child(&mut port, 0x12D2, PEER_IEEE);
+    let child = sleepy_child(&mut port, 0x3C5B, PEER_IEEE);
     let mut session = Session::negotiated(&mut port);
     assert_eq!(port.ack_slots_available(), Some(MAX_APS_INFLIGHT));
 
@@ -1702,7 +1702,7 @@ fn child_poll_counters(session: &mut Session, port: &mut TcPort<impl TcApp>) -> 
 fn child_polls_reach_an_opted_in_host_rate_limited_per_child() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     formed_port!(port);
-    let child = sleepy_child(&mut port, 0x12D2, PEER_IEEE);
+    let child = sleepy_child(&mut port, 0x3C5B, PEER_IEEE);
     let other = sleepy_child(&mut port, 0x3C4D, IEEE_B);
     let (mut session, ncp_caps) = Session::negotiated_with(&mut port, host_caps::CHILD_POLL_EVENTS);
     assert_ne!(ncp_caps & caps::CHILD_POLL_EVENTS, 0);
@@ -1713,7 +1713,7 @@ fn child_polls_reach_an_opted_in_host_rate_limited_per_child() {
     assert_eq!(
         events,
         [EvtChildPoll::new(
-            0x12D2,
+            0x3C5B,
             Some(Ieee(PEER_IEEE)),
             AckFramePending::Clear,
             0
@@ -1728,7 +1728,7 @@ fn child_polls_reach_an_opted_in_host_rate_limited_per_child() {
     child_polled(&mut port, child, Some(true));
     child_polled(&mut port, child, Some(true));
     session.exchange(&mut port);
-    assert_eq!(poll_reports(&mut session), [(0x12D2, 1, 2)]);
+    assert_eq!(poll_reports(&mut session), [(0x3C5B, 1, 2)]);
 
     // A radio that does not report its ACK's decision; children are
     // limited independently.
@@ -1744,7 +1744,7 @@ fn child_polls_reach_an_opted_in_host_rate_limited_per_child() {
     session.now += 2_000_000;
     child_polled(&mut port, child, Some(true));
     session.exchange(&mut port);
-    assert_eq!(poll_reports(&mut session), [(0x12D2, 1, 1)]);
+    assert_eq!(poll_reports(&mut session), [(0x3C5B, 1, 1)]);
 
     // `child_poll_interval_ms` (250..=60000, u16).
     let set = |session: &mut Session, value: &[u8]| {
@@ -1795,7 +1795,7 @@ fn child_polls_reach_an_opted_in_host_rate_limited_per_child() {
     session.now += 250_000;
     child_polled(&mut port, child, Some(true));
     session.exchange(&mut port);
-    assert_eq!(poll_reports(&mut session), [(0x12D2, 1, 0)]);
+    assert_eq!(poll_reports(&mut session), [(0x3C5B, 1, 0)]);
 
     // Reported, coalesced, dropped.
     assert_eq!(child_poll_counters(&mut session, &mut port), [5, 3, 0]);
@@ -1808,7 +1808,7 @@ fn child_polls_reach_an_opted_in_host_rate_limited_per_child() {
 fn child_polls_stay_off_unless_the_host_opts_in() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     formed_port!(port);
-    let child = sleepy_child(&mut port, 0x12D2, PEER_IEEE);
+    let child = sleepy_child(&mut port, 0x3C5B, PEER_IEEE);
     let (mut session, ncp_caps) = Session::negotiated_with(&mut port, 0);
     assert_ne!(ncp_caps & caps::CHILD_POLL_EVENTS, 0, "capability present");
 
@@ -1827,7 +1827,7 @@ fn child_polls_stay_off_unless_the_host_opts_in() {
     assert_eq!(poll_reports(&mut session), [], "no stale report");
     child_polled(&mut port, child, Some(true));
     session.exchange(&mut port);
-    assert_eq!(poll_reports(&mut session), [(0x12D2, 1, 0)]);
+    assert_eq!(poll_reports(&mut session), [(0x3C5B, 1, 0)]);
 }
 
 /// The global bucket (16 reports, then one per 100 ms) bounds a burst of

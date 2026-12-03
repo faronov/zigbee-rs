@@ -7279,7 +7279,7 @@ mod tests {
     #[test]
     #[cfg(feature = "adaptive-indirect")]
     fn a_sleepy_child_gets_its_indirect_hold_added_to_the_ack_wait() {
-        const CHILD: ShortAddress = ShortAddress(0x2D69);
+        const CHILD: ShortAddress = ShortAddress(0x3D7A);
         let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
         assert!(
             aps.nwk_mut()

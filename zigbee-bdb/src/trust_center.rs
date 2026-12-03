@@ -2028,7 +2028,7 @@ mod tests {
                 unique,
                 TrustCenterKeyOrigin::GeneratedUnique,
                 TrustCenterKeyAttributes::Verified,
-                Some((parent, ShortAddress(0x2D69))),
+                Some((parent, ShortAddress(0x3D7A))),
             )
             .unwrap();
         let restored = table.device(&DEVICE).unwrap();

@@ -17031,7 +17031,7 @@ mod parent_router_tests {
         router.mac_mut().set_timed_tx(true);
         router.mac_mut().set_time_micros(RX_END_US + 900);
         // A Response appointing another proxy queues nothing.
-        let other = gp_response(0x4A76);
+        let other = gp_response(0x5B1C);
         assert!(block_on(router.process_incoming(&other, &mut [])).is_none());
         assert!(block_on(router.process_incoming(&gpdf(1), &mut [])).is_none());
         assert!(router.mac().timed_tx_history().is_empty());

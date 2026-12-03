@@ -9765,7 +9765,7 @@ mod tests {
     }
 
     #[cfg(feature = "router")]
-    const PARENT: ShortAddress = ShortAddress(0x1EBD);
+    const PARENT: ShortAddress = ShortAddress(0x1C2D);
 
     #[test]
     #[cfg(feature = "router")]
@@ -10428,18 +10428,18 @@ mod tests {
     }
 
     #[cfg(feature = "router")]
-    const MOVED_OLD: ShortAddress = ShortAddress(0x565F);
+    const MOVED_OLD: ShortAddress = ShortAddress(0x2E4D);
     #[cfg(feature = "router")]
     const MOVED_NEW: ShortAddress = ShortAddress(0xD724);
     #[cfg(feature = "router")]
     const MOVED_IEEE: IeeeAddress = [0x05, 0x04, 0x03, 0x02, 0x01, 0x38, 0xC1, 0xA4];
     #[cfg(feature = "router")]
-    const BEYOND: ShortAddress = ShortAddress(0xE8E2);
+    const BEYOND: ShortAddress = ShortAddress(0x6F5A);
 
     #[test]
     #[cfg(feature = "router")]
     fn a_router_child_announcing_a_new_address_is_retired_with_its_routes() {
-        // ZBT-1 field state: former router child 0x565F rejoined elsewhere as
+        // ZBT-1 field state: former router child 0x2E4D rejoined elsewhere as
         // 0xD724, yet stayed a Child and the next hop of an Active route.
         let mut nwk = node(DeviceType::Router, OUR_ADDR);
         router_child(&mut nwk, MOVED_OLD, MOVED_IEEE);
@@ -10494,8 +10494,8 @@ mod tests {
     #[test]
     #[cfg(feature = "router")]
     fn a_sibling_that_moves_takes_no_stale_route_along() {
-        // ESP32-H2 field state: 0x565F kept as Sibling plus an Active route
-        // 0x565F -> 0x565F after the device became 0xD724.
+        // ESP32-H2 field state: 0x2E4D kept as Sibling plus an Active route
+        // 0x2E4D -> 0x2E4D after the device became 0xD724.
         let mut nwk = node(DeviceType::Router, OUR_ADDR);
         nwk.update_neighbor_address(MOVED_OLD, MOVED_IEEE);
         nwk.neighbors
@@ -10514,11 +10514,11 @@ mod tests {
     #[test]
     #[cfg(feature = "router")]
     fn a_route_to_a_former_address_is_dropped_when_the_device_reannounces() {
-        // TLSR field state: an Active route to 0x9421, ZBT-1's previous
+        // TLSR field state: an Active route to 0x7E31, ZBT-1's previous
         // address, learned from its route request, outlived its rejoin as
-        // 0x9422.
-        let old = ShortAddress(0x9421);
-        let new = ShortAddress(0x9422);
+        // 0x7E32.
+        let old = ShortAddress(0x7E31);
+        let new = ShortAddress(0x7E32);
         let ieee = [0x5A; 8];
         let mut nwk = node(DeviceType::Router, OUR_ADDR);
         nwk.update_address_map(old, ieee);
