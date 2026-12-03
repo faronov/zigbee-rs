@@ -1297,6 +1297,29 @@ impl<M: MacDriver> NwkLayer<M> {
         self.concentrator.reset_stats();
     }
 
+    /// An APS-acknowledged unicast to `destination` ran out of APS retries.
+    ///
+    /// A concentrator counts it toward a repair MTORR
+    /// ([`routing::Concentrator::note_aps_delivery_failure`]) unless
+    /// `destination` is its own end-device child: that child's frames reach
+    /// this device without any many-to-one route, so no MTORR helps it.
+    pub fn note_aps_delivery_failure(&mut self, destination: ShortAddress) {
+        #[cfg(feature = "concentrator")]
+        {
+            let own_end_device_child = self.neighbors.find_by_short(destination).is_some_and(|n| {
+                matches!(
+                    n.relationship,
+                    neighbor::Relationship::Child | neighbor::Relationship::UnauthenticatedChild
+                ) && !n.is_router()
+            });
+            if !own_end_device_child {
+                self.concentrator.note_aps_delivery_failure();
+            }
+        }
+        #[cfg(not(feature = "concentrator"))]
+        let _ = destination;
+    }
+
     /// Send a many-to-one Route Request at the next routing pass, regardless
     /// of the minimum interval (NLME-ROUTE-DISCOVERY.request with
     /// `DstAddrMode` 0x00, R22 §3.6.3.5.1). Used when the network (re)starts.

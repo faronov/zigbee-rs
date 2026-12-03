@@ -4648,8 +4648,8 @@ impl<M: MacDriver> NwkLayer<M> {
             // R22 §3.6.3.7.1: a relay could not forward a source-routed
             // frame of ours (0x0B), or `ns.destination`'s many-to-one route
             // to us failed (0x0C). Either path is broken: forget it, and let
-            // enough such reports trigger a repair MTORR (EmberZNet
-            // `routeErrorThreshold`), which relearns every path at once.
+            // the report trigger a repair MTORR (`route_error_threshold`, one
+            // by default), which relearns every path at once.
             crate::frames::NetworkStatusCommand::SOURCE_ROUTE_FAILURE
             | crate::frames::NetworkStatusCommand::MANY_TO_ONE_ROUTE_FAILURE => {
                 self.source_route_table.remove(ns.destination);
@@ -15307,9 +15307,9 @@ mod tests {
         assert_eq!(concentrator.concentrator_stats().mtorr_sent, 0);
     }
 
-    /// Repairs (EmberZNet semantics): three Network Status 0x0B/0x0C reports
-    /// or one failed source-routed transmission schedule an MTORR, which
-    /// still waits for the minimum interval (10 s) since the previous one.
+    /// Repairs: one Network Status 0x0B/0x0C report or one failed
+    /// source-routed transmission schedules an MTORR, which still waits for
+    /// the minimum interval (10 s) since the previous one.
     #[test]
     #[cfg(feature = "concentrator")]
     fn route_errors_and_delivery_failures_trigger_a_repair_mtorr_after_the_minimum_interval() {
@@ -15329,26 +15329,6 @@ mod tests {
             );
             assert_eq!(concentrator.concentrator_stats().route_errors, count);
         }
-        concentrator_pass(&mut concentrator, 30);
-        assert_eq!(
-            mtorrs(&concentrator),
-            0,
-            "two route errors are below the threshold"
-        );
-        // A periodic MTORR resets the count; this test runs past it.
-        concentrator_pass(&mut concentrator, 30);
-        assert_eq!(mtorrs(&concentrator), 1, "the periodic one at 60 s");
-        concentrator.mac.clear_tx_history();
-
-        for _ in 0..3 {
-            concentrator.handle_network_status(
-                PEER,
-                &network_status_body(
-                    crate::frames::NetworkStatusCommand::MANY_TO_ONE_ROUTE_FAILURE,
-                    FAR,
-                ),
-            );
-        }
         concentrator_pass(&mut concentrator, 9);
         assert_eq!(
             mtorrs(&concentrator),
@@ -15356,10 +15336,29 @@ mod tests {
             "the minimum interval holds the repair"
         );
         concentrator_pass(&mut concentrator, 1);
-        assert_eq!(mtorrs(&concentrator), 1, "the third route error's repair");
+        assert_eq!(mtorrs(&concentrator), 1, "both reports' single repair");
+        concentrator.mac.clear_tx_history();
+        concentrator_pass(&mut concentrator, 59);
+        assert_eq!(mtorrs(&concentrator), 0, "the repair restarted the period");
+        concentrator_pass(&mut concentrator, 1);
+        assert_eq!(mtorrs(&concentrator), 1, "the periodic one");
+        concentrator.mac.clear_tx_history();
+
+        // A report long after the previous MTORR is repaired at once.
+        concentrator_pass(&mut concentrator, 30);
+        concentrator.handle_network_status(
+            PEER,
+            &network_status_body(
+                crate::frames::NetworkStatusCommand::MANY_TO_ONE_ROUTE_FAILURE,
+                PEER,
+            ),
+        );
+        block_on(concentrator.process_pending_routing());
+        assert_eq!(mtorrs(&concentrator), 1, "a 0x0C 30 s after the last MTORR");
         concentrator.mac.clear_tx_history();
 
         // One failed source-routed transmission is enough.
+        concentrator_pass(&mut concentrator, 10);
         neighbour_with_cost(&mut concentrator, NEXT_HOP, 1);
         concentrator
             .source_route_table
@@ -15372,10 +15371,73 @@ mod tests {
         assert!(concentrator.source_route_table.lookup(FAR).is_none());
         let stats = concentrator.concentrator_stats();
         assert_eq!((stats.delivery_failures, stats.source_routed_tx), (1, 1));
-        concentrator_pass(&mut concentrator, 5);
-        assert_eq!(mtorrs(&concentrator), 0);
-        concentrator_pass(&mut concentrator, 5);
+        block_on(concentrator.process_pending_routing());
         assert_eq!(mtorrs(&concentrator), 1, "the delivery failure's repair");
+    }
+
+    /// The soak case: two routers whose many-to-one routes failed report one
+    /// 0x0C each and stay cut off; the periodic MTORR that would have
+    /// reinstalled their routes is lost on air. With route errors repaired
+    /// one by one, the routers do not wait for the next period.
+    #[test]
+    #[cfg(feature = "concentrator")]
+    fn two_cut_off_routers_get_their_repair_before_the_next_period() {
+        let mut concentrator = running_concentrator();
+        concentrator_pass(&mut concentrator, 40);
+        for router in [PEER, NEXT_HOP] {
+            concentrator.handle_network_status(
+                router,
+                &network_status_body(
+                    crate::frames::NetworkStatusCommand::MANY_TO_ONE_ROUTE_FAILURE,
+                    router,
+                ),
+            );
+        }
+        block_on(concentrator.process_pending_routing());
+        assert_eq!(
+            mtorrs(&concentrator),
+            1,
+            "repaired 40 s after the last MTORR, not 20 s later"
+        );
+    }
+
+    /// An APS-acknowledged unicast out of retries counts toward the repair
+    /// (EmberZNet counts APS delivery failures), except one to this
+    /// concentrator's own end-device child, which no many-to-one route
+    /// serves. It is not a source-route delivery failure.
+    #[test]
+    #[cfg(feature = "concentrator")]
+    fn an_aps_delivery_failure_schedules_a_repair_unless_to_an_end_device_child() {
+        let mut concentrator = running_concentrator();
+        concentrator_pass(&mut concentrator, 20);
+        const CHILD: ShortAddress = ShortAddress(0x7A7A);
+        concentrator.update_neighbor_address(CHILD, [0x7A; 8]);
+        let child = concentrator.neighbors.find_by_short_mut(CHILD).unwrap();
+        child.relationship = crate::neighbor::Relationship::Child;
+        child.device_type = crate::neighbor::NeighborDeviceType::EndDevice;
+        concentrator.note_aps_delivery_failure(CHILD);
+        block_on(concentrator.process_pending_routing());
+        assert_eq!(mtorrs(&concentrator), 0, "an end-device child is no reason");
+
+        concentrator.note_aps_delivery_failure(FAR);
+        assert_eq!(
+            concentrator.concentrator_stats().delivery_failures,
+            0,
+            "not a source-routed frame lost at its first relay"
+        );
+        block_on(concentrator.process_pending_routing());
+        assert_eq!(mtorrs(&concentrator), 1, "the APS failure's repair");
+    }
+
+    /// A router that is no concentrator ignores APS delivery failures.
+    #[test]
+    #[cfg(feature = "concentrator")]
+    fn an_aps_delivery_failure_is_nothing_without_a_concentrator() {
+        let mut router = node(DeviceType::Router, PEER);
+        router.note_aps_delivery_failure(FAR);
+        router.tick_router_maintenance(60);
+        block_on(router.process_pending_routing());
+        assert_eq!(mtorrs(&router), 0);
     }
 
     /// A unicast to a destination several hops away with neither a source

@@ -504,12 +504,19 @@ full-capacity images (see the host protocol, config `0x000D`).
 | `min_interval_secs` | 10 | Shortest time between two MTORRs; a repair MTORR waits for it |
 | `max_interval_secs` | 60 | `nwkConcentratorDiscoveryTime`; 0 = startup, repairs and requests only |
 | `radius` | 0 | `nwkConcentratorRadius`; 0 = 30 (`2 × nwkMaxDepth`) |
-| `route_error_threshold` | 3 | Network Status 0x0B/0x0C reports that trigger a repair |
-| `delivery_failure_threshold` | 1 | Source-routed frames the first relay did not ACK that trigger a repair |
+| `route_error_threshold` | 1 | Network Status 0x0B/0x0C reports that trigger a repair |
+| `delivery_failure_threshold` | 1 | Delivery failures that trigger a repair: a source-routed frame the first relay did not ACK, or an APS-acknowledged unicast out of retries |
 
-The defaults are the EmberZNet settings zigpy-bellows applies
-(`setConcentrator(minTime 10, maxTime 60, routeErrorThreshold 3,
-deliveryFailureThreshold 1, maxHops 0)`).
+The intervals and `delivery_failure_threshold` are the EmberZNet settings
+zigpy-bellows applies (`setConcentrator(minTime 10, maxTime 60,
+routeErrorThreshold 3, deliveryFailureThreshold 1, maxHops 0)`); EmberZNet
+also counts APS delivery failures. `route_error_threshold` is 1 rather than 3:
+a router whose many-to-one route failed reports a single 0x0C and stays cut
+off from the concentrator until the next MTORR (below), so a network with
+one or two routers never reaches three reports, and its routers would wait
+out the whole discovery period, or two of them when that MTORR is lost on
+air. Reports only follow real failures, and the minimum interval still
+bounds the repair rate.
 
 **Many-to-one Route Requests** (R22 §3.4.1, §3.6.3.5.1) go to NWK and payload
 destination `0xFFFC` with path cost 0, once (not retried): at startup (also
@@ -519,8 +526,11 @@ each time the NCP starts a network), every `max_interval_secs`, on request
 
 - `route_error_threshold` Network Status 0x0B (source route failure) or 0x0C
   (many-to-one route failure) reports reached this concentrator;
-- `delivery_failure_threshold` source-routed frames failed at their first
-  relay; or
+- `delivery_failure_threshold` delivery failures happened: source-routed
+  frames that failed at their first relay, and APS-acknowledged unicasts
+  that ran out of retries (`NwkLayer::note_aps_delivery_failure`, called by
+  the APS layer; not for the concentrator's own end-device children, which
+  no many-to-one route serves); or
 - a unicast to a destination several hops away found neither a source route
   nor a route (a Route Record miss). Misses as a class cause at most one
   repair per discovery period (`max_interval_secs`, or 60 s when periodic

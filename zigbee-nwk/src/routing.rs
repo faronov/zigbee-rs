@@ -255,11 +255,21 @@ pub const CONCENTRATOR_MAX_INTERVAL_SECS: u16 = 60;
 /// radius of every other Route Request this stack originates (EmberZNet
 /// converts `maxHops` 0 to its maximum the same way).
 pub const CONCENTRATOR_DEFAULT_RADIUS: u8 = 30;
-/// Network Status 0x0B/0x0C reports that trigger a repair MTORR (EmberZNet
-/// `routeErrorThreshold` as bellows and herdsman set it).
-pub const CONCENTRATOR_ROUTE_ERROR_THRESHOLD: u8 = 3;
-/// Failed source-routed transmissions that trigger a repair MTORR
-/// (EmberZNet `deliveryFailureThreshold`).
+/// Network Status 0x0B/0x0C reports that trigger a repair MTORR: every one.
+///
+/// EmberZNet hosts (bellows, herdsman) set `routeErrorThreshold` 3, which a
+/// small network may never reach. A router whose many-to-one route failed
+/// reports one 0x0C and then stays cut off from the concentrator until the
+/// next MTORR (R22 §3.6.3.7.1: no rediscovery), so with two routers two
+/// reports are all the concentrator gets and the routers wait out the whole
+/// discovery period, or two of them when that periodic MTORR is lost. A
+/// report only arrives after a real failure, and the minimum interval still
+/// bounds the repair rate.
+pub const CONCENTRATOR_ROUTE_ERROR_THRESHOLD: u8 = 1;
+/// Delivery failures that trigger a repair MTORR (EmberZNet
+/// `deliveryFailureThreshold`, "APS delivery failures"): a source-routed
+/// frame its first relay did not acknowledge, or an APS-acknowledged unicast
+/// that ran out of retries.
 pub const CONCENTRATOR_DELIVERY_FAILURE_THRESHOLD: u8 = 1;
 /// Destinations whose Route Record miss already triggered a repair MTORR and
 /// that have not recorded a path since. A miss for one of them does not
@@ -294,13 +304,16 @@ pub struct ConcentratorConfig {
     pub radius: u8,
     /// Network Status 0x0B/0x0C reports that trigger a repair MTORR.
     pub route_error_threshold: u8,
-    /// Failed source-routed transmissions that trigger a repair MTORR.
+    /// Delivery failures (a source-routed frame its first relay did not
+    /// acknowledge, an APS-acknowledged unicast out of retries) that trigger
+    /// a repair MTORR.
     pub delivery_failure_threshold: u8,
 }
 
 impl ConcentratorConfig {
-    /// The EmberZNet-equivalent defaults for `kind`: 10 s minimum, 60 s
-    /// maximum, default radius, three route errors, one delivery failure.
+    /// The defaults for `kind`: 10 s minimum, 60 s maximum, default radius
+    /// (the EmberZNet settings of bellows), one route error, one delivery
+    /// failure.
     pub const fn new(kind: ConcentratorType) -> Self {
         Self {
             kind,
@@ -341,7 +354,9 @@ pub enum MtorrReason {
     Periodic,
     /// Network Status 0x0B/0x0C reports reached the threshold.
     RouteErrors,
-    /// Source-routed transmissions failed at the first relay.
+    /// Delivery failures reached the threshold: source-routed transmissions
+    /// failed at the first relay, or APS-acknowledged unicasts ran out of
+    /// retries.
     DeliveryFailure,
     /// A unicast to a multi-hop destination found neither a source route nor
     /// a route.
@@ -536,10 +551,30 @@ impl Concentrator {
 
     /// The first relay of a source-routed transmission did not acknowledge it.
     pub fn note_delivery_failure(&mut self) {
+        if self.config.is_none() {
+            return;
+        }
+        self.stats.delivery_failures = self.stats.delivery_failures.wrapping_add(1);
+        self.count_delivery_failure();
+    }
+
+    /// An APS-acknowledged unicast this concentrator originated ran out of
+    /// retries. The broken part may be the way back: the destination's
+    /// many-to-one route, after whose failure a router stays cut off until
+    /// the next MTORR. Counts toward the repair like any delivery failure
+    /// (EmberZNet counts APS delivery failures), but not in
+    /// [`ConcentratorStats::delivery_failures`], which keeps counting
+    /// source-routed frames lost at their first relay.
+    pub fn note_aps_delivery_failure(&mut self) {
+        if self.config.is_some() {
+            self.count_delivery_failure();
+        }
+    }
+
+    fn count_delivery_failure(&mut self) {
         let Some(config) = self.config else {
             return;
         };
-        self.stats.delivery_failures = self.stats.delivery_failures.wrapping_add(1);
         self.delivery_failures = self.delivery_failures.saturating_add(1);
         if self.delivery_failures >= config.delivery_failure_threshold {
             self.repair.get_or_insert(MtorrReason::DeliveryFailure);
@@ -638,6 +673,8 @@ impl Concentrator {
     pub fn note_route_record(&mut self, _source: ShortAddress) {}
 
     pub fn note_delivery_failure(&mut self) {}
+
+    pub fn note_aps_delivery_failure(&mut self) {}
 
     pub fn note_source_routed(&mut self) {}
 }
