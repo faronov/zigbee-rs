@@ -62,7 +62,8 @@ composition; this crate has no board, product or vendor dependency.
   host-supplied PAN ID/EPID/key/key_seq/update ID/manager/TX power on the
   quietest channel of the mask; joining stays closed), `NWK_LEAVE_RESET`
   (flags bit1 keeps host endpoints; a new network can be formed or restored
-  in the same session), `NWK_GET_INFO`, `NWK_PERMIT_JOIN`,
+  in the same session), `NWK_GET_INFO`, `NWK_PERMIT_JOIN` (flags bit1:
+  install codes only while this window is open, capability bit 27),
   `NWK_ADD_ENDPOINT`, `EVT_NETWORK_STATE`, `EVT_DEVICE_JOINED`,
   `EVT_DEVICE_AUTHORIZED` (network key used: first authenticated
   `Device_annce` or Request-Key / unique TCLK verified),
@@ -74,7 +75,13 @@ composition; this crate has no board, product or vendor dependency.
   outcome for `ack_request` unicasts), `EVT_APS_DATA_INDICATION` with
   last-hop RSSI, APS security and key source.
 * SEC: `SEC_GET_NETWORK_KEY` (until `SEC_LOCK_KEY_EXPORT`),
-  `SEC_GET_FRAME_COUNTERS`; one global outgoing APS counter.
+  `SEC_GET_FRAME_COUNTERS`, `SEC_ADD_INSTALL_CODE` (durable install-code
+  TCLK), `SEC_SET_INSTALL_KEY` (capability bit 27: up to 8 RAM-only
+  install-code admission keys with a lifetime of up to 24 h; a MAC
+  association of that device gets the network key under its install key;
+  dropped at its Verify-Key, expiry, removal, reset, wipe, formation or
+  restore; the host replays them; DIAG `0x0506` counts these joins;
+  host-tested only); one global outgoing APS counter.
 * TABLES (standalone mode, 8.1): `TBL_READ`/`TBL_STATS` of the DEVICE table
   (Trust Center records and children) and of the APS group table (`0x0D`,
   read-only, capability `APS_GROUP_TABLE`), `TBL_PUSH` (unique TCLK

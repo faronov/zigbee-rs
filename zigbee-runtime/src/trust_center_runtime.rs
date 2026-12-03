@@ -111,6 +111,9 @@ pub struct TrustCenterRuntime<S> {
     /// When the pending application link key was staged (or first seen
     /// after a reboot), for [`APPLICATION_LINK_KEY_TIMEOUT_SECS`].
     application_key_since: Option<u32>,
+    /// Install-codes-only joining window ([`Self::set_install_codes_only`]):
+    /// RAM only, ends when joining closes on this coordinator.
+    install_codes_only: bool,
     /// Durable global APS reservations committed since construction.
     #[cfg(feature = "global-aps-counter")]
     global_aps_commits: u32,
@@ -157,6 +160,10 @@ pub enum TrustCenterHostEvent {
         /// Admitted (network key sent, or rejoin accepted); `false` when
         /// rejected or removed by policy.
         admitted: bool,
+        /// An admitted association whose network key went out under the
+        /// device's install-code admission key
+        /// ([`TrustCenterRuntime::set_install_key`]).
+        install_key: bool,
     },
     /// A parent reported, with Update-Device "device left", that the device
     /// left the network (this coordinator's own IEEE for its own child).
@@ -215,8 +222,14 @@ impl HostEvents {
         }
     }
 
-    /// `accepted`: a join was admitted, or a departure report accepted.
-    fn update_device(&mut self, indication: ApsmeUpdateDeviceIndication, accepted: bool) {
+    /// `accepted`: a join was admitted, or a departure report accepted;
+    /// `install_key`: admitted with an install-code admission key.
+    fn update_device(
+        &mut self,
+        indication: ApsmeUpdateDeviceIndication,
+        accepted: bool,
+        install_key: bool,
+    ) {
         let event = if indication.status == zigbee_aps::apsme::ApsUpdateDeviceStatus::DeviceLeft {
             if !accepted {
                 return;
@@ -233,6 +246,7 @@ impl HostEvents {
                 parent_address: indication.source_address,
                 status: indication.status,
                 admitted: accepted,
+                install_key: accepted && install_key,
             }
         };
         self.push(event);
@@ -270,6 +284,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             initial_key_attempts: heapless::Vec::new(),
             network_key_propagation_started: None,
             application_key_since: None,
+            install_codes_only: false,
             #[cfg(feature = "global-aps-counter")]
             global_aps_commits: 0,
             #[cfg(feature = "host-passthrough")]
@@ -303,6 +318,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                 initial_key_attempts: _,
                 network_key_propagation_started: _,
                 application_key_since: _,
+                install_codes_only: _,
                 #[cfg(feature = "global-aps-counter")]
                     global_aps_commits: _,
                 #[cfg(feature = "host-passthrough")]
@@ -325,6 +341,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             core::ptr::addr_of_mut!((*slot).initial_key_attempts).write(heapless::Vec::new());
             core::ptr::addr_of_mut!((*slot).network_key_propagation_started).write(None);
             core::ptr::addr_of_mut!((*slot).application_key_since).write(None);
+            core::ptr::addr_of_mut!((*slot).install_codes_only).write(false);
             #[cfg(feature = "global-aps-counter")]
             core::ptr::addr_of_mut!((*slot).global_aps_commits).write(0);
             #[cfg(feature = "host-passthrough")]
@@ -520,6 +537,55 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         Ok(key)
     }
 
+    /// Add, replace or (`ttl_secs` 0) remove the install-code admission key
+    /// of `address` (ZRHP `SEC_SET_INSTALL_KEY`): while it exists, a MAC
+    /// association of `address` is admitted with `key` instead of the
+    /// well-known key
+    /// ([`TrustCenterTable::set_install_key`](zigbee_bdb::trust_center::TrustCenterTable::set_install_key)).
+    /// RAM only: a re-initialization, [`Self::clear`] and a reboot drop every
+    /// entry. Needs the network up.
+    pub fn set_install_key<M: MacDriver>(
+        &mut self,
+        device: &ZigbeeDevice<M>,
+        address: IeeeAddress,
+        key: [u8; 16],
+        ttl_secs: u32,
+    ) -> Result<(), TrustCenterRuntimeError> {
+        self.require_initialized_network(device)?;
+        self.table.set_install_key(address, key, ttl_secs)?;
+        // Never the key.
+        if ttl_secs == 0 {
+            log::info!("[TC] Install key for {:02X?} removed", address);
+        } else {
+            log::info!("[TC] Install key for {:02X?}: {} s", address, ttl_secs);
+        }
+        Ok(())
+    }
+
+    /// Open (`true`) or end the install-codes-only joining policy: while it
+    /// is on and joining is open on this coordinator, a MAC association is
+    /// admitted only for a device with an admission key
+    /// ([`Self::set_install_key`]) or a key provisioned from an install code
+    /// ([`TrustCenterInstallCodePolicy::Required`](zigbee_bdb::attributes::TrustCenterInstallCodePolicy::Required)
+    /// for associations); rejoins are decided as before. It ends by itself
+    /// once joining closes. Volatile: not a BDB attribute, not persisted.
+    pub fn set_install_codes_only(&mut self, enabled: bool) {
+        self.install_codes_only = enabled;
+    }
+
+    /// Whether the install-codes-only joining policy is on.
+    pub const fn install_codes_only(&self) -> bool {
+        self.install_codes_only
+    }
+
+    /// End the install-codes-only policy once joining is closed.
+    fn end_closed_install_codes_window<M: MacDriver>(&mut self, device: &ZigbeeDevice<M>) {
+        if self.install_codes_only && !device.aps().nwk().nib().permit_joining {
+            log::info!("[TC] Joining closed: install-codes-only policy ended");
+            self.install_codes_only = false;
+        }
+    }
+
     /// Provision an application-supplied unique TCLK before join.
     pub fn provision_link_key<M: MacDriver>(
         &mut self,
@@ -681,6 +747,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         // restore must never be mistaken for a completed restore.
         self.initialization_pending = true;
         self.live = false;
+        self.install_codes_only = false;
         self.cancel_delivery();
         self.initial_key_attempts.clear();
         self.network_key_propagation_started = None;
@@ -820,6 +887,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         }
         self.table.clear();
         self.live = false;
+        self.install_codes_only = false;
         self.last_poll_us = 0;
         self.residual_us = 0;
         self.network_key_update_elapsed_secs = 0;
@@ -850,6 +918,18 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         self.checkpoint_live_counters(device)?;
         let mut policy = TrustCenterPolicy::from_attributes(device.bdb().attributes());
         policy.allow_joins &= device.aps().nwk().nib().permit_joining;
+        self.end_closed_install_codes_window(device);
+        if self.install_codes_only
+            && matches!(
+                indication,
+                ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                    status: zigbee_aps::apsme::ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
+                    ..
+                })
+            )
+        {
+            policy.install_codes = zigbee_bdb::attributes::TrustCenterInstallCodePolicy::Required;
+        }
         match indication {
             ApsmeSecurityIndication::UpdateDevice(indication) => {
                 self.handle_update_device(device, policy, indication)
@@ -882,6 +962,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         self.require_initialized_network(device)?;
         #[cfg(feature = "global-aps-counter")]
         self.maintain_global_aps_reservation(device)?;
+        self.end_closed_install_codes_window(device);
         self.expire_application_link_key(device)?;
         self.resume_pending(device, true).await?;
         let now = device.mac().monotonic_micros();
@@ -1247,7 +1328,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             })
         {
             #[cfg(feature = "host-passthrough")]
-            self.host_events.update_device(indication, false);
+            self.host_events.update_device(indication, false, false);
             self.stage_unknown_removal(
                 device,
                 indication.source_address,
@@ -1265,10 +1346,22 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                     error
                 );
                 #[cfg(feature = "host-passthrough")]
-                self.host_events.update_device(indication, false);
+                self.host_events.update_device(indication, false, false);
                 return Ok(());
             }
         };
+        // An association admitted while the device has an admission key went
+        // out under that key (the table uses an entry whenever one exists).
+        let install_key = indication.status
+            == zigbee_aps::apsme::ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin
+            && matches!(action, TrustCenterAction::TransportNetworkKey { .. })
+            && self.table.install_key(&indication.device_address).is_some();
+        if install_key {
+            log::info!(
+                "[TC] Admitting {:02X?} with its install key",
+                indication.device_address
+            );
+        }
         #[cfg(feature = "host-passthrough")]
         self.host_events.update_device(
             indication,
@@ -1278,6 +1371,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                     | TrustCenterAction::None
                     | TrustCenterAction::RevokeDevice { .. }
             ),
+            install_key,
         );
         self.follow_parent_route(device, &indication, &action);
         match action {
@@ -6365,6 +6459,7 @@ mod tests {
                 parent_address: TC,
                 status: ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
                 admitted: true,
+                install_key: false,
             })
         );
         // Its authenticated announcement: it holds the network key.
@@ -6399,6 +6494,7 @@ mod tests {
                 parent_address: CHILD_A,
                 status: ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin,
                 admitted: false,
+                install_key: false,
             })
         );
         complete_pending_submission(&mut runtime, &mut device);
@@ -6462,5 +6558,191 @@ mod tests {
         );
         assert_eq!(runtime.take_host_event(), None);
         assert_eq!(runtime.take_host_events_dropped(), 0);
+    }
+
+    /// The key of the Silicon Labs example install code (zigbee-crypto vector).
+    const INSTALL_KEY: [u8; 16] = [
+        0xFA, 0x80, 0x81, 0xCA, 0xAA, 0x41, 0xD5, 0xAD, 0xE9, 0xB5, 0x65, 0x87, 0x99, 0x26, 0x8B,
+        0x88,
+    ];
+
+    fn live_tc_key(device: &ZigbeeDevice<MockMac>, address: &IeeeAddress) -> Option<[u8; 16]> {
+        device
+            .aps()
+            .security()
+            .find_key(address, ApsKeyType::TrustCenterLinkKey)
+            .map(|entry| entry.key)
+    }
+
+    #[test]
+    fn install_keys_are_ram_only_and_need_the_network() {
+        let mut device = coordinator();
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        assert_eq!(
+            runtime.set_install_key(&device, CHILD_A, INSTALL_KEY, 60),
+            Err(TrustCenterRuntimeError::NotJoined)
+        );
+        block_on(runtime.initialize(&mut device)).unwrap();
+        runtime
+            .set_install_key(&device, CHILD_A, INSTALL_KEY, 60)
+            .unwrap();
+        assert_eq!(
+            runtime.set_install_key(&device, CHILD_B, [0; 16], 60),
+            Err(TrustCenterRuntimeError::Policy(
+                TrustCenterError::InvalidInstallKey
+            ))
+        );
+        // Nothing reaches the durable state.
+        let stored = runtime.store_mut().load().unwrap().unwrap();
+        assert!(stored.device(&CHILD_A).is_none());
+
+        // A re-initialization (a reboot, a restore) starts without entries.
+        block_on(runtime.initialize(&mut device)).unwrap();
+        assert_eq!(runtime.table().install_keys().count(), 0);
+
+        // So does a Trust Center clear (a wipe), which ends the policy too.
+        runtime
+            .set_install_key(&device, CHILD_A, INSTALL_KEY, 60)
+            .unwrap();
+        runtime.set_install_codes_only(true);
+        runtime.clear(&mut device).unwrap();
+        assert_eq!(runtime.table().install_keys().count(), 0);
+        assert!(!runtime.install_codes_only());
+    }
+
+    #[test]
+    fn an_association_with_an_install_key_uses_it_and_it_expires() {
+        let mut device = coordinator();
+        let short_a = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        runtime
+            .set_install_key(&device, CHILD_A, INSTALL_KEY, 30)
+            .unwrap();
+
+        begin_join(&mut runtime, &mut device, CHILD_A, short_a);
+        #[cfg(feature = "host-passthrough")]
+        assert_eq!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Joined {
+                device_address: CHILD_A,
+                short_address: short_a,
+                parent_address: TC,
+                status: ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
+                admitted: true,
+                install_key: true,
+            })
+        );
+        let entry = *runtime.table().device(&CHILD_A).unwrap();
+        assert_eq!(entry.link_key, INSTALL_KEY);
+        assert_eq!(entry.key_origin, TrustCenterKeyOrigin::InstallCode);
+        // The live APS key the network key goes out under, and the durable
+        // record of the committed admission key.
+        assert_eq!(live_tc_key(&device, &CHILD_A), Some(INSTALL_KEY));
+        let stored = runtime.store_mut().load().unwrap().unwrap();
+        assert_eq!(
+            stored.device(&CHILD_A).unwrap().device.link_key,
+            INSTALL_KEY
+        );
+        assert!(runtime.table().install_key(&CHILD_A).unwrap().admitted);
+
+        // The entry expires on the Trust Center's clock; the device stays.
+        lenient(&mut device);
+        run_seconds(&mut runtime, &mut device, 29);
+        assert!(runtime.table().install_key(&CHILD_A).is_some());
+        run_seconds(&mut runtime, &mut device, 1);
+        assert!(runtime.table().install_key(&CHILD_A).is_none());
+        assert_eq!(
+            runtime.table().device(&CHILD_A).unwrap().link_key,
+            INSTALL_KEY
+        );
+        assert_eq!(live_tc_key(&device, &CHILD_A), Some(INSTALL_KEY));
+    }
+
+    #[test]
+    fn the_install_codes_only_window_admits_only_install_code_joins() {
+        let mut device = coordinator();
+        lenient(&mut device);
+        let legacy = [0x24; 8];
+        let short_legacy = add_child(&mut device, legacy);
+        let short_a = add_child(&mut device, CHILD_A);
+        let short_b = add_child(&mut device, CHILD_B);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        // A legacy device admitted on the global key before the window.
+        join(&mut runtime, &mut device, legacy, short_legacy);
+        #[cfg(feature = "host-passthrough")]
+        while runtime.take_host_event().is_some() {}
+
+        runtime.set_install_codes_only(true);
+        runtime
+            .set_install_key(&device, CHILD_A, INSTALL_KEY, 60)
+            .unwrap();
+        begin_join(&mut runtime, &mut device, CHILD_B, short_b);
+        assert!(runtime.table().device(&CHILD_B).is_none());
+        #[cfg(feature = "host-passthrough")]
+        assert!(matches!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Joined {
+                device_address: CHILD_B,
+                admitted: false,
+                install_key: false,
+                ..
+            })
+        ));
+        begin_join(&mut runtime, &mut device, CHILD_A, short_a);
+        assert_eq!(
+            runtime.table().device(&CHILD_A).unwrap().link_key,
+            INSTALL_KEY
+        );
+        #[cfg(feature = "host-passthrough")]
+        assert!(matches!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Joined {
+                device_address: CHILD_A,
+                admitted: true,
+                install_key: true,
+                ..
+            })
+        ));
+
+        // Rejoins are decided as before: the legacy device keeps its place.
+        block_on(runtime.handle_indication(
+            &mut device,
+            ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                source_address: TC,
+                device_address: legacy,
+                device_short_address: short_legacy,
+                status: ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin,
+            }),
+        ))
+        .unwrap();
+        assert_eq!(
+            runtime.table().device(&legacy).unwrap().key_origin,
+            TrustCenterKeyOrigin::DefaultGlobal
+        );
+        #[cfg(feature = "host-passthrough")]
+        assert!(matches!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Joined {
+                admitted: true,
+                install_key: false,
+                ..
+            })
+        ));
+
+        // The policy ends when joining closes; the next window is open to
+        // any device.
+        block_on(runtime.poll(&mut device)).unwrap();
+        assert!(runtime.install_codes_only());
+        device.aps_mut().nwk_mut().nib_mut().permit_joining = false;
+        block_on(runtime.poll(&mut device)).unwrap();
+        assert!(!runtime.install_codes_only());
+        device.aps_mut().nwk_mut().nib_mut().permit_joining = true;
+        begin_join(&mut runtime, &mut device, CHILD_B, short_b);
+        assert_eq!(
+            runtime.table().device(&CHILD_B).unwrap().link_key,
+            DEFAULT_TC_LINK_KEY
+        );
     }
 }

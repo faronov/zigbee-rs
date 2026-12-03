@@ -413,6 +413,27 @@ unknown/default-key joins remain admissible. This path is host-tested with
 `MockMac`; no production backend currently advertises Coordinator or
 Trust-Center server capability.
 
+A host that derives the key itself can instead hand the Trust Center a
+time-limited **admission key** (RAM only, at most
+`zigbee_bdb::trust_center::MAX_INSTALL_KEYS` = 8, up to 24 h; ZRHP
+`SEC_SET_INSTALL_KEY`):
+
+```rust,ignore
+trust_center.set_install_key(device, device_ieee, derived_key, ttl_secs)?;
+// Optional: admit only install-code joins while joining is open.
+trust_center.set_install_codes_only(true);
+```
+
+While the entry exists, a MAC association of that device is admitted with
+the key: it becomes the device's committed admission key
+(`TrustCenterKeyOrigin::InstallCode`) and the network key is transported
+under it. The entry is kept separate from the committed keys and from any
+replacement key awaiting Verify-Key. It is dropped when Verify-Key commits
+the device's unique key, when it expires (counted down by
+`TrustCenterTable::tick`), when it is removed, or when the table is cleared;
+none of these removes or changes an admitted device. Secured and Trust
+Center rejoins ignore it. Host-tested only.
+
 ---
 
 ## Trust Center security-command completion
