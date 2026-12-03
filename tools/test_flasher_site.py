@@ -1,4 +1,5 @@
 import hashlib
+import subprocess
 import importlib.util
 import json
 from pathlib import Path
@@ -220,6 +221,31 @@ class FlasherSiteTests(unittest.TestCase):
         self.assertIn("const PORT_FILTERS = [ESPRESSIF, ...UART_BRIDGES]", console)
         self.assertIn("{filters: PORT_FILTERS}", console)
         self.assertNotIn("{filters: [{usbVendorId: ESPRESSIF}]}", console)
+        # The backup the erase-only install asks for: twice, then compared.
+        for want in ("read-flash 0 ALL backup-a.bin", "read-flash 0 ALL backup-b.bin", "cmp backup-a.bin backup-b.bin",
+                     "fc /b backup-a.bin backup-b.bin"):
+            self.assertIn(want, page)
+
+    def test_console_sets_up_a_gateway(self):
+        console = (ROOT / "docs/flasher/console.html").read_text()
+        # A gateway's console (no `mode` command): no hub-mode switch, `restart` to reboot.
+        self.assertIn("gateway = !m && /unknown command/.test(reply);", console)
+        self.assertIn("if (!gateway && mode !== 'Hub') {", console)
+        self.assertIn("command(gateway ? 'restart' : 's3 reset'", console)
+        line = next(l.strip() for l in console.splitlines() if l.strip().startswith("const wifiAddress"))
+        js = line + """
+const eq=(a,b)=>{a=JSON.stringify(a);b=JSON.stringify(b);if(a!==b)throw new Error(a+" != "+b)};
+eq(wifiAddress("wifi: up, ws://192.0.2.10/api\\r\\n", false), ["192.0.2.10", false]);
+eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: up 192.0.2.11\\r\\n", true), ["192.0.2.11", false]);
+eq(wifiAddress("ethernet: up 192.0.2.12\\r\\nwifi: off (Ethernet up)\\r\\n", true), ["192.0.2.12", true]);
+eq(wifiAddress("ethernet: up 192.0.2.12\\r\\n", false), null);
+eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: connecting to \\"home\\"\\r\\n", true), null);
+"""
+        try:
+            run = subprocess.run(["node", "-e", js], capture_output=True, text=True)
+        except FileNotFoundError:
+            self.skipTest("node is not installed")
+        self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_keeps_the_newest_releases_and_skips_releases_without_manifest(self):
         out, index = self.fetch([

@@ -130,6 +130,13 @@ terminal (Chrome or Edge, no other dependencies) for the hub's USB console:
   `http://<ip>/#token=<token>`, which the hub's web UI takes over. The
   console takes printable ASCII only and splits on spaces, so SSIDs with
   spaces and passwords with leading, trailing or double spaces are refused.
+  On a gateway's console (the hub's lite edition on the HMG-01 Plus, the
+  Dongle Max: `mode` is an unknown command there) there is no mode switch:
+  the form polls `wifi` until `wifi: up <ip>`, or takes Ethernet's
+  `ethernet: up <ip>` (Wi-Fi is the gateway's fallback, off while Ethernet
+  has an address), and *Reboot* sends `restart` instead of `s3 reset`. A
+  gateway whose firmware speaks Improv Serial is set up more simply in the
+  install dialog's *Connect to Wi-Fi*.
 - **The password** stays in the form field until it is sent, then the field
   is cleared. It is never stored (no localStorage, no history) and is masked
   in the terminal and the downloaded log, including the console's echo of a

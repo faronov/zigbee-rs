@@ -127,7 +127,9 @@
       <div id="console-box" class="hidden note">
         After the install: <a href="./console/"><strong>serial console and Wi-Fi setup</strong></a> in the browser
         (hub mode, Wi-Fi credentials, API token and the hub's address), on the hub's console port: the second of
-        the S3's two USB serial ports, or a gateway's only one (its USB-serial bridge, 115 200 Bd).
+        the S3's two USB serial ports, or a gateway's only one (its USB-serial bridge, 115 200 Bd). A gateway
+        whose firmware speaks Improv Serial (hub releases after 0.5.0) is set up right in the install dialog
+        (<em>Connect to Wi-Fi</em>): the easier way.
       </div>
       <div id="detect-box" class="hidden note">
         <p style="margin-top:0">This board comes with different flash sizes and PSRAM types: an image for a larger flash
@@ -368,9 +370,12 @@
     const chip = board.chip || board.chip_family.toLowerCase().replace('-', '');
     const steps = board.install_steps || [];
     return `<div class="danger"><strong>Back up first: the install erases the whole chip.</strong> The board's current
-        firmware and its settings go with it; the backup is the only way back. Over USB, before you install (twice,
-        then compare the two files):
-        <pre>${esc(`esptool --chip ${chip} --port <PORT> read-flash 0 ALL backup-a.bin`)}</pre>
+        firmware and its settings go with it; the backup is the only way back. Over USB, before you install: read
+        the flash twice and compare the two files (no output from <code>cmp</code>, "no differences encountered" from
+        <code>fc /b</code> on Windows); keep one, it holds the settings, so keep it private.
+        <pre>${esc([`esptool --chip ${chip} --port <PORT> read-flash 0 ALL backup-a.bin`,
+          `esptool --chip ${chip} --port <PORT> read-flash 0 ALL backup-b.bin`,
+          'cmp backup-a.bin backup-b.bin        # Windows: fc /b backup-a.bin backup-b.bin'].join('\n'))}</pre>
         Then install below: the erase, then the full image at 0x0.</div>
       ${steps.length ? `<details><summary>The same over USB, and what comes next</summary><ol>${steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol></details>` : ''}`;
   }
