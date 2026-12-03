@@ -229,7 +229,7 @@ class FlasherSiteTests(unittest.TestCase):
     def test_console_sets_up_a_gateway(self):
         console = (ROOT / "docs/flasher/console.html").read_text()
         # A gateway's console (no `mode` command): no hub-mode switch, `restart` to reboot.
-        self.assertIn("gateway = !m && /unknown command/.test(reply);", console)
+        self.assertIn("gateway = !m && /unknown command \"mode\"/.test(reply);", console)
         self.assertIn("if (!gateway && mode !== 'Hub') {", console)
         self.assertIn("command(gateway ? 'restart' : 's3 reset'", console)
         line = next(l.strip() for l in console.splitlines() if l.strip().startswith("const wifiAddress"))

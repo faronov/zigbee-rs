@@ -119,8 +119,8 @@
       the bridge (the S3: <code>mode hub</code>, the S3 reboots and the page reconnects; a gateway has no such mode),
       waits for an address and reads the API token. On a gateway (HMG-01 Plus, Dongle Max) whose firmware speaks
       Improv Serial (hub releases after 0.5.0) the web flasher's <em>Connect to Wi-Fi</em> step right after the
-      install does the same: the easier way. A gateway without a network also opens its setup access point
-      <code>zrh-&lt;board&gt;-XXXX</code> after 30 s. The password is only sent to the device: it is not stored by this page, not kept in the history and masked
+      install does the same: the easier way. From the same releases on, a hub without a network also opens its
+      setup access point <code>zrh-&lt;board&gt;-XXXX</code> after 30 s. The password is only sent to the device: it is not stored by this page, not kept in the history and masked
       in the terminal and the log.</p>
     <div class="row" style="margin-top:.7rem">
       <label class="field">SSID<input id="ssid" autocomplete="off" spellcheck="false" disabled></label>
@@ -321,7 +321,8 @@
     const {reply} = await command('mode');
     const m = reply.match(/mode (Hub|Bridge)(?: \(once\))?, persisted (None|Some\((Hub|Bridge)\))/);
     mode = m ? m[1] : null;
-    gateway = !m && /unknown command/.test(reply);
+    // The gateway names the word (`unknown command "mode"`); the S3 bridge app does not and keeps `s3 reset`.
+    gateway = !m && /unknown command "mode"/.test(reply);
     $('mode-cmd').classList.toggle('hidden', gateway);
     $('reboot').textContent = gateway ? 'Reboot' : 'Reboot S3';
     const persisted = m ? (m[3] || 'none (bridge by default)') : null;
