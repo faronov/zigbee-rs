@@ -135,6 +135,19 @@ pub struct NeighborEntry {
     /// (§3.6.3.4.3). Cleared by that Link Status and by a MAC NoAck to it.
     #[cfg(feature = "router")]
     pub awaiting_link_status: bool,
+    /// This parent sent a Route Record for this end-device child to a
+    /// high-RAM concentrator since the last many-to-one Route Request it
+    /// accepted.
+    ///
+    /// A high-RAM concentrator keeps the path, so one record per child and
+    /// MTORR is enough, as the parent's own record (R22 §3.6.3.5.4); a
+    /// record before every relayed frame of the child doubles its uplink
+    /// airtime. Cleared by every accepted MTORR (CCB 1487) and by a new
+    /// entry (association, rejoin), so a new path is recorded at once. A
+    /// low-RAM concentrator keeps no path: its children's frames always get
+    /// a record, whatever this says.
+    #[cfg(feature = "router")]
+    pub route_recorded: bool,
     /// Extended PAN ID of neighbor's network
     pub extended_pan_id: IeeeAddress,
     /// Whether this entry is occupied
@@ -164,6 +177,8 @@ impl NeighborEntry {
             parent_annce_pending: false,
             #[cfg(feature = "router")]
             awaiting_link_status: false,
+            #[cfg(feature = "router")]
+            route_recorded: false,
             extended_pan_id: [0; 8],
             active: false,
         }

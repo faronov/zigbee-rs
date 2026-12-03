@@ -545,7 +545,10 @@ its next MTORR. Before its next unicast data frame to the concentrator a
 router sends a Route Record (§3.6.3.5.4); a high-RAM concentrator's requirement
 clears after one, a low-RAM one's never. A parent relaying an end-device
 child's data over a many-to-one route sends a Route Record on the child's
-behalf, with itself as first relay. Every router on the way appends itself.
+behalf, with itself as first relay: to a high-RAM concentrator once per child
+until the next accepted MTORR (and at once for a child that associated or
+rejoined since; `NeighborEntry::route_recorded`), to a low-RAM one before
+every frame. Every router on the way appends itself.
 A router whose own frame (or Route Record) fails on its many-to-one route
 reports a Network Status 0x0C naming itself to the concentrator through a
 random other router neighbour (§3.6.3.7.1). A failed many-to-one route blocks

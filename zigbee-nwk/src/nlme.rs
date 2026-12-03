@@ -896,6 +896,8 @@ impl<M: MacDriver> NwkLayer<M> {
             parent_annce_pending: false,
             #[cfg(feature = "router")]
             awaiting_link_status: false,
+            #[cfg(feature = "router")]
+            route_recorded: false,
             extended_pan_id: network.extended_pan_id,
             active: true,
         };
@@ -1384,6 +1386,8 @@ impl<M: MacDriver> NwkLayer<M> {
                         parent_annce_pending: false,
                         #[cfg(feature = "router")]
                         awaiting_link_status: false,
+                        #[cfg(feature = "router")]
+                        route_recorded: false,
                         extended_pan_id: network.extended_pan_id,
                         active: true,
                     };

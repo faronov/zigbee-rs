@@ -1855,6 +1855,8 @@ impl<M: MacDriver> NwkLayer<M> {
             parent_annce_pending: false,
             #[cfg(feature = "router")]
             awaiting_link_status: is_router,
+            #[cfg(feature = "router")]
+            route_recorded: false,
             extended_pan_id: self.nib.extended_pan_id,
             active: true,
         };
@@ -2521,6 +2523,8 @@ impl<M: MacDriver> NwkLayer<M> {
             parent_annce_pending: false,
             #[cfg(feature = "router")]
             awaiting_link_status: dev_type == neighbor::NeighborDeviceType::Router,
+            #[cfg(feature = "router")]
+            route_recorded: false,
             extended_pan_id: self.nib.extended_pan_id,
             active: true,
         };
@@ -2719,6 +2723,8 @@ impl<M: MacDriver> NwkLayer<M> {
             parent_annce_pending: false,
             #[cfg(feature = "router")]
             awaiting_link_status: requested_type == neighbor::NeighborDeviceType::Router,
+            #[cfg(feature = "router")]
+            route_recorded: false,
             extended_pan_id: self.nib.extended_pan_id,
             active: true,
         };

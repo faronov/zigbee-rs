@@ -2192,10 +2192,17 @@ impl<M: MacDriver> NwkLayer<M> {
         // many-to-one route originates a Route Record on the child's behalf
         // before the data frame. The record starts with this parent as relay
         // and carries the child's short and IEEE identities in the NWK header.
+        // A high-RAM concentrator keeps the path: one record per child until
+        // the next MTORR (`NeighborEntry::route_recorded`); a low-RAM one
+        // gets a record before every frame.
         if route_is_many_to_one
             && header.frame_control.frame_type == NwkFrameType::Data as u8
             && previous_hop == header.src_addr
         {
+            let every_frame = self
+                .routing
+                .get_entry(header.dst_addr)
+                .is_none_or(|route| route.route_record_every_frame);
             let child_ieee = self
                 .neighbors
                 .find_by_short(header.src_addr)
@@ -2203,9 +2210,10 @@ impl<M: MacDriver> NwkLayer<M> {
                 .filter(|neighbor| {
                     neighbor.device_type == crate::neighbor::NeighborDeviceType::EndDevice
                 })
+                .filter(|neighbor| every_frame || !neighbor.route_recorded)
                 .map(|neighbor| neighbor.ieee_address);
-            if let Some(child_ieee) = child_ieee
-                && let Err(error) = self
+            if let Some(child_ieee) = child_ieee {
+                match self
                     .send_route_record_from(
                         header.dst_addr,
                         header.src_addr,
@@ -2213,15 +2221,24 @@ impl<M: MacDriver> NwkLayer<M> {
                         &[self.nib.network_address],
                     )
                     .await
-            {
-                // A failed Route Record is discarded silently at the
-                // protocol level. The child's data remains an independent
-                // relay attempt and must not be lost with it.
-                log::warn!(
-                    "[NWK] Child Route Record to 0x{:04X} failed: {:?}",
-                    header.dst_addr.0,
-                    error,
-                );
+                {
+                    Ok(()) => {
+                        if !every_frame
+                            && let Some(child) = self.neighbors.find_by_short_mut(header.src_addr)
+                        {
+                            child.route_recorded = true;
+                        }
+                    }
+                    // A failed Route Record is discarded silently at the
+                    // protocol level (the next frame of the child tries
+                    // again). The child's data remains an independent relay
+                    // attempt and must not be lost with it.
+                    Err(error) => log::warn!(
+                        "[NWK] Child Route Record to 0x{:04X} failed: {:?}",
+                        header.dst_addr.0,
+                        error,
+                    ),
+                }
             }
         }
 
@@ -4111,6 +4128,12 @@ impl<M: MacDriver> NwkLayer<M> {
                 );
                 self.rreq_records.remove(originator, rreq.route_request_id);
                 return;
+            }
+
+            // CCB 1487 for the children too: every accepted MTORR asks for
+            // a record of each end-device child's path again.
+            for neighbor in self.neighbors.iter_mut_all() {
+                neighbor.route_recorded = false;
             }
 
             log::info!(
@@ -11946,11 +11969,13 @@ mod tests {
 
         parent.mac.clear_tx_history();
         parent.mac.set_tx_failures(1);
-        parent
+        let entry = parent
             .neighbors
             .find_by_short_mut(child)
-            .expect("the child is present")
-            .device_type = crate::neighbor::NeighborDeviceType::EndDevice;
+            .expect("the child is present");
+        entry.device_type = crate::neighbor::NeighborDeviceType::EndDevice;
+        // As after the next MTORR: the child's record is due again.
+        entry.route_recorded = false;
         assert!(
             block_on(parent.process_incoming_nwk_frame_from(&bytes[..len], 255, Some(child),))
                 .is_none()
@@ -11965,6 +11990,113 @@ mod tests {
             NwkHeader::parse(relayed_data).expect("the relayed data parses");
         assert_eq!(relayed_header.src_addr, child);
         assert_eq!(&relayed_data[relayed_consumed..], &[0xAA]);
+    }
+
+    /// Relays a data frame of `child` to the concentrator and returns how
+    /// many of the frames the parent sent were Route Records.
+    #[cfg(feature = "router")]
+    fn relay_child_frame(parent: &mut NwkLayer<MockMac>, child: ShortAddress, seq: u8) -> usize {
+        parent.mac.clear_tx_history();
+        let mut header = frame(NwkFrameType::Data, child, CONCENTRATOR);
+        header.seq_number = seq;
+        let mut bytes = [0u8; 128];
+        let len = encode(&header, &[seq], &mut bytes);
+        assert!(
+            block_on(parent.process_incoming_nwk_frame_from(&bytes[..len], 255, Some(child)))
+                .is_none()
+        );
+        let sent = parent.mac.tx_history();
+        let data = sent.last().unwrap().payload.as_slice();
+        let (last, consumed) = NwkHeader::parse(data).expect("the relayed data parses");
+        assert_eq!(last.src_addr, child);
+        assert_eq!(&data[consumed..], &[seq]);
+        sent.len() - 1
+    }
+
+    /// A parent and its end-device child behind a many-to-one route of
+    /// `kind`, the concentrator's neighbour as next hop.
+    #[cfg(feature = "router")]
+    fn parent_with_end_device_child(
+        kind: crate::routing::ConcentratorType,
+    ) -> (NwkLayer<MockMac>, ShortAddress) {
+        let mut parent = node(DeviceType::Router, OUR_ADDR);
+        parent.nib.permit_joining = true;
+        let child = parent
+            .handle_child_association([0xA5; 8], 0x80)
+            .expect("the child associates");
+        let entry = parent
+            .neighbors
+            .find_by_short_mut(child)
+            .expect("the child is present");
+        entry.relationship = crate::neighbor::Relationship::Child;
+        entry.device_type = crate::neighbor::NeighborDeviceType::EndDevice;
+        neighbour_with_cost(&mut parent, NEXT_HOP, 1);
+        parent
+            .routing
+            .update_route_many_to_one(CONCENTRATOR, NEXT_HOP, 2, kind)
+            .unwrap();
+        (parent, child)
+    }
+
+    #[test]
+    #[cfg(feature = "router")]
+    fn a_high_ram_concentrator_gets_one_child_route_record_per_mtorr() {
+        let (mut parent, child) =
+            parent_with_end_device_child(crate::routing::ConcentratorType::HighRam);
+
+        assert_eq!(
+            relay_child_frame(&mut parent, child, 1),
+            1,
+            "the first frame is recorded"
+        );
+        assert_eq!(
+            relay_child_frame(&mut parent, child, 2),
+            0,
+            "the concentrator keeps the path: no record before later frames"
+        );
+        assert_eq!(relay_child_frame(&mut parent, child, 3), 0);
+
+        // The next MTORR (here a high-RAM one through the same neighbour)
+        // asks for every path again (CCB 1487).
+        let mut mtorr = many_to_one_rreq(9, 0);
+        mtorr.command_options = crate::routing::ConcentratorType::HighRam.rreq_options();
+        let on_air = rreq_on_air(CONCENTRATOR, 0x61, 5, &mtorr);
+        assert!(
+            block_on(parent.process_incoming_nwk_frame_from(&on_air, 255, Some(NEXT_HOP)))
+                .is_none()
+        );
+        block_on(parent.process_pending_routing());
+        drain_scheduled_broadcasts(&mut parent);
+        assert_eq!(
+            relay_child_frame(&mut parent, child, 4),
+            1,
+            "recorded again after the MTORR"
+        );
+        assert_eq!(relay_child_frame(&mut parent, child, 5), 0);
+
+        // A child that associates again (a new entry) is recorded at once.
+        parent.mac.clear_tx_history();
+        let again = parent
+            .handle_child_association([0xA5; 8], 0x80)
+            .expect("the child associates again");
+        let entry = parent.neighbors.find_by_short_mut(again).unwrap();
+        entry.relationship = crate::neighbor::Relationship::Child;
+        entry.device_type = crate::neighbor::NeighborDeviceType::EndDevice;
+        assert_eq!(relay_child_frame(&mut parent, again, 6), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "router")]
+    fn a_low_ram_concentrator_gets_a_child_route_record_before_every_frame() {
+        let (mut parent, child) =
+            parent_with_end_device_child(crate::routing::ConcentratorType::LowRam);
+        for seq in 1..=3 {
+            assert_eq!(
+                relay_child_frame(&mut parent, child, seq),
+                1,
+                "a low-RAM concentrator keeps no path"
+            );
+        }
     }
 
     #[test]
