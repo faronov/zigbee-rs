@@ -47,6 +47,7 @@
     .badge.lvl-field-reported { border-color: var(--orange); color: var(--orange); }
     .badge.lvl-hil-qualified { border-color: var(--green); color: var(--green); }
     ul.plain { list-style: none; padding-left: 0; margin: .2rem 0; }
+    .badge.ok { border-color: var(--green, #2e7d32); color: var(--green, #2e7d32); margin-left: 0; }
     .install { text-align: center; }
     esp-web-install-button button, .button {
       background: var(--green); color: var(--bg); border: none; border-radius: 6px;
@@ -262,6 +263,52 @@
   const hex = (n) => '0x' + n.toString(16).toUpperCase();
   const kib = (n) => n >= 1048576 ? (n / 1048576).toFixed(2) + ' MiB' : (n / 1024).toFixed(1) + ' KiB';
 
+  // Release signatures (faronov/zigbee-rs-hub docs/release-signing.md). The site build verified every
+  // release's manifest and statements against the keys committed to faronov/zigbee-rs; before an install
+  // this browser verifies the mirrored manifest's Ed25519 signature again (WebCrypto) with the keys of
+  // releases.json, and the files it writes against the signed SHA-256s.
+  const unhex = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16)));
+  const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  const hexOf = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+  const checks = new Map();       // `${tag}/${board}` -> {pending} | {ok, text}
+  async function browserCheck(release, board) {
+    const sig = release.signature || {};
+    const key = (index.trust?.release_keys || []).find((k) => k.id === sig.key_id);
+    if (!key) return {ok: false, text: 'its key is not one this site trusts'};
+    let ed;
+    try {
+      ed = await crypto.subtle.importKey('raw', unhex(key.public_key), {name: 'Ed25519'}, false, ['verify']);
+    } catch {
+      return {ok: true, text: 'this browser cannot check Ed25519 itself; the site build checked it'};
+    }
+    const base = `releases/${release.tag}/`;
+    const [raw, file] = await Promise.all([
+      fetch(base + 'release-manifest.json', {cache: 'no-cache'}).then((r) => r.arrayBuffer()),
+      fetch(base + 'release-manifest.json.sig', {cache: 'no-cache'}).then((r) => r.json()),
+    ]);
+    if (file.key_id !== sig.key_id || !await crypto.subtle.verify({name: 'Ed25519'}, ed, unb64(file.signature), raw)) {
+      return {ok: false, text: "the release manifest's signature does not verify"};
+    }
+    const m = JSON.parse(new TextDecoder().decode(raw));
+    const signed = m.tag === release.tag && (m.boards || []).find((b) => b.id === board.id);
+    if (!signed) return {ok: false, text: 'the signed manifest does not list this image'};
+    for (const role of board.flash) {
+      const f = board.files.find((x) => x.role === role), s = (signed.files || {})[role];
+      if (!s || s.name !== f.name || s.sha256 !== f.sha256) return {ok: false, text: `${f.name} is not the signed manifest's file`};
+      const data = await fetch(base + f.name).then((r) => r.arrayBuffer());
+      if (hexOf(await crypto.subtle.digest('SHA-256', data)) !== s.sha256) return {ok: false, text: `${f.name}: its SHA-256 is not the signed one`};
+    }
+    return {ok: true, text: `verified in this browser, key ${sig.key_id}`};
+  }
+  function signatureText(release, check) {
+    const st = release.signature?.state;
+    if (release.channel === 'dev') return '<span class="badge pre" style="margin-left:0">development build, unsigned</span> nothing vouches for these files: for testing only';
+    if (st === 'verified') return `<span class="badge ok">signed</span> release key <code>${esc(release.signature.key_id)}</code>` +
+      (check ? (check.pending ? ' · checking in this browser…' : ` · ${check.ok ? '' : '<strong style="color:var(--red)">'}${esc(check.text)}${check.ok ? '' : '</strong>'}`) : '');
+    if (st === 'unsigned') return '<span class="badge pre" style="margin-left:0">unsigned</span> released before signing: only the release\'s own SHA-256 list vouches for the files';
+    return 'not checked (this site has no release key yet)';
+  }
+
   if (!('serial' in navigator)) $('unsupported').classList.remove('hidden');
 
   // What "keep" preserves and "erase" destroys, per product.
@@ -356,13 +403,18 @@
     const entry = entries.get($('board').value);
     const select = $('version');
     select.innerHTML = '';
-    const stable = entry.releases.findIndex((r) => !r.release.prerelease);
+    // Recommended: the newest stable release, signed when any is.
+    const signedStable = entry.releases.findIndex((r) => !r.release.prerelease && r.release.signature?.state === 'verified');
+    const stable = signedStable >= 0 ? signedStable : entry.releases.findIndex((r) => !r.release.prerelease);
     entry.releases.forEach((r, i) => {
       const opt = document.createElement('option');
       opt.value = r.release.tag;
       const tags = [];
       if (i === (stable < 0 ? 0 : stable)) tags.push('recommended');
-      if (r.release.prerelease) tags.push('pre-release');
+      if (r.release.channel === 'dev') tags.push('development build, unsigned');
+      else if (r.release.prerelease) tags.push('pre-release');
+      if (r.release.signature?.state === 'verified') tags.push('signed');
+      else if (r.release.signature?.state === 'unsigned' && r.release.channel !== 'dev') tags.push('unsigned');
       opt.textContent = `${r.release.version}  (${(r.release.date || '').slice(0, 10)})${tags.length ? '  ' + tags.join(', ') : ''}`;
       select.appendChild(opt);
     });
@@ -531,7 +583,19 @@
     const {entry, product, release, r} = current();
     $('layout-box').classList.toggle('hidden', !entry.group);
     $('detect-box').classList.toggle('hidden', !entry.group);
-    const {board, blocked} = choose(entry, r);
+    const chosen = choose(entry, r);
+    const board = chosen.board;
+    let blocked = chosen.blocked;
+    // A signed release is installed only once this browser checked it (or cannot: the site build did).
+    const checkKey = `${release.tag}/${board.id}`;
+    let check = checks.get(checkKey);
+    if (!check && !blocked && release.signature?.state === 'verified' && board.web_install !== false) {
+      checks.set(checkKey, check = {pending: true});
+      browserCheck(release, board).catch((e) => ({ok: false, text: `the check failed: ${e.message || e}`}))
+        .then((result) => { checks.set(checkKey, result); render(); });
+    }
+    if (!blocked && check?.pending) blocked = 'Checking the signature…';
+    else if (!blocked && check && !check.ok) blocked = 'Signature check failed: not installed';
 
     // A different partition table on the chip than the chosen image's: erase is the only safe install.
     let layoutChange = '';
@@ -569,6 +633,7 @@
       <dt>Version</dt><dd>${esc(release.version)}${release.prerelease ? '<span class="badge pre">pre-release</span>' : ''}
         (firmware reports <code>${esc(board.app_version)}</code>)</dd>
       <dt>Released</dt><dd>${esc((release.date || '').replace('T', ' ').replace('Z', ' UTC'))}</dd>
+      <dt>Signature</dt><dd>${signatureText(release, check)}</dd>
       <dt>Commit</dt><dd><a class="mono" href="${repo}/commit/${esc(release.commit)}">${esc(release.commit.slice(0, 12))}</a>
         ${release.build_id ? `· build_id <code>${esc(release.build_id)}</code>` : ''}</dd>
       ${release.zrhp ? `<dt>ZRHP</dt><dd>protocol ${esc(release.zrhp.protocol)}</dd>` : ''}

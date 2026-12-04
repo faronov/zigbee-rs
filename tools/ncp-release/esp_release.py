@@ -594,6 +594,15 @@ def unsigned_update(entry: dict) -> dict:
     }
 
 
+def channel(version: str) -> str:
+    """`stable`, `prerelease` (`-rc.1`) or `dev` (`-dev.1`: a development build, never signed;
+    faronov/zigbee-rs-hub docs/release-signing.md)."""
+    pre = version.partition("-")[2]
+    if not pre:
+        return "stable"
+    return "dev" if pre.split(".")[0].startswith("dev") else "prerelease"
+
+
 def zrhp_version() -> str:
     text = (ROOT / "zigbee-zrhp/src/lib.rs").read_text()
     major = re.search(r"PROTOCOL_MAJOR: u8 = (\d+);", text).group(1)
@@ -656,6 +665,7 @@ def cmd_manifest(args: argparse.Namespace) -> None:
         "tag": args.tag,
         "version": args.version,
         "prerelease": "-" in args.version,
+        "channel": channel(args.version),
         "commit": args.commit,
         "build_id": args.commit[:16],
         "date": args.date or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

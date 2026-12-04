@@ -377,6 +377,8 @@ not boot; the release notes list the commands for that release.
 | `efr32mg24-nv-clear.gbl` (NCP, 0.1.3 on) | erases the NCP's NV window `0x08158000..0x08180000` (no application record): installed before the stock EmberZNet GBL on the way back |
 | `zrhp-ncp-cc2652p7-rf-bm-2652p4i-<version>.bin` / `.hex` (NCP, 0.1.7 on) | ZRHP NCP for the CC2652P7 radio (RF-star RF-BM-2652P4I) of HamGeek HMG-01 Plus, ZigStar UZG-01 v0.2+ and similar gateways, for the TI ROM bootloader: the full 704 KiB flash image from `0x0` (NV erased, CCFG at the end) and the Intel HEX (application + CCFG); not on this page ([flashing](../platform-guides/cc26x2.md#rf-bm-2652p4i-gateways-hamgeek-hmg-01-plus-zigstar-uzg-01)) |
 | `release-manifest.json` | machine-readable description (below) |
+| `release-manifest.json.sig` | Ed25519 signature of the manifest's bytes with the release key (production releases) |
+| `image-signatures.json` | one signed statement per file, for the hub's updaters that take uploads (production releases) |
 | `SHA256SUMS` | SHA-256 of every asset |
 
 The version in the tag must equal the firmware's version. For the NCP,
@@ -396,8 +398,18 @@ merged pull requests.
 workflow* and on pull requests that touch the workflow, `tools/ncp-release`,
 `docs/releases` or an NCP version. Such a run builds, checks and describes
 every image under the version the tree carries. It uploads the release
-directory and the notes as the `ncp-release-dry-run` artifact. It signs,
-publishes and deploys nothing.
+directory and the notes as the `ncp-release-dry-run` artifact. It
+publishes and deploys nothing, and only rehearses the signing on a copy
+with a throwaway key made in the job.
+
+**Signing** ([design: faronov/zigbee-rs-hub docs/release-signing.md](https://github.com/faronov/zigbee-rs-hub/blob/main/docs/release-signing.md)).
+A `-dev.N` tag is a development build: published unsigned, as a
+pre-release titled so, and never offered as an update. Every other tag is
+a production release and fails closed: `keys/release-manifest-ed25519.pub.pem`
+must be committed, and the job `sign`, in the protected environment
+`release-signing` (a required reviewer), signs the `FW_*` files, the
+manifest and the image statements with that environment's secrets, then
+verifies them with the committed keys; `publish` verifies them again.
 
 Builds are reproducible from the tag: pinned toolchains and tools,
 `--locked`, no build cache, `SOURCE_DATE_EPOCH` from the commit, and on the
@@ -407,12 +419,22 @@ byte-identical). The EFR32MG24 build ID is the first 8 bytes of the image's
 SHA-256, which `tools/efr32-gbl` writes into the image.
 
 **NCP update files.** Shipped NCP firmware accepts only signed `FW_*`
-images. The release signs them when the repository secret
-`NCP_FW_SIGNING_KEY` holds the PEM private key behind
-`bootloaders/keys/own-ec-p256.xy.hex` (the workflow refuses any other key).
-Without the secret, the update file is the plain app image and the manifest
-says `"signed": false`: only development builds (`dev-unsigned-fw`) accept it
-over ZRHP; flashing over USB is not affected.
+images. The `sign` job signs them with the environment secret
+`NCP_FW_SIGNING_KEY`, the PEM private key behind
+`bootloaders/keys/own-ec-p256.xy.hex` (the workflow refuses any other key);
+a production release fails without it. A development build's update file
+is the plain app image and its manifest says `"signed": false`: only
+development NCP builds (`dev-unsigned-fw`) accept it over ZRHP; flashing
+over USB is not affected.
+
+**On this page.** The site build verifies each release's manifest
+signature and statements with the keys in `keys/` (a signature that does
+not verify fails the build) and lists every release as **signed** (with
+the key id), **unsigned** (from before signing) or **development build,
+unsigned**. Before it offers the install of a signed release, the page
+verifies the mirrored manifest's signature again in the browser
+(WebCrypto Ed25519) and the SHA-256 of every file it is about to write.
+The recommended version is the newest signed stable release.
 
 ### `release-manifest.json`
 

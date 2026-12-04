@@ -56,6 +56,8 @@ jobs:
       # docs/flasher/dmax.js: the SONOFF Dongle Max flow's decisions (the runner's preinstalled Node).
       - name: Test the web flasher's SONOFF Dongle Max decisions
         run: node --version && node --test tools/test_flasher_dmax.mjs
+      - name: Release signing tool (tools/ncp-release/sign_manifest.py, throwaway keys)
+        run: python3 -m unittest discover -s tools -p 'test_sign_manifest.py' -v
       - name: Test NCP release tooling (versions, Gecko images, manifest)
         run: python3 -m unittest discover -s tools -p 'test_ncp_release.py' -v
       - name: Test nRF52840 NCP release packaging (HEX, UF2, DFU zip)
