@@ -287,9 +287,16 @@ impl<M: MacDriver> NwkLayer<M> {
         if !self.host_events.route_records.enabled {
             return;
         }
-        let interval = match self.concentrator.config() {
-            Some(config) if config.max_interval_secs != 0 => config.max_interval_secs,
-            _ => crate::routing::CONCENTRATOR_MAX_INTERVAL_SECS,
+        // Only a concentrator's records are reported (spec 7.2 "Which
+        // records"); one that is no concentrator does not even keep them
+        // (`handle_route_record`).
+        let Some(config) = self.concentrator.config() else {
+            return;
+        };
+        let interval = if config.max_interval_secs != 0 {
+            config.max_interval_secs
+        } else {
+            crate::routing::CONCENTRATOR_MAX_INTERVAL_SECS
         };
         if !self
             .source_route_table

@@ -4478,6 +4478,19 @@ impl<M: MacDriver> NwkLayer<M> {
             // table, which only a routing device keeps.
             return;
         }
+        // R22 §3.6.3.5: a Route Record gives a concentrator
+        // (`nwkIsConcentrator` TRUE) the path it source-routes over
+        // (§3.6.3.3.1). A device that is no concentrator now originates no
+        // source-routed frame ([`Self::originated_source_route`]), so it has
+        // no use for the path: a record still addressed to it follows a
+        // router's many-to-one route from before the concentrator was turned
+        // off. It is dropped, as a build without the `concentrator` feature
+        // drops it: nothing is stored, routed or reported to the host (spec
+        // 7.2), and a concentrator turned on again starts from the paths its
+        // own MTORRs bring in, not from records of the time it was off.
+        if self.concentrator.config().is_none() {
+            return;
+        }
         if payload.is_empty() {
             log::warn!("[NWK] Malformed RouteRecord from 0x{:04X}", src.0);
             return;
@@ -12216,6 +12229,11 @@ mod tests {
             const CONCENTRATOR_IEEE: IeeeAddress = [0xD0; 8];
             let mut concentrator =
                 secured_node(DeviceType::Coordinator, CONCENTRATOR, CONCENTRATOR_IEEE);
+            concentrator
+                .configure_concentrator(Some(crate::routing::ConcentratorConfig::new(
+                    crate::routing::ConcentratorType::HighRam,
+                )))
+                .unwrap();
             assert!(
                 block_on(concentrator.process_incoming_nwk_frame_from(&from_b, 42, Some(RELAY_B)))
                     .is_none()
@@ -15230,6 +15248,48 @@ mod tests {
         concentrator.set_host_route_records(false);
         accept_route_record(&mut concentrator, ORIGIN, &[NEXT_HOP], NEXT_HOP);
         assert!(host_route_records(&mut concentrator).is_empty());
+    }
+
+    /// A coordinator that is no concentrator (never configured, or turned
+    /// off) drops a Route Record addressed to it, as a build without the
+    /// `concentrator` feature does: no source route, no route, no host
+    /// event. Turned on again, it keeps and reports records as before.
+    #[test]
+    #[cfg(all(feature = "concentrator", feature = "host-passthrough"))]
+    fn a_coordinator_that_is_no_concentrator_drops_route_records() {
+        let mut coordinator = node(DeviceType::Coordinator, CONCENTRATOR);
+        coordinator.nib.ieee_address = CONCENTRATOR_IEEE;
+        coordinator.nib.parent_address = ShortAddress::BROADCAST;
+        coordinator.set_host_route_records(true);
+        accept_route_record(&mut coordinator, FAR, &[PEER, NEXT_HOP], NEXT_HOP);
+        assert!(coordinator.source_route_table.lookup(FAR).is_none());
+        assert!(coordinator.source_route_table.lookup(PEER).is_none());
+        assert!(coordinator.routing.get_entry(FAR).is_none());
+        assert!(host_route_records(&mut coordinator).is_empty());
+        assert_eq!(coordinator.take_host_route_record_counts(), (0, 0));
+        assert_eq!(coordinator.concentrator_stats().route_records, 0);
+
+        let mut concentrator = running_concentrator();
+        concentrator.set_host_route_records(true);
+        concentrator.stop_concentrator();
+        accept_route_record(&mut concentrator, FAR, &[PEER, NEXT_HOP], NEXT_HOP);
+        assert!(concentrator.source_route_table.lookup(FAR).is_none());
+        assert!(
+            host_route_records(&mut concentrator).is_empty(),
+            "turned off: not reported (spec 7.2)"
+        );
+
+        concentrator
+            .configure_concentrator(Some(crate::routing::ConcentratorConfig::new(
+                crate::routing::ConcentratorType::HighRam,
+            )))
+            .unwrap();
+        accept_route_record(&mut concentrator, FAR, &[PEER, NEXT_HOP], NEXT_HOP);
+        assert!(concentrator.source_route_table.lookup(FAR).is_some());
+        assert_eq!(
+            host_route_records(&mut concentrator),
+            [(FAR, std::vec![PEER, NEXT_HOP])]
+        );
     }
 
     #[test]
