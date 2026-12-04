@@ -1164,7 +1164,7 @@ Capability bits (`u64`, NCP → host):
 | 20 | `GREEN_POWER_SINK` (combo sink, 7.11) | 21 | `PTA_COEX` (external 802.15.4/Wi-Fi coexistence wired and supported, 11.5) |
 | 22 | `UART_FLOW_CONTROL` (RTS/CTS active on this link) | 23 | `ACTIVE_SCAN` (`NWK_ACTIVE_SCAN`) |
 | 24 | `APS_GROUP_TABLE` (`TBL_READ`/`TBL_STATS` of table `0x0D`, `BKP_EXPORT_BEGIN` flags bit3, `APS_GROUP` restore; 8.5, 9.3–9.5) | 25 | `CHILD_POLL_EVENTS` (`EVT_CHILD_POLL` once the host sets `host_caps` bit4; config `0x000B`; 7.2) |
-| 26 | `ROUTE_RECORD_EVENTS` (`EVT_ROUTE_RECORD` once the host sets `host_caps` bit5; 7.2) | 27 | reserved (install-key admissions, in review) |
+| 26 | `ROUTE_RECORD_EVENTS` (the image can report Route Records: `EVT_ROUTE_RECORD` once the host sets `host_caps` bit5, and only while the concentrator runs, config `0x000D` mode ≠ 0; 7.2) | 27 | reserved (install-key admissions, in review) |
 | 28–63 | reserved | | |
 
 Capacities (`{u8 id, u32 value}` list):
@@ -1418,7 +1418,12 @@ coordinator (a network map) without asking anyone over the air.
 
 - **Opt-in.** The NCP announces bit 26 `ROUTE_RECORD_EVENTS`; it sends the
   event only in a session whose `SYS_NEGOTIATE` set `host_caps` bit5
-  `ROUTE_RECORD_EVENTS` (8.8). Without such a host the stack records
+  `ROUTE_RECORD_EVENTS` (8.8). Bit 26 says the image *can* report: records
+  flow only while the concentrator runs (config `0x000D` / `NWK_CONCENTRATOR`
+  mode ≠ 0; the default of the full-capacity images, off on the `compact`
+  tier). A host that relies on the events (a network map) reads config
+  `0x000D` after resuming and after each `NWK_CONCENTRATOR` it sends; with
+  mode 0 it gets none. Without such a host the stack records
   nothing for it. Every negotiation starts afresh (full bucket, queued
   records forgotten); a device whose last report a host got stays reported
   until its interval passes or its path changes.
