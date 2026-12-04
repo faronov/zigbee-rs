@@ -1653,8 +1653,10 @@ key durably as the device's Trust Center link key.
 - **Admission.** While an entry for `ieee` exists, a MAC association of
   that device (Update-Device "standard device unsecured join", to the NCP
   itself or through any router parent) is admitted with the entry's key.
-  The Trust Center makes it the device's committed admission key (origin 1
-  install code, attributes provisional). It replaces any older generated,
+  The Trust Center makes it the device's committed admission key (origin 3
+  application-provisioned, attributes provisional: unlike a key from
+  `SEC_ADD_INSTALL_CODE`, origin 1, it admits no install-codes-only
+  association once its entry is gone). It replaces any older generated,
   hashed, unknown or global key, since a device joining with an install
   code holds only that key. The Transport-Key goes out under the
   key-transport key derived from it instead of the well-known key. The
@@ -1664,12 +1666,28 @@ key durably as the device's Trust Center link key.
 - **Lifetime.** The entry stays after the admission, so a retried join uses
   it again. It is dropped when the device's Verify-Key commits its unique
   key, when `ttl_s` runs out (the Trust Center's one-second clock), or when
-  the host removes it (`ttl_s` 0). None of these touches the device's Trust
-  Center record, its committed key or a replacement awaiting Verify-Key.
-  Only the key-exchange deadline (`bdbTrustCenterNodeJoinTimeout`) removes
-  a device that does not complete the exchange, as before. A dropped
+  the host removes it (`ttl_s` 0). The entry is a one-time credential: once
+  it is gone, the key it left behind does not admit another association
+  while install codes are required (the host adds the code again); the
+  device's membership is not touched: its record, committed key and a
+  replacement awaiting Verify-Key stay. Only active deadlines remove a
+  device: the key-exchange deadline when the exchange is required, and the
+  network-key delivery deadline of every admission (below). A dropped
   entry's key is zeroed. A replaced entry has a new key and lifetime and
   has not admitted anything yet.
+- **Delivery deadline.** Every Transport-Key admission, with or without an
+  entry and whether or not the exchange is required, must be followed by an
+  authenticated frame from the device (its announcement, a Request-Key or
+  a Verify-Key) within `bdbTrustCenterNodeJoinTimeout` (15 s). Until then
+  the network key is sent again every 5 s; at the deadline an admission
+  that has not delivered it ends: the device is removed as for an expired
+  exchange (Remove-Device to a router parent, `EVT_DEVICE_LEFT` removed by
+  the Trust Center). This bounds the resends to a joiner that cannot
+  decrypt its Transport-Key (a wrong host-derived key) or is gone. A
+  member's Trust Center rejoin (a device that had announced itself or
+  verified its key) only stops being sent the key; it stays a member. The
+  deadline is kept in RAM: after an NCP restart a key still to be delivered
+  gets a new, equally long deadline.
 - **Scope.** Secured rejoins and Trust Center rejoins ignore the table (a
   rejoining device already shares a key with the Trust Center). An entry
   does not open joining: the permit-join window still decides. A whitelist
@@ -1688,10 +1706,14 @@ key provisioned from an install code (`SEC_ADD_INSTALL_CODE`). This is the
 install-code policy "required" for associations. A unique key the device
 verified in an earlier membership does not admit an association: an
 associating device is factory new and no longer holds it, so its network
-key would be undecryptable. The network key never goes out under the
-well-known key. Every other association is refused: `EVT_DEVICE_JOINED`
-decision 1, no Transport-Key. Rejoins are decided as before (a rejoin
-under a verified unique key is admitted). The policy is a volatile
+key would be undecryptable. Nor does the key an earlier admission entry
+left behind (above). No associating device gets the network key under the
+well-known key in such a window. Every other association is refused:
+`EVT_DEVICE_JOINED` decision 1, no Transport-Key. Rejoins are decided as
+outside the window: a rejoin under a verified unique key is admitted, and
+so is a Trust Center rejoin of a member that still holds the well-known
+key (a legacy device that never exchanged its link key), which gets the
+network key under that key, as at any other time. The policy is a volatile
 runtime flag, not a persisted BDB attribute. It ends when joining closes on
 the NCP (expiry or `duration_s` 0) and with an accepted `NWK_PERMIT_JOIN`
 without bit1; an NCP reset or a wipe clears it. It is set before the window
@@ -1775,7 +1797,10 @@ devices) never do; they keep the default global key. EmberZNet and Z-Stack
 coordinators under Zigbee2MQTT and ZHA admit them.
 
 - **NCP default: not required** (`tc_require_key_exchange` 0, NCP 0.1.5).
-  A device admitted on the global key stays admitted without a deadline.
+  A device admitted on the global key stays admitted without a key-exchange
+  deadline once it has used the network key (its announcement); a joiner
+  that never does is removed after the join timeout (the delivery deadline,
+  7.5 install-code admission keys).
   Firmware before 0.1.5 required the exchange (the BDB default) and
   removed such a device with Remove-Device to its parent about 15 s after
   it joined; the device then rejoined and was removed again.

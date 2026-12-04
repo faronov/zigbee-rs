@@ -2338,6 +2338,13 @@ fn the_host_can_require_the_key_exchange() {
         -60,
         update_device_join(&key, (router, ROUTER_IEEE), LEGACY_IEEE, legacy, 0x200),
     );
+    // It uses the network key it was sent (its announcement): a member.
+    receive(
+        &mut port,
+        router,
+        -60,
+        relayed_device_annce(&key, (router, ROUTER_IEEE), LEGACY_IEEE, legacy, 0x201),
+    );
     while port.take_device_event().is_some() {}
 
     assert_eq!(
@@ -3119,6 +3126,57 @@ fn install_keys_are_advertised_and_every_status_is_answered() {
 /// A device joining through the MAC with an admission entry gets the
 /// network key under the key-transport key of its install-code key: the
 /// frame does not authenticate under the well-known key.
+/// A host that derived a wrong install key: the joiner cannot decrypt its
+/// Transport-Key and never announces itself. The NCP (default: no
+/// link-key exchange required) sends the key again only until the join
+/// timeout, then removes the admission (`EVT_DEVICE_LEFT` removed by the
+/// Trust Center); nothing is resent afterwards.
+#[test]
+fn a_wrong_install_key_join_is_resent_only_until_the_join_timeout() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let mut session = Session::negotiated(&mut port);
+    assert_eq!(tc_require_key_exchange(&mut session, &mut port), Some(0));
+    assert_eq!(
+        set_install_key(&mut session, &mut port, PEER_IEEE, [0x77; 16], 600),
+        Status::Success.to_u8()
+    );
+    assert_eq!(
+        permit_join(&mut session, &mut port, 60, 0x01),
+        Status::Success.to_u8()
+    );
+    mac(&mut port).clear_tx_history();
+    let child = associate_while_open(&mut port, PEER_IEEE, rx_on_end_device());
+    while port.take_device_event().is_some() {}
+    run_seconds(&mut port, 60);
+    let sent = transport_key_frames(mac(&mut port)).len();
+    let timeout = u32::from(
+        port.app()
+            .device()
+            .bdb()
+            .attributes()
+            .trust_center_node_join_timeout,
+    );
+    assert!(
+        (2..=1 + timeout as usize / 5).contains(&sent),
+        "{sent} Transport-Keys within a {timeout} s join timeout"
+    );
+    let mut left = false;
+    while let Some(event) = port.take_device_event() {
+        if let DeviceEvent::Left { nwk, ieee, flags, .. } = event {
+            assert_eq!((nwk, ieee), (child.0, PEER_IEEE));
+            assert_ne!(flags & left::FLAG_REMOVED_BY_TC, 0);
+            left = true;
+        }
+    }
+    assert!(left, "the admission is removed");
+    assert!(port.app().tc_table().device(&PEER_IEEE).is_none());
+
+    mac(&mut port).clear_tx_history();
+    run_seconds(&mut port, 120);
+    assert!(transport_key_frames(mac(&mut port)).is_empty());
+}
+
 #[test]
 fn an_install_key_join_transports_the_network_key_under_it() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3147,9 +3205,11 @@ fn an_install_key_join_transports_the_network_key_under_it() {
 
     let device = *port.app().tc_table().device(&PEER_IEEE).unwrap();
     assert_eq!(device.link_key, INSTALL_KEY);
+    // Application-provisioned: without its entry the key admits no
+    // install-codes-only association.
     assert_eq!(
         device.key_origin,
-        zigbee_bdb::trust_center::TrustCenterKeyOrigin::InstallCode
+        zigbee_bdb::trust_center::TrustCenterKeyOrigin::ApplicationProvisioned
     );
     assert_eq!(device.short_address, child);
     assert!(
