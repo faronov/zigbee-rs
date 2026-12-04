@@ -53,6 +53,8 @@ jobs:
         run: python3 -m unittest discover -s tools -p 'test_prepare_pages.py' -v
       - name: Test the release web flasher site
         run: python3 -m unittest discover -s tools -p 'test_flasher_site.py' -v
+      - name: Release signing tool (tools/ncp-release/sign_manifest.py, throwaway keys)
+        run: python3 -m unittest discover -s tools -p 'test_sign_manifest.py' -v
       - name: Test NCP release tooling (versions, Gecko images, manifest)
         run: python3 -m unittest discover -s tools -p 'test_ncp_release.py' -v
       - name: Test nRF52840 NCP release packaging (HEX, UF2, DFU zip)
