@@ -1736,9 +1736,13 @@ directly, the sniffer showing every Transport-Key under the install key's
 key-transport key and none under the well-known key's; Request-Key /
 Verify-Key completed and the host removed the entry on its Device_annce;
 after an NCP reset the host replayed the waiting entry and the window's
-remainder with bit1, which still refused a device without an entry. A
-commercial device with a printed install code has not joined yet (gate
-IK1, 14.6).
+remainder with bit1, which still refused a device without an entry. With
+an entry derived from a different (valid) code, so that the device could
+not decrypt its Transport-Key, each of its associations in an open window
+got three Transport-Key attempts (0, 5 and 10 s) and was removed by the
+Trust Center at the delivery deadline; nothing was sent after the window
+closed. A commercial device with a printed install code has not joined
+yet (gate IK1, 14.6).
 
 **Key export** (decision 3).
 
