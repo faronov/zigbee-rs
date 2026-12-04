@@ -412,6 +412,15 @@
       return `<li><span class="badge lvl-${esc(ev.level)}" style="margin-left:0" title="${esc(levels[ev.level] || '')}">${esc(LEVEL_NAME[ev.level] || ev.level)}</span>${ev.as_of ? ` <span class="muted">as of ${esc(ev.as_of)}</span>` : ''}
         <strong>${esc(b.name)}</strong> on ${esc(b.radio)}: ${esc(ev.detail)}</li>`;
     }).join('');
+    // Known failures of a backend on this image (`known_issue`): the release's own first, in red.
+    const issues = p.backends.filter((b) => b.known_issue).map((b) => {
+      const k = b.known_issue;
+      const when = k.this_release ? 'in this release' : `in ${(k.affects || []).map(esc).join(', ')}`;
+      const basis = k.basis === 'analysis' ? ' (found by analysis)' : '';
+      const fixed = k.fixed_in ? `fixed in ${esc(k.fixed_in)}` : 'the fix is not released yet';
+      return `<div class="${k.this_release ? 'danger' : 'warn'}"><strong>${esc(b.name)}: broken ${when}${basis}.</strong>
+        ${esc(cap(k.summary || ''))}. Fix: ${esc(k.fix || '')} (${fixed}). Way out: ${esc(k.recovery || '')}.</div>`;
+    }).join('');
     const u = p.updater;
     const unsigned = rp.release_signature === 'unsigned';
     const unchecked = u.kind !== 'safeboot' || !u.release_key;
@@ -421,7 +430,7 @@
     const back = (p.recovery || []).map((x) => x.path === 'note' ? `<li>⚠ ${esc(x.how)}</li>`
       : `<li>${x.available ? '✓' : '✗'} <strong>${esc(x.path)}</strong>: ${esc(x.how)}</li>`).join('');
     const gates = ((rp.release_gates || {}).gates || []).map((g) => `<li>${esc(g.name)}: <strong>${esc(g.state)}</strong>${g.detail ? `, ${esc(g.detail)}` : ''}</li>`).join('');
-    return `<dl>
+    return `${issues}<dl>
         <dt>Tested</dt><dd><ul class="plain">${tested}</ul></dd>
         <dt>Updates</dt><dd>${trust}</dd>
         <dt>Ways back</dt><dd><ul class="plain">${back}</ul></dd>

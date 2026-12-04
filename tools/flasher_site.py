@@ -202,6 +202,10 @@ def validate_passport(passport: dict, manifest: dict, tag: str) -> None:
             level = (backend.get("evidence") or {}).get("level")
             if not isinstance(level, str) or not level:
                 raise PassportUnreadable(f"{what}: evidence level of {backend.get('backend')!r}")
+            known = backend.get("known_issue")
+            if known is not None and (not isinstance(known, dict) or not isinstance(known.get("summary"), str)
+                                      or not isinstance(known.get("affects"), list)):
+                raise PassportUnreadable(f"{what}: known_issue of {backend.get('backend')!r}")
         for path in image.get("recovery") or []:
             if not isinstance(path.get("available"), bool) or not isinstance(path.get("how"), str):
                 raise PassportUnreadable(f"{what}: recovery entries need available and how")

@@ -120,7 +120,10 @@ def hub_release_with_passport(tag, version, *, published, tamper=False, board="s
         "images": [{
             "board": board, "updater": {"kind": "app", "trust": "no signature is checked", "release_key": False},
             "backends": [{"backend": "ezsp", "name": "EZSP", "radio": "stock NCP",
-                          "evidence": {"level": "field-reported", "as_of": "0.4.0", "detail": "one unit"}}],
+                          "evidence": {"level": "field-reported", "as_of": "0.4.0", "detail": "one unit"},
+                          "known_issue": {"affects": ["0.6.0"], "basis": "field-reported", "summary": "boot loop",
+                                          "fixed_in": None, "fix": "hub PR", "recovery": "USB",
+                                          "this_release": True}}],
             "recovery": [{"path": "USB", "available": True, "how": "esptool"}],
         }],
     }
@@ -287,7 +290,9 @@ eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: connecting to \\"home\\"\\r\
         self.assertEqual(rel["passport"]["release_signature"], "unsigned")
         self.assertEqual(rel["passport"]["download"], "https://dl/ncp-v0.6.0/compat-passport.json")
         boards = {b["id"]: b for b in rel["boards"]}
-        self.assertEqual(boards["sonoff-dongle-max"]["passport"]["backends"][0]["evidence"]["level"], "field-reported")
+        ezsp = boards["sonoff-dongle-max"]["passport"]["backends"][0]
+        self.assertEqual(ezsp["evidence"]["level"], "field-reported")
+        self.assertTrue(ezsp["known_issue"]["this_release"])
         # A board the passport does not describe has none; a release without one says so.
         self.assertIsNone(boards["esp32h2-devkit-ncp"]["passport"])
         _, index = self.fetch([hub_release_with_dongle("ncp-v0.5.0", "0.5.0", published="2026-12-03T10:00:00Z")])
@@ -317,6 +322,9 @@ eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: connecting to \\"home\\"\\r\
         page = (ROOT / "docs/flasher/index.html").read_text()
         self.assertLess(page.index('id="passport-card"'), page.index('id="install-box"'))
         self.assertIn("$('passport').innerHTML = hub ? passportHtml(release, board) : '';", page)
+        # A known failure of the release is shown first, in red.
+        self.assertIn("return `${issues}<dl>", page)
+        self.assertIn("k.this_release ? 'danger' : 'warn'", page)
         for why in ("This release has no compatibility passport", "This image has no entry in the release",
                     "could not be read by this flasher"):
             self.assertIn(why, page)

@@ -28,6 +28,9 @@ A hub release after 0.5.0 carries `compat-passport.json` (zigbee-rs-hub
 hub's `docs/compatibility.md`). For the chosen image the page shows it
 before anything is written:
 
+- **Known failures** first: a backend that is broken in this release (in
+  red) or in another one, field-reported or found by analysis, with its
+  fix and the way out.
 - **Tested**: per radio backend and radio firmware, the evidence level:
   *built* (CI only), *simulated* (the hub's backend code against a
   simulated radio; for ZRHP the zigbee-rs NCP's own code), *field-reported*
