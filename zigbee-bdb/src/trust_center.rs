@@ -1204,6 +1204,14 @@ impl TrustCenterTable {
         self.device_index(address)
             .is_some_and(|index| self.network_key_delivery_place(index).is_some())
     }
+
+    /// Whether the network key awaiting delivery to `address` went out for a
+    /// member's Trust Center rejoin: its expiry only ends the resends.
+    pub fn network_key_delivery_for_member(&self, address: &IeeeAddress) -> bool {
+        self.device_index(address)
+            .and_then(|index| self.network_key_delivery_place(index))
+            .is_some_and(|place| self.network_key_deliveries[place].member)
+    }
 }
 
 fn pending_bit(mask: &[u32; PENDING_MASK_WORDS], index: usize) -> bool {

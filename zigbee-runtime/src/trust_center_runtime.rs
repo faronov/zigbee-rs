@@ -779,8 +779,12 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             // (the table keeps it in RAM only): a whole join timeout from
             // the restart, then the admission ends as without the restart.
             // A device with a verified key, or one that announced itself in
-            // an earlier membership (its device type is known), is a
-            // member: it only stops being sent it.
+            // its membership (its device type is known; a member's Trust
+            // Center rejoin keeps it, see `upsert_table_device`), is a
+            // member: it only stops being sent it. A new admission has no
+            // known type and is removed at the deadline. (A member that has
+            // never announced itself to this Trust Center, e.g. one restored
+            // from a backup, counts as a new admission here.)
             // Without a free place the key is not sent again
             // ([`Self::resume_network_key`] ends the intent).
             if stored.network_key_pending {
@@ -2320,7 +2324,12 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             }
             stored.device = table_device;
             stored.network_key_pending |= network_key_pending;
-            if network_key_pending {
+            // A new admission's device type is learned again from its
+            // announcement. A member's Trust Center rejoin keeps the type its
+            // membership announced: after a restart before delivery that
+            // still marks it a member ([`Self::restore_before_replay`]),
+            // whose expired delivery only ends the resends.
+            if network_key_pending && !self.table.network_key_delivery_for_member(address) {
                 stored.is_router = None;
             }
         } else if let Err(error) = state.upsert(PersistentTrustCenterDevice {
@@ -3468,6 +3477,88 @@ mod tests {
             assert!(runtime.table().device(&CHILD_A).is_none());
             device.mac_mut().clear_tx_history();
             run_seconds(&mut runtime, &mut device, 120);
+            assert!(
+                device.mac().tx_history().is_empty(),
+                "restart {restart}: nothing is resent afterwards"
+            );
+        }
+    }
+
+    /// A member's Trust Center rejoin whose network key is never used only
+    /// stops being sent it, also when the coordinator restarts before the
+    /// key is delivered: its record and committed key stay (the type its
+    /// membership announced marks it a member after the restart).
+    #[test]
+    fn an_undelivered_member_rejoin_survives_a_restart() {
+        for restart in [false, true] {
+            let (mut device, mut security_store) = coordinator_with_security_store();
+            lenient(&mut device);
+            device
+                .bdb_mut()
+                .attributes_mut()
+                .trust_center_node_join_timeout = 15;
+            let short = add_child(&mut device, CHILD_A);
+            let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+            block_on(runtime.initialize(&mut device)).unwrap();
+            join(&mut runtime, &mut device, CHILD_A, short);
+            let member = *runtime.live_state().unwrap().device(&CHILD_A).unwrap();
+            assert!(!member.network_key_pending && member.is_router.is_some());
+            block_on(runtime.handle_indication(
+                &mut device,
+                ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                    source_address: TC,
+                    device_address: CHILD_A,
+                    device_short_address: short,
+                    status: ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin,
+                }),
+            ))
+            .unwrap();
+            let stored = *runtime.live_state().unwrap().device(&CHILD_A).unwrap();
+            assert!(stored.network_key_pending, "restart {restart}");
+            assert_eq!(
+                stored.is_router, member.is_router,
+                "restart {restart}: the member keeps its announced type"
+            );
+            assert!(runtime.table().network_key_delivery_for_member(&CHILD_A));
+            let (mut device, mut runtime) = if restart {
+                run_seconds(&mut runtime, &mut device, 3);
+                let saved = runtime.store_mut().load().unwrap().unwrap();
+                let mut reboot_store = RamTrustCenterDeviceStore::new();
+                reboot_store.store(&saved).unwrap();
+                let mut rebooted = restored_coordinator(&mut security_store);
+                lenient(&mut rebooted);
+                rebooted
+                    .bdb_mut()
+                    .attributes_mut()
+                    .trust_center_node_join_timeout = 15;
+                restore_child_at(&mut rebooted, CHILD_A, short);
+                let mut runtime = TrustCenterRuntime::new(reboot_store);
+                block_on(runtime.initialize(&mut rebooted)).unwrap();
+                assert!(
+                    runtime.table().network_key_delivery_for_member(&CHILD_A),
+                    "re-armed as a member"
+                );
+                (rebooted, runtime)
+            } else {
+                (device, runtime)
+            };
+            run_seconds(&mut runtime, &mut device, 60);
+            let kept = *runtime
+                .live_state()
+                .unwrap()
+                .device(&CHILD_A)
+                .unwrap_or_else(|| panic!("restart {restart}: the member was removed"));
+            assert!(
+                !kept.network_key_pending && !kept.removal_pending,
+                "restart {restart}"
+            );
+            assert_eq!(kept.device.link_key, member.device.link_key);
+            assert!(
+                runtime.table().device(&CHILD_A).is_some(),
+                "restart {restart}"
+            );
+            device.mac_mut().clear_tx_history();
+            run_seconds(&mut runtime, &mut device, 60);
             assert!(
                 device.mac().tx_history().is_empty(),
                 "restart {restart}: nothing is resent afterwards"
