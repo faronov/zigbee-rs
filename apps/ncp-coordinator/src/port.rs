@@ -182,6 +182,27 @@ pub struct ChildPoll {
     pub ack_frame_pending: Option<bool>,
 }
 
+/// A Route Record the NCP accepted as a concentrator (`EVT_ROUTE_RECORD`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRecord {
+    /// The device whose path it records.
+    pub nwk: u16,
+    /// `None` when the NCP does not know it.
+    pub ieee: Option<[u8; 8]>,
+    /// Relays in Route Record order: the first nearest the device.
+    pub relays: heapless::Vec<u16, { zigbee_nwk::routing::MAX_SOURCE_ROUTE_RELAYS }>,
+}
+
+/// Route Records not reported to the host since the last
+/// [`CoordinatorPort::take_route_record_counts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteRecordCounts {
+    /// Within the device's interval with its path unchanged.
+    pub suppressed: u32,
+    /// Due, but lost in the stack's bounded queue.
+    pub dropped: u32,
+}
+
 /// Formation parameters from `NWK_FORM` (zero/`FFFF` = NCP chooses).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormParams {
@@ -317,6 +338,26 @@ pub trait CoordinatorPort {
     /// Polls the stack's bounded queue lost since the last call.
     fn take_child_polls_dropped(&mut self) -> u32 {
         0
+    }
+    /// `ROUTE_RECORD_EVENTS` capability: [`Self::take_route_record`]
+    /// reports the Route Records the NCP accepts as a concentrator.
+    fn route_records_supported(&self) -> bool {
+        false
+    }
+    /// Record accepted Route Records for a host that asked for them, or
+    /// stop (forgetting the queued ones).
+    fn set_route_records(&mut self, _enabled: bool) {}
+    /// Next recorded Route Record, oldest first: at most one per device per
+    /// discovery period unless its path changed.
+    fn take_route_record(&mut self) -> Option<RouteRecord> {
+        None
+    }
+    /// The host did not get the Route Record of `nwk` taken last: the
+    /// device's next one is due again.
+    fn route_record_unsent(&mut self, _nwk: u16) {}
+    /// Route Records not recorded since the last call.
+    fn take_route_record_counts(&mut self) -> RouteRecordCounts {
+        RouteRecordCounts::default()
     }
     /// `tc_require_key_exchange` (config `0x000C`,
     /// `bdbTrustCenterRequireKeyExchange`): whether the Trust Center removes

@@ -4478,6 +4478,19 @@ impl<M: MacDriver> NwkLayer<M> {
             // table, which only a routing device keeps.
             return;
         }
+        // R22 §3.6.3.5: a Route Record gives a concentrator
+        // (`nwkIsConcentrator` TRUE) the path it source-routes over
+        // (§3.6.3.3.1). A device that is no concentrator now originates no
+        // source-routed frame ([`Self::originated_source_route`]), so it has
+        // no use for the path: a record still addressed to it follows a
+        // router's many-to-one route from before the concentrator was turned
+        // off. It is dropped, as a build without the `concentrator` feature
+        // drops it: nothing is stored, routed or reported to the host (spec
+        // 7.2), and a concentrator turned on again starts from the paths its
+        // own MTORRs bring in, not from records of the time it was off.
+        if self.concentrator.config().is_none() {
+            return;
+        }
         if payload.is_empty() {
             log::warn!("[NWK] Malformed RouteRecord from 0x{:04X}", src.0);
             return;
@@ -4527,8 +4540,17 @@ impl<M: MacDriver> NwkLayer<M> {
         );
 
         // Store the full relay path in the source route table (for concentrator TX)
+        #[cfg(feature = "host-passthrough")]
+        let changed = self
+            .source_route_table
+            .path_differs(src, relay_list.as_slice());
         self.source_route_table.insert(src, relay_list.as_slice());
         self.concentrator.note_route_record(src);
+        crate::host_events::host_event!(self.host_note_route_record(
+            src,
+            relay_list.as_slice(),
+            changed
+        ));
 
         // Also update the regular routing table with the relay closest to us.
         if let Some(first_hop) = relay_list.last().copied() {
@@ -4544,7 +4566,15 @@ impl<M: MacDriver> NwkLayer<M> {
         // neighbor.
         for (index, relay) in relay_list.iter().copied().enumerate() {
             let suffix = &relay_list.as_slice()[index + 1..];
+            // A relay's path learned from another device's record is new to
+            // the host: the relay's own next Route Record is reported.
+            #[cfg(feature = "host-passthrough")]
+            let relay_changed = self.source_route_table.path_differs(relay, suffix);
             self.source_route_table.insert(relay, suffix);
+            #[cfg(feature = "host-passthrough")]
+            if relay_changed {
+                self.source_route_table.mark_unreported(relay);
+            }
             let next_hop = suffix.last().copied().unwrap_or(relay);
             let _ = self
                 .routing
@@ -12199,6 +12229,11 @@ mod tests {
             const CONCENTRATOR_IEEE: IeeeAddress = [0xD0; 8];
             let mut concentrator =
                 secured_node(DeviceType::Coordinator, CONCENTRATOR, CONCENTRATOR_IEEE);
+            concentrator
+                .configure_concentrator(Some(crate::routing::ConcentratorConfig::new(
+                    crate::routing::ConcentratorType::HighRam,
+                )))
+                .unwrap();
             assert!(
                 block_on(concentrator.process_incoming_nwk_frame_from(&from_b, 42, Some(RELAY_B)))
                     .is_none()
@@ -15157,6 +15192,207 @@ mod tests {
             &mut buf,
         );
         heapless::Vec::from_slice(&buf[..len]).unwrap()
+    }
+
+    /// Feed a Route Record from `source` with `relays` (Route Record order)
+    /// to `concentrator`, from its neighbour `last_hop`.
+    #[cfg(all(feature = "concentrator", feature = "host-passthrough"))]
+    fn accept_route_record(
+        concentrator: &mut NwkLayer<MockMac>,
+        source: ShortAddress,
+        relays: &[ShortAddress],
+        last_hop: ShortAddress,
+    ) {
+        let record = route_record_on_air(source, relays);
+        assert!(
+            block_on(concentrator.process_incoming_nwk_frame_from(&record, 200, Some(last_hop)))
+                .is_none()
+        );
+    }
+
+    /// `(source, relays)` of the host Route Records queued so far.
+    #[cfg(all(feature = "concentrator", feature = "host-passthrough"))]
+    fn host_route_records(
+        concentrator: &mut NwkLayer<MockMac>,
+    ) -> std::vec::Vec<(ShortAddress, std::vec::Vec<ShortAddress>)> {
+        core::iter::from_fn(|| concentrator.take_host_route_record())
+            .map(|record| (record.source, record.relays.to_vec()))
+            .collect()
+    }
+
+    #[test]
+    #[cfg(all(feature = "concentrator", feature = "host-passthrough"))]
+    fn route_records_reach_the_host_only_when_asked_for() {
+        let mut concentrator = running_concentrator();
+        accept_route_record(&mut concentrator, ORIGIN, &[PEER], PEER);
+        assert!(
+            host_route_records(&mut concentrator).is_empty(),
+            "off by default"
+        );
+        assert_eq!(concentrator.take_host_route_record_counts(), (0, 0));
+
+        concentrator.set_host_route_records(true);
+        accept_route_record(&mut concentrator, FAR, &[PEER, NEXT_HOP], NEXT_HOP);
+        assert_eq!(
+            host_route_records(&mut concentrator),
+            [(FAR, std::vec![PEER, NEXT_HOP])],
+            "relays in Route Record order: nearest the device first"
+        );
+        // A neighbour's record has no relays.
+        accept_route_record(&mut concentrator, NEXT_HOP, &[], NEXT_HOP);
+        assert_eq!(
+            host_route_records(&mut concentrator),
+            [(NEXT_HOP, std::vec![])]
+        );
+
+        concentrator.set_host_route_records(false);
+        accept_route_record(&mut concentrator, ORIGIN, &[NEXT_HOP], NEXT_HOP);
+        assert!(host_route_records(&mut concentrator).is_empty());
+    }
+
+    /// A coordinator that is no concentrator (never configured, or turned
+    /// off) drops a Route Record addressed to it, as a build without the
+    /// `concentrator` feature does: no source route, no route, no host
+    /// event. Turned on again, it keeps and reports records as before.
+    #[test]
+    #[cfg(all(feature = "concentrator", feature = "host-passthrough"))]
+    fn a_coordinator_that_is_no_concentrator_drops_route_records() {
+        let mut coordinator = node(DeviceType::Coordinator, CONCENTRATOR);
+        coordinator.nib.ieee_address = CONCENTRATOR_IEEE;
+        coordinator.nib.parent_address = ShortAddress::BROADCAST;
+        coordinator.set_host_route_records(true);
+        accept_route_record(&mut coordinator, FAR, &[PEER, NEXT_HOP], NEXT_HOP);
+        assert!(coordinator.source_route_table.lookup(FAR).is_none());
+        assert!(coordinator.source_route_table.lookup(PEER).is_none());
+        assert!(coordinator.routing.get_entry(FAR).is_none());
+        assert!(host_route_records(&mut coordinator).is_empty());
+        assert_eq!(coordinator.take_host_route_record_counts(), (0, 0));
+        assert_eq!(coordinator.concentrator_stats().route_records, 0);
+
+        let mut concentrator = running_concentrator();
+        concentrator.set_host_route_records(true);
+        concentrator.stop_concentrator();
+        accept_route_record(&mut concentrator, FAR, &[PEER, NEXT_HOP], NEXT_HOP);
+        assert!(concentrator.source_route_table.lookup(FAR).is_none());
+        assert!(
+            host_route_records(&mut concentrator).is_empty(),
+            "turned off: not reported (spec 7.2)"
+        );
+
+        concentrator
+            .configure_concentrator(Some(crate::routing::ConcentratorConfig::new(
+                crate::routing::ConcentratorType::HighRam,
+            )))
+            .unwrap();
+        accept_route_record(&mut concentrator, FAR, &[PEER, NEXT_HOP], NEXT_HOP);
+        assert!(concentrator.source_route_table.lookup(FAR).is_some());
+        assert_eq!(
+            host_route_records(&mut concentrator),
+            [(FAR, std::vec![PEER, NEXT_HOP])]
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "concentrator", feature = "host-passthrough"))]
+    fn a_device_is_reported_once_per_discovery_period_unless_its_path_changes() {
+        let mut concentrator = running_concentrator();
+        concentrator.set_host_route_records(true);
+        accept_route_record(&mut concentrator, FAR, &[PEER], PEER);
+        assert_eq!(
+            host_route_records(&mut concentrator).len(),
+            1,
+            "first record"
+        );
+
+        // The same path again within the 60 s discovery time: suppressed.
+        for _ in 0..3 {
+            concentrator_pass(&mut concentrator, 10);
+            accept_route_record(&mut concentrator, FAR, &[PEER], PEER);
+        }
+        assert!(host_route_records(&mut concentrator).is_empty());
+        assert_eq!(concentrator.take_host_route_record_counts(), (3, 0));
+
+        // A new path is reported at once.
+        accept_route_record(&mut concentrator, FAR, &[NEXT_HOP], NEXT_HOP);
+        assert_eq!(
+            host_route_records(&mut concentrator),
+            [(FAR, std::vec![NEXT_HOP])]
+        );
+
+        // The same path once the discovery time passed since that report.
+        concentrator_pass(&mut concentrator, 59);
+        accept_route_record(&mut concentrator, FAR, &[NEXT_HOP], NEXT_HOP);
+        assert!(host_route_records(&mut concentrator).is_empty());
+        concentrator_pass(&mut concentrator, 1);
+        accept_route_record(&mut concentrator, FAR, &[NEXT_HOP], NEXT_HOP);
+        assert_eq!(host_route_records(&mut concentrator).len(), 1);
+
+        // A report the host did not get makes the next record due.
+        accept_route_record(&mut concentrator, FAR, &[NEXT_HOP], NEXT_HOP);
+        assert!(host_route_records(&mut concentrator).is_empty());
+        concentrator.host_route_record_unsent(FAR);
+        accept_route_record(&mut concentrator, FAR, &[NEXT_HOP], NEXT_HOP);
+        assert_eq!(host_route_records(&mut concentrator).len(), 1);
+    }
+
+    #[test]
+    #[cfg(all(feature = "concentrator", feature = "host-passthrough"))]
+    fn without_periodic_mtorrs_the_report_interval_is_sixty_seconds() {
+        let mut concentrator = running_concentrator();
+        let mut config =
+            crate::routing::ConcentratorConfig::new(crate::routing::ConcentratorType::HighRam);
+        config.max_interval_secs = 0;
+        concentrator.configure_concentrator(Some(config)).unwrap();
+        concentrator.set_host_route_records(true);
+        accept_route_record(&mut concentrator, FAR, &[PEER], PEER);
+        concentrator_pass(&mut concentrator, 59);
+        accept_route_record(&mut concentrator, FAR, &[PEER], PEER);
+        concentrator_pass(&mut concentrator, 1);
+        accept_route_record(&mut concentrator, FAR, &[PEER], PEER);
+        assert_eq!(host_route_records(&mut concentrator).len(), 2);
+    }
+
+    #[test]
+    #[cfg(all(feature = "concentrator", feature = "host-passthrough"))]
+    fn a_relay_path_learned_from_another_record_is_reported_with_its_own_record() {
+        let mut concentrator = running_concentrator();
+        concentrator.set_host_route_records(true);
+        accept_route_record(&mut concentrator, PEER, &[NEXT_HOP], NEXT_HOP);
+        assert_eq!(host_route_records(&mut concentrator).len(), 1);
+        // FAR's record says PEER is reached directly now: PEER's own record,
+        // with that same path, is still news to the host.
+        accept_route_record(&mut concentrator, FAR, &[PEER], PEER);
+        assert_eq!(host_route_records(&mut concentrator).len(), 1);
+        accept_route_record(&mut concentrator, PEER, &[], PEER);
+        assert_eq!(host_route_records(&mut concentrator), [(PEER, std::vec![])]);
+    }
+
+    #[test]
+    #[cfg(all(feature = "concentrator", feature = "host-passthrough"))]
+    fn a_full_host_queue_drops_the_oldest_record_and_keeps_it_due() {
+        let mut concentrator = running_concentrator();
+        concentrator.set_host_route_records(true);
+        let devices: std::vec::Vec<ShortAddress> = (0
+            ..=crate::host_events::HOST_ROUTE_RECORD_QUEUE_LEN as u16)
+            .map(|index| ShortAddress(0x2000 + index))
+            .collect();
+        for device in &devices {
+            accept_route_record(&mut concentrator, *device, &[PEER], PEER);
+        }
+        let queued = host_route_records(&mut concentrator);
+        assert_eq!(
+            queued.len(),
+            crate::host_events::HOST_ROUTE_RECORD_QUEUE_LEN
+        );
+        assert_eq!(queued[0].0, devices[1], "the oldest went");
+        assert_eq!(concentrator.take_host_route_record_counts(), (0, 1));
+        // The dropped device's next record is reported.
+        accept_route_record(&mut concentrator, devices[0], &[PEER], PEER);
+        assert_eq!(host_route_records(&mut concentrator).len(), 1);
+        // Leaving the network forgets queued records.
+        accept_route_record(&mut concentrator, ShortAddress(0x2100), &[PEER], PEER);
+        concentrator.clear_host_departures();
+        assert!(host_route_records(&mut concentrator).is_empty());
     }
 
     /// R22 §3.6.3.5.1: the startup MTORR is a many-to-one Route Request

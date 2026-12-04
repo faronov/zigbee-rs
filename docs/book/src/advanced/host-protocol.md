@@ -1164,7 +1164,8 @@ Capability bits (`u64`, NCP → host):
 | 20 | `GREEN_POWER_SINK` (combo sink, 7.11) | 21 | `PTA_COEX` (external 802.15.4/Wi-Fi coexistence wired and supported, 11.5) |
 | 22 | `UART_FLOW_CONTROL` (RTS/CTS active on this link) | 23 | `ACTIVE_SCAN` (`NWK_ACTIVE_SCAN`) |
 | 24 | `APS_GROUP_TABLE` (`TBL_READ`/`TBL_STATS` of table `0x0D`, `BKP_EXPORT_BEGIN` flags bit3, `APS_GROUP` restore; 8.5, 9.3–9.5) | 25 | `CHILD_POLL_EVENTS` (`EVT_CHILD_POLL` once the host sets `host_caps` bit4; config `0x000B`; 7.2) |
-| 26–63 | reserved | | |
+| 26 | `ROUTE_RECORD_EVENTS` (the image can report Route Records: `EVT_ROUTE_RECORD` once the host sets `host_caps` bit5, and only while the concentrator runs, config `0x000D` mode ≠ 0; 7.2) | 27 | reserved (install-key admissions, in review) |
+| 28–63 | reserved | | |
 
 Capacities (`{u8 id, u32 value}` list):
 
@@ -1298,7 +1299,7 @@ has RTS/CTS wired (`UART_FLOW_CONTROL` capability semantics, 11.5).
 | `0x0106` | `NWK_ENERGY_SCAN` | `u32 channel_mask, u8 duration_exp, u8 count` | accepted; `EVT_ENERGY_SCAN_RESULT` follows strictly after the response. Works with or without a network. `channel_mask` non-empty within channels 11–26, `duration_exp` ≤ 14, `count` ≥ 1 and at most 60 s in total (`count` × channels × (2^`duration_exp` + 1) × 15.36 ms), else `INVALID_PARAMETER`; `IN_PROGRESS` while a scan runs. Each channel is one MLME-SCAN (ED) of `(2^duration_exp + 1)` superframe periods; the radio returns to the operating channel after each, and the NCP serves the link and the stack between channels. Frames sent to the NCP while it measures another channel are lost (MAC retries, SED polls); hub default `duration_exp` 4, `count` 1: 16 × 261 ms | E (capability bit 9; ESP32, CC26x2 and nRF52840 NCPs) |
 | `0x0107` | `NWK_CHANGE_CHANNEL` | `u8 channel, u8 nwk_update_id (0 = current+1)` | accepted; `EVT_CHANNEL_CHANGED` follows. Needs the network up. The NCP broadcasts `Mgmt_NWK_Update_req{ScanChannels = 1 << channel, ScanDuration 0xFE, update ID}` to `0xFFFD`, commits the channel and update ID to NV (a reboot from then on resumes on the new channel), answers, and tunes the radio `nwkNetworkBroadcastDeliveryTime` (9 s) later; then `EVT_CHANNEL_CHANGED`. The current channel completes at once without a broadcast. `BUSY` while a change is pending; `INVALID_PARAMETER` outside 11–26. Sleepy end devices find the network again by their rejoin scan. | E (ESP32/CC26x2 NCP: broadcast through the data path, `nlme_set_channel`) |
 | `0x0108` | `NWK_SET_TX_POWER` | `i8 dbm` | `i8 applied_dbm`: the antenna output the radio produces, clamped to the product range and rounded down to a radio step (ESP32-H2 −24…+20 dBm, ESP32-C6 −15…+20 dBm, 3 dB steps from the minimum, ESP-IDF `ieee802154_txpower_convert`; EFR32MG24: the RAIL PA table entries, 20 dBm PA −24…+20 dBm in 29 steps, 10 dBm PA −30…+10 dBm in 20 steps, each reported as its RAIL estimate rounded up to whole dBm, so `applied_dbm` ≤ `dbm` and setting `applied_dbm` again selects the same entry; CC2652P7: the TI PA table entries of the board's RF design, standard PA −20…+5 dBm (15 steps) and the +20 dBm PA 14…20 dBm, on RF-BM-2652P4I gateways also its 10 dBm setting 6…10 dBm (a request of 11–13 dBm gets 10 dBm); nRF52840: the `RADIO.TXPOWER` steps −40, −20, −16, −12, −8, −4, 0, +2…+8 dBm, plus the PA gain with a front end; capacities 20/21 give the range). Volatile: kept across `NWK_INIT`, `NWK_LEAVE_RESET` and formations with `tx_power` 0, lost at an NCP reset (the host replays it, 12.4). With or without a network | E (MAC PIB `PhyTransmitPower`; capability bit 18 when the platform knows its steps: ESP32, EFR32MG24, CC26x2 and nRF52840 NCPs) |
-| `0x0109` | `NWK_CONCENTRATOR` | `u8 mode (0 off, 1 low-RAM, 2 high-RAM), u16 min_s, u16 max_s, u8 radius` | — Sets config `0x000D` (same layout, validation and defaults, 7.1), with or without a network; `UNSUPPORTED_COMMAND` without capability bit 1. A concentrator sends a many-to-one Route Request (MTORR, NWK and payload destination `0xFFFC`, path cost 0, not retried; many-to-one 1 = high-RAM, 2 = low-RAM) at every network start, every `max_s`, and as a repair no sooner than `min_s` after the previous one when a Network Status 0x0B/0x0C report arrived, a source-routed frame failed at its first relay, an APS-acknowledged unicast to anything but the NCP's own end-device child ran out of retries, or a unicast to a device several hops away found neither a source route nor a route (once per such device until it records a path, and at most one such repair per `max_s` (60 s when `max_s` is 0) for all devices together: misses within `max_s` of the startup MTORR, an `NWK_CONCENTRATOR` MTORR, a miss repair or any MTORR sent after a miss add none, so a host's burst after a reboot costs only the startup MTORR). Routers answer with a Route Record before their next frame to the NCP; the NCP keeps the latest path per device (`source_route_cache`, capacity 5; idle ones expire after 600 s) and source-routes the unicasts it originates over it (relay count n, index n − 1, MAC destination the last relay), except to a direct neighbour or child; with no path it uses its routing table (including the route through the parent that reported a join, which also drops an older path) or route discovery; a path too long for the frame is skipped for that frame. Network Status 0x0B/0x0C drop the path. Off: no MTORRs and no source routing (learned paths age out). Hosts never need to send relays (`HOST_SOURCE_ROUTES` is not advertised). EmberZNet equivalent: `setConcentrator(on, HIGH_RAM, minTime 10, maxTime 60, routeErrorThreshold 1, deliveryFailureThreshold 1, maxHops 0)` (bellows sets `routeErrorThreshold` 3, which a small network may never reach: a router whose many-to-one route failed reports once and stays cut off until the next MTORR) | E (`NwkLayer::configure_concentrator`; capability bit 1; host-tested, and lab-tested on hardware: an nRF52840 NCP with two EFR32MG24 zigbee-rs routers and a sleepy end device behind one of them, 12 h, plus 3 h with the repair policy above; low-RAM mode and paths of more than one router relay not yet) |
+| `0x0109` | `NWK_CONCENTRATOR` | `u8 mode (0 off, 1 low-RAM, 2 high-RAM), u16 min_s, u16 max_s, u8 radius` | — Sets config `0x000D` (same layout, validation and defaults, 7.1), with or without a network; `UNSUPPORTED_COMMAND` without capability bit 1. A concentrator sends a many-to-one Route Request (MTORR, NWK and payload destination `0xFFFC`, path cost 0, not retried; many-to-one 1 = high-RAM, 2 = low-RAM) at every network start, every `max_s`, and as a repair no sooner than `min_s` after the previous one when a Network Status 0x0B/0x0C report arrived, a source-routed frame failed at its first relay, an APS-acknowledged unicast to anything but the NCP's own end-device child ran out of retries, or a unicast to a device several hops away found neither a source route nor a route (once per such device until it records a path, and at most one such repair per `max_s` (60 s when `max_s` is 0) for all devices together: misses within `max_s` of the startup MTORR, an `NWK_CONCENTRATOR` MTORR, a miss repair or any MTORR sent after a miss add none, so a host's burst after a reboot costs only the startup MTORR). Routers answer with a Route Record before their next frame to the NCP; the NCP keeps the latest path per device (`source_route_cache`, capacity 5; idle ones expire after 600 s) and source-routes the unicasts it originates over it (relay count n, index n − 1, MAC destination the last relay), except to a direct neighbour or child; with no path it uses its routing table (including the route through the parent that reported a join, which also drops an older path) or route discovery; a path too long for the frame is skipped for that frame. Network Status 0x0B/0x0C drop the path. Off: no MTORRs and no source routing (learned paths age out), and a Route Record still addressed to the NCP (a router's many-to-one route from before) is dropped: not stored and not reported. Hosts never need to send relays (`HOST_SOURCE_ROUTES` is not advertised). EmberZNet equivalent: `setConcentrator(on, HIGH_RAM, minTime 10, maxTime 60, routeErrorThreshold 1, deliveryFailureThreshold 1, maxHops 0)` (bellows sets `routeErrorThreshold` 3, which a small network may never reach: a router whose many-to-one route failed reports once and stays cut off until the next MTORR) | E (`NwkLayer::configure_concentrator`; capability bit 1; host-tested, and lab-tested on hardware: an nRF52840 NCP with two EFR32MG24 zigbee-rs routers and a sleepy end device behind one of them, 12 h, plus 3 h with the repair policy above; low-RAM mode and paths of more than one router relay not yet) |
 | `0x010A` | `NWK_ACTIVE_SCAN` | `u32 channel_mask, u8 duration_exp` | `u8 n, n×{u8 channel, u16 pan, [8] epid, u16 src, u8 lqi, i8 rssi, u8 permit, u8 stack_profile, u8 update_id}`, sent when the scan is complete (synchronous: no event; host timeout 2 × scan time + 15 s, scan time = channels × (2^`duration_exp` + 1) × 15.36 ms). Works with or without a network: one MLME-SCAN (active: beacon request, then the beacons) per channel, the NCP serving the link and the stack between channels and returning to the operating channel after each; frames sent to the NCP during a channel's window are lost (MAC retries, SED polls). `channel_mask` non-empty within 11–26 and `duration_exp` ≤ 6, else `INVALID_PARAMETER`; `IN_PROGRESS` while an active or energy scan runs. One record per Zigbee beacon heard in the order heard (the host deduplicates), at most 25; beacons of other protocols (Thread, plain IEEE 802.15.4) and beacons without a Zigbee payload or with an all-zero EPID are skipped; `epid` in air byte order; `src` `0xFFFF` for a beacon with an extended source; `permit` the superframe's association-permit bit; `rssi` the antenna power from the frame's LQI by the radio's mapping (ESP32: −100…−20 dBm, a stronger signal reads −20), `-128` when the platform does not know it. A failed channel ends the scan: `FAILURE` with the beacons heard so far | E (capability bit 23; ESP32, CC26x2 and nRF52840 NCPs) |
 | `0x010B` | `NWK_ADD_ENDPOINT` | `u8 ep, u16 profile, u16 device_id, u8 version, u8 n_in, n_in×u16, u8 n_out, n_out×u16` | — (`NO_SPACE` beyond `max_host_endpoints`; `INVALID_PARAMETER` for `ep` outside 1..=240 or more than 16 clusters in a list) | E (`ZigbeeDevice::register_host_endpoint`: the ZDO registry the server answers from; `max_host_endpoints` = 8; registering an endpoint again replaces it, including the product profile's endpoint with that number; registrations are RAM only and cleared by `NWK_LEAVE_RESET` without flags bit1) |
 | `0x010C` | `NWK_SET_MANUFACTURER_CODE` | `u16 code` | — | P (node descriptor field) |
@@ -1309,7 +1310,7 @@ has RTS/CTS wired (`UART_FLOW_CONTROL` capability semantics, 11.5).
 | `0x0182` | `EVT_DEVICE_AUTHORIZED` | `u16 nwk, [8] ieee, u8 result (0 key delivered, 1 TCLK verified, 2 failed), u8 link_key_type` | event | E (`TrustCenterHostEvent::Authorized`: result 0 when the device first uses the network key it was sent (its first authenticated `Device_annce`, also relayed through its parent, or its Request-Key, whichever comes first; NCP 0.1.5 and later, before only a Request-Key that came first), 1/2 at the Verify-Key decision; `link_key_type` 0 global default TCLK, 1 a key of the device's own (unique, install-code or provisioned TCLK). A legacy device that never starts the link-key exchange gets result 0 only. Hosts may interview a device at result 0; they should not wait for 1) |
 | `0x0183` | `EVT_DEVICE_LEFT` | `u16 nwk, [8] ieee, u8 flags (bit0 rejoin, bit1 removed by TC, bit2 reported by parent), u8 reason (0 unknown, 1 NWK Leave heard by the NCP, 2 parent's Update-Device "device left", 3 Trust Center removal, 4 child of the NCP aged out)` | event | E (NWK Leave indications of neighbours with the rejoin bit and aged-out children: `NwkLayer::take_host_departure`; parent reports and removals: `TrustCenterHostEvent`; `ieee` all zero when unknown. A child of the NCP is reported once, from its Leave) |
 | `0x0184` | `EVT_ADDRESS_CHANGED` | `[8] ieee, u16 old_nwk, u16 new_nwk, u8 cause (0 announce, 1 conflict)` | event | P |
-| `0x0185` | `EVT_ROUTE_RECORD` | `u16 src_nwk, [8] src_ieee (0 if unknown), u8 n, n×u16 relays` (Route Record order: entry 0 is nearest the originator) | event | P (the NCP receives and stores Route Records as a concentrator, 7.2 `NWK_CONCENTRATOR`, but does not send this event yet; `DIAG_GET_SOURCE_ROUTES` reads the paths) |
+| `0x0185` | `EVT_ROUTE_RECORD` | `u16 src_nwk, [8] src_ieee (0 if unknown), u8 n, n×u16 relays` (Route Record order: entry 0 is nearest the originator, the last the NCP's neighbour; none for a neighbour) | event | E (capability bit 26, `host_caps` bit5; at most one per device per discovery period unless its path changed; below) |
 | `0x0186` | `EVT_NWK_STATUS` | `u16 dst, u8 nwk_status, u16 reporter` | event | P |
 | `0x0187` | `EVT_PAN_ID_CONFLICT` | `u16 conflicting_pan, u8 count` | event | P (`conflict.rs`) |
 | `0x0188` | `EVT_PERMIT_JOIN_STATE` | `u8 remaining_s` | event: the NCP's own permit-join window (0 closed, 255 no time limit). Sent when it opens or closes (host request, expiry, a `Mgmt_Permit_Joining_req` from the network), when it is re-armed (the remaining time grows), after every successful `NWK_PERMIT_JOIN`, and once per session while it is open. The per-second countdown is not sent. | E |
@@ -1406,6 +1407,62 @@ polled, so that a host holding frames for a silent device knows it is awake.
   the CC26x2 and nRF52 marks both ways), the NWK poll queue, and the NCP
   over a mock MAC (opt-in, fields, per-child interval, Frame Pending change,
   global cap, config, counters). No hardware run.
+
+**Route Record events (`EVT_ROUTE_RECORD`, capability bit 26).** While
+the NCP runs as a many-to-one concentrator (`NWK_CONCENTRATOR`), routers
+send it a Route Record before their next frame after each MTORR (a parent
+on behalf of its end-device child), listing the relays the frame passed.
+The NCP keeps the paths for its own source routing; `EVT_ROUTE_RECORD`
+also tells the host, which can draw each device's actual path to the
+coordinator (a network map) without asking anyone over the air.
+
+- **Opt-in.** The NCP announces bit 26 `ROUTE_RECORD_EVENTS`; it sends the
+  event only in a session whose `SYS_NEGOTIATE` set `host_caps` bit5
+  `ROUTE_RECORD_EVENTS` (8.8). Bit 26 says the image *can* report: records
+  flow only while the concentrator runs (config `0x000D` / `NWK_CONCENTRATOR`
+  mode ≠ 0; the default of the full-capacity images, off on the `compact`
+  tier). A host that relies on the events (a network map) reads config
+  `0x000D` after resuming and after each `NWK_CONCENTRATOR` it sends; with
+  mode 0 it gets none. Without such a host the stack records
+  nothing for it. Every negotiation starts afresh (full bucket, queued
+  records forgotten); a device whose last report a host got stays reported
+  until its interval passes or its path changes.
+- **Which records.** Every Route Record the NCP accepts as a concentrator:
+  one event per record, relays as received (Route Record order: the first
+  nearest the device, the last the NCP's neighbour; none for a
+  neighbour). Records the NCP refuses (more relays than it can source-route
+  over, `MAX_SOURCE_ROUTE_RELAYS` 8, malformed) and records while it is no
+  concentrator (it drops them without storing them) are not reported. `src_ieee` from the address map, the
+  neighbour table or the Trust Center table, all zero when none knows it.
+  At most 27 bytes; 34 with the message header.
+- **Rate limits.** A record is *due* when the device's path differs from
+  the one stored (a new device, another path; also a path learned from
+  another device's record, of a relay on it), when no host got the device's
+  path yet, or when the discovery period (`max_s` of `NWK_CONCENTRATOR`, 60 s
+  when periodic MTORRs are off) has passed since its last report. Others
+  are held back (counter `0x070C`): routers re-send their record after every
+  MTORR, so without the limit every device would cost an event per period.
+  The time of a device's last report lives in its source-route cache entry
+  (`report_age`, no extra RAM); a device evicted from the cache is new
+  again. A due record is sent if a global token is available (bucket of 16,
+  one token per 100 ms, as and besides `EVT_CHILD_POLL`'s) and the ZIGBEE
+  queue can still take a full-size `EVT_APS_DATA_INDICATION` after it; the
+  stack holds up to 4 between two service passes (the oldest is dropped when
+  full). A dropped record (`0x070D`) makes the device's next record due
+  again. Counters `0x070B`–`0x070D` (7.8).
+- **Host guidance.** A record is the device's current path to the
+  coordinator; keep the latest per device. The host never needs to send
+  relays (`HOST_SOURCE_ROUTES` is not advertised): the NCP source-routes
+  over the same path itself. Absence of events is not absence of a path:
+  `DIAG_GET_SOURCE_ROUTES` reads the NCP's paths.
+- **Validation.** Host-tested: the NWK layer's per-device interval,
+  change detection, queue and opt-in, and the NCP over a mock MAC (opt-in,
+  capability, fields, interval, counters). Lab-tested on hardware for 3 h
+  (an nRF52840 NCP, zigbee-rs-hub opting in, two EFR32MG24 zigbee-rs
+  routers and a sleepy end device behind one of them): one event per
+  stored Route Record (about 25 per hour), a few held back by the
+  interval, none dropped; the host's map showed the end device's exact
+  path through its parent from the events.
 
 ### 7.3 DATA (`0x02xx`, endpoint 2)
 
@@ -1812,6 +1869,9 @@ other kinds above stay reserved until a cheap source exists.
 | `0x0708` | `child_polls_dropped` | Due child polls not reported: no global token, no queue room, or the stack's poll queue overflowed | all |
 | `0x0709` | `stack_high_water` | Deepest use of the main stack since boot, in bytes, from the stack painted at reset. **Not zeroed** by `DIAG_RESET_COUNTERS` (the paint is not renewed) | CC26x2, nRF52840 |
 | `0x070A` | `stack_size` | Size of that stack region in bytes (constant) | CC26x2, nRF52840 |
+| `0x070B` | `route_record_events` | `EVT_ROUTE_RECORD` sent (7.2) | all |
+| `0x070C` | `route_records_suppressed` | Accepted Route Records not reported: within the device's discovery period, path unchanged | all |
+| `0x070D` | `route_records_dropped` | Due Route Records not reported: no global token, no queue room, or the stack's queue overflowed (the device's next record is due again) | all |
 
 ### 7.9 FIRMWARE (`0x08xx`, endpoint 4)
 
@@ -2508,6 +2568,7 @@ Host capability bits (`host_caps`):
 | 2 | `RETRY_CACHE`: the host uses 6.5 |
 | 3 | `GP_SHADOW`: the host mirrors NCP-sink GPDs into its own GP layer (7.11) |
 | 4 | `CHILD_POLL_EVENTS`: the host consumes `EVT_CHILD_POLL` (7.2; sent only by an NCP with capability bit 25) |
+| 5 | `ROUTE_RECORD_EVENTS`: the host consumes `EVT_ROUTE_RECORD` (7.2; sent only by an NCP with capability bit 26) |
 
 ### 8.9 ESP32-H2 NCP budget (decision 9)
 

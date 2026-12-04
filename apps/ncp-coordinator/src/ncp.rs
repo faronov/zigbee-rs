@@ -30,10 +30,10 @@ use zigbee_zrhp::msg::diag::{Counter, DiagGetCounters, DiagResetCounters};
 use zigbee_zrhp::msg::log::{EvtLogDropped, EvtLogRecord, LogConfig};
 use zigbee_zrhp::msg::network::{
     AckFramePending, EvtChannelChanged, EvtChildPoll, EvtDeviceJoined, EvtDeviceLeft,
-    EvtEnergyScanResult, EvtNetworkState, EvtPermitJoinState, EvtScanProgress, NwkActiveScan,
-    NwkActiveScanRsp, NwkAddEndpoint, NwkChangeChannel, NwkEnergyScan, NwkForm, NwkGetInfoRsp,
-    NwkGroupMembership, NwkInit, NwkInitRsp, NwkLeaveReset, NwkPermitJoin, NwkSetTxPower,
-    NwkSetTxPowerRsp, leave_reset_flags,
+    EvtEnergyScanResult, EvtNetworkState, EvtPermitJoinState, EvtRouteRecord, EvtScanProgress,
+    NwkActiveScan, NwkActiveScanRsp, NwkAddEndpoint, NwkChangeChannel, NwkEnergyScan, NwkForm,
+    NwkGetInfoRsp, NwkGroupMembership, NwkInit, NwkInitRsp, NwkLeaveReset, NwkPermitJoin,
+    NwkSetTxPower, NwkSetTxPowerRsp, leave_reset_flags,
 };
 use zigbee_zrhp::msg::security::{
     EvtFcCheckpoint, SecAddInstallCode, SecAddInstallCodeRsp, SecAddLinkKey, SecDeriveEzspKey,
@@ -56,6 +56,7 @@ use crate::port::{
     CoordinatorPort, DataConfirm, DataRequest, Destination, DeviceEvent, EndpointError, FormParams,
     HostEndpoint, MAX_ASDU, NetworkState, Op, OpError,
 };
+use crate::route_record::RouteRecordLimiter;
 use crate::transport::{HostTransport, UartChangeError};
 use zigbee_zrhp::msg::tables::EvtTblEpochChanged;
 
@@ -224,6 +225,12 @@ struct QueueCounters {
     child_poll_events: u32,
     child_polls_coalesced: u32,
     child_polls_dropped: u32,
+    /// `EVT_ROUTE_RECORD` sent / Route Records within a device's interval
+    /// with an unchanged path / due ones lost (global budget, full queue,
+    /// the stack's queue overflowed), while a host consumes them.
+    route_record_events: u32,
+    route_records_suppressed: u32,
+    route_records_dropped: u32,
     /// APS group (spec 7.8 `0x04xx`).
     aps: [u32; 3],
     /// Security / TC group (`0x05xx`).
@@ -321,6 +328,8 @@ pub struct Ncp<const LOG_N: usize> {
     tx_power: Option<i8>,
     /// `EVT_CHILD_POLL` opt-in and rate limits.
     child_polls: PollLimiter,
+    /// `EVT_ROUTE_RECORD` opt-in and global budget.
+    route_records: RouteRecordLimiter,
 }
 
 impl<const LOG_N: usize> Ncp<LOG_N> {
@@ -371,6 +380,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             tx_power_request: None,
             tx_power: None,
             child_polls: PollLimiter::new(),
+            route_records: RouteRecordLimiter::new(),
         }
     }
 
@@ -440,6 +450,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             self.emit_stack_events(now_us, port);
         }
         self.service_child_polls(now_us, port);
+        self.service_route_records(now_us, port);
         self.emit_logs(log);
         self.transmit(now_us, transport);
         self.flush_deferred();
@@ -762,6 +773,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                                 active_scan: &mut self.active_scan,
                                 tx_power: self.tx_power,
                                 child_polls: &mut self.child_polls,
+                                route_records: &mut self.route_records,
                             };
                             for message in batch.iter() {
                                 let header = message.header;
@@ -976,11 +988,19 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 if port.concentrator().is_some() {
                     ncp_caps |= caps::CONCENTRATOR;
                 }
+                let route_records = port.route_records_supported();
+                if route_records {
+                    ncp_caps |= caps::ROUTE_RECORD_EVENTS;
+                }
                 *state.host_caps = request.host_caps;
                 state.child_polls.restart(
                     child_polls && request.host_caps & host_caps::CHILD_POLL_EVENTS != 0,
                     ms_of(now_us),
                 );
+                let route_records =
+                    route_records && request.host_caps & host_caps::ROUTE_RECORD_EVENTS != 0;
+                state.route_records.restart(route_records, ms_of(now_us));
+                port.set_route_records(route_records);
                 // `NWK_SET_TX_POWER` clamps to the platform's range.
                 let tx_power_range = platform
                     .tx_power_step(i8::MIN)
@@ -2463,6 +2483,50 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         }
     }
 
+    /// Drain the Route Records the stack recorded for the host:
+    /// `EVT_ROUTE_RECORD` for a negotiated host that opted in, within the
+    /// global budget and only while the ZIGBEE queue could still take a
+    /// full-size indication after it. One the host does not get makes the
+    /// device's next Route Record due again.
+    #[inline(never)]
+    fn service_route_records<C: CoordinatorPort>(&mut self, now_us: u64, port: &mut C) {
+        // The event (2 + 8 + 1 + 2 × 8 relays), then a full-size indication.
+        const ROOM: usize = zigbee_zrhp::msg::HEADER_LEN
+            + 27
+            + zigbee_zrhp::msg::HEADER_LEN
+            + 32
+            + crate::port::MAX_INDICATION_ASDU;
+        if !self.route_records.enabled() {
+            return;
+        }
+        let counts = port.take_route_record_counts();
+        let counters = &mut self.counters;
+        counters.route_records_suppressed = counters
+            .route_records_suppressed
+            .wrapping_add(counts.suppressed);
+        counters.route_records_dropped =
+            counters.route_records_dropped.wrapping_add(counts.dropped);
+        let live = self.host_ready();
+        let now_ms = ms_of(now_us);
+        while let Some(record) = port.take_route_record() {
+            let room = self.queues.queue(Endpoint::Zigbee).free() >= ROOM;
+            let sent = live && self.route_records.admit(now_ms, room) && {
+                let event = EvtRouteRecord {
+                    src_nwk: record.nwk,
+                    src_ieee: Ieee(record.ieee.unwrap_or([0; 8])),
+                    relays: List::new(&record.relays),
+                };
+                self.event(Endpoint::Zigbee, &event)
+            };
+            if sent {
+                QueueCounters::bump(&mut self.counters.route_record_events);
+            } else {
+                port.route_record_unsent(record.nwk);
+                QueueCounters::bump(&mut self.counters.route_records_dropped);
+            }
+        }
+    }
+
     /// Record indications the stack dropped (its queue was full).
     pub fn note_indications_dropped(&mut self, count: u32) {
         self.indication_drops_unreported = self.indication_drops_unreported.saturating_add(count);
@@ -2649,6 +2713,7 @@ struct DispatchState<'s> {
     active_scan: &'s mut Option<crate::radio::ActiveScan>,
     tx_power: Option<i8>,
     child_polls: &'s mut PollLimiter,
+    route_records: &'s mut RouteRecordLimiter,
 }
 
 fn next_seq(seqs: &mut [u16; Endpoint::COUNT], endpoint: Endpoint) -> u16 {
@@ -2785,6 +2850,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 tx_power_request: _,
                 tx_power: _,
                 child_polls: _,
+                route_records: _,
             } = ncp;
         };
         let reason = match identity.reset_reason {
@@ -2836,6 +2902,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             addr_of_mut!((*slot).tx_power_request).write(None);
             addr_of_mut!((*slot).tx_power).write(None);
             addr_of_mut!((*slot).child_polls).write(PollLimiter::new());
+            addr_of_mut!((*slot).route_records).write(RouteRecordLimiter::new());
             let ncp = &mut *slot;
             ncp.link.open(now_us, reason);
             ncp
@@ -2900,6 +2967,13 @@ fn visit_counters<C: CoordinatorPort, P: NcpPlatform>(
             (0x0706, counters.child_poll_events),
             (0x0707, counters.child_polls_coalesced),
             (0x0708, counters.child_polls_dropped),
+        ] {
+            sink(id, value);
+        }
+        for (id, value) in [
+            (0x070B, counters.route_record_events),
+            (0x070C, counters.route_records_suppressed),
+            (0x070D, counters.route_records_dropped),
         ] {
             sink(id, value);
         }

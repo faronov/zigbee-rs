@@ -51,6 +51,12 @@ composition; this crate has no board, product or vendor dependency.
   source-routes the unicasts the NCP originates. Host-tested over the link
   (coordinator → router → router → end device); not yet soaked on
   hardware.
+* Route Record events (capability bit 26, `src/route_record.rs`): for a
+  host that sets `host_caps` bit5, `EVT_ROUTE_RECORD` for each accepted
+  Route Record, at most one per device per discovery period unless its path
+  changed (the NWK layer keeps the report time in the source-route entry),
+  within a global budget (16, then 10/s); counters `0x070B`–`0x070D`.
+  Host-tested only.
 * NWK: `NWK_INIT` (resume; host frame-counter floors raise the durable
   reservations first), `NWK_FORM` (NCP-chosen identity through BDB, or a
   host-supplied PAN ID/EPID/key/key_seq/update ID/manager/TX power on the

@@ -495,7 +495,10 @@ device, or a build without the feature, refuses it with `InvalidRequest`.
 Without the feature a router keeps no source-route cache
 (`MAX_SOURCE_ROUTES` 0) and drops Route Records addressed to it, but still
 answers other concentrators' MTORRs, sends Route Records and relays
-source-routed frames. The ZRHP NCP turns it on by default on its
+source-routed frames. A build with the feature whose concentrator is off
+drops them the same way (R22 §3.6.3.5: they serve a concentrator's source
+routing, which it does not do), so a concentrator turned on again starts
+from the paths its own MTORRs bring in. The ZRHP NCP turns it on by default on its
 full-capacity images (see the host protocol, config `0x000D`).
 
 | Field | Default | Meaning |

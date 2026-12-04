@@ -82,8 +82,16 @@ pub struct SourceRouteEntry {
     pub destination: ShortAddress,
     pub relay_list: heapless::Vec<ShortAddress, MAX_SOURCE_ROUTE_RELAYS>,
     pub age: u16,
+    /// Seconds since this path was last reported to a host (ZRHP
+    /// `EVT_ROUTE_RECORD`, `host-passthrough`), saturating;
+    /// [`NEVER_REPORTED`] for a path no host got yet. Unlike [`Self::age`]
+    /// it is not restarted by the frames the path carries.
+    pub report_age: u16,
     pub active: bool,
 }
+
+/// [`SourceRouteEntry::report_age`] of a path no host got yet.
+pub const NEVER_REPORTED: u16 = u16::MAX;
 
 impl SourceRouteEntry {
     fn empty() -> Self {
@@ -91,6 +99,7 @@ impl SourceRouteEntry {
             destination: ShortAddress(0xFFFF),
             relay_list: heapless::Vec::new(),
             age: 0,
+            report_age: NEVER_REPORTED,
             active: false,
         }
     }
@@ -148,7 +157,51 @@ impl SourceRouteTable {
             let _ = slot.relay_list.push(*addr);
         }
         slot.age = 0;
+        slot.report_age = NEVER_REPORTED;
         slot.active = true;
+    }
+
+    /// Whether the stored path of `destination` differs from `relay_list`
+    /// (none stored counts as different).
+    pub fn path_differs(&self, destination: ShortAddress, relay_list: &[ShortAddress]) -> bool {
+        self.lookup(destination) != Some(relay_list)
+    }
+
+    /// Whether the path of `destination` is due for a host report: it
+    /// `changed`, no host got it yet, or `interval_secs` passed since its
+    /// last report. A due path counts as reported from now on (its report
+    /// age restarts); [`Self::mark_unreported`] undoes that when the report
+    /// could not be sent. `false` without an entry.
+    pub fn take_report_due(
+        &mut self,
+        destination: ShortAddress,
+        interval_secs: u16,
+        changed: bool,
+    ) -> bool {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.active && e.destination == destination)
+        else {
+            return false;
+        };
+        let due = changed || entry.report_age >= interval_secs;
+        if due {
+            entry.report_age = 0;
+        }
+        due
+    }
+
+    /// The host did not get the report of `destination`'s path: its next
+    /// Route Record is due again.
+    pub fn mark_unreported(&mut self, destination: ShortAddress) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.active && e.destination == destination)
+        {
+            entry.report_age = NEVER_REPORTED;
+        }
     }
 
     /// Look up the source route (relay list) for a destination.
@@ -193,6 +246,7 @@ impl SourceRouteTable {
     pub fn age_and_expire(&mut self, elapsed_secs: u16, max_age: u16) {
         for entry in self.entries.iter_mut().filter(|e| e.active) {
             entry.age = entry.age.saturating_add(elapsed_secs);
+            entry.report_age = entry.report_age.saturating_add(elapsed_secs);
             if entry.age > max_age {
                 entry.active = false;
                 log::debug!(
@@ -209,6 +263,7 @@ impl SourceRouteTable {
     pub fn age_by(&mut self, elapsed_secs: u16) {
         for entry in self.entries.iter_mut().filter(|entry| entry.active) {
             entry.age = entry.age.saturating_add(elapsed_secs);
+            entry.report_age = entry.report_age.saturating_add(elapsed_secs);
         }
     }
 
