@@ -1685,11 +1685,13 @@ key durably as the device's Trust Center link key.
 bit 27). While a window opened with bit1 is open, the Trust Center admits a
 new join (association) only for a device with an admission entry or a link
 key provisioned from an install code (`SEC_ADD_INSTALL_CODE`). This is the
-install-code policy "required" for associations, which also lets a device
-that holds a verified unique key from this Trust Center associate under
-that key; the network key never goes out under the well-known key. Every
-other association is refused: `EVT_DEVICE_JOINED` decision 1, no
-Transport-Key. Rejoins are decided as before. The policy is a volatile
+install-code policy "required" for associations. A unique key the device
+verified in an earlier membership does not admit an association: an
+associating device is factory new and no longer holds it, so its network
+key would be undecryptable. The network key never goes out under the
+well-known key. Every other association is refused: `EVT_DEVICE_JOINED`
+decision 1, no Transport-Key. Rejoins are decided as before (a rejoin
+under a verified unique key is admitted). The policy is a volatile
 runtime flag, not a persisted BDB attribute. It ends when joining closes on
 the NCP (expiry or `duration_s` 0) and with an accepted `NWK_PERMIT_JOIN`
 without bit1; an NCP reset or a wipe clears it. It is set before the window

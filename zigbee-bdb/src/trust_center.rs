@@ -593,7 +593,7 @@ impl TrustCenterTable {
                         && install_key.is_none()
                         && self.device(&indication.device_address).is_none())
                     || (install_key.is_none()
-                        && !self.install_code_policy_allows_admission(
+                        && !self.install_code_policy_allows_association(
                             policy,
                             &indication.device_address,
                         ))
@@ -935,6 +935,27 @@ impl TrustCenterTable {
             })
     }
 
+    /// [`Self::install_code_policy_allows_admission`] for a MAC association.
+    ///
+    /// An association comes from a factory-new device: it holds its
+    /// install-code key (or the well-known one), never the unique key an
+    /// earlier membership verified. With install codes required, that
+    /// unique key is therefore no admission: the network key would go out
+    /// under a key the device cannot decrypt, and the Transport-Key be
+    /// repeated to a device that never answers. Only an install-code key
+    /// admits it: one waiting in the admission table (checked by the
+    /// caller) or the device's committed install-code key.
+    fn install_code_policy_allows_association(
+        &self,
+        policy: TrustCenterPolicy,
+        address: &IeeeAddress,
+    ) -> bool {
+        policy.install_codes != TrustCenterInstallCodePolicy::Required
+            || self
+                .device(address)
+                .is_some_and(|device| device.key_origin == TrustCenterKeyOrigin::InstallCode)
+    }
+
     fn pending_link_key(&self, index: usize) -> Option<AesKey> {
         self.has_pending_link_key(index)
             .then_some(self.pending_link_keys[index])
@@ -1254,6 +1275,53 @@ mod tests {
                 )
                 .unwrap(),
             TrustCenterAction::TransportNetworkKey { link_key, .. } if link_key == key
+        ));
+    }
+
+    /// A verified unique key does not admit a factory-new association while
+    /// install codes are required (the device lost that key; its network
+    /// key would be undecryptable), but still admits the device's secured
+    /// rejoin. A waiting install key admits the association.
+    #[test]
+    fn required_install_codes_refuse_a_factory_new_join_of_a_verified_device() {
+        let mut table = TrustCenterTable::new();
+        join_with_default_key(&mut table, policy());
+        verify_replacement(&mut table, [0xA5; 16]);
+        let mut required = policy();
+        required.install_codes = TrustCenterInstallCodePolicy::Required;
+        required.use_whitelist = false;
+
+        assert_eq!(
+            table
+                .handle_update_device(
+                    required,
+                    update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin)
+                )
+                .unwrap(),
+            TrustCenterAction::RejectedWithoutCommand {
+                device_address: DEVICE
+            }
+        );
+        assert_eq!(
+            table
+                .handle_update_device(
+                    required,
+                    update(ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin)
+                )
+                .unwrap(),
+            TrustCenterAction::None,
+            "its secured rejoin with the verified key stays admitted"
+        );
+
+        table.set_install_key(DEVICE, INSTALL_CODE_KEY, 60).unwrap();
+        assert!(matches!(
+            table
+                .handle_update_device(
+                    required,
+                    update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin)
+                )
+                .unwrap(),
+            TrustCenterAction::TransportNetworkKey { link_key, .. } if link_key == INSTALL_CODE_KEY
         ));
     }
 
