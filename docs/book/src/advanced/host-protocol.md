@@ -1450,9 +1450,14 @@ coordinator (a network map) without asking anyone over the air.
   relays (`HOST_SOURCE_ROUTES` is not advertised): the NCP source-routes
   over the same path itself. Absence of events is not absence of a path:
   `DIAG_GET_SOURCE_ROUTES` reads the NCP's paths.
-- **Validation.** Host-tested only: the NWK layer's per-device interval,
+- **Validation.** Host-tested: the NWK layer's per-device interval,
   change detection, queue and opt-in, and the NCP over a mock MAC (opt-in,
-  capability, fields, interval, counters). No hardware run yet.
+  capability, fields, interval, counters). Lab-tested on hardware for 3 h
+  (an nRF52840 NCP, zigbee-rs-hub opting in, two EFR32MG24 zigbee-rs
+  routers and a sleepy end device behind one of them): one event per
+  stored Route Record (about 25 per hour), a few held back by the
+  interval, none dropped; the host's map showed the end device's exact
+  path through its parent from the events.
 
 ### 7.3 DATA (`0x02xx`, endpoint 2)
 
