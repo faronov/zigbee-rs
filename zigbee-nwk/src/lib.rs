@@ -1243,6 +1243,14 @@ impl<M: MacDriver> NwkLayer<M> {
             let Some(config) = config else {
                 if self.concentrator.config().is_some() {
                     log::info!("[NWK] Concentrator mode disabled");
+                    // The source routes, and the Route Records still queued
+                    // for a host, belong to the session that ends: unused
+                    // while it is off (no source routing, no records kept),
+                    // and a concentrator turned on again starts from the
+                    // paths its own MTORRs bring in.
+                    self.source_route_table.clear();
+                    #[cfg(feature = "host-passthrough")]
+                    self.forget_host_route_records();
                 }
                 self.concentrator.stop();
                 return Ok(());

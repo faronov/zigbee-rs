@@ -274,6 +274,13 @@ impl<M: MacDriver> NwkLayer<M> {
         }
     }
 
+    /// Drop the Route Records still queued for the host (the concentrator
+    /// session they belong to ended).
+    #[cfg(feature = "concentrator")]
+    pub(crate) fn forget_host_route_records(&mut self) {
+        self.host_events.route_records.queue.clear();
+    }
+
     /// Record the Route Record of `source` (already stored in the source
     /// route table) if it is due: its path `changed`, no host got it yet,
     /// or the discovery period passed since its last report.

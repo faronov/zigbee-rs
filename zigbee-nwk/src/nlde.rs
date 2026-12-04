@@ -15294,6 +15294,41 @@ mod tests {
 
     #[test]
     #[cfg(all(feature = "concentrator", feature = "host-passthrough"))]
+    fn a_stopped_concentrator_forgets_its_paths() {
+        let mut concentrator = running_concentrator();
+        concentrator.set_host_route_records(true);
+        accept_route_record(&mut concentrator, FAR, &[PEER, NEXT_HOP], NEXT_HOP);
+        assert!(concentrator.source_route_table.lookup(FAR).is_some());
+        // Its record is still queued for the host when the concentrator stops.
+        concentrator.stop_concentrator();
+        assert!(
+            concentrator.source_route_table.lookup(FAR).is_none(),
+            "no stale source route"
+        );
+        assert!(
+            host_route_records(&mut concentrator).is_empty(),
+            "the queued record of the ended session is dropped"
+        );
+        // Reconfiguring a running concentrator keeps its paths.
+        let config =
+            crate::routing::ConcentratorConfig::new(crate::routing::ConcentratorType::HighRam);
+        concentrator.configure_concentrator(Some(config)).unwrap();
+        accept_route_record(&mut concentrator, FAR, &[PEER, NEXT_HOP], NEXT_HOP);
+        assert_eq!(
+            host_route_records(&mut concentrator),
+            [(FAR, std::vec![PEER, NEXT_HOP])],
+            "turned on again: the same path is new and reported at once"
+        );
+        concentrator.configure_concentrator(Some(config)).unwrap();
+        assert!(concentrator.source_route_table.lookup(FAR).is_some());
+        // Stopping one that is off already changes nothing.
+        concentrator.stop_concentrator();
+        concentrator.stop_concentrator();
+        assert!(concentrator.source_route_table.lookup(FAR).is_none());
+    }
+
+    #[test]
+    #[cfg(all(feature = "concentrator", feature = "host-passthrough"))]
     fn a_device_is_reported_once_per_discovery_period_unless_its_path_changes() {
         let mut concentrator = running_concentrator();
         concentrator.set_host_route_records(true);
