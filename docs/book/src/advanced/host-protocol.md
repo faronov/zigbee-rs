@@ -1687,7 +1687,11 @@ key durably as the device's Trust Center link key.
   member's Trust Center rejoin (a device that had announced itself or
   verified its key) only stops being sent the key; it stays a member. The
   deadline is kept in RAM: after an NCP restart a key still to be delivered
-  gets a new, equally long deadline.
+  gets a new, equally long deadline. At most 16 keys (the compact tier;
+  32 at full capacity) await delivery at once: a further association or
+  Trust Center rejoin is denied (`EVT_DEVICE_JOINED` decision 1) until one
+  is delivered or expires, and the device retries; a key restored after a
+  restart without a free deadline is not sent again.
 - **Scope.** Secured rejoins and Trust Center rejoins ignore the table (a
   rejoining device already shares a key with the Trust Center). An entry
   does not open joining: the permit-join window still decides. A whitelist

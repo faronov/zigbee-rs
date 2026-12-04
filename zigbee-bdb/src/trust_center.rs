@@ -25,6 +25,19 @@ const PENDING_MASK_WORDS: usize = MAX_TRUST_CENTER_DEVICES.div_ceil(u32::BITS as
 pub const MAX_INSTALL_KEYS: usize = 8;
 /// Longest lifetime of an admission key in seconds (24 h).
 pub const MAX_INSTALL_KEY_TTL_SECS: u32 = 86_400;
+/// Network keys awaiting delivery at once ([`TrustCenterTable::tick`]): one
+/// per 8 device slots, at least 8 (8 / 16 / 32 for 32 / 128 / 256 devices).
+/// A delivery lasts until the device's first authenticated frame, at most
+/// `bdbTrustCenterNodeJoinTimeout`; an admission beyond them is refused
+/// ([`TrustCenterError::NetworkKeyDeliveriesBusy`]) and the device retries,
+/// rather than being sent a key without a deadline.
+pub const MAX_NETWORK_KEY_DELIVERIES: usize = if MAX_TRUST_CENTER_DEVICES / 8 > 8 {
+    MAX_TRUST_CENTER_DEVICES / 8
+} else {
+    8
+};
+// A delivery names its device slot with one byte.
+const _: () = assert!(MAX_TRUST_CENTER_DEVICES <= 256);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustCenterKeyOrigin {
@@ -267,6 +280,29 @@ pub enum TrustCenterError {
     InvalidInstallKey,
     /// [`MAX_INSTALL_KEYS`] admission keys are already held.
     InstallKeyTableFull,
+    /// [`MAX_NETWORK_KEY_DELIVERIES`] network keys already await delivery:
+    /// the admission is refused for now (the device retries).
+    NetworkKeyDeliveriesBusy,
+}
+
+/// A network key sent to a device and not yet used by it
+/// ([`TrustCenterTable::tick`]).
+#[derive(Debug, Clone, Copy)]
+struct NetworkKeyDelivery {
+    /// The device's slot in `devices`.
+    device: u8,
+    /// Seconds left; 0: this place is free.
+    secs: u8,
+    /// A member's Trust Center rejoin: its expiry only ends the resends.
+    member: bool,
+}
+
+impl NetworkKeyDelivery {
+    const FREE: Self = Self {
+        device: 0,
+        secs: 0,
+        member: false,
+    };
 }
 
 pub struct TrustCenterTable {
@@ -279,16 +315,14 @@ pub struct TrustCenterTable {
     /// Install-code admission keys (RAM only, never persisted): separate
     /// from the committed keys in `devices` until an association uses one.
     install_keys: [InstallKeyEntry; MAX_INSTALL_KEYS],
-    /// Network-key delivery deadlines in seconds (RAM only), indexed with
-    /// `devices`: every Transport-Key admission starts one of
-    /// `bdbTrustCenterNodeJoinTimeout`, whether or not a link-key exchange
-    /// is required, and the device's first authenticated frame ends it
-    /// ([`Self::note_network_key_delivered`]). See [`Self::tick`].
-    network_key_deadlines: [u8; MAX_TRUST_CENTER_DEVICES],
-    /// Of those, deliveries to a member: a Trust Center rejoin of a device
-    /// that had completed its admission (or holds a verified key). Its
-    /// expired deadline only ends the resends, never its membership.
-    network_key_member_mask: [u32; PENDING_MASK_WORDS],
+    /// Network-key delivery deadlines (RAM only): every Transport-Key
+    /// admission starts one of `bdbTrustCenterNodeJoinTimeout`, whether or
+    /// not a link-key exchange is required, and the device's first
+    /// authenticated frame ends it ([`Self::note_network_key_delivered`]).
+    /// A delivery to a member (a Trust Center rejoin of a device that had
+    /// completed its admission or holds a verified key) only ends the
+    /// resends when it expires, never the membership. See [`Self::tick`].
+    network_key_deliveries: [NetworkKeyDelivery; MAX_NETWORK_KEY_DELIVERIES],
 }
 
 impl TrustCenterTable {
@@ -298,8 +332,7 @@ impl TrustCenterTable {
             pending_link_keys: [[0u8; 16]; MAX_TRUST_CENTER_DEVICES],
             pending_link_key_mask: [0; PENDING_MASK_WORDS],
             install_keys: [InstallKeyEntry::EMPTY; MAX_INSTALL_KEYS],
-            network_key_deadlines: [0; MAX_TRUST_CENTER_DEVICES],
-            network_key_member_mask: [0; PENDING_MASK_WORDS],
+            network_key_deliveries: [NetworkKeyDelivery::FREE; MAX_NETWORK_KEY_DELIVERIES],
         }
     }
 
@@ -317,8 +350,7 @@ impl TrustCenterTable {
                 pending_link_keys: _,
                 pending_link_key_mask: _,
                 install_keys: _,
-                network_key_deadlines: _,
-                network_key_member_mask: _,
+                network_key_deliveries: _,
             } = table;
         };
         unsafe {
@@ -330,8 +362,8 @@ impl TrustCenterTable {
             // All-zero byte arrays are valid values.
             core::ptr::addr_of_mut!((*slot).pending_link_keys).write_bytes(0, 1);
             core::ptr::addr_of_mut!((*slot).pending_link_key_mask).write_bytes(0, 1);
-            core::ptr::addr_of_mut!((*slot).network_key_deadlines).write_bytes(0, 1);
-            core::ptr::addr_of_mut!((*slot).network_key_member_mask).write_bytes(0, 1);
+            core::ptr::addr_of_mut!((*slot).network_key_deliveries)
+                .write([NetworkKeyDelivery::FREE; MAX_NETWORK_KEY_DELIVERIES]);
             let install_keys =
                 core::ptr::addr_of_mut!((*slot).install_keys).cast::<InstallKeyEntry>();
             for index in 0..MAX_INSTALL_KEYS {
@@ -386,8 +418,7 @@ impl TrustCenterTable {
         self.devices.fill(None);
         self.pending_link_keys.fill([0u8; 16]);
         self.pending_link_key_mask = [0; PENDING_MASK_WORDS];
-        self.network_key_deadlines.fill(0);
-        self.network_key_member_mask = [0; PENDING_MASK_WORDS];
+        self.network_key_deliveries.fill(NetworkKeyDelivery::FREE);
         self.clear_install_keys();
     }
 
@@ -634,6 +665,11 @@ impl TrustCenterTable {
                         device_address: indication.device_address,
                     });
                 }
+                // Before anything changes: the admission needs a delivery
+                // deadline.
+                if !self.network_key_delivery_available(&indication.device_address) {
+                    return Err(TrustCenterError::NetworkKeyDeliveriesBusy);
+                }
                 if let Some(index) = install_key {
                     // A device joining with an install code holds only the
                     // key derived from it: it becomes the committed
@@ -720,6 +756,9 @@ impl TrustCenterTable {
                         device_address: indication.device_address,
                     });
                 }
+                if !self.network_key_delivery_available(&indication.device_address) {
+                    return Err(TrustCenterError::NetworkKeyDeliveriesBusy);
+                }
                 self.admit_with_network_key(policy, indication)
             }
         }
@@ -757,12 +796,10 @@ impl TrustCenterTable {
         };
         // The delivery deadline: also without a required exchange, a device
         // that never decrypts its Transport-Key (a wrong install key, gone)
-        // must not be sent it every few seconds for ever.
-        self.network_key_deadlines[index] = policy.join_timeout_secs.max(1);
-        if member {
-            set_pending_bit(&mut self.network_key_member_mask, index);
-        } else {
-            clear_pending_bit(&mut self.network_key_member_mask, index);
+        // must not be sent it every few seconds for ever. The caller checked
+        // for a place ([`Self::network_key_delivery_available`]).
+        if !self.set_network_key_deadline(index, policy.join_timeout_secs, member) {
+            return Err(TrustCenterError::NetworkKeyDeliveriesBusy);
         }
         Ok(action)
     }
@@ -963,24 +1000,25 @@ impl TrustCenterTable {
     /// ([`TrustCenterAction::NetworkKeyUndelivered`]).
     fn age_network_key_deliveries(&mut self, elapsed_secs: u8) -> Option<TrustCenterAction> {
         let mut expired = None;
-        for index in 0..MAX_TRUST_CENTER_DEVICES {
-            let left = self.network_key_deadlines[index];
-            if left == 0 {
+        for place in 0..MAX_NETWORK_KEY_DELIVERIES {
+            let delivery = self.network_key_deliveries[place];
+            if delivery.secs == 0 {
                 continue;
             }
+            let index = usize::from(delivery.device);
             if !self.devices[index].is_some_and(|device| device.active) {
-                self.clear_network_key_deadline(index);
-            } else if left > elapsed_secs {
-                self.network_key_deadlines[index] = left - elapsed_secs;
+                self.network_key_deliveries[place] = NetworkKeyDelivery::FREE;
+            } else if delivery.secs > elapsed_secs {
+                self.network_key_deliveries[place].secs = delivery.secs - elapsed_secs;
             } else if expired.is_none() {
-                expired = Some(index);
+                expired = Some(delivery);
+                self.network_key_deliveries[place] = NetworkKeyDelivery::FREE;
             } else {
-                self.network_key_deadlines[index] = 1;
+                self.network_key_deliveries[place].secs = 1;
             }
         }
-        let index = expired?;
-        let member = pending_bit(&self.network_key_member_mask, index);
-        self.clear_network_key_deadline(index);
+        let NetworkKeyDelivery { device, member, .. } = expired?;
+        let index = usize::from(device);
         let device = self.devices[index].as_mut()?;
         if member {
             return Some(TrustCenterAction::NetworkKeyUndelivered {
@@ -1091,9 +1129,48 @@ impl TrustCenterTable {
         clear_pending_bit(&mut self.pending_link_key_mask, index);
     }
 
+    fn network_key_delivery_place(&self, index: usize) -> Option<usize> {
+        self.network_key_deliveries
+            .iter()
+            .position(|delivery| delivery.secs != 0 && usize::from(delivery.device) == index)
+    }
+
+    /// Start (or restart) `index`'s delivery deadline; `false` when all
+    /// [`MAX_NETWORK_KEY_DELIVERIES`] places are taken by other devices.
+    fn set_network_key_deadline(&mut self, index: usize, secs: u8, member: bool) -> bool {
+        let Ok(device) = u8::try_from(index) else {
+            return false;
+        };
+        let Some(place) = self.network_key_delivery_place(index).or_else(|| {
+            self.network_key_deliveries
+                .iter()
+                .position(|delivery| delivery.secs == 0)
+        }) else {
+            return false;
+        };
+        self.network_key_deliveries[place] = NetworkKeyDelivery {
+            device,
+            secs: secs.max(1),
+            member,
+        };
+        true
+    }
+
     fn clear_network_key_deadline(&mut self, index: usize) {
-        self.network_key_deadlines[index] = 0;
-        clear_pending_bit(&mut self.network_key_member_mask, index);
+        if let Some(place) = self.network_key_delivery_place(index) {
+            self.network_key_deliveries[place] = NetworkKeyDelivery::FREE;
+        }
+    }
+
+    /// Whether a Transport-Key admission of `address` would get a delivery
+    /// deadline: it holds one already, or a place is free.
+    fn network_key_delivery_available(&self, address: &IeeeAddress) -> bool {
+        self.device_index(address)
+            .is_some_and(|index| self.network_key_delivery_place(index).is_some())
+            || self
+                .network_key_deliveries
+                .iter()
+                .any(|delivery| delivery.secs == 0)
     }
 
     /// The device used the network key it was sent: an authenticated frame
@@ -1109,22 +1186,23 @@ impl TrustCenterTable {
     /// Start the delivery deadline of a network key that is still to be
     /// delivered to `address` after a restart (the runtime persists that
     /// intent, this table does not): `member` as for a Trust Center rejoin
-    /// of an admitted device.
-    pub fn arm_network_key_delivery(&mut self, address: &IeeeAddress, secs: u8, member: bool) {
-        if let Some(index) = self.device_index(address) {
-            self.network_key_deadlines[index] = secs.max(1);
-            if member {
-                set_pending_bit(&mut self.network_key_member_mask, index);
-            } else {
-                clear_pending_bit(&mut self.network_key_member_mask, index);
-            }
-        }
+    /// of an admitted device. `false`: the device is unknown, or all
+    /// [`MAX_NETWORK_KEY_DELIVERIES`] places are taken (the caller stops
+    /// sending that key).
+    pub fn arm_network_key_delivery(
+        &mut self,
+        address: &IeeeAddress,
+        secs: u8,
+        member: bool,
+    ) -> bool {
+        self.device_index(address)
+            .is_some_and(|index| self.set_network_key_deadline(index, secs, member))
     }
 
     /// Whether the network key sent to `address` still awaits delivery.
     pub fn network_key_delivery_pending(&self, address: &IeeeAddress) -> bool {
         self.device_index(address)
-            .is_some_and(|index| self.network_key_deadlines[index] != 0)
+            .is_some_and(|index| self.network_key_delivery_place(index).is_some())
     }
 }
 
@@ -1134,10 +1212,6 @@ fn pending_bit(mask: &[u32; PENDING_MASK_WORDS], index: usize) -> bool {
 
 fn clear_pending_bit(mask: &mut [u32; PENDING_MASK_WORDS], index: usize) {
     mask[index / 32] &= !(1u32 << (index % 32));
-}
-
-fn set_pending_bit(mask: &mut [u32; PENDING_MASK_WORDS], index: usize) {
-    mask[index / 32] |= 1u32 << (index % 32);
 }
 
 impl Default for TrustCenterTable {
@@ -2067,7 +2141,7 @@ mod tests {
         assert!(!table.network_key_delivery_pending(&DEVICE));
 
         // A deadline armed after a restart, for a pending admission.
-        table.arm_network_key_delivery(&DEVICE, 3, false);
+        assert!(table.arm_network_key_delivery(&DEVICE, 3, false));
         assert_eq!(table.tick(rejoins, 2), TrustCenterAction::None);
         assert!(matches!(
             table.tick(rejoins, 1),
@@ -2092,6 +2166,95 @@ mod tests {
         assert!(matches!(first, TrustCenterAction::RemoveDevice { .. }));
         assert!(matches!(second, TrustCenterAction::RemoveDevice { .. }));
         assert!(table.device(&DEVICE).is_none() && table.device(&PARTNER).is_none());
+    }
+
+    /// At most [`MAX_NETWORK_KEY_DELIVERIES`] network keys await delivery:
+    /// another admission is refused before anything changes (no record, no
+    /// key), and admitted once a place is free. A device that holds a place
+    /// (a retried join) keeps it.
+    #[test]
+    fn network_key_deliveries_are_bounded() {
+        let mut table = TrustCenterTable::new();
+        let lenient = lenient();
+        let joiner = |n: usize| {
+            let mut join = update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin);
+            join.device_address = [0x40, n as u8, 0, 0, 0, 0, 0, 0x11];
+            join
+        };
+        for n in 0..MAX_NETWORK_KEY_DELIVERIES {
+            assert!(matches!(
+                table.handle_update_device(lenient, joiner(n)),
+                Ok(TrustCenterAction::TransportNetworkKey { .. })
+            ));
+        }
+        let late = joiner(MAX_NETWORK_KEY_DELIVERIES);
+        assert_eq!(
+            table.handle_update_device(lenient, late),
+            Err(TrustCenterError::NetworkKeyDeliveriesBusy)
+        );
+        assert!(table.device(&late.device_address).is_none(), "no record");
+        let mut rejoin = late;
+        rejoin.status = ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin;
+        let mut rejoins = lenient;
+        rejoins.allow_rejoins = true;
+        assert_eq!(
+            table.handle_update_device(rejoins, rejoin),
+            Err(TrustCenterError::NetworkKeyDeliveriesBusy)
+        );
+        assert!(
+            !table.arm_network_key_delivery(&late.device_address, 5, false),
+            "unknown"
+        );
+        table
+            .provision_link_key(
+                DEVICE,
+                [0x5A; 16],
+                TrustCenterKeyOrigin::ApplicationProvisioned,
+            )
+            .unwrap();
+        assert!(
+            !table.arm_network_key_delivery(&DEVICE, 5, false),
+            "a restart's deadline beyond the places is refused"
+        );
+        assert!(
+            table.arm_network_key_delivery(&joiner(0).device_address, 15, false),
+            "a device with a place keeps it"
+        );
+        // A retried join of a device with a place.
+        assert!(matches!(
+            table.handle_update_device(lenient, joiner(0)),
+            Ok(TrustCenterAction::TransportNetworkKey { .. })
+        ));
+        // One delivered: its place goes to the waiting device.
+        table.note_network_key_delivered(&joiner(1).device_address);
+        assert!(matches!(
+            table.handle_update_device(lenient, late),
+            Ok(TrustCenterAction::TransportNetworkKey { .. })
+        ));
+        assert!(table.network_key_delivery_pending(&late.device_address));
+        assert_eq!(
+            table.handle_update_device(lenient, joiner(MAX_NETWORK_KEY_DELIVERIES + 1)),
+            Err(TrustCenterError::NetworkKeyDeliveriesBusy)
+        );
+        // Expiry frees the places as well (one removal per tick).
+        let mut removed = 0;
+        for _ in 0..=MAX_NETWORK_KEY_DELIVERIES {
+            if matches!(
+                table.tick(lenient, u8::MAX),
+                TrustCenterAction::RemoveDevice { .. }
+            ) {
+                removed += 1;
+            }
+        }
+        assert_eq!(removed, MAX_NETWORK_KEY_DELIVERIES);
+        assert!(
+            table.device(&joiner(1).device_address).is_some(),
+            "delivered: kept"
+        );
+        assert!(matches!(
+            table.handle_update_device(lenient, joiner(MAX_NETWORK_KEY_DELIVERIES + 1)),
+            Ok(TrustCenterAction::TransportNetworkKey { .. })
+        ));
     }
 
     fn associate_default(table: &mut TrustCenterTable, policy: TrustCenterPolicy) {

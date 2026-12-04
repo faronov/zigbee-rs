@@ -15,8 +15,8 @@ use zigbee_aps::apsme::{
 use zigbee_aps::security::{ApsKeyType, ApsLinkKeyEntry, DEFAULT_TC_LINK_KEY};
 pub use zigbee_bdb::attributes::NetworkKeyUpdateMethod;
 use zigbee_bdb::trust_center::{
-    MAX_TRUST_CENTER_DEVICES, TrustCenterAction, TrustCenterError, TrustCenterPolicy,
-    TrustCenterTable,
+    MAX_NETWORK_KEY_DELIVERIES, MAX_TRUST_CENTER_DEVICES, TrustCenterAction, TrustCenterError,
+    TrustCenterPolicy, TrustCenterTable,
 };
 use zigbee_mac::MacDriver;
 use zigbee_nwk::{DeviceType, NwkStatus};
@@ -106,7 +106,9 @@ pub struct TrustCenterRuntime<S> {
     pending_delivery: Option<PendingTrustCenterDelivery>,
     pending_device_replay_tombstone: Option<IeeeAddress>,
     initialization_pending: bool,
-    initial_key_attempts: heapless::Vec<(IeeeAddress, u32), MAX_TRUST_CENTER_DEVICES>,
+    /// When each network key awaiting delivery was last sent (pacing):
+    /// one per running delivery deadline of the table.
+    initial_key_attempts: heapless::Vec<(IeeeAddress, u32), MAX_NETWORK_KEY_DELIVERIES>,
     network_key_propagation_started: Option<u32>,
     /// When the pending application link key was staged (or first seen
     /// after a reboot), for [`APPLICATION_LINK_KEY_TIMEOUT_SECS`].
@@ -779,15 +781,19 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             // A device with a verified key, or one that announced itself in
             // an earlier membership (its device type is known), is a
             // member: it only stops being sent it.
+            // Without a free place the key is not sent again
+            // ([`Self::resume_network_key`] ends the intent).
             if stored.network_key_pending {
                 let member = stored.device.key_attributes
                     == zigbee_bdb::trust_center::TrustCenterKeyAttributes::Verified
                     || stored.is_router.is_some();
-                self.table.arm_network_key_delivery(
+                if !self.table.arm_network_key_delivery(
                     &stored.device.ieee_address,
                     join_timeout,
                     member,
-                );
+                ) {
+                    log::warn!("[TC] No delivery deadline free for a restored network key");
+                }
             }
         }
         reserve_restored_ranges(state)?;
@@ -1665,20 +1671,29 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             TrustCenterAction::NetworkKeyUndelivered { device_address } => {
                 // A member's Trust Center rejoin that never used the key it
                 // was sent: stop sending it (the device stays a member).
-                let state = live_mut(&mut self.state, self.live)?;
-                if let Some(stored) = state.device_mut(&device_address)
-                    && stored.network_key_pending
-                {
-                    log::warn!(
-                        "[TC] Network key not delivered within the join timeout: resends end"
-                    );
-                    stored.network_key_pending = false;
-                    self.commit()?;
-                }
-                self.initial_key_attempts
-                    .retain(|(peer, _)| *peer != device_address);
+                log::warn!("[TC] Network key not delivered within the join timeout: resends end");
+                self.end_network_key_resends(device_address)?;
             }
         }
+        Ok(())
+    }
+
+    /// Stop sending `address` the network key: its delivery deadline expired
+    /// for a member, or it has none (no place was free after a restart).
+    /// The device record and its key stay.
+    fn end_network_key_resends(
+        &mut self,
+        address: IeeeAddress,
+    ) -> Result<(), TrustCenterRuntimeError> {
+        let state = live_mut(&mut self.state, self.live)?;
+        if let Some(stored) = state.device_mut(&address)
+            && stored.network_key_pending
+        {
+            stored.network_key_pending = false;
+            self.commit()?;
+        }
+        self.initial_key_attempts
+            .retain(|(peer, _)| *peer != address);
         Ok(())
     }
 
@@ -2022,6 +2037,13 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         if !stored.network_key_pending {
             return Ok(());
         }
+        // A network key is sent only while its delivery deadline runs: the
+        // table had no place for one after a restart (more were pending
+        // than it holds), or it ended without a resend being stopped.
+        if !self.table.network_key_delivery_pending(&address) {
+            log::warn!("[TC] Network key without a delivery deadline: resends end");
+            return self.end_network_key_resends(address);
+        }
         // Restored neighbor authorization may belong to an earlier join.
         // Only a fresh authenticated announcement/security exchange closes
         // this intent; neither a cached neighbor nor a MAC poll proves receipt.
@@ -2055,6 +2077,14 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         {
             *sent = now;
         } else {
+            if self.initial_key_attempts.is_full() {
+                // Only keys with a running delivery deadline are paced
+                // (at most as many as the table has places); drop any
+                // left behind by a path that ended one.
+                let table = &self.table;
+                self.initial_key_attempts
+                    .retain(|(peer, _)| table.network_key_delivery_pending(peer));
+            }
             self.initial_key_attempts
                 .push((address, now))
                 .map_err(|_| TrustCenterRuntimeError::Store(TrustCenterStoreError::Full))?;
@@ -3443,6 +3473,57 @@ mod tests {
                 "restart {restart}: nothing is resent afterwards"
             );
         }
+    }
+
+    /// More network keys pending after a restart than the table has
+    /// delivery deadlines (state of an earlier image): those without one are
+    /// not sent again, their intent ends at the first poll; the others keep
+    /// their bounded deadline.
+    #[test]
+    fn a_restored_network_key_without_a_delivery_deadline_is_not_resent() {
+        let (mut device, mut security_store) = coordinator_with_security_store();
+        lenient(&mut device);
+        let short = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        begin_join(&mut runtime, &mut device, CHILD_A, short);
+        let mut saved = runtime.store_mut().load().unwrap().unwrap();
+        let template = *saved.device(&CHILD_A).unwrap();
+        assert!(template.network_key_pending);
+        let extra = |n: usize| [0x60, n as u8, 0, 0, 0, 0, 0, 0x22];
+        for n in 0..MAX_NETWORK_KEY_DELIVERIES {
+            let mut copy = template;
+            copy.device.ieee_address = extra(n);
+            saved.upsert(copy).unwrap();
+        }
+        let mut reboot_store = RamTrustCenterDeviceStore::new();
+        reboot_store.store(&saved).unwrap();
+        let mut rebooted = restored_coordinator(&mut security_store);
+        lenient(&mut rebooted);
+        restore_child_at(&mut rebooted, CHILD_A, short);
+        let mut runtime = TrustCenterRuntime::new(reboot_store);
+        block_on(runtime.initialize(&mut rebooted)).unwrap();
+        let last = extra(MAX_NETWORK_KEY_DELIVERIES - 1);
+        assert!(runtime.table().network_key_delivery_pending(&CHILD_A));
+        assert!(!runtime.table().network_key_delivery_pending(&last));
+        run_seconds(&mut runtime, &mut rebooted, 1);
+        let state = runtime.live_state().unwrap();
+        assert!(
+            !state.device(&last).unwrap().network_key_pending,
+            "no deadline: the intent ends"
+        );
+        assert!(state.device(&CHILD_A).unwrap().network_key_pending);
+        run_seconds(&mut runtime, &mut rebooted, 60);
+        rebooted.mac_mut().clear_tx_history();
+        run_seconds(&mut runtime, &mut rebooted, 60);
+        assert!(rebooted.mac().tx_history().is_empty(), "nothing is resent");
+        let state = runtime.live_state().unwrap();
+        assert!(
+            state
+                .devices()
+                .iter()
+                .all(|stored| !stored.network_key_pending || stored.removal_pending)
+        );
     }
 
     #[test]

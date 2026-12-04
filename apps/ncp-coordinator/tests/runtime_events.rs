@@ -3163,7 +3163,10 @@ fn a_wrong_install_key_join_is_resent_only_until_the_join_timeout() {
     );
     let mut left = false;
     while let Some(event) = port.take_device_event() {
-        if let DeviceEvent::Left { nwk, ieee, flags, .. } = event {
+        if let DeviceEvent::Left {
+            nwk, ieee, flags, ..
+        } = event
+        {
             assert_eq!((nwk, ieee), (child.0, PEER_IEEE));
             assert_ne!(flags & left::FLAG_REMOVED_BY_TC, 0);
             left = true;
