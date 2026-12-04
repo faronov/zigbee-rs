@@ -493,6 +493,41 @@ fn message_vectors() {
                     fields.at("derived_key").str()
                 );
             }
+            "sec_set_install_key" => {
+                let r: SecSetInstallKey = rt(&m, &whole);
+                assert_eq!(r.ieee, ieee_be(fields.at("ieee").str()));
+                assert_eq!(hex(&r.key), fields.at("key").str());
+                assert_eq!(r.ttl_s as u64, fields.at("ttl_s").u64());
+                assert!(r.ttl_s <= MAX_INSTALL_KEY_TTL_S);
+            }
+            "sec_set_install_key_remove" => {
+                let r: SecSetInstallKey = rt(&m, &whole);
+                assert_eq!(
+                    r,
+                    SecSetInstallKey {
+                        ieee: ieee_be(fields.at("ieee").str()),
+                        key: [0; 16],
+                        ttl_s: 0,
+                    }
+                );
+            }
+            "sec_set_install_key_rsp" => assert_eq!(status_only(&m, &whole), Status::Success),
+            "sec_set_install_key_rsp_no_space" => {
+                assert_eq!(status_only(&m, &whole), Status::NoSpace)
+            }
+            "nwk_permit_join_install_codes_only" => {
+                let r: NwkPermitJoin = rt(&m, &whole);
+                assert_eq!(
+                    r,
+                    NwkPermitJoin {
+                        duration_s: fields.at("duration_s").u64() as u8,
+                        target: fields.at("target").int() as u16,
+                        flags: permit_join_flags::TC_SIGNIFICANCE
+                            | permit_join_flags::INSTALL_CODES_ONLY,
+                    }
+                );
+                assert_eq!(r.flags as u64, fields.at("flags").u64());
+            }
             "evt_fc_checkpoint" => {
                 let e: EvtFcCheckpoint = rt(&m, &whole);
                 assert_eq!((e.domain, e.key_seq, e.generation), (1, 1, 7));

@@ -97,6 +97,13 @@ pub trait TcApp {
     fn provision_install_code(&mut self, ieee: [u8; 8], code: &[u8]) -> Result<[u8; 16], OpError>;
     /// Durably drop a device's record and key; `false` when unknown.
     fn forget_device(&mut self, ieee: [u8; 8]) -> Result<bool, OpError>;
+    /// Add, replace or (`ttl_s` 0) remove the Trust Center's install-code
+    /// admission key of `ieee` (RAM only, `SEC_SET_INSTALL_KEY`).
+    fn set_install_key(&mut self, ieee: [u8; 8], key: [u8; 16], ttl_s: u32) -> Result<(), OpError>;
+    /// The Trust Center's install-codes-only joining policy (volatile).
+    fn set_install_codes_only(&mut self, enabled: bool);
+    /// Whether that policy is on.
+    fn install_codes_only(&self) -> bool;
     /// The highest global outgoing APS counter any key may have used
     /// (live, or read from the journal while the stack is stopped).
     fn aps_counter_bound(&mut self) -> Result<u32, OpError>;
@@ -282,6 +289,32 @@ where
         trust_center
             .forget_device(device, ieee)
             .map_err(|_| OpError::Storage)
+    }
+
+    fn set_install_key(&mut self, ieee: [u8; 8], key: [u8; 16], ttl_s: u32) -> Result<(), OpError> {
+        use zigbee_bdb::trust_center::TrustCenterError;
+        use zigbee_runtime::trust_center_runtime::TrustCenterRuntimeError;
+        let (trust_center, device) = self.trust_center_and_device_mut();
+        trust_center
+            .set_install_key(device, ieee, key, ttl_s)
+            .map_err(|error| match error {
+                TrustCenterRuntimeError::Policy(TrustCenterError::InstallKeyTableFull) => {
+                    OpError::NoSpace
+                }
+                TrustCenterRuntimeError::Policy(
+                    TrustCenterError::InvalidInstallKey | TrustCenterError::InvalidAddress,
+                ) => OpError::InvalidParameter,
+                // No network up (or the Trust Center not initialized yet).
+                _ => OpError::InvalidState,
+            })
+    }
+
+    fn set_install_codes_only(&mut self, enabled: bool) {
+        self.trust_center_mut().set_install_codes_only(enabled);
+    }
+
+    fn install_codes_only(&self) -> bool {
+        self.trust_center().install_codes_only()
     }
 
     fn aps_counter_bound(&mut self) -> Result<u32, OpError> {
@@ -672,6 +705,7 @@ impl<A: TcApp> TcPort<A> {
             parent_address,
             status,
             admitted,
+            install_key,
         } = event
         else {
             return left_event(event, own);
@@ -700,6 +734,7 @@ impl<A: TcApp> TcPort<A> {
             } else {
                 joined::DENIED
             },
+            install_key,
         })
     }
 
@@ -1910,6 +1945,26 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         self.app.forget_device(ieee)
     }
 
+    fn install_key_capacity(&self) -> usize {
+        zigbee_bdb::trust_center::MAX_INSTALL_KEYS
+    }
+
+    fn set_install_key(&mut self, ieee: [u8; 8], key: [u8; 16], ttl_s: u32) -> Result<(), OpError> {
+        if !self.running {
+            return Err(OpError::InvalidState);
+        }
+        self.app.set_install_key(ieee, key, ttl_s)
+    }
+
+    fn set_install_codes_only(&mut self, enabled: bool) -> Result<(), OpError> {
+        self.app.set_install_codes_only(enabled);
+        Ok(())
+    }
+
+    fn install_codes_only(&self) -> bool {
+        self.app.install_codes_only()
+    }
+
     fn restore_link_key(&mut self, key: &RestoredKey) -> Result<(), OpError> {
         use zigbee_bdb::trust_center::{TrustCenterKeyAttributes, TrustCenterKeyOrigin};
         if !self.running {
@@ -2188,6 +2243,18 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
 
     fn forget_device(&mut self, ieee: [u8; 8]) -> Result<bool, OpError> {
         (**self).forget_device(ieee)
+    }
+
+    fn set_install_key(&mut self, ieee: [u8; 8], key: [u8; 16], ttl_s: u32) -> Result<(), OpError> {
+        (**self).set_install_key(ieee, key, ttl_s)
+    }
+
+    fn set_install_codes_only(&mut self, enabled: bool) {
+        (**self).set_install_codes_only(enabled)
+    }
+
+    fn install_codes_only(&self) -> bool {
+        (**self).install_codes_only()
     }
 
     fn restore_link_key(

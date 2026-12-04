@@ -868,6 +868,7 @@ fn op_status(error: OpError) -> Status {
         OpError::Storage => Status::StorageError,
         OpError::Unsupported => Status::UnsupportedCommand,
         OpError::InvalidParameter => Status::InvalidParameter,
+        OpError::NoSpace => Status::NoSpace,
         OpError::Zigbee(_) => Status::Failure,
     }
 }

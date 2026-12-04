@@ -147,6 +147,9 @@ pub enum DeviceEvent {
         capability: u8,
         /// [`joined`]`::ADMITTED` or [`joined`]`::DENIED`.
         decision: u8,
+        /// An admitted association whose network key went out under the
+        /// device's `SEC_SET_INSTALL_KEY` admission key (DIAG `0x0506`).
+        install_key: bool,
     },
     /// `EVT_DEVICE_LEFT`.
     Left {
@@ -244,6 +247,9 @@ pub enum Op {
     PermitJoin {
         duration_s: u8,
         target: u16,
+        /// `NWK_PERMIT_JOIN` flags bit1: admit only install-code joins
+        /// while this window is open ([`CoordinatorPort::set_install_codes_only`]).
+        install_codes_only: bool,
     },
     /// `NWK_CHANGE_CHANNEL` (`update_id` 0: current + 1).
     ChangeChannel {
@@ -285,6 +291,8 @@ pub enum OpError {
     Unsupported,
     /// Malformed or out-of-range parameters (`INVALID_PARAMETER`).
     InvalidParameter,
+    /// A table is full (`NO_SPACE`).
+    NoSpace,
     /// Zigbee-level failure with its raw status.
     Zigbee(u8),
 }
@@ -541,6 +549,35 @@ pub trait CoordinatorPort {
     fn add_install_code(&mut self, ieee: [u8; 8], code: &[u8]) -> Result<[u8; 16], OpError> {
         let _ = (ieee, code);
         Err(OpError::Unsupported)
+    }
+    /// `install_key_table` (capacity 22): admission keys
+    /// [`Self::set_install_key`] holds at once; 0 when it is not implemented
+    /// (no `INSTALL_KEYS` capability: `SEC_SET_INSTALL_KEY` and the
+    /// install-codes-only `NWK_PERMIT_JOIN` are `UNSUPPORTED_COMMAND`).
+    fn install_key_capacity(&self) -> usize {
+        0
+    }
+    /// `SEC_SET_INSTALL_KEY`: add or replace (`ttl_s` 1..=86400) or remove
+    /// (`ttl_s` 0) the Trust Center's install-code admission key of `ieee`.
+    /// RAM only. `InvalidState` without a running network, `NoSpace` when
+    /// the table is full, `InvalidParameter` for an invalid IEEE, key or
+    /// lifetime.
+    fn set_install_key(&mut self, ieee: [u8; 8], key: [u8; 16], ttl_s: u32) -> Result<(), OpError> {
+        let _ = (ieee, key, ttl_s);
+        Err(OpError::Unsupported)
+    }
+    /// Turn the install-codes-only joining policy on or off (`NWK_PERMIT_JOIN`
+    /// flags bit1). It ends by itself when joining closes on the NCP.
+    fn set_install_codes_only(&mut self, enabled: bool) -> Result<(), OpError> {
+        if enabled {
+            Err(OpError::Unsupported)
+        } else {
+            Ok(())
+        }
+    }
+    /// Whether the install-codes-only joining policy is on.
+    fn install_codes_only(&self) -> bool {
+        false
     }
     /// Install a device link key from a backup with its origin,
     /// verification state and address (`BKP_RESTORE_COMMIT`).

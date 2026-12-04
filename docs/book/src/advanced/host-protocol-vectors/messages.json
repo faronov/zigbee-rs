@@ -252,6 +252,72 @@
     "message_hex": "4003040501110000fa8081caaa41d5ade9b5658799268b88"
   },
   {
+    "name": "sec_set_install_key",
+    "endpoint": 2,
+    "kind": 0,
+    "msg_id": "0x040b",
+    "tid": 272,
+    "note": "admission key derived from the install code above, for one hour",
+    "fields": {
+      "ieee": "842e14fffe0a0b0c",
+      "key": "fa8081caaa41d5ade9b5658799268b88",
+      "ttl_s": 3600
+    },
+    "payload_hex": "0c0b0afeff142e84fa8081caaa41d5ade9b5658799268b88100e0000",
+    "message_hex": "000b0410011c000c0b0afeff142e84fa8081caaa41d5ade9b5658799268b88100e0000"
+  },
+  {
+    "name": "sec_set_install_key_rsp",
+    "endpoint": 2,
+    "kind": 1,
+    "msg_id": "0x040b",
+    "tid": 272,
+    "note": "entry added (or replaced: new key, new lifetime, not admitted yet)",
+    "fields": {},
+    "payload_hex": "00",
+    "message_hex": "400b041001010000"
+  },
+  {
+    "name": "sec_set_install_key_remove",
+    "endpoint": 2,
+    "kind": 0,
+    "msg_id": "0x040b",
+    "tid": 273,
+    "note": "ttl_s 0 removes the entry (the key is ignored); SUCCESS also when absent",
+    "fields": {
+      "ieee": "842e14fffe0a0b0c",
+      "ttl_s": 0
+    },
+    "payload_hex": "0c0b0afeff142e840000000000000000000000000000000000000000",
+    "message_hex": "000b0411011c000c0b0afeff142e840000000000000000000000000000000000000000"
+  },
+  {
+    "name": "sec_set_install_key_rsp_no_space",
+    "endpoint": 2,
+    "kind": 1,
+    "msg_id": "0x040b",
+    "tid": 274,
+    "note": "NO_SPACE: install_key_table (capacity 22) entries already held",
+    "fields": {},
+    "payload_hex": "07",
+    "message_hex": "400b041201010007"
+  },
+  {
+    "name": "nwk_permit_join_install_codes_only",
+    "endpoint": 2,
+    "kind": 0,
+    "msg_id": "0x0105",
+    "tid": 275,
+    "note": "180 s on all routers with TC significance, install codes only (bit1): a new join needs an admission key or an install-code key",
+    "fields": {
+      "duration_s": 180,
+      "target": "0xfffc",
+      "flags": 3
+    },
+    "payload_hex": "b4fcff03",
+    "message_hex": "00050113010400b4fcff03"
+  },
+  {
     "name": "evt_fc_checkpoint",
     "endpoint": 2,
     "kind": 2,

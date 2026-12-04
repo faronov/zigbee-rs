@@ -8,6 +8,9 @@ use crate::types::{Ieee, Key};
 /// `SEC_LOCK_KEY_EXPORT` confirm word ("LOCK").
 pub const LOCK_CONFIRM: u32 = 0x4B43_4F4C;
 
+/// Longest `SEC_SET_INSTALL_KEY.ttl_s` (24 h).
+pub const MAX_INSTALL_KEY_TTL_S: u32 = 86_400;
+
 wire_struct! {
     /// `SEC_GET_NETWORK_KEY` request.
     pub struct SecGetNetworkKey {
@@ -165,6 +168,23 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// `SEC_SET_INSTALL_KEY` request (capability
+    /// [`INSTALL_KEYS`](crate::msg::system::caps::INSTALL_KEYS)): the
+    /// Trust Center admits an association of `ieee` with `key` (the link
+    /// key the host derived from the device's install code) while the entry
+    /// lives. Status-only response.
+    pub struct SecSetInstallKey {
+        /// Device IEEE.
+        pub ieee: Ieee,
+        /// Install-code link key (ignored when `ttl_s` is 0).
+        pub key: Key,
+        /// Lifetime in seconds, 1..=[`MAX_INSTALL_KEY_TTL_S`]: add or
+        /// replace the entry; 0: remove it.
+        pub ttl_s: u32,
+    }
+}
+
+wire_struct! {
     /// `EVT_LINK_KEY_UPDATED`.
     pub struct EvtLinkKeyUpdated {
         /// IEEE.
@@ -231,6 +251,7 @@ message_def! {
     SecGetFrameCountersRsp = ids::SEC_GET_FRAME_COUNTERS, Response;
     SecDeriveEzspKeyRsp = ids::SEC_DERIVE_EZSP_KEY, Response;
     SecLockKeyExport = ids::SEC_LOCK_KEY_EXPORT, Request;
+    SecSetInstallKey = ids::SEC_SET_INSTALL_KEY, Request;
     EvtLinkKeyUpdated = ids::EVT_LINK_KEY_UPDATED, Event;
     EvtKeyFailure = ids::EVT_KEY_FAILURE, Event;
     EvtNetworkKeySwitched = ids::EVT_NETWORK_KEY_SWITCHED, Event;

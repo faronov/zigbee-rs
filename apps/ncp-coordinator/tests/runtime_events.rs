@@ -23,7 +23,7 @@ use zigbee_aps::PROFILE_HOME_AUTOMATION;
 use zigbee_aps::frames::{ApsDeliveryMode, ApsFrameControl, ApsFrameType, ApsHeader};
 use zigbee_aps::security::{
     ApsKeyType, ApsLinkKeyEntry, ApsSecurity, ApsSecurityHeader, DEFAULT_TC_LINK_KEY,
-    KEY_ID_DATA_KEY, SEC_LEVEL_ENC_MIC_32,
+    KEY_ID_DATA_KEY, KEY_ID_KEY_TRANSPORT, SEC_LEVEL_ENC_MIC_32, derive_key_transport_key,
 };
 use zigbee_mac::mock::MockMac;
 use zigbee_mac::primitives::{
@@ -51,12 +51,13 @@ use zigbee_zrhp::msg::diag::{
     DiagGetCounters, DiagGetCountersRsp, DiagGetSourceRoutes, DiagGetSourceRoutesRsp,
 };
 use zigbee_zrhp::msg::network::{
-    AckFramePending, EvtChildPoll, EvtPermitJoinState, EvtRouteRecord, NwkAddEndpoint,
-    NwkConcentrator, NwkLeaveReset, NwkPermitJoin,
+    AckFramePending, EvtChildPoll, EvtDeviceJoined, EvtPermitJoinState, EvtRouteRecord,
+    NwkAddEndpoint, NwkConcentrator, NwkLeaveReset, NwkPermitJoin,
 };
+use zigbee_zrhp::msg::security::SecSetInstallKey;
 use zigbee_zrhp::msg::system::{
     ConfigValue, SysGetConfig, SysGetConfigRsp, SysNegotiateReq, SysNegotiateRsp, SysSetConfig,
-    SysSetConfigRsp, caps, config, host_caps,
+    SysSetConfigRsp, capacity, caps, config, host_caps,
 };
 use zigbee_zrhp::msg::{Batch, Kind, MsgHeader, RawMessage, ids};
 use zigbee_zrhp::queue::EndpointQueues;
@@ -317,6 +318,16 @@ fn associate_as<A: TcApp<Mac = MockMac>>(
     capability: CapabilityInfo,
 ) -> ShortAddress {
     pollster::block_on(port.permit_join(60, 0x0000)).unwrap();
+    associate_while_open(port, ieee, capability)
+}
+
+/// Associate a device with the NCP through the MAC while joining is open
+/// (opened by the host).
+fn associate_while_open<A: TcApp<Mac = MockMac>>(
+    port: &mut TcPort<A>,
+    ieee: [u8; 8],
+    capability: CapabilityInfo,
+) -> ShortAddress {
     let pan = pan(port);
     mac(port).enqueue_command_event(MacCommandEvent::AssociationRequest(
         MlmeAssociateIndication {
@@ -421,6 +432,7 @@ fn joins_departures_and_aged_children_are_device_events() {
             join_type: joined::JOIN_ASSOCIATION,
             capability: 0x80 | 0x40 | 0x08 | 0x04,
             decision: joined::ADMITTED,
+            install_key: false,
         })
     );
 
@@ -574,6 +586,7 @@ fn a_restored_child_without_a_key_is_admitted_on_its_secured_rejoin() {
             join_type: joined::JOIN_SECURED_REJOIN,
             capability: 0x80 | 0x40,
             decision: joined::ADMITTED,
+            install_key: false,
         })
     );
     steps(&mut port, 10);
@@ -1179,6 +1192,8 @@ struct Session {
     pipe: Pipe,
     log: LogRing<8>,
     now: u64,
+    /// The negotiated `{id, value}` capacities.
+    capacities: Vec<(u8, u32)>,
 }
 
 impl Session {
@@ -1195,6 +1210,7 @@ impl Session {
             pipe: Pipe::default(),
             log: LogRing::new(),
             now,
+            capacities: Vec::new(),
         };
         let negotiate = session.host.request(&SysNegotiateReq {
             major_min: 1,
@@ -1217,6 +1233,11 @@ impl Session {
             .body
             .unwrap();
         assert_eq!(negotiated.capacity(8), Some(8), "max_host_endpoints");
+        session.capacities = negotiated
+            .capacities
+            .iter()
+            .map(|capacity| (capacity.id, capacity.value))
+            .collect();
         (session, negotiated.ncp_caps)
     }
 
@@ -2107,6 +2128,7 @@ fn a_legacy_device_behind_a_router_is_admitted_and_kept_by_default() {
             join_type: joined::JOIN_ASSOCIATION,
             capability: 0,
             decision: joined::ADMITTED,
+            install_key: false,
         }),
         "reported at the Trust Center decision, not after a key exchange"
     );
@@ -2315,6 +2337,13 @@ fn the_host_can_require_the_key_exchange() {
         router,
         -60,
         update_device_join(&key, (router, ROUTER_IEEE), LEGACY_IEEE, legacy, 0x200),
+    );
+    // It uses the network key it was sent (its announcement): a member.
+    receive(
+        &mut port,
+        router,
+        -60,
+        relayed_device_annce(&key, (router, ROUTER_IEEE), LEGACY_IEEE, legacy, 0x201),
     );
     while port.take_device_event().is_some() {}
 
@@ -2882,4 +2911,524 @@ fn route_records_reach_an_opted_in_host_once_per_device_and_period() {
     plain.exchange(&mut port);
     assert!(route_record_events(&mut plain).is_empty());
     assert_eq!(route_record_counters(&mut plain, &mut port), [0, 0, 0]);
+}
+
+// ── Install-code admission keys (SEC_SET_INSTALL_KEY, spec 7.5) ──────
+
+/// The key the host derived from the Silicon Labs example install code
+/// (zigbee-crypto vector).
+const INSTALL_KEY: [u8; 16] = [
+    0xFA, 0x80, 0x81, 0xCA, 0xAA, 0x41, 0xD5, 0xAD, 0xE9, 0xB5, 0x65, 0x87, 0x99, 0x26, 0x8B, 0x88,
+];
+const IEEE_C: [u8; 8] = [0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8];
+
+fn rx_on_end_device() -> CapabilityInfo {
+    CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: true,
+        rx_on_when_idle: true,
+        security_capable: true,
+        allocate_address: true,
+    }
+}
+
+fn set_install_key(
+    session: &mut Session,
+    port: &mut TcPort<impl TcApp>,
+    ieee: [u8; 8],
+    key: [u8; 16],
+    ttl_s: u32,
+) -> u8 {
+    let tid = session.host.request(&SecSetInstallKey {
+        ieee: Ieee(ieee),
+        key,
+        ttl_s,
+    });
+    session.exchange(port);
+    session.host.status(tid)
+}
+
+fn permit_join(
+    session: &mut Session,
+    port: &mut TcPort<impl TcApp>,
+    duration_s: u8,
+    flags: u8,
+) -> u8 {
+    let tid = session.host.request(&NwkPermitJoin {
+        duration_s,
+        target: 0x0000,
+        flags,
+    });
+    session.exchange(port);
+    session.host.status(tid)
+}
+
+/// The security / TC counters (`0x05xx`).
+fn security_counters(session: &mut Session, port: &mut TcPort<impl TcApp>) -> Vec<(u16, u32)> {
+    let tid = session.host.request(&DiagGetCounters { group_mask: 0x10 });
+    session.exchange(port);
+    let response = session.host.response(tid);
+    let counters: DiagGetCountersRsp = response
+        .raw()
+        .decode_response::<DiagGetCountersRsp>()
+        .unwrap()
+        .body
+        .unwrap();
+    counters
+        .counters
+        .iter()
+        .map(|counter| (counter.id, counter.value))
+        .collect()
+}
+
+/// Every `EVT_DEVICE_JOINED` the host received, as `(ieee, decision)`.
+fn joined_events(session: &mut Session) -> Vec<([u8; 8], u8)> {
+    let mut out = Vec::new();
+    while let Some(event) = session.host.event(ids::EVT_DEVICE_JOINED) {
+        let event = event.raw().decode::<EvtDeviceJoined>().unwrap();
+        out.push((event.ieee.0, event.decision));
+    }
+    out
+}
+
+/// The APS Transport-Key commands the NCP sent (APS frames secured with a
+/// key-transport key), oldest first.
+fn transport_key_frames(mac: &MockMac) -> Vec<Vec<u8>> {
+    mac.tx_history()
+        .iter()
+        .filter_map(|tx| {
+            let frame = tx.payload.as_slice();
+            let (nwk, nwk_len) = NwkHeader::parse(frame)?;
+            if nwk.frame_control.frame_type != NwkFrameType::Data as u8 {
+                return None;
+            }
+            let aps = &frame[nwk_len..];
+            let (header, header_len) = ApsHeader::parse(aps)?;
+            if header.frame_control.frame_type != ApsFrameType::Command as u8
+                || !header.frame_control.security
+            {
+                return None;
+            }
+            let (security, _) = ApsSecurityHeader::parse(&aps[header_len..])?;
+            (ApsSecurityHeader::key_identifier(security.security_control) == KEY_ID_KEY_TRANSPORT)
+                .then(|| aps.to_vec())
+        })
+        .collect()
+}
+
+/// The APS command of `frame` decrypted with the key-transport key derived
+/// from `link_key`; `None` when it does not authenticate under it.
+fn open_transport_key(frame: &[u8], link_key: &[u8; 16]) -> Option<Vec<u8>> {
+    let (_, header_len) = ApsHeader::parse(frame)?;
+    let (security, security_len) = ApsSecurityHeader::parse(&frame[header_len..])?;
+    let aad_len = header_len + security_len;
+    let mut aad = frame[..aad_len].to_vec();
+    aad[header_len] |= SEC_LEVEL_ENC_MIC_32;
+    ApsSecurity::new()
+        .decrypt(
+            &aad,
+            &frame[aad_len..],
+            &derive_key_transport_key(link_key),
+            &security,
+        )
+        .map(|plain| plain.to_vec())
+}
+
+/// Capability bit 27 and capacity 22; every status of
+/// `SEC_SET_INSTALL_KEY`; entries are RAM only and dropped by
+/// `NWK_LEAVE_RESET`.
+#[test]
+fn install_keys_are_advertised_and_every_status_is_answered() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let (mut session, ncp_caps) = Session::negotiated_with(&mut port, 0);
+    assert_ne!(ncp_caps & caps::INSTALL_KEYS, 0);
+    assert_ne!(ncp_caps & caps::INSTALL_CODES, 0);
+    assert!(
+        session
+            .capacities
+            .contains(&(capacity::INSTALL_KEY_TABLE, 8))
+    );
+
+    // INVALID_PARAMETER: reserved IEEEs, a lifetime beyond 24 h, an
+    // all-zero key to add.
+    for (ieee, key, ttl_s) in [
+        ([0; 8], INSTALL_KEY, 60),
+        ([0xFF; 8], INSTALL_KEY, 60),
+        ([0xFF; 8], [0; 16], 0),
+        (PEER_IEEE, INSTALL_KEY, 86_401),
+        (PEER_IEEE, [0; 16], 60),
+    ] {
+        assert_eq!(
+            set_install_key(&mut session, &mut port, ieee, key, ttl_s),
+            Status::InvalidParameter.to_u8(),
+            "{ieee:02X?} {ttl_s}"
+        );
+    }
+    // Removing an absent entry succeeds (the key is ignored).
+    assert_eq!(
+        set_install_key(&mut session, &mut port, PEER_IEEE, [0; 16], 0),
+        Status::Success.to_u8()
+    );
+    // Eight entries, the longest lifetime included; the ninth is NO_SPACE.
+    let ieee = |index: u8| [0x5E, index, 0x5E, 0x5E, 0x5E, 0x5E, 0x5E, 0x5E];
+    for index in 0..8 {
+        assert_eq!(
+            set_install_key(
+                &mut session,
+                &mut port,
+                ieee(index),
+                [index + 1; 16],
+                86_400
+            ),
+            Status::Success.to_u8()
+        );
+    }
+    assert_eq!(
+        set_install_key(&mut session, &mut port, PEER_IEEE, INSTALL_KEY, 60),
+        Status::NoSpace.to_u8()
+    );
+    // Replace and remove on a full table.
+    assert_eq!(
+        set_install_key(&mut session, &mut port, ieee(2), INSTALL_KEY, 120),
+        Status::Success.to_u8()
+    );
+    assert_eq!(
+        set_install_key(&mut session, &mut port, ieee(3), [0; 16], 0),
+        Status::Success.to_u8()
+    );
+    let table = port.app().tc_table();
+    assert_eq!(table.install_keys().count(), 7);
+    let replaced = table.install_key(&ieee(2)).unwrap();
+    assert_eq!(replaced.key(), &INSTALL_KEY);
+    assert!(replaced.remaining_secs <= 120);
+    assert!(table.install_key(&ieee(3)).is_none());
+    // Nothing reaches the Trust Center's device table.
+    assert_eq!(table.devices().count(), 0);
+
+    // An install-codes-only window and the entries end with the network.
+    assert_eq!(
+        permit_join(&mut session, &mut port, 60, 0x03),
+        Status::Success.to_u8()
+    );
+    assert!(port.install_codes_only());
+    let leave = session.host.request(&NwkLeaveReset { flags: 0 });
+    session.exchange(&mut port);
+    assert_eq!(session.host.status(leave), Status::Success.to_u8());
+    assert_eq!(port.app().tc_table().install_keys().count(), 0);
+    assert!(!port.install_codes_only());
+    // INVALID_STATE without a network.
+    assert_eq!(
+        set_install_key(&mut session, &mut port, PEER_IEEE, INSTALL_KEY, 60),
+        Status::InvalidState.to_u8()
+    );
+    // A new network starts without entries.
+    pollster::block_on(port.form(ncp_chosen())).unwrap();
+    assert_eq!(port.app().tc_table().install_keys().count(), 0);
+    assert_eq!(
+        set_install_key(&mut session, &mut port, PEER_IEEE, INSTALL_KEY, 60),
+        Status::Success.to_u8()
+    );
+}
+
+/// A device joining through the MAC with an admission entry gets the
+/// network key under the key-transport key of its install-code key: the
+/// frame does not authenticate under the well-known key.
+/// A host that derived a wrong install key: the joiner cannot decrypt its
+/// Transport-Key and never announces itself. The NCP (default: no
+/// link-key exchange required) sends the key again only until the join
+/// timeout, then removes the admission (`EVT_DEVICE_LEFT` removed by the
+/// Trust Center); nothing is resent afterwards.
+#[test]
+fn a_wrong_install_key_join_is_resent_only_until_the_join_timeout() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let mut session = Session::negotiated(&mut port);
+    assert_eq!(tc_require_key_exchange(&mut session, &mut port), Some(0));
+    assert_eq!(
+        set_install_key(&mut session, &mut port, PEER_IEEE, [0x77; 16], 600),
+        Status::Success.to_u8()
+    );
+    assert_eq!(
+        permit_join(&mut session, &mut port, 60, 0x01),
+        Status::Success.to_u8()
+    );
+    mac(&mut port).clear_tx_history();
+    let child = associate_while_open(&mut port, PEER_IEEE, rx_on_end_device());
+    while port.take_device_event().is_some() {}
+    run_seconds(&mut port, 60);
+    let sent = transport_key_frames(mac(&mut port)).len();
+    let timeout = u32::from(
+        port.app()
+            .device()
+            .bdb()
+            .attributes()
+            .trust_center_node_join_timeout,
+    );
+    assert!(
+        (2..=1 + timeout as usize / 5).contains(&sent),
+        "{sent} Transport-Keys within a {timeout} s join timeout"
+    );
+    let mut left = false;
+    while let Some(event) = port.take_device_event() {
+        if let DeviceEvent::Left {
+            nwk, ieee, flags, ..
+        } = event
+        {
+            assert_eq!((nwk, ieee), (child.0, PEER_IEEE));
+            assert_ne!(flags & left::FLAG_REMOVED_BY_TC, 0);
+            left = true;
+        }
+    }
+    assert!(left, "the admission is removed");
+    assert!(port.app().tc_table().device(&PEER_IEEE).is_none());
+
+    mac(&mut port).clear_tx_history();
+    run_seconds(&mut port, 120);
+    assert!(transport_key_frames(mac(&mut port)).is_empty());
+}
+
+#[test]
+fn an_install_key_join_transports_the_network_key_under_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let mut session = Session::negotiated(&mut port);
+    let key = network_key(&port);
+    assert_eq!(
+        set_install_key(&mut session, &mut port, PEER_IEEE, INSTALL_KEY, 600),
+        Status::Success.to_u8()
+    );
+    assert_eq!(
+        permit_join(&mut session, &mut port, 60, 0x01),
+        Status::Success.to_u8()
+    );
+    mac(&mut port).clear_tx_history();
+    let child = associate_while_open(&mut port, PEER_IEEE, rx_on_end_device());
+
+    let frames = transport_key_frames(mac(&mut port));
+    assert_eq!(frames.len(), 1, "one Transport-Key");
+    assert!(open_transport_key(&frames[0], &DEFAULT_TC_LINK_KEY).is_none());
+    let command = open_transport_key(&frames[0], &INSTALL_KEY).expect("install-key protected");
+    assert_eq!(command[0], 0x05, "Transport-Key");
+    assert_eq!(command[1], 0x01, "standard network key");
+    assert_eq!(&command[2..18], &key);
+    assert_eq!(&command[19..27], &PEER_IEEE);
+
+    let device = *port.app().tc_table().device(&PEER_IEEE).unwrap();
+    assert_eq!(device.link_key, INSTALL_KEY);
+    // Application-provisioned: without its entry the key admits no
+    // install-codes-only association.
+    assert_eq!(
+        device.key_origin,
+        zigbee_bdb::trust_center::TrustCenterKeyOrigin::ApplicationProvisioned
+    );
+    assert_eq!(device.short_address, child);
+    assert!(
+        port.app()
+            .tc_table()
+            .install_key(&PEER_IEEE)
+            .unwrap()
+            .admitted
+    );
+
+    session.exchange(&mut port);
+    assert_eq!(joined_events(&mut session), [(PEER_IEEE, joined::ADMITTED)]);
+    let counters = security_counters(&mut session, &mut port);
+    assert!(counters.contains(&(0x0501, 1)), "{counters:04X?}");
+    assert!(counters.contains(&(0x0506, 1)), "{counters:04X?}");
+
+    // Without an entry the next device joins on the well-known key; it is
+    // not counted as an install-key join.
+    mac(&mut port).clear_tx_history();
+    associate_while_open(&mut port, IEEE_B, rx_on_end_device());
+    let frames = transport_key_frames(mac(&mut port));
+    assert_eq!(frames.len(), 1);
+    assert!(open_transport_key(&frames[0], &DEFAULT_TC_LINK_KEY).is_some());
+    session.exchange(&mut port);
+    let counters = security_counters(&mut session, &mut port);
+    assert!(counters.contains(&(0x0501, 2)), "{counters:04X?}");
+    assert!(counters.contains(&(0x0506, 1)), "{counters:04X?}");
+}
+
+/// `NWK_PERMIT_JOIN` flags bit1: a device without an admission entry is
+/// refused, one with an entry admitted; the policy ends with an accepted
+/// request without bit1 and when the window expires.
+#[test]
+fn an_install_codes_only_window_admits_only_install_code_joins() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let mut session = Session::negotiated(&mut port);
+    assert_eq!(
+        set_install_key(&mut session, &mut port, PEER_IEEE, INSTALL_KEY, 600),
+        Status::Success.to_u8()
+    );
+    assert_eq!(
+        permit_join(&mut session, &mut port, 60, 0x03),
+        Status::Success.to_u8()
+    );
+    assert!(port.install_codes_only());
+
+    mac(&mut port).clear_tx_history();
+    associate_while_open(&mut port, IEEE_B, rx_on_end_device());
+    assert!(
+        transport_key_frames(mac(&mut port)).is_empty(),
+        "no key sent"
+    );
+    assert!(port.app().tc_table().device(&IEEE_B).is_none());
+    associate_while_open(&mut port, PEER_IEEE, rx_on_end_device());
+    let frames = transport_key_frames(mac(&mut port));
+    assert_eq!(frames.len(), 1);
+    assert!(open_transport_key(&frames[0], &INSTALL_KEY).is_some());
+    session.exchange(&mut port);
+    assert_eq!(
+        joined_events(&mut session),
+        [(IEEE_B, joined::DENIED), (PEER_IEEE, joined::ADMITTED)]
+    );
+    let counters = security_counters(&mut session, &mut port);
+    for expected in [(0x0501, 1), (0x0502, 1), (0x0506, 1)] {
+        assert!(counters.contains(&expected), "{counters:04X?}");
+    }
+
+    // An accepted NWK_PERMIT_JOIN without bit1 ends the policy; joining
+    // stays open to any device.
+    assert_eq!(
+        permit_join(&mut session, &mut port, 60, 0x01),
+        Status::Success.to_u8()
+    );
+    assert!(!port.install_codes_only());
+    mac(&mut port).clear_tx_history();
+    associate_while_open(&mut port, IEEE_C, rx_on_end_device());
+    let frames = transport_key_frames(mac(&mut port));
+    assert_eq!(frames.len(), 1);
+    assert!(open_transport_key(&frames[0], &DEFAULT_TC_LINK_KEY).is_some());
+    session.exchange(&mut port);
+    assert_eq!(joined_events(&mut session), [(IEEE_C, joined::ADMITTED)]);
+
+    // An install-codes-only window ends when joining closes on the NCP.
+    assert_eq!(
+        permit_join(&mut session, &mut port, 2, 0x03),
+        Status::Success.to_u8()
+    );
+    assert!(port.install_codes_only());
+    for _ in 0..4 {
+        pollster::block_on(mac(&mut port).delay_micros(1_000_000));
+        session.exchange(&mut port);
+    }
+    assert_eq!(port.permit_join_remaining_s(), 0);
+    assert!(!port.install_codes_only());
+    // So does closing it, and a window with bit1 and duration 0 is closed.
+    assert_eq!(
+        permit_join(&mut session, &mut port, 30, 0x02),
+        Status::Success.to_u8()
+    );
+    assert!(port.install_codes_only());
+    assert_eq!(
+        permit_join(&mut session, &mut port, 0, 0x02),
+        Status::Success.to_u8()
+    );
+    assert!(!port.install_codes_only());
+    assert_eq!(port.permit_join_remaining_s(), 0);
+}
+
+/// A port without admission keys (an NCP image without `INSTALL_KEYS`):
+/// only the required `CoordinatorPort` methods, delegated to the real one.
+struct NoInstallKeys<'p, A: TcApp>(&'p mut TcPort<A>);
+
+impl<A: TcApp> CoordinatorPort for NoInstallKeys<'_, A> {
+    fn ieee(&self) -> [u8; 8] {
+        self.0.ieee()
+    }
+    fn state(&self) -> ncp_coordinator_app::port::NetworkState {
+        self.0.state()
+    }
+    fn info(&self) -> ncp_coordinator_app::port::NetworkInfo {
+        self.0.info()
+    }
+    fn frame_counters(&self) -> ncp_coordinator_app::port::FrameCounters {
+        self.0.frame_counters()
+    }
+    fn network_key(&self, which: u8) -> Option<([u8; 16], u8)> {
+        self.0.network_key(which)
+    }
+    fn permit_join_remaining_s(&self) -> u8 {
+        self.0.permit_join_remaining_s()
+    }
+    fn take_indication(&mut self) -> Option<ncp_coordinator_app::port::Indication> {
+        self.0.take_indication()
+    }
+    fn take_device_event(&mut self) -> Option<DeviceEvent> {
+        self.0.take_device_event()
+    }
+    async fn init(&mut self, nwk_fc_floor: u32, aps_fc_floor: u32) -> Result<(), OpError> {
+        self.0.init(nwk_fc_floor, aps_fc_floor).await
+    }
+    async fn form(&mut self, params: FormParams) -> Result<(), OpError> {
+        self.0.form(params).await
+    }
+    async fn permit_join(&mut self, duration_s: u8, target: u16) -> Result<(), OpError> {
+        self.0.permit_join(duration_s, target).await
+    }
+    async fn send(&mut self, request: &DataRequest) -> Result<DataConfirm, OpError> {
+        self.0.send(request).await
+    }
+    async fn leave_reset(&mut self, announce_leave: bool) -> Result<(), OpError> {
+        self.0.leave_reset(announce_leave).await
+    }
+}
+
+/// Without the capability `SEC_SET_INSTALL_KEY` and an install-codes-only
+/// `NWK_PERMIT_JOIN` are `UNSUPPORTED_COMMAND`: never a window without the
+/// restriction asked for.
+#[test]
+fn without_install_keys_the_commands_are_unsupported() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let mut host = Host::new(1_000);
+    let mut pipe = Pipe::default();
+    let log = LogRing::<8>::new();
+    let mut ncp = Ncp::<8>::new(identity(), 0xC0FF_EE03, 1_000);
+    let mut now = 1_000;
+    let mut exchange = |host: &mut Host, port: &mut TcPort<_>| {
+        for _ in 0..8 {
+            now += 1_000;
+            host.pump(now, &mut pipe);
+            let mut limited = NoInstallKeys(port);
+            ncp.service(now, &mut pipe, &mut limited, &log);
+            while pollster::block_on(ncp.drive(&mut limited, || 0)) {}
+            ncp.service(now, &mut pipe, &mut limited, &log);
+            host.pump(now, &mut pipe);
+        }
+    };
+    let negotiate = host.request(&SysNegotiateReq {
+        major_min: 1,
+        major_max: 1,
+        host_caps: 0,
+        name: Bytes8(b"pipe-host"),
+    });
+    exchange(&mut host, &mut port);
+    let response = host.response(negotiate);
+    let negotiated: SysNegotiateRsp = response
+        .raw()
+        .decode_response::<SysNegotiateRsp>()
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(negotiated.ncp_caps & caps::INSTALL_KEYS, 0);
+    assert_eq!(negotiated.capacity(capacity::INSTALL_KEY_TABLE), Some(0));
+
+    let set = host.request(&SecSetInstallKey {
+        ieee: Ieee(PEER_IEEE),
+        key: INSTALL_KEY,
+        ttl_s: 60,
+    });
+    let only = host.request(&NwkPermitJoin {
+        duration_s: 60,
+        target: 0x0000,
+        flags: 0x03,
+    });
+    exchange(&mut host, &mut port);
+    assert_eq!(host.status(set), Status::UnsupportedCommand.to_u8());
+    assert_eq!(host.status(only), Status::UnsupportedCommand.to_u8());
+    assert_eq!(port.permit_join_remaining_s(), 0, "joining stays closed");
+    assert_eq!(port.app().tc_table().install_keys().count(), 0);
 }

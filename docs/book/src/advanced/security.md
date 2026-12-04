@@ -413,6 +413,42 @@ unknown/default-key joins remain admissible. This path is host-tested with
 `MockMac`; no production backend currently advertises Coordinator or
 Trust-Center server capability.
 
+A host that derives the key itself can instead hand the Trust Center a
+time-limited **admission key** (RAM only, at most
+`zigbee_bdb::trust_center::MAX_INSTALL_KEYS` = 8, up to 24 h; ZRHP
+`SEC_SET_INSTALL_KEY`):
+
+```rust,ignore
+trust_center.set_install_key(device, device_ieee, derived_key, ttl_secs)?;
+// Optional: admit only install-code joins while joining is open.
+trust_center.set_install_codes_only(true);
+```
+
+While the entry exists, a MAC association of that device is admitted with
+the key: it becomes the device's committed admission key
+(`TrustCenterKeyOrigin::ApplicationProvisioned`) and the network key is
+transported under it. The entry is kept separate from the committed keys and
+from any replacement key awaiting Verify-Key. It is dropped when Verify-Key
+commits the device's unique key, when it expires (counted down by
+`TrustCenterTable::tick`), when it is removed, or when the table is cleared;
+none of these removes or changes an admitted device. Secured and Trust
+Center rejoins ignore it.
+
+The entry is a one-time credential for associations: once it is gone, the
+key it left admits no further association while install codes are required
+(`TrustCenterInstallCodePolicy::Required`, or the install-codes-only window).
+The member it admitted keeps the key for its frames and its rejoins: with
+install codes required, a secured or Trust Center rejoin is admitted under an
+install-code, application-provisioned or verified unique key, never under the
+well-known key.
+
+Every Transport-Key admission has a delivery deadline of
+`bdbTrustCenterNodeJoinTimeout`: if no authenticated frame from the device
+follows, a new admission is removed and a member's Trust Center rejoin only
+stops being sent the key. At most `MAX_NETWORK_KEY_DELIVERIES` deliveries run
+at once; a further admission is refused and the device retries. Host-tested,
+and lab-tested over ZRHP (`host-protocol.md` 7.5).
+
 ---
 
 ## Trust Center security-command completion

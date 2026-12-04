@@ -15,8 +15,8 @@ use zigbee_aps::apsme::{
 use zigbee_aps::security::{ApsKeyType, ApsLinkKeyEntry, DEFAULT_TC_LINK_KEY};
 pub use zigbee_bdb::attributes::NetworkKeyUpdateMethod;
 use zigbee_bdb::trust_center::{
-    MAX_TRUST_CENTER_DEVICES, TrustCenterAction, TrustCenterError, TrustCenterPolicy,
-    TrustCenterTable,
+    MAX_NETWORK_KEY_DELIVERIES, MAX_TRUST_CENTER_DEVICES, TrustCenterAction, TrustCenterError,
+    TrustCenterPolicy, TrustCenterTable,
 };
 use zigbee_mac::MacDriver;
 use zigbee_nwk::{DeviceType, NwkStatus};
@@ -106,11 +106,16 @@ pub struct TrustCenterRuntime<S> {
     pending_delivery: Option<PendingTrustCenterDelivery>,
     pending_device_replay_tombstone: Option<IeeeAddress>,
     initialization_pending: bool,
-    initial_key_attempts: heapless::Vec<(IeeeAddress, u32), MAX_TRUST_CENTER_DEVICES>,
+    /// When each network key awaiting delivery was last sent (pacing):
+    /// one per running delivery deadline of the table.
+    initial_key_attempts: heapless::Vec<(IeeeAddress, u32), MAX_NETWORK_KEY_DELIVERIES>,
     network_key_propagation_started: Option<u32>,
     /// When the pending application link key was staged (or first seen
     /// after a reboot), for [`APPLICATION_LINK_KEY_TIMEOUT_SECS`].
     application_key_since: Option<u32>,
+    /// Install-codes-only joining window ([`Self::set_install_codes_only`]):
+    /// RAM only, ends when joining closes on this coordinator.
+    install_codes_only: bool,
     /// Durable global APS reservations committed since construction.
     #[cfg(feature = "global-aps-counter")]
     global_aps_commits: u32,
@@ -157,6 +162,10 @@ pub enum TrustCenterHostEvent {
         /// Admitted (network key sent, or rejoin accepted); `false` when
         /// rejected or removed by policy.
         admitted: bool,
+        /// An admitted association whose network key went out under the
+        /// device's install-code admission key
+        /// ([`TrustCenterRuntime::set_install_key`]).
+        install_key: bool,
     },
     /// A parent reported, with Update-Device "device left", that the device
     /// left the network (this coordinator's own IEEE for its own child).
@@ -215,8 +224,14 @@ impl HostEvents {
         }
     }
 
-    /// `accepted`: a join was admitted, or a departure report accepted.
-    fn update_device(&mut self, indication: ApsmeUpdateDeviceIndication, accepted: bool) {
+    /// `accepted`: a join was admitted, or a departure report accepted;
+    /// `install_key`: admitted with an install-code admission key.
+    fn update_device(
+        &mut self,
+        indication: ApsmeUpdateDeviceIndication,
+        accepted: bool,
+        install_key: bool,
+    ) {
         let event = if indication.status == zigbee_aps::apsme::ApsUpdateDeviceStatus::DeviceLeft {
             if !accepted {
                 return;
@@ -233,6 +248,7 @@ impl HostEvents {
                 parent_address: indication.source_address,
                 status: indication.status,
                 admitted: accepted,
+                install_key: accepted && install_key,
             }
         };
         self.push(event);
@@ -270,6 +286,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             initial_key_attempts: heapless::Vec::new(),
             network_key_propagation_started: None,
             application_key_since: None,
+            install_codes_only: false,
             #[cfg(feature = "global-aps-counter")]
             global_aps_commits: 0,
             #[cfg(feature = "host-passthrough")]
@@ -303,6 +320,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                 initial_key_attempts: _,
                 network_key_propagation_started: _,
                 application_key_since: _,
+                install_codes_only: _,
                 #[cfg(feature = "global-aps-counter")]
                     global_aps_commits: _,
                 #[cfg(feature = "host-passthrough")]
@@ -325,6 +343,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             core::ptr::addr_of_mut!((*slot).initial_key_attempts).write(heapless::Vec::new());
             core::ptr::addr_of_mut!((*slot).network_key_propagation_started).write(None);
             core::ptr::addr_of_mut!((*slot).application_key_since).write(None);
+            core::ptr::addr_of_mut!((*slot).install_codes_only).write(false);
             #[cfg(feature = "global-aps-counter")]
             core::ptr::addr_of_mut!((*slot).global_aps_commits).write(0);
             #[cfg(feature = "host-passthrough")]
@@ -520,6 +539,55 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         Ok(key)
     }
 
+    /// Add, replace or (`ttl_secs` 0) remove the install-code admission key
+    /// of `address` (ZRHP `SEC_SET_INSTALL_KEY`): while it exists, a MAC
+    /// association of `address` is admitted with `key` instead of the
+    /// well-known key
+    /// ([`TrustCenterTable::set_install_key`](zigbee_bdb::trust_center::TrustCenterTable::set_install_key)).
+    /// RAM only: a re-initialization, [`Self::clear`] and a reboot drop every
+    /// entry. Needs the network up.
+    pub fn set_install_key<M: MacDriver>(
+        &mut self,
+        device: &ZigbeeDevice<M>,
+        address: IeeeAddress,
+        key: [u8; 16],
+        ttl_secs: u32,
+    ) -> Result<(), TrustCenterRuntimeError> {
+        self.require_initialized_network(device)?;
+        self.table.set_install_key(address, key, ttl_secs)?;
+        // Never the key.
+        if ttl_secs == 0 {
+            log::info!("[TC] Install key for {:02X?} removed", address);
+        } else {
+            log::info!("[TC] Install key for {:02X?}: {} s", address, ttl_secs);
+        }
+        Ok(())
+    }
+
+    /// Open (`true`) or end the install-codes-only joining policy: while it
+    /// is on and joining is open on this coordinator, a MAC association is
+    /// admitted only for a device with an admission key
+    /// ([`Self::set_install_key`]) or a key provisioned from an install code
+    /// ([`TrustCenterInstallCodePolicy::Required`](zigbee_bdb::attributes::TrustCenterInstallCodePolicy::Required)
+    /// for associations); rejoins are decided as before. It ends by itself
+    /// once joining closes. Volatile: not a BDB attribute, not persisted.
+    pub fn set_install_codes_only(&mut self, enabled: bool) {
+        self.install_codes_only = enabled;
+    }
+
+    /// Whether the install-codes-only joining policy is on.
+    pub const fn install_codes_only(&self) -> bool {
+        self.install_codes_only
+    }
+
+    /// End the install-codes-only policy once joining is closed.
+    fn end_closed_install_codes_window<M: MacDriver>(&mut self, device: &ZigbeeDevice<M>) {
+        if self.install_codes_only && !device.aps().nwk().nib().permit_joining {
+            log::info!("[TC] Joining closed: install-codes-only policy ended");
+            self.install_codes_only = false;
+        }
+    }
+
     /// Provision an application-supplied unique TCLK before join.
     pub fn provision_link_key<M: MacDriver>(
         &mut self,
@@ -681,6 +749,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         // restore must never be mistaken for a completed restore.
         self.initialization_pending = true;
         self.live = false;
+        self.install_codes_only = false;
         self.cancel_delivery();
         self.initial_key_attempts.clear();
         self.network_key_propagation_started = None;
@@ -696,6 +765,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         }
         let state = &mut self.state;
         self.table.clear();
+        let join_timeout = device.bdb().attributes().trust_center_node_join_timeout;
         for stored in state.devices() {
             self.table.restore_device(stored.device)?;
             if let Some(pending) = stored.pending_link_key {
@@ -704,6 +774,30 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                     pending.key,
                     stored.device.join_timeout_remaining_secs.max(1),
                 )?;
+            }
+            // A network key still to be delivered gets its deadline again
+            // (the table keeps it in RAM only): a whole join timeout from
+            // the restart, then the admission ends as without the restart.
+            // A device with a verified key, or one that announced itself in
+            // its membership (its device type is known; a member's Trust
+            // Center rejoin keeps it, see `upsert_table_device`), is a
+            // member: it only stops being sent it. A new admission has no
+            // known type and is removed at the deadline. (A member that has
+            // never announced itself to this Trust Center, e.g. one restored
+            // from a backup, counts as a new admission here.)
+            // Without a free place the key is not sent again
+            // ([`Self::resume_network_key`] ends the intent).
+            if stored.network_key_pending {
+                let member = stored.device.key_attributes
+                    == zigbee_bdb::trust_center::TrustCenterKeyAttributes::Verified
+                    || stored.is_router.is_some();
+                if !self.table.arm_network_key_delivery(
+                    &stored.device.ieee_address,
+                    join_timeout,
+                    member,
+                ) {
+                    log::warn!("[TC] No delivery deadline free for a restored network key");
+                }
             }
         }
         reserve_restored_ranges(state)?;
@@ -820,6 +914,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         }
         self.table.clear();
         self.live = false;
+        self.install_codes_only = false;
         self.last_poll_us = 0;
         self.residual_us = 0;
         self.network_key_update_elapsed_secs = 0;
@@ -850,6 +945,18 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         self.checkpoint_live_counters(device)?;
         let mut policy = TrustCenterPolicy::from_attributes(device.bdb().attributes());
         policy.allow_joins &= device.aps().nwk().nib().permit_joining;
+        self.end_closed_install_codes_window(device);
+        if self.install_codes_only
+            && matches!(
+                indication,
+                ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                    status: zigbee_aps::apsme::ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
+                    ..
+                })
+            )
+        {
+            policy.install_codes = zigbee_bdb::attributes::TrustCenterInstallCodePolicy::Required;
+        }
         match indication {
             ApsmeSecurityIndication::UpdateDevice(indication) => {
                 self.handle_update_device(device, policy, indication)
@@ -882,6 +989,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         self.require_initialized_network(device)?;
         #[cfg(feature = "global-aps-counter")]
         self.maintain_global_aps_reservation(device)?;
+        self.end_closed_install_codes_window(device);
         self.expire_application_link_key(device)?;
         self.resume_pending(device, true).await?;
         let now = device.mac().monotonic_micros();
@@ -1087,6 +1195,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             stored.network_key_pending = false;
             self.commit()?;
         }
+        self.table.note_network_key_delivered(&address);
         #[cfg(feature = "host-passthrough")]
         if let Some((short_address, unique_link_key)) = delivered {
             self.host_events.push(TrustCenterHostEvent::Authorized {
@@ -1247,7 +1356,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             })
         {
             #[cfg(feature = "host-passthrough")]
-            self.host_events.update_device(indication, false);
+            self.host_events.update_device(indication, false, false);
             self.stage_unknown_removal(
                 device,
                 indication.source_address,
@@ -1265,10 +1374,22 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                     error
                 );
                 #[cfg(feature = "host-passthrough")]
-                self.host_events.update_device(indication, false);
+                self.host_events.update_device(indication, false, false);
                 return Ok(());
             }
         };
+        // An association admitted while the device has an admission key went
+        // out under that key (the table uses an entry whenever one exists).
+        let install_key = indication.status
+            == zigbee_aps::apsme::ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin
+            && matches!(action, TrustCenterAction::TransportNetworkKey { .. })
+            && self.table.install_key(&indication.device_address).is_some();
+        if install_key {
+            log::info!(
+                "[TC] Admitting {:02X?} with its install key",
+                indication.device_address
+            );
+        }
         #[cfg(feature = "host-passthrough")]
         self.host_events.update_device(
             indication,
@@ -1278,6 +1399,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                     | TrustCenterAction::None
                     | TrustCenterAction::RevokeDevice { .. }
             ),
+            install_key,
         );
         self.follow_parent_route(device, &indication, &action);
         match action {
@@ -1550,7 +1672,32 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                 self.pending_device_replay_tombstone = Some(device_address);
             }
             TrustCenterAction::RejectedWithoutCommand { .. } => {}
+            TrustCenterAction::NetworkKeyUndelivered { device_address } => {
+                // A member's Trust Center rejoin that never used the key it
+                // was sent: stop sending it (the device stays a member).
+                log::warn!("[TC] Network key not delivered within the join timeout: resends end");
+                self.end_network_key_resends(device_address)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Stop sending `address` the network key: its delivery deadline expired
+    /// for a member, or it has none (no place was free after a restart).
+    /// The device record and its key stay.
+    fn end_network_key_resends(
+        &mut self,
+        address: IeeeAddress,
+    ) -> Result<(), TrustCenterRuntimeError> {
+        let state = live_mut(&mut self.state, self.live)?;
+        if let Some(stored) = state.device_mut(&address)
+            && stored.network_key_pending
+        {
+            stored.network_key_pending = false;
+            self.commit()?;
+        }
+        self.initial_key_attempts
+            .retain(|(peer, _)| *peer != address);
         Ok(())
     }
 
@@ -1894,6 +2041,13 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         if !stored.network_key_pending {
             return Ok(());
         }
+        // A network key is sent only while its delivery deadline runs: the
+        // table had no place for one after a restart (more were pending
+        // than it holds), or it ended without a resend being stopped.
+        if !self.table.network_key_delivery_pending(&address) {
+            log::warn!("[TC] Network key without a delivery deadline: resends end");
+            return self.end_network_key_resends(address);
+        }
         // Restored neighbor authorization may belong to an earlier join.
         // Only a fresh authenticated announcement/security exchange closes
         // this intent; neither a cached neighbor nor a MAC poll proves receipt.
@@ -1927,6 +2081,14 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         {
             *sent = now;
         } else {
+            if self.initial_key_attempts.is_full() {
+                // Only keys with a running delivery deadline are paced
+                // (at most as many as the table has places); drop any
+                // left behind by a path that ended one.
+                let table = &self.table;
+                self.initial_key_attempts
+                    .retain(|(peer, _)| table.network_key_delivery_pending(peer));
+            }
             self.initial_key_attempts
                 .push((address, now))
                 .map_err(|_| TrustCenterRuntimeError::Store(TrustCenterStoreError::Full))?;
@@ -1953,6 +2115,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         &mut self,
         address: IeeeAddress,
     ) -> Result<(), TrustCenterRuntimeError> {
+        self.table.note_network_key_delivered(&address);
         let state = live_mut(&mut self.state, self.live)?;
         if let Some(stored) = state.device_mut(&address)
             && stored.network_key_pending
@@ -2161,7 +2324,12 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             }
             stored.device = table_device;
             stored.network_key_pending |= network_key_pending;
-            if network_key_pending {
+            // A new admission's device type is learned again from its
+            // announcement. A member's Trust Center rejoin keeps the type its
+            // membership announced: after a restart before delivery that
+            // still marks it a member ([`Self::restore_before_replay`]),
+            // whose expired delivery only ends the resends.
+            if network_key_pending && !self.table.network_key_delivery_for_member(address) {
                 stored.is_router = None;
             }
         } else if let Err(error) = state.upsert(PersistentTrustCenterDevice {
@@ -3253,6 +3421,200 @@ mod tests {
                 },
             ));
         block_on(device.service_parent_commands());
+    }
+
+    /// A joiner that never uses its network key (it cannot decrypt the
+    /// Transport-Key: a wrong install key; or it is gone) is sent it once
+    /// per retry interval only until `bdbTrustCenterNodeJoinTimeout`, also
+    /// when no link-key exchange is required; then its admission is
+    /// removed and nothing more goes out, also after a restart, which
+    /// starts a new, equally bounded deadline.
+    #[test]
+    fn an_undelivered_network_key_is_resent_only_until_the_join_timeout() {
+        for restart in [false, true] {
+            let (mut device, mut security_store) = coordinator_with_security_store();
+            lenient(&mut device);
+            device
+                .bdb_mut()
+                .attributes_mut()
+                .trust_center_node_join_timeout = 15;
+            let short = add_child(&mut device, CHILD_A);
+            let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+            block_on(runtime.initialize(&mut device)).unwrap();
+            device.mac_mut().clear_tx_history();
+            begin_join(&mut runtime, &mut device, CHILD_A, short);
+            let (mut device, mut runtime) = if restart {
+                run_seconds(&mut runtime, &mut device, 8);
+                let saved = runtime.store_mut().load().unwrap().unwrap();
+                let mut reboot_store = RamTrustCenterDeviceStore::new();
+                reboot_store.store(&saved).unwrap();
+                let mut rebooted = restored_coordinator(&mut security_store);
+                lenient(&mut rebooted);
+                rebooted
+                    .bdb_mut()
+                    .attributes_mut()
+                    .trust_center_node_join_timeout = 15;
+                restore_child_at(&mut rebooted, CHILD_A, short);
+                let mut runtime = TrustCenterRuntime::new(reboot_store);
+                block_on(runtime.initialize(&mut rebooted)).unwrap();
+                (rebooted, runtime)
+            } else {
+                (device, runtime)
+            };
+            run_seconds(&mut runtime, &mut device, 60);
+            let sent = device.mac().tx_history().len();
+            // The first send, then one every 5 s within the 15 s deadline.
+            assert!(
+                (2..=1 + 15 / 5).contains(&sent),
+                "restart {restart}: {sent} Transport-Keys"
+            );
+            let pending = runtime
+                .live_state()
+                .unwrap()
+                .device(&CHILD_A)
+                .is_some_and(|stored| stored.network_key_pending && !stored.removal_pending);
+            assert!(!pending, "restart {restart}: the admission ended");
+            assert!(runtime.table().device(&CHILD_A).is_none());
+            device.mac_mut().clear_tx_history();
+            run_seconds(&mut runtime, &mut device, 120);
+            assert!(
+                device.mac().tx_history().is_empty(),
+                "restart {restart}: nothing is resent afterwards"
+            );
+        }
+    }
+
+    /// A member's Trust Center rejoin whose network key is never used only
+    /// stops being sent it, also when the coordinator restarts before the
+    /// key is delivered: its record and committed key stay (the type its
+    /// membership announced marks it a member after the restart).
+    #[test]
+    fn an_undelivered_member_rejoin_survives_a_restart() {
+        for restart in [false, true] {
+            let (mut device, mut security_store) = coordinator_with_security_store();
+            lenient(&mut device);
+            device
+                .bdb_mut()
+                .attributes_mut()
+                .trust_center_node_join_timeout = 15;
+            let short = add_child(&mut device, CHILD_A);
+            let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+            block_on(runtime.initialize(&mut device)).unwrap();
+            join(&mut runtime, &mut device, CHILD_A, short);
+            let member = *runtime.live_state().unwrap().device(&CHILD_A).unwrap();
+            assert!(!member.network_key_pending && member.is_router.is_some());
+            block_on(runtime.handle_indication(
+                &mut device,
+                ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                    source_address: TC,
+                    device_address: CHILD_A,
+                    device_short_address: short,
+                    status: ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin,
+                }),
+            ))
+            .unwrap();
+            let stored = *runtime.live_state().unwrap().device(&CHILD_A).unwrap();
+            assert!(stored.network_key_pending, "restart {restart}");
+            assert_eq!(
+                stored.is_router, member.is_router,
+                "restart {restart}: the member keeps its announced type"
+            );
+            assert!(runtime.table().network_key_delivery_for_member(&CHILD_A));
+            let (mut device, mut runtime) = if restart {
+                run_seconds(&mut runtime, &mut device, 3);
+                let saved = runtime.store_mut().load().unwrap().unwrap();
+                let mut reboot_store = RamTrustCenterDeviceStore::new();
+                reboot_store.store(&saved).unwrap();
+                let mut rebooted = restored_coordinator(&mut security_store);
+                lenient(&mut rebooted);
+                rebooted
+                    .bdb_mut()
+                    .attributes_mut()
+                    .trust_center_node_join_timeout = 15;
+                restore_child_at(&mut rebooted, CHILD_A, short);
+                let mut runtime = TrustCenterRuntime::new(reboot_store);
+                block_on(runtime.initialize(&mut rebooted)).unwrap();
+                assert!(
+                    runtime.table().network_key_delivery_for_member(&CHILD_A),
+                    "re-armed as a member"
+                );
+                (rebooted, runtime)
+            } else {
+                (device, runtime)
+            };
+            run_seconds(&mut runtime, &mut device, 60);
+            let kept = *runtime
+                .live_state()
+                .unwrap()
+                .device(&CHILD_A)
+                .unwrap_or_else(|| panic!("restart {restart}: the member was removed"));
+            assert!(
+                !kept.network_key_pending && !kept.removal_pending,
+                "restart {restart}"
+            );
+            assert_eq!(kept.device.link_key, member.device.link_key);
+            assert!(
+                runtime.table().device(&CHILD_A).is_some(),
+                "restart {restart}"
+            );
+            device.mac_mut().clear_tx_history();
+            run_seconds(&mut runtime, &mut device, 60);
+            assert!(
+                device.mac().tx_history().is_empty(),
+                "restart {restart}: nothing is resent afterwards"
+            );
+        }
+    }
+
+    /// More network keys pending after a restart than the table has
+    /// delivery deadlines (state of an earlier image): those without one are
+    /// not sent again, their intent ends at the first poll; the others keep
+    /// their bounded deadline.
+    #[test]
+    fn a_restored_network_key_without_a_delivery_deadline_is_not_resent() {
+        let (mut device, mut security_store) = coordinator_with_security_store();
+        lenient(&mut device);
+        let short = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        begin_join(&mut runtime, &mut device, CHILD_A, short);
+        let mut saved = runtime.store_mut().load().unwrap().unwrap();
+        let template = *saved.device(&CHILD_A).unwrap();
+        assert!(template.network_key_pending);
+        let extra = |n: usize| [0x60, n as u8, 0, 0, 0, 0, 0, 0x22];
+        for n in 0..MAX_NETWORK_KEY_DELIVERIES {
+            let mut copy = template;
+            copy.device.ieee_address = extra(n);
+            saved.upsert(copy).unwrap();
+        }
+        let mut reboot_store = RamTrustCenterDeviceStore::new();
+        reboot_store.store(&saved).unwrap();
+        let mut rebooted = restored_coordinator(&mut security_store);
+        lenient(&mut rebooted);
+        restore_child_at(&mut rebooted, CHILD_A, short);
+        let mut runtime = TrustCenterRuntime::new(reboot_store);
+        block_on(runtime.initialize(&mut rebooted)).unwrap();
+        let last = extra(MAX_NETWORK_KEY_DELIVERIES - 1);
+        assert!(runtime.table().network_key_delivery_pending(&CHILD_A));
+        assert!(!runtime.table().network_key_delivery_pending(&last));
+        run_seconds(&mut runtime, &mut rebooted, 1);
+        let state = runtime.live_state().unwrap();
+        assert!(
+            !state.device(&last).unwrap().network_key_pending,
+            "no deadline: the intent ends"
+        );
+        assert!(state.device(&CHILD_A).unwrap().network_key_pending);
+        run_seconds(&mut runtime, &mut rebooted, 60);
+        rebooted.mac_mut().clear_tx_history();
+        run_seconds(&mut runtime, &mut rebooted, 60);
+        assert!(rebooted.mac().tx_history().is_empty(), "nothing is resent");
+        let state = runtime.live_state().unwrap();
+        assert!(
+            state
+                .devices()
+                .iter()
+                .all(|stored| !stored.network_key_pending || stored.removal_pending)
+        );
     }
 
     #[test]
@@ -6365,6 +6727,7 @@ mod tests {
                 parent_address: TC,
                 status: ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
                 admitted: true,
+                install_key: false,
             })
         );
         // Its authenticated announcement: it holds the network key.
@@ -6399,6 +6762,7 @@ mod tests {
                 parent_address: CHILD_A,
                 status: ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin,
                 admitted: false,
+                install_key: false,
             })
         );
         complete_pending_submission(&mut runtime, &mut device);
@@ -6462,5 +6826,202 @@ mod tests {
         );
         assert_eq!(runtime.take_host_event(), None);
         assert_eq!(runtime.take_host_events_dropped(), 0);
+    }
+
+    /// The key of the Silicon Labs example install code (zigbee-crypto vector).
+    const INSTALL_KEY: [u8; 16] = [
+        0xFA, 0x80, 0x81, 0xCA, 0xAA, 0x41, 0xD5, 0xAD, 0xE9, 0xB5, 0x65, 0x87, 0x99, 0x26, 0x8B,
+        0x88,
+    ];
+
+    fn live_tc_key(device: &ZigbeeDevice<MockMac>, address: &IeeeAddress) -> Option<[u8; 16]> {
+        device
+            .aps()
+            .security()
+            .find_key(address, ApsKeyType::TrustCenterLinkKey)
+            .map(|entry| entry.key)
+    }
+
+    #[test]
+    fn install_keys_are_ram_only_and_need_the_network() {
+        let mut device = coordinator();
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        assert_eq!(
+            runtime.set_install_key(&device, CHILD_A, INSTALL_KEY, 60),
+            Err(TrustCenterRuntimeError::NotJoined)
+        );
+        block_on(runtime.initialize(&mut device)).unwrap();
+        runtime
+            .set_install_key(&device, CHILD_A, INSTALL_KEY, 60)
+            .unwrap();
+        assert_eq!(
+            runtime.set_install_key(&device, CHILD_B, [0; 16], 60),
+            Err(TrustCenterRuntimeError::Policy(
+                TrustCenterError::InvalidInstallKey
+            ))
+        );
+        // Nothing reaches the durable state.
+        let stored = runtime.store_mut().load().unwrap().unwrap();
+        assert!(stored.device(&CHILD_A).is_none());
+
+        // A re-initialization (a reboot, a restore) starts without entries.
+        block_on(runtime.initialize(&mut device)).unwrap();
+        assert_eq!(runtime.table().install_keys().count(), 0);
+
+        // So does a Trust Center clear (a wipe), which ends the policy too.
+        runtime
+            .set_install_key(&device, CHILD_A, INSTALL_KEY, 60)
+            .unwrap();
+        runtime.set_install_codes_only(true);
+        runtime.clear(&mut device).unwrap();
+        assert_eq!(runtime.table().install_keys().count(), 0);
+        assert!(!runtime.install_codes_only());
+    }
+
+    #[test]
+    fn an_association_with_an_install_key_uses_it_and_it_expires() {
+        let mut device = coordinator();
+        let short_a = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        runtime
+            .set_install_key(&device, CHILD_A, INSTALL_KEY, 30)
+            .unwrap();
+
+        begin_join(&mut runtime, &mut device, CHILD_A, short_a);
+        #[cfg(feature = "host-passthrough")]
+        assert_eq!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Joined {
+                device_address: CHILD_A,
+                short_address: short_a,
+                parent_address: TC,
+                status: ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
+                admitted: true,
+                install_key: true,
+            })
+        );
+        let entry = *runtime.table().device(&CHILD_A).unwrap();
+        assert_eq!(entry.link_key, INSTALL_KEY);
+        // An entry's key is application-provisioned: once the entry is gone
+        // it admits no install-codes-only association.
+        assert_eq!(
+            entry.key_origin,
+            TrustCenterKeyOrigin::ApplicationProvisioned
+        );
+        // The live APS key the network key goes out under, and the durable
+        // record of the committed admission key.
+        assert_eq!(live_tc_key(&device, &CHILD_A), Some(INSTALL_KEY));
+        let stored = runtime.store_mut().load().unwrap().unwrap();
+        assert_eq!(
+            stored.device(&CHILD_A).unwrap().device.link_key,
+            INSTALL_KEY
+        );
+        assert!(runtime.table().install_key(&CHILD_A).unwrap().admitted);
+        // It used the network key (its announcement): delivered.
+        assert!(device.aps_mut().nwk_mut().authorize_child(short_a));
+        runtime
+            .handle_device_announce(&device, CHILD_A, short_a, 0x8C)
+            .unwrap();
+        assert!(!runtime.table().network_key_delivery_pending(&CHILD_A));
+
+        // The entry expires on the Trust Center's clock; the device stays.
+        lenient(&mut device);
+        run_seconds(&mut runtime, &mut device, 29);
+        assert!(runtime.table().install_key(&CHILD_A).is_some());
+        run_seconds(&mut runtime, &mut device, 1);
+        assert!(runtime.table().install_key(&CHILD_A).is_none());
+        assert_eq!(
+            runtime.table().device(&CHILD_A).unwrap().link_key,
+            INSTALL_KEY
+        );
+        assert_eq!(live_tc_key(&device, &CHILD_A), Some(INSTALL_KEY));
+    }
+
+    #[test]
+    fn the_install_codes_only_window_admits_only_install_code_joins() {
+        let mut device = coordinator();
+        lenient(&mut device);
+        let legacy = [0x24; 8];
+        let short_legacy = add_child(&mut device, legacy);
+        let short_a = add_child(&mut device, CHILD_A);
+        let short_b = add_child(&mut device, CHILD_B);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        // A legacy device admitted on the global key before the window.
+        join(&mut runtime, &mut device, legacy, short_legacy);
+        #[cfg(feature = "host-passthrough")]
+        while runtime.take_host_event().is_some() {}
+
+        runtime.set_install_codes_only(true);
+        runtime
+            .set_install_key(&device, CHILD_A, INSTALL_KEY, 60)
+            .unwrap();
+        begin_join(&mut runtime, &mut device, CHILD_B, short_b);
+        assert!(runtime.table().device(&CHILD_B).is_none());
+        #[cfg(feature = "host-passthrough")]
+        assert!(matches!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Joined {
+                device_address: CHILD_B,
+                admitted: false,
+                install_key: false,
+                ..
+            })
+        ));
+        begin_join(&mut runtime, &mut device, CHILD_A, short_a);
+        assert_eq!(
+            runtime.table().device(&CHILD_A).unwrap().link_key,
+            INSTALL_KEY
+        );
+        #[cfg(feature = "host-passthrough")]
+        assert!(matches!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Joined {
+                device_address: CHILD_A,
+                admitted: true,
+                install_key: true,
+                ..
+            })
+        ));
+
+        // Rejoins are decided as before: the legacy device keeps its place.
+        block_on(runtime.handle_indication(
+            &mut device,
+            ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                source_address: TC,
+                device_address: legacy,
+                device_short_address: short_legacy,
+                status: ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin,
+            }),
+        ))
+        .unwrap();
+        assert_eq!(
+            runtime.table().device(&legacy).unwrap().key_origin,
+            TrustCenterKeyOrigin::DefaultGlobal
+        );
+        #[cfg(feature = "host-passthrough")]
+        assert!(matches!(
+            runtime.take_host_event(),
+            Some(TrustCenterHostEvent::Joined {
+                admitted: true,
+                install_key: false,
+                ..
+            })
+        ));
+
+        // The policy ends when joining closes; the next window is open to
+        // any device.
+        block_on(runtime.poll(&mut device)).unwrap();
+        assert!(runtime.install_codes_only());
+        device.aps_mut().nwk_mut().nib_mut().permit_joining = false;
+        block_on(runtime.poll(&mut device)).unwrap();
+        assert!(!runtime.install_codes_only());
+        device.aps_mut().nwk_mut().nib_mut().permit_joining = true;
+        begin_join(&mut runtime, &mut device, CHILD_B, short_b);
+        assert_eq!(
+            runtime.table().device(&CHILD_B).unwrap().link_key,
+            DEFAULT_TC_LINK_KEY
+        );
     }
 }

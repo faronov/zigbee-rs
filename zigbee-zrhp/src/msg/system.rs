@@ -68,6 +68,12 @@ pub mod caps {
     /// path changed, sent once the host sets
     /// [`super::host_caps::ROUTE_RECORD_EVENTS`].
     pub const ROUTE_RECORD_EVENTS: u64 = 1 << 26;
+    /// Install-code admission keys: `SEC_SET_INSTALL_KEY`, the
+    /// install-codes-only `NWK_PERMIT_JOIN` window
+    /// ([`crate::msg::network::permit_join_flags::INSTALL_CODES_ONLY`]),
+    /// capacity [`super::capacity::INSTALL_KEY_TABLE`] and DIAG counter
+    /// `0x0506`.
+    pub const INSTALL_KEYS: u64 = 1 << 27;
 }
 
 /// Host capability bits (`host_caps`, 8.8).
@@ -135,6 +141,9 @@ pub mod capacity {
     pub const TX_POWER_MIN_DBM: u8 = 20;
     /// `tx_power_max_dbm`: the highest one (as [`TX_POWER_MIN_DBM`]).
     pub const TX_POWER_MAX_DBM: u8 = 21;
+    /// `install_key_table`: `SEC_SET_INSTALL_KEY` entries held at once
+    /// (only with capability [`super::caps::INSTALL_KEYS`]).
+    pub const INSTALL_KEY_TABLE: u8 = 22;
 }
 
 /// Config IDs for `SYS_SET_CONFIG` / `SYS_GET_CONFIG` (7.1).

@@ -14,9 +14,9 @@
 //! |---|---|
 //! | SYSTEM | `SYS_NEGOTIATE`, `SYS_GET_INFO`, `SYS_RESET`, `SYS_GET_STATUS`, `SYS_SET_CONFIG`/`SYS_GET_CONFIG` (`log_level`, `child_poll_interval_ms`, `tc_require_key_exchange`, `concentrator`), `SYS_ECHO`, `SYS_SET_UART` |
 //! | DIAG | `DIAG_GET_COUNTERS`/`DIAG_RESET_COUNTERS` (link and queue groups) |
-//! | NETWORK | `NWK_INIT`, `NWK_FORM` (NCP-chosen identity), `NWK_LEAVE_RESET`, `NWK_GET_INFO`, `NWK_PERMIT_JOIN` (NCP or all routers), `NWK_ADD_ENDPOINT`, `NWK_CONCENTRATOR` ([`crate::concentrator`]); `EVT_DEVICE_JOINED`, `EVT_DEVICE_AUTHORIZED`, `EVT_DEVICE_LEFT`, `EVT_CHILD_POLL` (host opt-in, [`crate::child_poll`]) |
+//! | NETWORK | `NWK_INIT`, `NWK_FORM` (NCP-chosen identity), `NWK_LEAVE_RESET`, `NWK_GET_INFO`, `NWK_PERMIT_JOIN` (NCP or all routers; flags bit1 install codes only), `NWK_ADD_ENDPOINT`, `NWK_CONCENTRATOR` ([`crate::concentrator`]); `EVT_DEVICE_JOINED`, `EVT_DEVICE_AUTHORIZED`, `EVT_DEVICE_LEFT`, `EVT_CHILD_POLL` (host opt-in, [`crate::child_poll`]) |
 //! | DATA | `APS_DATA_REQUEST` → `EVT_APS_DATA_CONFIRM` (after the APS ACK outcome with `ack_request`); `EVT_APS_DATA_INDICATION` |
-//! | SECURITY | `SEC_GET_NETWORK_KEY`, `SEC_GET_FRAME_COUNTERS`, `SEC_ADD_INSTALL_CODE`, `SEC_ADD_LINK_KEY`, `SEC_DERIVE_EZSP_KEY`, `SEC_LOCK_KEY_EXPORT`; `EVT_FC_CHECKPOINT` |
+//! | SECURITY | `SEC_GET_NETWORK_KEY`, `SEC_GET_FRAME_COUNTERS`, `SEC_ADD_INSTALL_CODE`, `SEC_ADD_LINK_KEY`, `SEC_DERIVE_EZSP_KEY`, `SEC_LOCK_KEY_EXPORT`, `SEC_SET_INSTALL_KEY`; `EVT_FC_CHECKPOINT` |
 //! | LOG | `LOG_CONFIG`; `EVT_LOG_RECORD`, `EVT_LOG_DROPPED` |
 //! | GREEN POWER | all of spec 7.11, in [`crate::gp`] |
 
@@ -33,12 +33,12 @@ use zigbee_zrhp::msg::network::{
     EvtEnergyScanResult, EvtNetworkState, EvtPermitJoinState, EvtRouteRecord, EvtScanProgress,
     NwkActiveScan, NwkActiveScanRsp, NwkAddEndpoint, NwkChangeChannel, NwkEnergyScan, NwkForm,
     NwkGetInfoRsp, NwkGroupMembership, NwkInit, NwkInitRsp, NwkLeaveReset, NwkPermitJoin,
-    NwkSetTxPower, NwkSetTxPowerRsp, leave_reset_flags,
+    NwkSetTxPower, NwkSetTxPowerRsp, leave_reset_flags, permit_join_flags,
 };
 use zigbee_zrhp::msg::security::{
     EvtFcCheckpoint, SecAddInstallCode, SecAddInstallCodeRsp, SecAddLinkKey, SecDeriveEzspKey,
     SecDeriveEzspKeyRsp, SecGetFrameCountersRsp, SecGetNetworkKey, SecGetNetworkKeyRsp,
-    SecLockKeyExport,
+    SecLockKeyExport, SecSetInstallKey,
 };
 use zigbee_zrhp::msg::system::{
     Capacity, ConfigReadItem, ConfigStatus, EvtIndicationsDropped, EvtNcpReady, SysGetConfig,
@@ -64,7 +64,7 @@ use zigbee_zrhp::msg::tables::EvtTblEpochChanged;
 pub const WINDOW: usize = [16, 8][cfg!(feature = "compact") as usize];
 /// Counters one `DIAG_GET_COUNTERS` response carries: 6 B each, so that
 /// the response fits a frame (spec 7.8). Every group of this NCP fits (all
-/// groups with PTA: 81).
+/// groups with PTA: 82).
 pub const MAX_COUNTERS: usize = 100;
 /// Bytes of queued outgoing messages per endpoint.
 pub const QUEUE_BYTES: usize = [1536, 1024][cfg!(feature = "compact") as usize];
@@ -157,6 +157,7 @@ fn response_bound(id: u16, request_len: usize) -> usize {
         | ids::SYS_SET_IEEE
         | ids::SEC_LOCK_KEY_EXPORT
         | ids::SEC_ADD_LINK_KEY
+        | ids::SEC_SET_INSTALL_KEY
         | ids::LOG_CONFIG
         | ids::DIAG_RESET_COUNTERS => STATUS_RESPONSE,
         ids::NWK_ENERGY_SCAN => STATUS_RESPONSE,
@@ -234,7 +235,7 @@ struct QueueCounters {
     /// APS group (spec 7.8 `0x04xx`).
     aps: [u32; 3],
     /// Security / TC group (`0x05xx`).
-    security: [u32; 5],
+    security: [u32; 6],
 }
 
 /// `0x0401..`: APS data requests completed, of those failed, indications
@@ -244,12 +245,13 @@ const APS_TX_FAILED: usize = 1;
 const APS_RX: usize = 2;
 /// `0x0501..`: TC join decisions admitted / denied, devices authorized
 /// (key delivered or TCLK verified), TCLK verification failures, devices
-/// left.
+/// left, associations admitted with an install-code admission key.
 const SEC_JOIN_ADMITTED: usize = 0;
 const SEC_JOIN_DENIED: usize = 1;
 const SEC_AUTHORIZED: usize = 2;
 const SEC_AUTH_FAILED: usize = 3;
 const SEC_LEFT: usize = 4;
+const SEC_INSTALL_KEY_JOINS: usize = 5;
 
 impl QueueCounters {
     fn bump(counter: &mut u32) {
@@ -262,7 +264,7 @@ impl QueueCounters {
             self.aps = [0; 3];
         }
         if group_mask & 0x10 != 0 {
-            self.security = [0; 5];
+            self.security = [0; 6];
         }
         if group_mask & 0x40 != 0 {
             *self = Self {
@@ -592,8 +594,23 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             }
             // Turned into its broadcast above.
             Op::ChangeChannel { .. } => {}
-            Op::PermitJoin { duration_s, target } => {
-                let status = op_status(port.permit_join(duration_s, target).await);
+            Op::PermitJoin {
+                duration_s,
+                target,
+                install_codes_only,
+            } => {
+                // The restriction is on before the window opens and stays on
+                // if opening fails half-way (joining may be open locally);
+                // it ends with joining or an accepted request without it.
+                let restrict = install_codes_only && duration_s != 0;
+                let status = if restrict && port.set_install_codes_only(true).is_err() {
+                    Status::UnsupportedCommand
+                } else {
+                    op_status(port.permit_join(duration_s, target).await)
+                };
+                if status == Status::Success && !restrict {
+                    let _ = port.set_install_codes_only(false);
+                }
                 self.respond_status(ids::NWK_PERMIT_JOIN, accepted_tid(accepted_us), status);
                 self.permit_join_report = status == Status::Success;
             }
@@ -992,6 +1009,9 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 if route_records {
                     ncp_caps |= caps::ROUTE_RECORD_EVENTS;
                 }
+                if port.install_key_capacity() != 0 {
+                    ncp_caps |= caps::INSTALL_KEYS;
+                }
                 *state.host_caps = request.host_caps;
                 state.child_polls.restart(
                     child_polls && request.host_caps & host_caps::CHILD_POLL_EVENTS != 0,
@@ -1071,6 +1091,11 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     Capacity {
                         id: capacity::HOST_RESPONSE_BYTES,
                         value: HOST_RESPONSE_BYTES as u32,
+                    },
+                    // 0 without `INSTALL_KEYS`.
+                    Capacity {
+                        id: capacity::INSTALL_KEY_TABLE,
+                        value: port.install_key_capacity() as u32,
                     },
                     // Filled below when the power is settable.
                     Capacity { id: 0, value: 0 },
@@ -1562,9 +1587,16 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     status_only(queues, Status::UnsupportedCommand);
                     return;
                 }
+                let install_codes_only = request.flags & permit_join_flags::INSTALL_CODES_ONLY != 0;
+                if install_codes_only && port.install_key_capacity() == 0 {
+                    // Never a window without the restriction asked for.
+                    status_only(queues, Status::UnsupportedCommand);
+                    return;
+                }
                 let op = Op::PermitJoin {
                     duration_s: request.duration_s,
                     target: request.target,
+                    install_codes_only,
                 };
                 if state.ops.push_back((op, u64::from(tid))).is_err() {
                     status_only(queues, Status::Busy);
@@ -1650,6 +1682,24 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     }
                     Err(error) => status_only(queues, op_status(Err(error))),
                 }
+            }
+            ids::SEC_SET_INSTALL_KEY => {
+                // Install-code admission key (spec 7.5): RAM only, the host
+                // replays its pending codes after an NCP reset.
+                let request = decode!(SecSetInstallKey);
+                let ieee = request.ieee.0;
+                let status = if port.install_key_capacity() == 0 {
+                    Status::UnsupportedCommand
+                } else if ieee == [0; 8]
+                    || ieee == [0xFF; 8]
+                    || request.ttl_s > zigbee_zrhp::msg::security::MAX_INSTALL_KEY_TTL_S
+                    || (request.ttl_s != 0 && request.key == [0; 16])
+                {
+                    Status::InvalidParameter
+                } else {
+                    op_status(port.set_install_key(ieee, request.key, request.ttl_s))
+                };
+                status_only(queues, status);
             }
             ids::SEC_ADD_LINK_KEY => {
                 let request = decode!(SecAddLinkKey);
@@ -2292,6 +2342,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     join_type,
                     capability,
                     decision,
+                    install_key,
                 } => {
                     QueueCounters::bump(
                         &mut self.counters.security[if decision == 0 {
@@ -2300,6 +2351,9 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                             SEC_JOIN_DENIED
                         }],
                     );
+                    if decision == 0 && install_key {
+                        QueueCounters::bump(&mut self.counters.security[SEC_INSTALL_KEY_JOINS]);
+                    }
                     self.event(
                         Endpoint::Zigbee,
                         &EvtDeviceJoined {
@@ -2763,6 +2817,7 @@ pub(crate) fn op_status(result: Result<(), OpError>) -> Status {
         Err(OpError::Storage) => Status::StorageError,
         Err(OpError::Unsupported) => Status::UnsupportedCommand,
         Err(OpError::InvalidParameter) => Status::InvalidParameter,
+        Err(OpError::NoSpace) => Status::NoSpace,
         Err(OpError::Zigbee(_)) => Status::Failure,
     }
 }

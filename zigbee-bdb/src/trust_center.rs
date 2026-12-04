@@ -20,6 +20,24 @@ pub const MAX_TRUST_CENTER_DEVICES: usize = 32;
 pub const MAX_TRUST_CENTER_DEVICES: usize = if COMPACT_TABLES { 128 } else { 256 };
 /// One pending-replacement bit per device slot.
 const PENDING_MASK_WORDS: usize = MAX_TRUST_CENTER_DEVICES.div_ceil(u32::BITS as usize);
+/// Install-code admission keys held at once ([`TrustCenterTable::set_install_key`];
+/// ZRHP capacity `install_key_table`).
+pub const MAX_INSTALL_KEYS: usize = 8;
+/// Longest lifetime of an admission key in seconds (24 h).
+pub const MAX_INSTALL_KEY_TTL_SECS: u32 = 86_400;
+/// Network keys awaiting delivery at once ([`TrustCenterTable::tick`]): one
+/// per 8 device slots, at least 8 (8 / 16 / 32 for 32 / 128 / 256 devices).
+/// A delivery lasts until the device's first authenticated frame, at most
+/// `bdbTrustCenterNodeJoinTimeout`; an admission beyond them is refused
+/// ([`TrustCenterError::NetworkKeyDeliveriesBusy`]) and the device retries,
+/// rather than being sent a key without a deadline.
+pub const MAX_NETWORK_KEY_DELIVERIES: usize = if MAX_TRUST_CENTER_DEVICES / 8 > 8 {
+    MAX_TRUST_CENTER_DEVICES / 8
+} else {
+    8
+};
+// A delivery names its device slot with one byte.
+const _: () = assert!(MAX_TRUST_CENTER_DEVICES <= 256);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustCenterKeyOrigin {
@@ -100,11 +118,64 @@ impl TrustCenterDevice {
         self.key_origin != TrustCenterKeyOrigin::Unknown
     }
 
-    fn has_completed_admission(&self) -> bool {
+    /// Admitted at a known location with no key-exchange deadline running:
+    /// a member (its network-key delivery is tracked apart, see
+    /// [`TrustCenterTable::note_network_key_delivered`]).
+    pub fn has_completed_admission(&self) -> bool {
         self.join_timeout_remaining_secs == 0
             && self.parent_address != [0u8; 8]
             && self.parent_address != [0xFFu8; 8]
             && self.short_address.0 <= 0xFFF7
+    }
+}
+
+/// A time-limited install-code admission key (RAM only).
+///
+/// While it exists, a MAC association of [`Self::ieee_address`] is admitted
+/// with [`Self::key`]: the key becomes the device's committed admission key
+/// ([`TrustCenterKeyOrigin::ApplicationProvisioned`]: without its entry it
+/// admits no association while install codes are required) and the network
+/// key is transported under it instead of the well-known key. The entry outlives the admission
+/// (a retried join uses it again) until the device's Verify-Key commits a
+/// unique key, its lifetime ends, or it is removed. None of these touches
+/// the device table. An unused slot has `remaining_secs` 0 and an all-zero
+/// key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InstallKeyEntry {
+    pub ieee_address: IeeeAddress,
+    key: AesKey,
+    /// Seconds until the entry is dropped (1..=[`MAX_INSTALL_KEY_TTL_SECS`]).
+    pub remaining_secs: u32,
+    /// An association has been admitted with this key.
+    pub admitted: bool,
+}
+
+impl InstallKeyEntry {
+    const EMPTY: Self = Self {
+        ieee_address: [0u8; 8],
+        key: [0u8; 16],
+        remaining_secs: 0,
+        admitted: false,
+    };
+
+    /// The link key derived from the device's install code.
+    pub const fn key(&self) -> &AesKey {
+        &self.key
+    }
+
+    const fn in_use(&self) -> bool {
+        self.remaining_secs != 0
+    }
+}
+
+/// Never shows the key.
+impl core::fmt::Debug for InstallKeyEntry {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InstallKeyEntry")
+            .field("ieee_address", &self.ieee_address)
+            .field("remaining_secs", &self.remaining_secs)
+            .field("admitted", &self.admitted)
+            .finish_non_exhaustive()
     }
 }
 
@@ -185,6 +256,13 @@ pub enum TrustCenterAction {
     RejectedWithoutCommand {
         device_address: IeeeAddress,
     },
+    /// A member's network key (sent for its Trust Center rejoin) was not
+    /// delivered within `bdbTrustCenterNodeJoinTimeout`: stop sending it.
+    /// The device keeps its membership and its key; its next rejoin is
+    /// decided afresh.
+    NetworkKeyUndelivered {
+        device_address: IeeeAddress,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +275,34 @@ pub enum TrustCenterError {
     /// The platform AES engine failed while hashing or deriving a key. The
     /// operation is rejected; there is no software fall-back.
     CipherFailure,
+    /// An admission key that is all zero, or a lifetime beyond
+    /// [`MAX_INSTALL_KEY_TTL_SECS`].
+    InvalidInstallKey,
+    /// [`MAX_INSTALL_KEYS`] admission keys are already held.
+    InstallKeyTableFull,
+    /// [`MAX_NETWORK_KEY_DELIVERIES`] network keys already await delivery:
+    /// the admission is refused for now (the device retries).
+    NetworkKeyDeliveriesBusy,
+}
+
+/// A network key sent to a device and not yet used by it
+/// ([`TrustCenterTable::tick`]).
+#[derive(Debug, Clone, Copy)]
+struct NetworkKeyDelivery {
+    /// The device's slot in `devices`.
+    device: u8,
+    /// Seconds left; 0: this place is free.
+    secs: u8,
+    /// A member's Trust Center rejoin: its expiry only ends the resends.
+    member: bool,
+}
+
+impl NetworkKeyDelivery {
+    const FREE: Self = Self {
+        device: 0,
+        secs: 0,
+        member: false,
+    };
 }
 
 pub struct TrustCenterTable {
@@ -206,6 +312,17 @@ pub struct TrustCenterTable {
     /// Replacement keys awaiting Verify-Key, indexed with `devices`.
     pending_link_keys: [AesKey; MAX_TRUST_CENTER_DEVICES],
     pending_link_key_mask: [u32; PENDING_MASK_WORDS],
+    /// Install-code admission keys (RAM only, never persisted): separate
+    /// from the committed keys in `devices` until an association uses one.
+    install_keys: [InstallKeyEntry; MAX_INSTALL_KEYS],
+    /// Network-key delivery deadlines (RAM only): every Transport-Key
+    /// admission starts one of `bdbTrustCenterNodeJoinTimeout`, whether or
+    /// not a link-key exchange is required, and the device's first
+    /// authenticated frame ends it ([`Self::note_network_key_delivered`]).
+    /// A delivery to a member (a Trust Center rejoin of a device that had
+    /// completed its admission or holds a verified key) only ends the
+    /// resends when it expires, never the membership. See [`Self::tick`].
+    network_key_deliveries: [NetworkKeyDelivery; MAX_NETWORK_KEY_DELIVERIES],
 }
 
 impl TrustCenterTable {
@@ -214,6 +331,8 @@ impl TrustCenterTable {
             devices: core::array::from_fn(|_| None),
             pending_link_keys: [[0u8; 16]; MAX_TRUST_CENTER_DEVICES],
             pending_link_key_mask: [0; PENDING_MASK_WORDS],
+            install_keys: [InstallKeyEntry::EMPTY; MAX_INSTALL_KEYS],
+            network_key_deliveries: [NetworkKeyDelivery::FREE; MAX_NETWORK_KEY_DELIVERIES],
         }
     }
 
@@ -230,6 +349,8 @@ impl TrustCenterTable {
                 devices: _,
                 pending_link_keys: _,
                 pending_link_key_mask: _,
+                install_keys: _,
+                network_key_deliveries: _,
             } = table;
         };
         unsafe {
@@ -241,6 +362,13 @@ impl TrustCenterTable {
             // All-zero byte arrays are valid values.
             core::ptr::addr_of_mut!((*slot).pending_link_keys).write_bytes(0, 1);
             core::ptr::addr_of_mut!((*slot).pending_link_key_mask).write_bytes(0, 1);
+            core::ptr::addr_of_mut!((*slot).network_key_deliveries)
+                .write([NetworkKeyDelivery::FREE; MAX_NETWORK_KEY_DELIVERIES]);
+            let install_keys =
+                core::ptr::addr_of_mut!((*slot).install_keys).cast::<InstallKeyEntry>();
+            for index in 0..MAX_INSTALL_KEYS {
+                install_keys.add(index).write(InstallKeyEntry::EMPTY);
+            }
         }
     }
 
@@ -271,6 +399,7 @@ impl TrustCenterTable {
         if let Some(index) = self.device_index(&device.ieee_address) {
             self.devices[index] = Some(device);
             self.clear_pending_link_key(index);
+            self.clear_network_key_deadline(index);
             return Ok(());
         }
         let index = self
@@ -280,13 +409,106 @@ impl TrustCenterTable {
             .ok_or(TrustCenterError::DeviceTableFull)?;
         self.devices[index] = Some(device);
         self.clear_pending_link_key(index);
+        self.clear_network_key_deadline(index);
         Ok(())
     }
 
+    /// Drop every device, pending replacement and admission key.
     pub fn clear(&mut self) {
         self.devices.fill(None);
         self.pending_link_keys.fill([0u8; 16]);
         self.pending_link_key_mask = [0; PENDING_MASK_WORDS];
+        self.network_key_deliveries.fill(NetworkKeyDelivery::FREE);
+        self.clear_install_keys();
+    }
+
+    /// Add, replace or (`ttl_secs` 0) remove the install-code admission key
+    /// of `address`.
+    ///
+    /// A new or replaced entry holds `key` for `ttl_secs` seconds
+    /// (1..=[`MAX_INSTALL_KEY_TTL_SECS`]) and has not admitted anything yet.
+    /// Removing an absent entry succeeds. The device table is never touched:
+    /// a device already admitted keeps its committed key and any pending
+    /// replacement.
+    pub fn set_install_key(
+        &mut self,
+        address: IeeeAddress,
+        key: AesKey,
+        ttl_secs: u32,
+    ) -> Result<(), TrustCenterError> {
+        validate_device_address(address)?;
+        if ttl_secs == 0 {
+            self.remove_install_key(&address);
+            return Ok(());
+        }
+        if ttl_secs > MAX_INSTALL_KEY_TTL_SECS || key == [0u8; 16] {
+            return Err(TrustCenterError::InvalidInstallKey);
+        }
+        let index = self
+            .install_key_index(&address)
+            .or_else(|| self.install_keys.iter().position(|entry| !entry.in_use()))
+            .ok_or(TrustCenterError::InstallKeyTableFull)?;
+        self.install_keys[index] = InstallKeyEntry {
+            ieee_address: address,
+            key,
+            remaining_secs: ttl_secs,
+            admitted: false,
+        };
+        Ok(())
+    }
+
+    /// Drop the admission key of `address`; `false` when there was none.
+    pub fn remove_install_key(&mut self, address: &IeeeAddress) -> bool {
+        match self.install_key_index(address) {
+            Some(index) => {
+                self.drop_install_key(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The admission key held for `address`.
+    pub fn install_key(&self, address: &IeeeAddress) -> Option<&InstallKeyEntry> {
+        self.install_key_index(address)
+            .map(|index| &self.install_keys[index])
+    }
+
+    /// Every admission key held.
+    pub fn install_keys(&self) -> impl Iterator<Item = &InstallKeyEntry> {
+        self.install_keys.iter().filter(|entry| entry.in_use())
+    }
+
+    /// Drop every admission key.
+    pub fn clear_install_keys(&mut self) {
+        for index in 0..MAX_INSTALL_KEYS {
+            self.drop_install_key(index);
+        }
+    }
+
+    fn install_key_index(&self, address: &IeeeAddress) -> Option<usize> {
+        self.install_keys
+            .iter()
+            .position(|entry| entry.in_use() && entry.ieee_address == *address)
+    }
+
+    /// Free a slot, zeroizing its key.
+    fn drop_install_key(&mut self, index: usize) {
+        self.install_keys[index] = InstallKeyEntry::EMPTY;
+    }
+
+    /// Count the admission keys down; an expired one is dropped.
+    fn age_install_keys(&mut self, elapsed_secs: u8) {
+        for index in 0..MAX_INSTALL_KEYS {
+            let entry = &mut self.install_keys[index];
+            if !entry.in_use() {
+                continue;
+            }
+            entry.remaining_secs = entry.remaining_secs.saturating_sub(elapsed_secs.into());
+            if entry.remaining_secs == 0 {
+                self.drop_install_key(index);
+            }
+        }
     }
 
     /// Derive the install-code link key with the platform AES provider
@@ -333,6 +555,7 @@ impl TrustCenterTable {
             .ok_or(TrustCenterError::DeviceTableFull)?;
         self.devices[index] = Some(TrustCenterDevice::provisioned(address, key, origin));
         self.clear_pending_link_key(index);
+        self.clear_network_key_deadline(index);
         Ok(())
     }
 
@@ -423,14 +646,65 @@ impl TrustCenterTable {
                 Ok(TrustCenterAction::None)
             }
             ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin => {
+                // An install-code admission key admits the association (it
+                // counts as listed for the whitelist and as install-code
+                // provisioned for the install-code policy). Rejoins never
+                // consult it.
+                let install_key = self.install_key_index(&indication.device_address);
                 if !policy.allow_joins
-                    || (policy.use_whitelist && self.device(&indication.device_address).is_none())
-                    || !self
-                        .install_code_policy_allows_admission(policy, &indication.device_address)
+                    || (policy.use_whitelist
+                        && install_key.is_none()
+                        && self.device(&indication.device_address).is_none())
+                    || (install_key.is_none()
+                        && !self.install_code_policy_allows_association(
+                            policy,
+                            &indication.device_address,
+                        ))
                 {
                     return Ok(TrustCenterAction::RejectedWithoutCommand {
                         device_address: indication.device_address,
                     });
+                }
+                // Before anything changes: the admission needs a delivery
+                // deadline.
+                if !self.network_key_delivery_available(&indication.device_address) {
+                    return Err(TrustCenterError::NetworkKeyDeliveriesBusy);
+                }
+                if let Some(index) = install_key {
+                    // A device joining with an install code holds only the
+                    // key derived from it: it becomes the committed
+                    // admission key, whatever key (generated, hashed,
+                    // unknown, global) the table held before. A retried
+                    // join with the same key keeps the device's entry (and
+                    // a replacement still awaiting Verify-Key) as it is.
+                    //
+                    // The key is recorded as application-provisioned, not
+                    // as an install-code key: the entry is a one-time
+                    // credential of the host. Once it is gone (used up,
+                    // removed, expired, or lost with a restart) the
+                    // install-codes-only policy no longer admits an
+                    // association under the key it left
+                    // ([`Self::install_code_policy_allows_association`]);
+                    // the host adds the code again. Membership is not
+                    // touched: the device keeps the key (or the unique key
+                    // it verifies) for its frames and rejoins.
+                    let key = self.install_keys[index].key;
+                    if self
+                        .device(&indication.device_address)
+                        .is_none_or(|device| {
+                            device.key_origin != TrustCenterKeyOrigin::ApplicationProvisioned
+                                || device.link_key != key
+                        })
+                    {
+                        self.provision_link_key(
+                            indication.device_address,
+                            key,
+                            TrustCenterKeyOrigin::ApplicationProvisioned,
+                        )?;
+                    }
+                    let action = self.admit_with_network_key(policy, indication)?;
+                    self.install_keys[index].admitted = true;
+                    return Ok(action);
                 }
                 // A MAC association comes from a factory-new device: the
                 // unique key this Trust Center generated for an earlier
@@ -482,6 +756,9 @@ impl TrustCenterTable {
                         device_address: indication.device_address,
                     });
                 }
+                if !self.network_key_delivery_available(&indication.device_address) {
+                    return Err(TrustCenterError::NetworkKeyDeliveriesBusy);
+                }
                 self.admit_with_network_key(policy, indication)
             }
         }
@@ -504,14 +781,27 @@ impl TrustCenterTable {
         } else {
             0
         };
+        // A Trust Center rejoin of a device that completed its admission
+        // (or verified its key) is a member's; any other admission (an
+        // association, an unknown device's rejoin) is still pending.
+        let member = indication.status == ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin
+            && (device.has_completed_admission() || device.has_verified_replacement_key());
         update_location(device, indication, timeout);
-        Ok(TrustCenterAction::TransportNetworkKey {
+        let action = TrustCenterAction::TransportNetworkKey {
             parent_address: indication.source_address,
             device_address: indication.device_address,
             device_short_address: indication.device_short_address,
             link_key: device.link_key,
             require_link_key_update,
-        })
+        };
+        // The delivery deadline: also without a required exchange, a device
+        // that never decrypts its Transport-Key (a wrong install key, gone)
+        // must not be sent it every few seconds for ever. The caller checked
+        // for a place ([`Self::network_key_delivery_available`]).
+        if !self.set_network_key_deadline(index, policy.join_timeout_secs, member) {
+            return Err(TrustCenterError::NetworkKeyDeliveriesBusy);
+        }
+        Ok(action)
     }
 
     pub fn handle_request_key(
@@ -596,6 +886,8 @@ impl TrustCenterTable {
         let index = self
             .device_index(&indication.source_address)
             .ok_or(TrustCenterError::DeviceNotFound)?;
+        // A Verify-Key comes NWK-secured: the device holds the network key.
+        self.clear_network_key_deadline(index);
         let (key, commits_replacement) = if let Some(pending) = self.pending_link_key(index) {
             (pending, true)
         } else {
@@ -620,6 +912,9 @@ impl TrustCenterTable {
             device.key_attributes = TrustCenterKeyAttributes::Verified;
             device.join_timeout_remaining_secs = 0;
             self.clear_pending_link_key(index);
+            // The device no longer holds the install-code key: a later
+            // association needs a new admission key.
+            self.remove_install_key(&indication.source_address);
         }
         Ok(TrustCenterAction::ConfirmKey {
             device_address: indication.source_address,
@@ -642,9 +937,17 @@ impl TrustCenterTable {
     ///   global key of a legacy, pre-R21 device that never requests one, an
     ///   install-code or provisioned key), exactly as a verified device that
     ///   abandons a voluntary re-key keeps its verified key.
+    ///
+    /// Admission keys ([`Self::set_install_key`]) count down here as well;
+    /// an expired one is dropped without touching the device table.
     pub fn tick(&mut self, policy: TrustCenterPolicy, elapsed_secs: u8) -> TrustCenterAction {
         if elapsed_secs == 0 {
             return TrustCenterAction::None;
+        }
+        // Before the device pass, which may end early with a removal.
+        self.age_install_keys(elapsed_secs);
+        if let Some(action) = self.age_network_key_deliveries(elapsed_secs) {
+            return action;
         }
         for (index, slot) in self.devices.iter_mut().enumerate() {
             let Some(device) = slot.as_mut().filter(|device| device.active) else {
@@ -684,6 +987,55 @@ impl TrustCenterTable {
         TrustCenterAction::None
     }
 
+    /// Age the network-key delivery deadlines; act on the first one that
+    /// expired (one action per tick, as for the exchange deadlines; another
+    /// that expired at the same time is acted on a second later).
+    ///
+    /// An expired delivery means no authenticated frame came from the device
+    /// within `bdbTrustCenterNodeJoinTimeout` of its Transport-Key: it could
+    /// not decrypt it (a wrong install key), or it is gone. A pending
+    /// admission is removed ([`TrustCenterAction::RemoveDevice`]): this is the
+    /// admission's own active-exchange deadline, the only kind that may
+    /// expire a device. A member's Trust Center rejoin only stops the resends
+    /// ([`TrustCenterAction::NetworkKeyUndelivered`]).
+    fn age_network_key_deliveries(&mut self, elapsed_secs: u8) -> Option<TrustCenterAction> {
+        let mut expired = None;
+        for place in 0..MAX_NETWORK_KEY_DELIVERIES {
+            let delivery = self.network_key_deliveries[place];
+            if delivery.secs == 0 {
+                continue;
+            }
+            let index = usize::from(delivery.device);
+            if !self.devices[index].is_some_and(|device| device.active) {
+                self.network_key_deliveries[place] = NetworkKeyDelivery::FREE;
+            } else if delivery.secs > elapsed_secs {
+                self.network_key_deliveries[place].secs = delivery.secs - elapsed_secs;
+            } else if expired.is_none() {
+                expired = Some(delivery);
+                self.network_key_deliveries[place] = NetworkKeyDelivery::FREE;
+            } else {
+                self.network_key_deliveries[place].secs = 1;
+            }
+        }
+        let NetworkKeyDelivery { device, member, .. } = expired?;
+        let index = usize::from(device);
+        let device = self.devices[index].as_mut()?;
+        if member {
+            return Some(TrustCenterAction::NetworkKeyUndelivered {
+                device_address: device.ieee_address,
+            });
+        }
+        let action = TrustCenterAction::RemoveDevice {
+            parent_address: device.parent_address,
+            device_address: device.ieee_address,
+            device_short_address: device.short_address,
+        };
+        device.active = false;
+        device.join_timeout_remaining_secs = 0;
+        self.clear_pending_link_key(index);
+        Some(action)
+    }
+
     /// Whether a generated replacement link key for `address` is still
     /// awaiting Verify-Key. Runtimes that mirror pending keys into the APS key
     /// table can use this after [`Self::tick`] to discard an abandoned one.
@@ -700,6 +1052,7 @@ impl TrustCenterTable {
             device.active = false;
             device.join_timeout_remaining_secs = 0;
             self.clear_pending_link_key(index);
+            self.clear_network_key_deadline(index);
             return true;
         }
         false
@@ -720,6 +1073,14 @@ impl TrustCenterTable {
             .ok_or(TrustCenterError::DeviceTableFull)
     }
 
+    /// The install-code policy for a rejoin (secured or Trust Center): with
+    /// install codes required, the device must hold a key that is not the
+    /// well-known one: provisioned from its install code, verified as a
+    /// unique key, or provisioned by the application, which includes the
+    /// key an admission entry left ([`Self::set_install_key`]): the entry is
+    /// a one-time credential for an association
+    /// ([`Self::install_code_policy_allows_association`]), but the member it
+    /// admitted keeps its key for its frames and rejoins.
     fn install_code_policy_allows_admission(
         &self,
         policy: TrustCenterPolicy,
@@ -727,9 +1088,37 @@ impl TrustCenterTable {
     ) -> bool {
         policy.install_codes != TrustCenterInstallCodePolicy::Required
             || self.device(address).is_some_and(|device| {
-                device.key_origin == TrustCenterKeyOrigin::InstallCode
-                    || device.has_verified_replacement_key()
+                matches!(
+                    device.key_origin,
+                    TrustCenterKeyOrigin::InstallCode
+                        | TrustCenterKeyOrigin::ApplicationProvisioned
+                ) || device.has_verified_replacement_key()
             })
+    }
+
+    /// [`Self::install_code_policy_allows_admission`] for a MAC association.
+    ///
+    /// An association comes from a factory-new device: it holds its
+    /// install-code key (or the well-known one), never the unique key an
+    /// earlier membership verified. With install codes required, that
+    /// unique key is therefore no admission: the network key would go out
+    /// under a key the device cannot decrypt, and the Transport-Key be
+    /// repeated to a device that never answers. Only an install-code key
+    /// admits it: one waiting in the admission table (checked by the
+    /// caller) or a key provisioned from the device's install code
+    /// ([`Self::provision_install_code`], origin `InstallCode`), which the
+    /// device keeps through a factory reset. The key an admission entry left
+    /// behind (origin `ApplicationProvisioned`) does not: the entry was a
+    /// one-time credential, and the host adds the code again.
+    fn install_code_policy_allows_association(
+        &self,
+        policy: TrustCenterPolicy,
+        address: &IeeeAddress,
+    ) -> bool {
+        policy.install_codes != TrustCenterInstallCodePolicy::Required
+            || self
+                .device(address)
+                .is_some_and(|device| device.key_origin == TrustCenterKeyOrigin::InstallCode)
     }
 
     fn pending_link_key(&self, index: usize) -> Option<AesKey> {
@@ -749,6 +1138,90 @@ impl TrustCenterTable {
     fn clear_pending_link_key(&mut self, index: usize) {
         self.pending_link_keys[index] = [0u8; 16];
         clear_pending_bit(&mut self.pending_link_key_mask, index);
+    }
+
+    fn network_key_delivery_place(&self, index: usize) -> Option<usize> {
+        self.network_key_deliveries
+            .iter()
+            .position(|delivery| delivery.secs != 0 && usize::from(delivery.device) == index)
+    }
+
+    /// Start (or restart) `index`'s delivery deadline; `false` when all
+    /// [`MAX_NETWORK_KEY_DELIVERIES`] places are taken by other devices.
+    fn set_network_key_deadline(&mut self, index: usize, secs: u8, member: bool) -> bool {
+        let Ok(device) = u8::try_from(index) else {
+            return false;
+        };
+        let Some(place) = self.network_key_delivery_place(index).or_else(|| {
+            self.network_key_deliveries
+                .iter()
+                .position(|delivery| delivery.secs == 0)
+        }) else {
+            return false;
+        };
+        self.network_key_deliveries[place] = NetworkKeyDelivery {
+            device,
+            secs: secs.max(1),
+            member,
+        };
+        true
+    }
+
+    fn clear_network_key_deadline(&mut self, index: usize) {
+        if let Some(place) = self.network_key_delivery_place(index) {
+            self.network_key_deliveries[place] = NetworkKeyDelivery::FREE;
+        }
+    }
+
+    /// Whether a Transport-Key admission of `address` would get a delivery
+    /// deadline: it holds one already, or a place is free.
+    fn network_key_delivery_available(&self, address: &IeeeAddress) -> bool {
+        self.device_index(address)
+            .is_some_and(|index| self.network_key_delivery_place(index).is_some())
+            || self
+                .network_key_deliveries
+                .iter()
+                .any(|delivery| delivery.secs == 0)
+    }
+
+    /// The device used the network key it was sent: an authenticated frame
+    /// from it (its announcement, a Request-Key or Verify-Key). Ends its
+    /// delivery deadline; a required link-key exchange keeps its own
+    /// deadline until Verify-Key.
+    pub fn note_network_key_delivered(&mut self, address: &IeeeAddress) {
+        if let Some(index) = self.device_index(address) {
+            self.clear_network_key_deadline(index);
+        }
+    }
+
+    /// Start the delivery deadline of a network key that is still to be
+    /// delivered to `address` after a restart (the runtime persists that
+    /// intent, this table does not): `member` as for a Trust Center rejoin
+    /// of an admitted device. `false`: the device is unknown, or all
+    /// [`MAX_NETWORK_KEY_DELIVERIES`] places are taken (the caller stops
+    /// sending that key).
+    pub fn arm_network_key_delivery(
+        &mut self,
+        address: &IeeeAddress,
+        secs: u8,
+        member: bool,
+    ) -> bool {
+        self.device_index(address)
+            .is_some_and(|index| self.set_network_key_deadline(index, secs, member))
+    }
+
+    /// Whether the network key sent to `address` still awaits delivery.
+    pub fn network_key_delivery_pending(&self, address: &IeeeAddress) -> bool {
+        self.device_index(address)
+            .is_some_and(|index| self.network_key_delivery_place(index).is_some())
+    }
+
+    /// Whether the network key awaiting delivery to `address` went out for a
+    /// member's Trust Center rejoin: its expiry only ends the resends.
+    pub fn network_key_delivery_for_member(&self, address: &IeeeAddress) -> bool {
+        self.device_index(address)
+            .and_then(|index| self.network_key_delivery_place(index))
+            .is_some_and(|place| self.network_key_deliveries[place].member)
     }
 }
 
@@ -1051,6 +1524,53 @@ mod tests {
                 )
                 .unwrap(),
             TrustCenterAction::TransportNetworkKey { link_key, .. } if link_key == key
+        ));
+    }
+
+    /// A verified unique key does not admit a factory-new association while
+    /// install codes are required (the device lost that key; its network
+    /// key would be undecryptable), but still admits the device's secured
+    /// rejoin. A waiting install key admits the association.
+    #[test]
+    fn required_install_codes_refuse_a_factory_new_join_of_a_verified_device() {
+        let mut table = TrustCenterTable::new();
+        join_with_default_key(&mut table, policy());
+        verify_replacement(&mut table, [0xA5; 16]);
+        let mut required = policy();
+        required.install_codes = TrustCenterInstallCodePolicy::Required;
+        required.use_whitelist = false;
+
+        assert_eq!(
+            table
+                .handle_update_device(
+                    required,
+                    update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin)
+                )
+                .unwrap(),
+            TrustCenterAction::RejectedWithoutCommand {
+                device_address: DEVICE
+            }
+        );
+        assert_eq!(
+            table
+                .handle_update_device(
+                    required,
+                    update(ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin)
+                )
+                .unwrap(),
+            TrustCenterAction::None,
+            "its secured rejoin with the verified key stays admitted"
+        );
+
+        table.set_install_key(DEVICE, INSTALL_CODE_KEY, 60).unwrap();
+        assert!(matches!(
+            table
+                .handle_update_device(
+                    required,
+                    update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin)
+                )
+                .unwrap(),
+            TrustCenterAction::TransportNetworkKey { link_key, .. } if link_key == INSTALL_CODE_KEY
         ));
     }
 
@@ -1510,6 +2030,8 @@ mod tests {
     #[test]
     fn a_legacy_join_without_a_required_exchange_has_no_deadline() {
         let mut table = TrustCenterTable::new();
+        // (Its network-key delivery deadline ends with its announcement,
+        // below: `network_key_delivery_is_bounded_without_a_required_exchange`.)
         assert_eq!(
             table
                 .handle_update_device(
@@ -1528,6 +2050,7 @@ mod tests {
         let device = *table.device(&DEVICE).unwrap();
         assert_eq!(device.join_timeout_remaining_secs, 0);
         assert!(device.has_completed_admission());
+        table.note_network_key_delivered(&DEVICE);
         for _ in 0..4 {
             assert_eq!(table.tick(lenient(), u8::MAX), TrustCenterAction::None);
         }
@@ -1566,6 +2089,206 @@ mod tests {
                 device_address: DEVICE
             })
         );
+    }
+
+    /// Without a required link-key exchange, a Transport-Key admission
+    /// still has a delivery deadline of `bdbTrustCenterNodeJoinTimeout`: a
+    /// joiner that never uses the network key (it cannot decrypt it, or it
+    /// is gone) is removed then, so its Transport-Key is not resent for
+    /// ever. Its first authenticated frame ends the deadline.
+    #[test]
+    fn network_key_delivery_is_bounded_without_a_required_exchange() {
+        let mut table = TrustCenterTable::new();
+        let mut lenient = lenient();
+        lenient.join_timeout_secs = 15;
+        associate_default(&mut table, lenient);
+        assert!(table.network_key_delivery_pending(&DEVICE));
+        assert_eq!(table.tick(lenient, 14), TrustCenterAction::None);
+        assert_eq!(
+            table.tick(lenient, 1),
+            TrustCenterAction::RemoveDevice {
+                parent_address: PARENT,
+                device_address: DEVICE,
+                device_short_address: ShortAddress(0x1234),
+            },
+            "undelivered after the join timeout: the pending admission ends"
+        );
+        assert!(table.device(&DEVICE).is_none());
+        assert!(!table.network_key_delivery_pending(&DEVICE));
+        assert_eq!(table.tick(lenient, u8::MAX), TrustCenterAction::None);
+
+        // Delivered in time: kept for good.
+        associate_default(&mut table, lenient);
+        assert_eq!(table.tick(lenient, 10), TrustCenterAction::None);
+        table.note_network_key_delivered(&DEVICE);
+        assert!(!table.network_key_delivery_pending(&DEVICE));
+        for _ in 0..4 {
+            assert_eq!(table.tick(lenient, u8::MAX), TrustCenterAction::None);
+        }
+        assert!(table.device(&DEVICE).is_some());
+    }
+
+    /// A member's Trust Center rejoin gets the same delivery deadline, but an
+    /// expired one only stops the resends: the device keeps its membership
+    /// and its key. Restarted deadlines (the runtime re-arms them after a
+    /// reboot) act the same way.
+    #[test]
+    fn an_undelivered_member_rejoin_keeps_the_device() {
+        let mut table = TrustCenterTable::new();
+        join_with_default_key(&mut table, policy());
+        verify_replacement(&mut table, [0xA5; 16]);
+        let mut rejoins = policy();
+        rejoins.allow_rejoins = true;
+        assert!(matches!(
+            table
+                .handle_update_device(
+                    rejoins,
+                    update(ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin)
+                )
+                .unwrap(),
+            TrustCenterAction::TransportNetworkKey { .. }
+        ));
+        assert!(table.network_key_delivery_pending(&DEVICE));
+        assert_eq!(
+            table.tick(rejoins, u8::MAX),
+            TrustCenterAction::NetworkKeyUndelivered {
+                device_address: DEVICE
+            }
+        );
+        let device = table.device(&DEVICE).expect("still a member");
+        assert_eq!(device.key_attributes, TrustCenterKeyAttributes::Verified);
+        assert!(!table.network_key_delivery_pending(&DEVICE));
+
+        // A deadline armed after a restart, for a pending admission.
+        assert!(table.arm_network_key_delivery(&DEVICE, 3, false));
+        assert_eq!(table.tick(rejoins, 2), TrustCenterAction::None);
+        assert!(matches!(
+            table.tick(rejoins, 1),
+            TrustCenterAction::RemoveDevice {
+                device_address: DEVICE,
+                ..
+            }
+        ));
+    }
+
+    /// Two deliveries that expire at once are both acted on, one per tick.
+    #[test]
+    fn two_expired_deliveries_are_both_removed() {
+        let mut table = TrustCenterTable::new();
+        let lenient = lenient();
+        associate_default(&mut table, lenient);
+        let mut other = update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin);
+        other.device_address = PARTNER;
+        table.handle_update_device(lenient, other).unwrap();
+        let first = table.tick(lenient, u8::MAX);
+        let second = table.tick(lenient, 1);
+        assert!(matches!(first, TrustCenterAction::RemoveDevice { .. }));
+        assert!(matches!(second, TrustCenterAction::RemoveDevice { .. }));
+        assert!(table.device(&DEVICE).is_none() && table.device(&PARTNER).is_none());
+    }
+
+    /// At most [`MAX_NETWORK_KEY_DELIVERIES`] network keys await delivery:
+    /// another admission is refused before anything changes (no record, no
+    /// key), and admitted once a place is free. A device that holds a place
+    /// (a retried join) keeps it.
+    #[test]
+    fn network_key_deliveries_are_bounded() {
+        let mut table = TrustCenterTable::new();
+        let lenient = lenient();
+        let joiner = |n: usize| {
+            let mut join = update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin);
+            join.device_address = [0x40, n as u8, 0, 0, 0, 0, 0, 0x11];
+            join
+        };
+        for n in 0..MAX_NETWORK_KEY_DELIVERIES {
+            assert!(matches!(
+                table.handle_update_device(lenient, joiner(n)),
+                Ok(TrustCenterAction::TransportNetworkKey { .. })
+            ));
+        }
+        let late = joiner(MAX_NETWORK_KEY_DELIVERIES);
+        assert_eq!(
+            table.handle_update_device(lenient, late),
+            Err(TrustCenterError::NetworkKeyDeliveriesBusy)
+        );
+        assert!(table.device(&late.device_address).is_none(), "no record");
+        let mut rejoin = late;
+        rejoin.status = ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin;
+        let mut rejoins = lenient;
+        rejoins.allow_rejoins = true;
+        assert_eq!(
+            table.handle_update_device(rejoins, rejoin),
+            Err(TrustCenterError::NetworkKeyDeliveriesBusy)
+        );
+        assert!(
+            !table.arm_network_key_delivery(&late.device_address, 5, false),
+            "unknown"
+        );
+        table
+            .provision_link_key(
+                DEVICE,
+                [0x5A; 16],
+                TrustCenterKeyOrigin::ApplicationProvisioned,
+            )
+            .unwrap();
+        assert!(
+            !table.arm_network_key_delivery(&DEVICE, 5, false),
+            "a restart's deadline beyond the places is refused"
+        );
+        assert!(
+            table.arm_network_key_delivery(&joiner(0).device_address, 15, false),
+            "a device with a place keeps it"
+        );
+        // A retried join of a device with a place.
+        assert!(matches!(
+            table.handle_update_device(lenient, joiner(0)),
+            Ok(TrustCenterAction::TransportNetworkKey { .. })
+        ));
+        // One delivered: its place goes to the waiting device.
+        table.note_network_key_delivered(&joiner(1).device_address);
+        assert!(matches!(
+            table.handle_update_device(lenient, late),
+            Ok(TrustCenterAction::TransportNetworkKey { .. })
+        ));
+        assert!(table.network_key_delivery_pending(&late.device_address));
+        assert_eq!(
+            table.handle_update_device(lenient, joiner(MAX_NETWORK_KEY_DELIVERIES + 1)),
+            Err(TrustCenterError::NetworkKeyDeliveriesBusy)
+        );
+        // Expiry frees the places as well (one removal per tick).
+        let mut removed = 0;
+        for _ in 0..=MAX_NETWORK_KEY_DELIVERIES {
+            if matches!(
+                table.tick(lenient, u8::MAX),
+                TrustCenterAction::RemoveDevice { .. }
+            ) {
+                removed += 1;
+            }
+        }
+        assert_eq!(removed, MAX_NETWORK_KEY_DELIVERIES);
+        assert!(
+            table.device(&joiner(1).device_address).is_some(),
+            "delivered: kept"
+        );
+        assert!(matches!(
+            table.handle_update_device(lenient, joiner(MAX_NETWORK_KEY_DELIVERIES + 1)),
+            Ok(TrustCenterAction::TransportNetworkKey { .. })
+        ));
+    }
+
+    fn associate_default(table: &mut TrustCenterTable, policy: TrustCenterPolicy) {
+        assert!(matches!(
+            table
+                .handle_update_device(
+                    policy,
+                    update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin)
+                )
+                .unwrap(),
+            TrustCenterAction::TransportNetworkKey {
+                require_link_key_update: false,
+                ..
+            }
+        ));
     }
 
     /// A device that starts the exchange and abandons it keeps the key it
@@ -1639,6 +2362,7 @@ mod tests {
         let mut strict = policy();
         strict.join_timeout_secs = 4;
         join_with_default_key(&mut table, strict);
+        table.note_network_key_delivered(&DEVICE);
         assert_eq!(table.tick(strict, 2), TrustCenterAction::None);
         assert_eq!(table.tick(lenient(), 2), TrustCenterAction::None);
         let device = table.device(&DEVICE).expect("kept");
@@ -2297,5 +3021,727 @@ mod verify_key_provider_tests {
             Err(TrustCenterError::CipherFailure)
         );
         assert!(table.device(&DEVICE).is_none());
+    }
+}
+
+/// Install-code admission keys (`set_install_key`, ZRHP `SEC_SET_INSTALL_KEY`).
+#[cfg(test)]
+mod install_key_tests {
+    use super::*;
+    use zigbee_aps::security::derive_verify_key_hash;
+    use zigbee_crypto::SoftwareAesProvider;
+
+    const TC: IeeeAddress = [0x10; 8];
+    const PARENT: IeeeAddress = [0x20; 8];
+    const DEVICE: IeeeAddress = [0x30; 8];
+    const OTHER: IeeeAddress = [0x31; 8];
+    /// The key of the Silicon Labs example install code (zigbee-crypto vector).
+    const INSTALL_KEY: AesKey = [
+        0xFA, 0x80, 0x81, 0xCA, 0xAA, 0x41, 0xD5, 0xAD, 0xE9, 0xB5, 0x65, 0x87, 0x99, 0x26, 0x8B,
+        0x88,
+    ];
+    const REPLACEMENT: AesKey = [0xA5; 16];
+
+    fn policy() -> TrustCenterPolicy {
+        TrustCenterPolicy::from_attributes(&BdbAttributes::default())
+    }
+
+    fn required() -> TrustCenterPolicy {
+        let mut policy = policy();
+        policy.install_codes = TrustCenterInstallCodePolicy::Required;
+        policy
+    }
+
+    fn update(address: IeeeAddress, status: ApsUpdateDeviceStatus) -> ApsmeUpdateDeviceIndication {
+        ApsmeUpdateDeviceIndication {
+            source_address: PARENT,
+            device_address: address,
+            device_short_address: ShortAddress(0x1234),
+            status,
+        }
+    }
+
+    fn associate(
+        table: &mut TrustCenterTable,
+        policy: TrustCenterPolicy,
+        address: IeeeAddress,
+    ) -> TrustCenterAction {
+        table
+            .handle_update_device(
+                policy,
+                update(address, ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin),
+            )
+            .unwrap()
+    }
+
+    fn transported_key(action: TrustCenterAction) -> AesKey {
+        match action {
+            TrustCenterAction::TransportNetworkKey { link_key, .. } => link_key,
+            other => panic!("not admitted: {other:?}"),
+        }
+    }
+
+    fn verify(table: &mut TrustCenterTable, key: &AesKey) -> u8 {
+        match table
+            .handle_verify_key(
+                &mut SoftwareAesProvider::new(),
+                ApsmeVerifyKeyIndication {
+                    source_address: DEVICE,
+                    key_type: 0x04,
+                    hash: derive_verify_key_hash(key),
+                },
+            )
+            .unwrap()
+        {
+            TrustCenterAction::ConfirmKey { status, .. } => status,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A table whose device joined with its install key and was sent a
+    /// replacement that awaits Verify-Key.
+    fn joined_with_pending_replacement() -> TrustCenterTable {
+        let mut table = TrustCenterTable::new();
+        table.set_install_key(DEVICE, INSTALL_KEY, 600).unwrap();
+        associate(&mut table, policy(), DEVICE);
+        table
+            .install_generated_trust_center_link_key(DEVICE, REPLACEMENT, 15)
+            .unwrap();
+        table
+    }
+
+    #[test]
+    fn an_association_with_an_install_key_is_admitted_with_that_key() {
+        let mut table = TrustCenterTable::new();
+        table.set_install_key(DEVICE, INSTALL_KEY, 600).unwrap();
+        assert!(!table.install_key(&DEVICE).unwrap().admitted);
+
+        let action = associate(&mut table, policy(), DEVICE);
+        assert_eq!(
+            action,
+            TrustCenterAction::TransportNetworkKey {
+                parent_address: PARENT,
+                device_address: DEVICE,
+                device_short_address: ShortAddress(0x1234),
+                link_key: INSTALL_KEY,
+                require_link_key_update: true,
+            }
+        );
+        let device = table.device(&DEVICE).unwrap();
+        assert_eq!(device.link_key, INSTALL_KEY);
+        assert_eq!(
+            device.key_origin,
+            TrustCenterKeyOrigin::ApplicationProvisioned
+        );
+        assert_eq!(device.key_attributes, TrustCenterKeyAttributes::Provisional);
+        assert_eq!(
+            device.join_timeout_remaining_secs,
+            policy().join_timeout_secs
+        );
+        let entry = table.install_key(&DEVICE).unwrap();
+        assert!(entry.admitted);
+        assert_eq!(entry.key(), &INSTALL_KEY);
+
+        // The usual exchange follows: Request-Key from the provisional key.
+        assert_eq!(
+            table.handle_request_key(
+                policy(),
+                ApsmeRequestKeyIndication {
+                    source_address: DEVICE,
+                    key_type: ApsRequestKeyType::TrustCenterLink,
+                    partner_address: None,
+                },
+                TC,
+            ),
+            Ok(TrustCenterAction::GenerateTrustCenterLinkKey {
+                device_address: DEVICE
+            })
+        );
+        // Other devices still join on the well-known key.
+        assert_eq!(
+            transported_key(associate(&mut table, policy(), OTHER)),
+            DEFAULT_TC_LINK_KEY
+        );
+    }
+
+    #[test]
+    fn a_retried_join_uses_the_install_key_again() {
+        let mut table = joined_with_pending_replacement();
+        // The device gave up and associates again before Verify-Key.
+        assert_eq!(
+            transported_key(associate(&mut table, policy(), DEVICE)),
+            INSTALL_KEY
+        );
+        assert!(
+            table
+                .install_key(&DEVICE)
+                .is_some_and(|entry| entry.admitted)
+        );
+        assert_eq!(table.device(&DEVICE).unwrap().link_key, INSTALL_KEY);
+        // The replacement it may still verify stays separate.
+        assert!(table.has_pending_link_key_for(&DEVICE));
+        assert_eq!(verify(&mut table, &REPLACEMENT), 0x00);
+    }
+
+    #[test]
+    fn verify_key_success_drops_the_entry_and_failure_keeps_it() {
+        let mut table = joined_with_pending_replacement();
+        assert_eq!(verify(&mut table, &[0x77; 16]), 0xAD);
+        assert!(table.install_key(&DEVICE).is_some());
+        assert!(table.has_pending_link_key_for(&DEVICE));
+
+        assert_eq!(verify(&mut table, &REPLACEMENT), 0x00);
+        assert!(table.install_key(&DEVICE).is_none());
+        assert_eq!(table.install_keys().count(), 0);
+        let device = table.device(&DEVICE).unwrap();
+        assert_eq!(device.link_key, REPLACEMENT);
+        assert_eq!(device.key_origin, TrustCenterKeyOrigin::GeneratedUnique);
+        assert_eq!(device.key_attributes, TrustCenterKeyAttributes::Verified);
+
+        // A later association is no longer admitted with the install key.
+        assert_eq!(
+            transported_key(associate(&mut table, policy(), DEVICE)),
+            DEFAULT_TC_LINK_KEY
+        );
+    }
+
+    #[test]
+    fn expiry_drops_the_entry_but_not_the_device_nor_its_replacement() {
+        let mut table = TrustCenterTable::new();
+        table.set_install_key(DEVICE, INSTALL_KEY, 10).unwrap();
+        associate(&mut table, policy(), DEVICE);
+        table
+            .install_generated_trust_center_link_key(DEVICE, REPLACEMENT, 15)
+            .unwrap();
+        // An unused entry of another device counts down as well.
+        table.set_install_key(OTHER, [0x5B; 16], 12).unwrap();
+
+        assert_eq!(table.tick(policy(), 9), TrustCenterAction::None);
+        assert_eq!(table.install_key(&DEVICE).unwrap().remaining_secs, 1);
+        assert_eq!(table.tick(policy(), 1), TrustCenterAction::None);
+        assert!(table.install_key(&DEVICE).is_none());
+        assert_eq!(table.install_key(&OTHER).unwrap().remaining_secs, 2);
+        let device = table.device(&DEVICE).unwrap();
+        assert_eq!(device.link_key, INSTALL_KEY);
+        assert_eq!(
+            device.key_origin,
+            TrustCenterKeyOrigin::ApplicationProvisioned
+        );
+        assert_eq!(device.join_timeout_remaining_secs, 5);
+        assert!(table.has_pending_link_key_for(&DEVICE));
+
+        // The key-exchange deadline still governs the device: removed after
+        // bdbTrustCenterNodeJoinTimeout without Verify-Key, as before.
+        assert!(matches!(
+            table.tick(policy(), 5),
+            TrustCenterAction::RemoveDevice {
+                device_address: DEVICE,
+                ..
+            }
+        ));
+        assert!(table.device(&DEVICE).is_none());
+        assert!(table.install_key(&OTHER).is_none());
+    }
+
+    #[test]
+    fn a_device_removal_keeps_the_entry_for_a_retried_join() {
+        let mut table = TrustCenterTable::new();
+        table.set_install_key(DEVICE, INSTALL_KEY, 600).unwrap();
+        associate(&mut table, policy(), DEVICE);
+        assert!(matches!(
+            table.tick(policy(), policy().join_timeout_secs),
+            TrustCenterAction::RemoveDevice { .. }
+        ));
+        assert!(table.device(&DEVICE).is_none());
+        let entry = table.install_key(&DEVICE).unwrap();
+        assert_eq!(
+            entry.remaining_secs,
+            600 - u32::from(policy().join_timeout_secs)
+        );
+        assert_eq!(
+            transported_key(associate(&mut table, policy(), DEVICE)),
+            INSTALL_KEY
+        );
+    }
+
+    #[test]
+    fn removal_never_touches_an_admitted_device() {
+        let mut table = joined_with_pending_replacement();
+        assert!(table.remove_install_key(&DEVICE));
+        assert!(!table.remove_install_key(&DEVICE));
+        let device = table.device(&DEVICE).unwrap();
+        assert_eq!(device.link_key, INSTALL_KEY);
+        assert!(table.has_pending_link_key_for(&DEVICE));
+        assert_eq!(verify(&mut table, &REPLACEMENT), 0x00);
+    }
+
+    #[test]
+    fn set_adds_replaces_removes_and_validates() {
+        let mut table = TrustCenterTable::new();
+        table.set_install_key(DEVICE, INSTALL_KEY, 600).unwrap();
+        associate(&mut table, policy(), DEVICE);
+        // Replace: new key, new lifetime, not admitted yet.
+        table.set_install_key(DEVICE, [0x6C; 16], 86_400).unwrap();
+        let entry = table.install_key(&DEVICE).unwrap();
+        assert_eq!(
+            (entry.key(), entry.remaining_secs, entry.admitted),
+            (&[0x6C; 16], 86_400, false)
+        );
+        assert_eq!(table.install_keys().count(), 1);
+        // The next association replaces the committed key with the new one.
+        assert_eq!(
+            transported_key(associate(&mut table, policy(), DEVICE)),
+            [0x6C; 16]
+        );
+
+        // Remove (the key is ignored), also when absent.
+        assert_eq!(table.set_install_key(DEVICE, [0; 16], 0), Ok(()));
+        assert!(table.install_key(&DEVICE).is_none());
+        assert_eq!(table.set_install_key(DEVICE, [0; 16], 0), Ok(()));
+        assert_eq!(table.device(&DEVICE).unwrap().link_key, [0x6C; 16]);
+
+        for address in [[0u8; 8], [0xFF; 8]] {
+            for ttl in [0, 600] {
+                assert_eq!(
+                    table.set_install_key(address, INSTALL_KEY, ttl),
+                    Err(TrustCenterError::InvalidAddress)
+                );
+            }
+        }
+        assert_eq!(
+            table.set_install_key(DEVICE, INSTALL_KEY, MAX_INSTALL_KEY_TTL_SECS + 1),
+            Err(TrustCenterError::InvalidInstallKey)
+        );
+        assert_eq!(
+            table.set_install_key(DEVICE, [0; 16], 600),
+            Err(TrustCenterError::InvalidInstallKey)
+        );
+        assert_eq!(table.install_keys().count(), 0);
+    }
+
+    #[test]
+    fn the_table_holds_eight_entries() {
+        assert_eq!(MAX_INSTALL_KEYS, 8);
+        let mut table = TrustCenterTable::new();
+        let address = |index: u8| [0x40, index, 0x3C, 0x3C, 0x3C, 0x3C, 0x3C, 0x3C];
+        for index in 0..8 {
+            table
+                .set_install_key(address(index), [index + 1; 16], 60)
+                .unwrap();
+        }
+        assert_eq!(
+            table.set_install_key(address(8), [0x09; 16], 60),
+            Err(TrustCenterError::InstallKeyTableFull)
+        );
+        // Replacing and removing still work on a full table.
+        table.set_install_key(address(3), [0x33; 16], 90).unwrap();
+        table.set_install_key(address(5), [0; 16], 0).unwrap();
+        table.set_install_key(address(8), [0x09; 16], 60).unwrap();
+        assert_eq!(table.install_keys().count(), 8);
+        assert_eq!(table.install_key(&address(3)).unwrap().key(), &[0x33; 16]);
+        assert!(table.install_key(&address(5)).is_none());
+    }
+
+    #[test]
+    fn install_codes_required_admits_only_install_code_keys() {
+        let mut table = TrustCenterTable::new();
+        assert_eq!(
+            associate(&mut table, required(), DEVICE),
+            TrustCenterAction::RejectedWithoutCommand {
+                device_address: DEVICE
+            }
+        );
+        assert!(table.device(&DEVICE).is_none());
+
+        table.set_install_key(DEVICE, INSTALL_KEY, 60).unwrap();
+        assert_eq!(
+            transported_key(associate(&mut table, required(), DEVICE)),
+            INSTALL_KEY
+        );
+
+        // A key provisioned from an install code (SEC_ADD_INSTALL_CODE)
+        // admits without an entry.
+        table
+            .provision_link_key(OTHER, [0x4E; 16], TrustCenterKeyOrigin::InstallCode)
+            .unwrap();
+        assert_eq!(
+            transported_key(associate(&mut table, required(), OTHER)),
+            [0x4E; 16]
+        );
+    }
+
+    #[test]
+    fn the_whitelist_treats_an_entry_as_listed() {
+        let mut whitelist = policy();
+        whitelist.use_whitelist = true;
+        let mut table = TrustCenterTable::new();
+        assert!(matches!(
+            associate(&mut table, whitelist, DEVICE),
+            TrustCenterAction::RejectedWithoutCommand { .. }
+        ));
+        table.set_install_key(DEVICE, INSTALL_KEY, 60).unwrap();
+        assert_eq!(
+            transported_key(associate(&mut table, whitelist, DEVICE)),
+            INSTALL_KEY
+        );
+        // Joining closed: an entry does not open it.
+        let mut closed = policy();
+        closed.allow_joins = false;
+        assert!(matches!(
+            associate(&mut table, closed, DEVICE),
+            TrustCenterAction::RejectedWithoutCommand { .. }
+        ));
+    }
+
+    #[test]
+    fn an_install_key_replaces_an_older_unique_key() {
+        let mut table = TrustCenterTable::new();
+        associate(&mut table, policy(), DEVICE);
+        table
+            .install_generated_trust_center_link_key(DEVICE, REPLACEMENT, 15)
+            .unwrap();
+        assert_eq!(verify(&mut table, &REPLACEMENT), 0x00);
+        // A voluntary re-key is pending when the device is reset and
+        // joins again with its install code.
+        table
+            .install_generated_trust_center_link_key(DEVICE, [0xB6; 16], 15)
+            .unwrap();
+        table.set_install_key(DEVICE, INSTALL_KEY, 60).unwrap();
+        assert_eq!(
+            associate(&mut table, policy(), DEVICE),
+            TrustCenterAction::TransportNetworkKey {
+                parent_address: PARENT,
+                device_address: DEVICE,
+                device_short_address: ShortAddress(0x1234),
+                link_key: INSTALL_KEY,
+                require_link_key_update: true,
+            }
+        );
+        let device = table.device(&DEVICE).unwrap();
+        assert_eq!(
+            device.key_origin,
+            TrustCenterKeyOrigin::ApplicationProvisioned
+        );
+        assert_eq!(device.key_attributes, TrustCenterKeyAttributes::Provisional);
+        assert!(!table.has_pending_link_key_for(&DEVICE));
+
+        // So does an unknown key (restored without one).
+        table
+            .restore_link_key(
+                OTHER,
+                [0x00; 16],
+                TrustCenterKeyOrigin::Unknown,
+                TrustCenterKeyAttributes::Verified,
+                None,
+            )
+            .unwrap();
+        table.set_install_key(OTHER, [0x4E; 16], 60).unwrap();
+        assert_eq!(
+            transported_key(associate(&mut table, policy(), OTHER)),
+            [0x4E; 16]
+        );
+        assert_eq!(
+            table.device(&OTHER).unwrap().key_origin,
+            TrustCenterKeyOrigin::ApplicationProvisioned
+        );
+    }
+
+    /// An admission entry is a one-time credential: once it is gone (removed
+    /// by the host, expired) the key it left does not admit another
+    /// association while install codes are required, also for a member
+    /// that never verified a unique key. A new entry admits again. Its use
+    /// does not touch the device's membership.
+    #[test]
+    fn a_used_admission_key_admits_no_association_once_its_entry_is_gone() {
+        // A device that never runs the link-key exchange (none required):
+        // its admission key stays its key.
+        let mut codes_only = required();
+        codes_only.require_link_key_update = false;
+        for gone_by_expiry in [false, true] {
+            let mut table = TrustCenterTable::new();
+            table.set_install_key(DEVICE, INSTALL_KEY, 60).unwrap();
+            assert_eq!(
+                transported_key(associate(&mut table, codes_only, DEVICE)),
+                INSTALL_KEY
+            );
+            table.note_network_key_delivered(&DEVICE);
+            if gone_by_expiry {
+                assert_eq!(table.tick(codes_only, 60), TrustCenterAction::None);
+            } else {
+                table.set_install_key(DEVICE, INSTALL_KEY, 0).unwrap();
+            }
+            assert!(table.install_key(&DEVICE).is_none());
+            let member = *table.device(&DEVICE).expect("still a member");
+            assert_eq!(member.link_key, INSTALL_KEY);
+            assert_eq!(
+                member.key_origin,
+                TrustCenterKeyOrigin::ApplicationProvisioned
+            );
+
+            assert_eq!(
+                associate(&mut table, codes_only, DEVICE),
+                TrustCenterAction::RejectedWithoutCommand {
+                    device_address: DEVICE
+                },
+                "the used key is no credential (expiry: {gone_by_expiry})"
+            );
+            table.set_install_key(DEVICE, INSTALL_KEY, 60).unwrap();
+            assert_eq!(
+                transported_key(associate(&mut table, codes_only, DEVICE)),
+                INSTALL_KEY
+            );
+        }
+    }
+
+    /// The one-time rule is for associations only: with install codes
+    /// required, a member admitted by an entry that is gone still rejoins
+    /// under the key the entry left (secured and Trust Center rejoin), as
+    /// does a device with an application-provisioned key; a new association
+    /// of it needs a new entry.
+    #[test]
+    fn a_member_admitted_by_a_used_entry_still_rejoins_with_install_codes_required() {
+        let mut codes_only = required();
+        codes_only.require_link_key_update = false;
+        codes_only.allow_rejoins = false;
+        let mut table = TrustCenterTable::new();
+        table.set_install_key(DEVICE, INSTALL_KEY, 60).unwrap();
+        assert_eq!(
+            transported_key(associate(&mut table, codes_only, DEVICE)),
+            INSTALL_KEY
+        );
+        table.note_network_key_delivered(&DEVICE);
+        table.set_install_key(DEVICE, INSTALL_KEY, 0).unwrap();
+
+        assert_eq!(
+            table
+                .handle_update_device(
+                    codes_only,
+                    update(DEVICE, ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin)
+                )
+                .unwrap(),
+            TrustCenterAction::None,
+            "a secured rejoin keeps the member"
+        );
+        assert_eq!(table.device(&DEVICE).unwrap().link_key, INSTALL_KEY);
+        assert_eq!(
+            transported_key(
+                table
+                    .handle_update_device(
+                        codes_only,
+                        update(
+                            DEVICE,
+                            ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin
+                        )
+                    )
+                    .unwrap()
+            ),
+            INSTALL_KEY,
+            "a Trust Center rejoin gets the network key under its key"
+        );
+        table.note_network_key_delivered(&DEVICE);
+        assert_eq!(
+            associate(&mut table, codes_only, DEVICE),
+            TrustCenterAction::RejectedWithoutCommand {
+                device_address: DEVICE
+            },
+            "an association still needs a new entry"
+        );
+
+        // An application-provisioned key without an entry: rejoins as well.
+        table
+            .provision_link_key(
+                OTHER,
+                [0x5C; 16],
+                TrustCenterKeyOrigin::ApplicationProvisioned,
+            )
+            .unwrap();
+        let mut secured = update(OTHER, ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin);
+        secured.device_short_address = ShortAddress(0x4321);
+        let mut lenient = codes_only;
+        lenient.allow_rejoins = true;
+        assert_eq!(
+            table.handle_update_device(lenient, secured).unwrap(),
+            TrustCenterAction::None
+        );
+        assert_eq!(table.device(&OTHER).unwrap().link_key, [0x5C; 16]);
+        // The well-known key does not.
+        table
+            .provision_link_key(
+                OTHER,
+                DEFAULT_TC_LINK_KEY,
+                TrustCenterKeyOrigin::DefaultGlobal,
+            )
+            .unwrap();
+        assert!(matches!(
+            table.handle_update_device(lenient, secured).unwrap(),
+            TrustCenterAction::RemoveDevice {
+                device_address: OTHER,
+                ..
+            }
+        ));
+    }
+
+    /// An admission whose network key is never delivered (here: the host
+    /// derived a wrong key, so the device cannot decrypt its Transport-Key)
+    /// is removed after the join timeout, also without a required link-key
+    /// exchange and with its entry already gone; nothing admits under the
+    /// key afterwards.
+    #[test]
+    fn an_undelivered_install_key_admission_is_cleaned_up() {
+        let mut table = TrustCenterTable::new();
+        let mut lenient = policy();
+        lenient.require_link_key_update = false;
+        lenient.join_timeout_secs = 15;
+        table.set_install_key(DEVICE, [0x77; 16], 60).unwrap();
+        assert_eq!(
+            transported_key(associate(&mut table, lenient, DEVICE)),
+            [0x77; 16]
+        );
+        table.set_install_key(DEVICE, [0x77; 16], 0).unwrap();
+        assert_eq!(table.tick(lenient, 14), TrustCenterAction::None);
+        assert!(matches!(
+            table.tick(lenient, 1),
+            TrustCenterAction::RemoveDevice {
+                device_address: DEVICE,
+                ..
+            }
+        ));
+        assert!(table.device(&DEVICE).is_none(), "the stale record is gone");
+        let mut strict = lenient;
+        strict.install_codes = TrustCenterInstallCodePolicy::Required;
+        assert_eq!(
+            associate(&mut table, strict, DEVICE),
+            TrustCenterAction::RejectedWithoutCommand {
+                device_address: DEVICE
+            }
+        );
+    }
+
+    #[test]
+    fn rejoins_ignore_the_admission_table() {
+        let mut table = TrustCenterTable::new();
+        associate(&mut table, policy(), DEVICE);
+        table
+            .install_generated_trust_center_link_key(DEVICE, REPLACEMENT, 15)
+            .unwrap();
+        assert_eq!(verify(&mut table, &REPLACEMENT), 0x00);
+        table.set_install_key(DEVICE, INSTALL_KEY, 60).unwrap();
+
+        // A secured rejoin keeps the verified key.
+        assert_eq!(
+            table
+                .handle_update_device(
+                    policy(),
+                    update(DEVICE, ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin)
+                )
+                .unwrap(),
+            TrustCenterAction::None
+        );
+        assert_eq!(table.device(&DEVICE).unwrap().link_key, REPLACEMENT);
+        // A Trust Center rejoin gets the network key under it too.
+        assert_eq!(
+            transported_key(
+                table
+                    .handle_update_device(
+                        policy(),
+                        update(
+                            DEVICE,
+                            ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin
+                        )
+                    )
+                    .unwrap()
+            ),
+            REPLACEMENT
+        );
+        let entry = table.install_key(&DEVICE).unwrap();
+        assert!(!entry.admitted);
+
+        // An unknown device's rejoins are not admitted by an entry.
+        table.set_install_key(OTHER, [0x4E; 16], 60).unwrap();
+        assert_eq!(
+            table
+                .handle_update_device(
+                    policy(),
+                    update(
+                        OTHER,
+                        ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin
+                    )
+                )
+                .unwrap(),
+            TrustCenterAction::RejectedWithoutCommand {
+                device_address: OTHER
+            }
+        );
+        assert!(matches!(
+            table
+                .handle_update_device(
+                    required(),
+                    update(OTHER, ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin)
+                )
+                .unwrap(),
+            TrustCenterAction::RemoveDevice {
+                device_address: OTHER,
+                ..
+            }
+        ));
+        assert!(table.device(&OTHER).is_none());
+        assert!(!table.install_key(&OTHER).unwrap().admitted);
+    }
+
+    #[test]
+    fn clear_drops_every_entry() {
+        let mut table = joined_with_pending_replacement();
+        table.set_install_key(OTHER, [0x4E; 16], 60).unwrap();
+        table.clear();
+        assert_eq!(table.install_keys().count(), 0);
+        assert!(
+            table
+                .install_keys
+                .iter()
+                .all(|entry| *entry == InstallKeyEntry::EMPTY)
+        );
+        assert!(table.device(&DEVICE).is_none());
+    }
+
+    #[test]
+    fn write_into_starts_without_entries() {
+        let mut storage = core::mem::MaybeUninit::<TrustCenterTable>::uninit();
+        unsafe {
+            storage.as_mut_ptr().write_bytes(0xA5, 1);
+            TrustCenterTable::write_into(storage.as_mut_ptr());
+        }
+        let table = unsafe { storage.assume_init_mut() };
+        assert_eq!(table.install_keys().count(), 0);
+        assert!(
+            table
+                .install_keys
+                .iter()
+                .all(|entry| *entry == InstallKeyEntry::EMPTY)
+        );
+        table.set_install_key(DEVICE, INSTALL_KEY, 60).unwrap();
+        assert_eq!(
+            transported_key(associate(table, policy(), DEVICE)),
+            INSTALL_KEY
+        );
+    }
+
+    #[test]
+    fn debug_output_never_shows_the_key() {
+        use core::fmt::Write as _;
+        let mut table = TrustCenterTable::new();
+        table.set_install_key(DEVICE, [0xEE; 16], 60).unwrap();
+        let mut text = heapless::String::<256>::new();
+        write!(text, "{:?}", table.install_key(&DEVICE).unwrap()).unwrap();
+        assert!(text.contains("remaining_secs: 60"), "{text}");
+        assert!(!text.contains("238") && !text.contains("key:"), "{text}");
+    }
+
+    #[test]
+    fn the_admission_table_adds_256_bytes() {
+        assert_eq!(core::mem::size_of::<InstallKeyEntry>(), 32);
+        assert_eq!(
+            core::mem::size_of::<[InstallKeyEntry; MAX_INSTALL_KEYS]>(),
+            256
+        );
     }
 }

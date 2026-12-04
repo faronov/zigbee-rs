@@ -1164,7 +1164,7 @@ Capability bits (`u64`, NCP → host):
 | 20 | `GREEN_POWER_SINK` (combo sink, 7.11) | 21 | `PTA_COEX` (external 802.15.4/Wi-Fi coexistence wired and supported, 11.5) |
 | 22 | `UART_FLOW_CONTROL` (RTS/CTS active on this link) | 23 | `ACTIVE_SCAN` (`NWK_ACTIVE_SCAN`) |
 | 24 | `APS_GROUP_TABLE` (`TBL_READ`/`TBL_STATS` of table `0x0D`, `BKP_EXPORT_BEGIN` flags bit3, `APS_GROUP` restore; 8.5, 9.3–9.5) | 25 | `CHILD_POLL_EVENTS` (`EVT_CHILD_POLL` once the host sets `host_caps` bit4; config `0x000B`; 7.2) |
-| 26 | `ROUTE_RECORD_EVENTS` (the image can report Route Records: `EVT_ROUTE_RECORD` once the host sets `host_caps` bit5, and only while the concentrator runs, config `0x000D` mode ≠ 0; 7.2) | 27 | reserved (install-key admissions, in review) |
+| 26 | `ROUTE_RECORD_EVENTS` (the image can report Route Records: `EVT_ROUTE_RECORD` once the host sets `host_caps` bit5, and only while the concentrator runs, config `0x000D` mode ≠ 0; 7.2) | 27 | `INSTALL_KEYS` (`SEC_SET_INSTALL_KEY`, `NWK_PERMIT_JOIN` flags bit1, capacity 22, DIAG `0x0506`; 7.2, 7.5) |
 | 28–63 | reserved | | |
 
 Capacities (`{u8 id, u32 value}` list):
@@ -1181,7 +1181,8 @@ Capacities (`{u8 id, u32 value}` list):
 | 15 | `gp_sink_table` | 16 | `gp_proxy_table` |
 | 17 | `max_ncp_requests` (outstanding NCP → host requests, default 8) | 18 | `max_tc_devices` (TC-device cache incl. pinned) |
 | 19 | `host_response_bytes` (response budget per endpoint, 5.10) | 20 | `tx_power_min_dbm` (two's-complement `i32`; only with capability bit 18) |
-| 21 | `tx_power_max_dbm` (as 20) | 22–255 | reserved |
+| 21 | `tx_power_max_dbm` (as 20) | 22 | `install_key_table` (`SEC_SET_INSTALL_KEY` entries held at once: 8; 0 without capability bit 27) |
+| 23–255 | reserved | | |
 
 `tx_power_min_dbm` and `tx_power_max_dbm` are the lowest and highest
 `applied_dbm` that `NWK_SET_TX_POWER` can return: the product range
@@ -1295,7 +1296,7 @@ has RTS/CTS wired (`UART_FLOW_CONTROL` capability semantics, 11.5).
 | `0x0102` | `NWK_FORM` | `u32 channel_mask, u16 pan_id (FFFF = random), [8] ext_pan_id (0 = random), [16] network_key (0 = random), u8 key_seq, u8 nwk_update_id, i8 tx_power (0 = keep the current power: the product default, or the last `NWK_SET_TX_POWER` of this power cycle; set exactly 0 dBm with `NWK_SET_TX_POWER` after the formation), u16 nwk_manager` | accepted; `EVT_NETWORK_STATE` follows | E (BDB formation; host-supplied parameters install the network directly on the quietest channel of the mask) |
 | `0x0103` | `NWK_LEAVE_RESET` | `u8 flags (bit0 keep IEEE override, bit1 keep host-endpoint registrations, bit2 announce: broadcast a NWK Leave first)` | — | E (`urgent_local_reset_and_recommission`, with bit2 `urgent_factory_reset_and_recommission`; a new network can follow in the same session). Without bit2 the wipe is local and nothing is transmitted: the routers of a network that hear its coordinator leave drop it from their neighbour and routing tables, which a wipe before a restore or a new formation must not cause. Set bit2 only for an explicit "leave network". Firmware before bit2 always broadcast the Leave and ignores the bit |
 | `0x0104` | `NWK_GET_INFO` | — | `u8 state, u16 pan_id, [8] ext_pan_id, u8 channel, u32 channel_mask, u16 short, [8] ieee, u8 nwk_update_id, u16 nwk_manager, u8 key_seq, u8 security_level, i8 tx_power, u8 stack_profile`. With `state` 1 (formed, not started: after a reboot, before `NWK_INIT`) the fields are the stored network's identity: PAN ID, EPID, channel, update ID and key sequence from NV, `short` 0x0000, `nwk_manager` 0x0000, `tx_power` unknown (Z11). Otherwise `tx_power` is the antenna output the radio is programmed with (as `NWK_SET_TX_POWER.applied_dbm`), `0x7F` while unknown | E |
-| `0x0105` | `NWK_PERMIT_JOIN` | `u8 duration_s, u16 target (0xFFFC all routers + NCP, 0x0000 NCP only, else a router), u8 flags (bit0 TC significance)` | — | E (`nlme_permit_joining`, `mgmt_permit_joining_req`) |
+| `0x0105` | `NWK_PERMIT_JOIN` | `u8 duration_s, u16 target (0xFFFC all routers + NCP, 0x0000 NCP only, else a router), u8 flags (bit0 TC significance, bit1 install codes only)` | — Bit1 needs capability bit 27 (`UNSUPPORTED_COMMAND` without it; firmware before it ignores the bit): see "Install-codes-only joining" in 7.5 | E (`nlme_permit_joining`, `mgmt_permit_joining_req`; bit1 `TrustCenterRuntime::set_install_codes_only`) |
 | `0x0106` | `NWK_ENERGY_SCAN` | `u32 channel_mask, u8 duration_exp, u8 count` | accepted; `EVT_ENERGY_SCAN_RESULT` follows strictly after the response. Works with or without a network. `channel_mask` non-empty within channels 11–26, `duration_exp` ≤ 14, `count` ≥ 1 and at most 60 s in total (`count` × channels × (2^`duration_exp` + 1) × 15.36 ms), else `INVALID_PARAMETER`; `IN_PROGRESS` while a scan runs. Each channel is one MLME-SCAN (ED) of `(2^duration_exp + 1)` superframe periods; the radio returns to the operating channel after each, and the NCP serves the link and the stack between channels. Frames sent to the NCP while it measures another channel are lost (MAC retries, SED polls); hub default `duration_exp` 4, `count` 1: 16 × 261 ms | E (capability bit 9; ESP32, CC26x2 and nRF52840 NCPs) |
 | `0x0107` | `NWK_CHANGE_CHANNEL` | `u8 channel, u8 nwk_update_id (0 = current+1)` | accepted; `EVT_CHANNEL_CHANGED` follows. Needs the network up. The NCP broadcasts `Mgmt_NWK_Update_req{ScanChannels = 1 << channel, ScanDuration 0xFE, update ID}` to `0xFFFD`, commits the channel and update ID to NV (a reboot from then on resumes on the new channel), answers, and tunes the radio `nwkNetworkBroadcastDeliveryTime` (9 s) later; then `EVT_CHANNEL_CHANGED`. The current channel completes at once without a broadcast. `BUSY` while a change is pending; `INVALID_PARAMETER` outside 11–26. Sleepy end devices find the network again by their rejoin scan. | E (ESP32/CC26x2 NCP: broadcast through the data path, `nlme_set_channel`) |
 | `0x0108` | `NWK_SET_TX_POWER` | `i8 dbm` | `i8 applied_dbm`: the antenna output the radio produces, clamped to the product range and rounded down to a radio step (ESP32-H2 −24…+20 dBm, ESP32-C6 −15…+20 dBm, 3 dB steps from the minimum, ESP-IDF `ieee802154_txpower_convert`; EFR32MG24: the RAIL PA table entries, 20 dBm PA −24…+20 dBm in 29 steps, 10 dBm PA −30…+10 dBm in 20 steps, each reported as its RAIL estimate rounded up to whole dBm, so `applied_dbm` ≤ `dbm` and setting `applied_dbm` again selects the same entry; CC2652P7: the TI PA table entries of the board's RF design, standard PA −20…+5 dBm (15 steps) and the +20 dBm PA 14…20 dBm, on RF-BM-2652P4I gateways also its 10 dBm setting 6…10 dBm (a request of 11–13 dBm gets 10 dBm); nRF52840: the `RADIO.TXPOWER` steps −40, −20, −16, −12, −8, −4, 0, +2…+8 dBm, plus the PA gain with a front end; capacities 20/21 give the range). Volatile: kept across `NWK_INIT`, `NWK_LEAVE_RESET` and formations with `tx_power` 0, lost at an NCP reset (the host replays it, 12.4). With or without a network | E (MAC PIB `PhyTransmitPower`; capability bit 18 when the platform knows its steps: ESP32, EFR32MG24, CC26x2 and nRF52840 NCPs) |
@@ -1635,10 +1636,119 @@ Go hub's generic interviewer already do.
 | `0x0408` | `SEC_GET_FRAME_COUNTERS` | — | `u32 nwk_current, u32 nwk_limit, u32 aps_current, u32 aps_limit, u32 stride` | P (reservation exists; global APS counter is N, see 8.4) |
 | `0x0409` | `SEC_DERIVE_EZSP_KEY` | `[8] ieee` | `[16] key` (capability bit 14; export-gated like other keys; `NOT_FOUND` without a restored root) | E (`derive_ezsp_hashed_link_key`) |
 | `0x040A` | `SEC_LOCK_KEY_EXPORT` | `u32 confirm` = `0x4B434F4C` ("LOCK") | — (idempotent; lasts until the next NCP reboot) | N |
+| `0x040B` | `SEC_SET_INSTALL_KEY` | `[8] ieee, [16] key, u32 ttl_s` (`key`: the link key the host derived from the device's install code; `ttl_s` 1..=86400 adds or replaces the entry, 0 removes it) | — `INVALID_PARAMETER`: `ieee` all zero or all `0xFF`, `ttl_s` > 86400, or an all-zero `key` with `ttl_s` ≠ 0 (a removal ignores the key). `NO_SPACE`: 8 entries held (capacity 22). `INVALID_STATE`: no network up. `UNSUPPORTED_COMMAND`: no capability bit 27. Removing an absent entry is `SUCCESS`. See "Install-code admission keys" below | E (`TrustCenterTable::set_install_key`, `TrustCenterRuntime::set_install_key`; capability bit 27; host-tested only) |
 | `0x0480` | `EVT_LINK_KEY_UPDATED` | `[8] ieee, u16 nwk, u8 key_type, u8 attrs (0 provisional, 1 unverified, 2 verified), u8 origin` | event (the host then reads the key with `TBL_WRITEBACK`) | P |
 | `0x0481` | `EVT_KEY_FAILURE` | `[8] ieee, u16 nwk, u8 reason (1 verify failed, 2 request denied, 3 no key, 4 MIC failure burst)` | event | P |
 | `0x0482` | `EVT_NETWORK_KEY_SWITCHED` | `u8 new_seq, u16 req_tid` | event | P |
 | `0x0483` | `EVT_FC_CHECKPOINT` | `u8 domain (1 NWK, 2 APS), u8 key_seq, u32 durable_limit, u32 generation` | event, emitted after every durable reservation commit | N |
+
+**Install-code admission keys** (`SEC_SET_INSTALL_KEY`, capability bit 27).
+A host that keeps a device's install code as a pending code (the embedded
+hub keeps at most 8, for 60 s to 24 h: `faronov/zigbee-rs-hub`
+`docs/install-codes.md`) derives the key from the code (AES-MMO hash, CRC
+checked) and hands it to the Trust Center with a lifetime.
+`SEC_ADD_INSTALL_CODE` (`0x0403`) stays as it is: it provisions the derived
+key durably as the device's Trust Center link key.
+
+- **Admission.** While an entry for `ieee` exists, a MAC association of
+  that device (Update-Device "standard device unsecured join", to the NCP
+  itself or through any router parent) is admitted with the entry's key.
+  The Trust Center makes it the device's committed admission key (origin 3
+  application-provisioned, attributes provisional: unlike a key from
+  `SEC_ADD_INSTALL_CODE`, origin 1, it admits no install-codes-only
+  association once its entry is gone). It replaces any older generated,
+  hashed, unknown or global key, since a device joining with an install
+  code holds only that key. The Transport-Key goes out under the
+  key-transport key derived from it instead of the well-known key. The
+  usual exchange follows unchanged: Request-Key, a replacement key that
+  stays pending until Verify-Key, then commit. `EVT_DEVICE_JOINED` reports
+  the decision as for any join; DIAG `0x0506` counts these admissions.
+- **Lifetime.** The entry stays after the admission, so a retried join uses
+  it again. It is dropped when the device's Verify-Key commits its unique
+  key, when `ttl_s` runs out (the Trust Center's one-second clock), or when
+  the host removes it (`ttl_s` 0). The entry is a one-time credential: once
+  it is gone, the key it left behind does not admit another association
+  while install codes are required (the host adds the code again); the
+  device's membership is not touched: its record, committed key and a
+  replacement awaiting Verify-Key stay, and it rejoins (secured or Trust
+  Center rejoin) under that key also where the Trust Center requires
+  install codes. Only active deadlines remove a
+  device: the key-exchange deadline when the exchange is required, and the
+  network-key delivery deadline of every admission (below). A dropped
+  entry's key is zeroed. A replaced entry has a new key and lifetime and
+  has not admitted anything yet.
+- **Delivery deadline.** Every Transport-Key admission, with or without an
+  entry and whether or not the exchange is required, must be followed by an
+  authenticated frame from the device (its announcement, a Request-Key or
+  a Verify-Key) within `bdbTrustCenterNodeJoinTimeout` (15 s). Until then
+  the network key is sent again every 5 s; at the deadline an admission
+  that has not delivered it ends: the device is removed as for an expired
+  exchange (Remove-Device to a router parent, `EVT_DEVICE_LEFT` removed by
+  the Trust Center). This bounds the resends to a joiner that cannot
+  decrypt its Transport-Key (a wrong host-derived key) or is gone. A
+  member's Trust Center rejoin (a device that had announced itself or
+  verified its key) only stops being sent the key; it stays a member. The
+  deadline is kept in RAM: after an NCP restart a key still to be delivered
+  gets a new, equally long deadline, as a member's if the device has a
+  verified key or its device type is known from an announcement (a
+  member's Trust Center rejoin keeps it); a member that has never
+  announced itself to this Trust Center (restored from a backup) is then
+  treated as a new admission. At most 16 keys (the compact tier;
+  32 at full capacity) await delivery at once: a further association or
+  Trust Center rejoin is denied (`EVT_DEVICE_JOINED` decision 1) until one
+  is delivered or expires, and the device retries; a key restored after a
+  restart without a free deadline is not sent again.
+- **Scope.** Secured rejoins and Trust Center rejoins ignore the table (a
+  rejoining device already shares a key with the Trust Center). An entry
+  does not open joining: the permit-join window still decides. A whitelist
+  policy treats an entry as listed.
+- **RAM only.** Entries are never persisted and never exported. An NCP
+  reset, `NWK_LEAVE_RESET`, a formation, a restore and any other Trust
+  Center table clear drop every entry; the host replays its pending codes
+  after resuming (12.1 step 5).
+- **Logging.** The NCP logs the IEEE and the lifetime of an entry, never
+  the key.
+
+**Install-codes-only joining** (`NWK_PERMIT_JOIN` flags bit1, capability
+bit 27). While a window opened with bit1 is open, the Trust Center admits a
+new join (association) only for a device with an admission entry or a link
+key provisioned from an install code (`SEC_ADD_INSTALL_CODE`). This is the
+install-code policy "required" for associations. A unique key the device
+verified in an earlier membership does not admit an association: an
+associating device is factory new and no longer holds it, so its network
+key would be undecryptable. Nor does the key an earlier admission entry
+left behind (above). No associating device gets the network key under the
+well-known key in such a window. Every other association is refused:
+`EVT_DEVICE_JOINED` decision 1, no Transport-Key. Rejoins are decided as
+outside the window: a rejoin under a verified unique key is admitted, and
+so is a Trust Center rejoin of a member that still holds the well-known
+key (a legacy device that never exchanged its link key), which gets the
+network key under that key, as at any other time. The policy is a volatile
+runtime flag, not a persisted BDB attribute. It ends when joining closes on
+the NCP (expiry or `duration_s` 0) and with an accepted `NWK_PERMIT_JOIN`
+without bit1; an NCP reset or a wipe clears it. It is set before the window
+opens, and stays set until joining closes if opening fails half-way.
+
+Validation: host-tested (zigbee-bdb Trust Center unit tests,
+zigbee-runtime tests, and NCP tests over the in-memory host link with a mock
+MAC, which decrypt the Transport-Key with the key-transport key of the
+install key and not with the well-known key's), and lab-tested on hardware
+with an nRF52840 DK NCP, zigbee-rs-hub as the host and a zigbee-rs
+EFR32MG24 router built with the public Silicon Labs example install code:
+an install-codes-only window refused it without an entry
+(`EVT_DEVICE_JOINED` decision 1, no Transport-Key on air); with its entry
+it joined through a router and, after a factory reset and a new entry,
+directly, the sniffer showing every Transport-Key under the install key's
+key-transport key and none under the well-known key's; Request-Key /
+Verify-Key completed and the host removed the entry on its Device_annce;
+after an NCP reset the host replayed the waiting entry and the window's
+remainder with bit1, which still refused a device without an entry. With
+an entry derived from a different (valid) code, so that the device could
+not decrypt its Transport-Key, each of its associations in an open window
+got three Transport-Key attempts (0, 5 and 10 s) and was removed by the
+Trust Center at the delivery deadline; nothing was sent after the window
+closed. A commercial device with a printed install code has not joined
+yet (gate IK1, 14.6).
 
 **Key export** (decision 3).
 
@@ -1701,7 +1811,10 @@ devices) never do; they keep the default global key. EmberZNet and Z-Stack
 coordinators under Zigbee2MQTT and ZHA admit them.
 
 - **NCP default: not required** (`tc_require_key_exchange` 0, NCP 0.1.5).
-  A device admitted on the global key stays admitted without a deadline.
+  A device admitted on the global key stays admitted without a key-exchange
+  deadline once it has used the network key (its announcement); a joiner
+  that never does is removed after the join timeout (the delivery deadline,
+  7.5 install-code admission keys).
   Firmware before 0.1.5 required the exchange (the BDB default) and
   removed such a device with Remove-Device to its parent about 15 s after
   it joined; the device then rejoined and was removed again.
@@ -1863,6 +1976,7 @@ other kinds above stay reserved until a cheap source exists.
 | `0x0503` | `devices_authorized` | Network key delivered or TCLK verified | all |
 | `0x0504` | `authorization_failures` | TCLK verification failed | all |
 | `0x0505` | `devices_left` | `EVT_DEVICE_LEFT` reports | all |
+| `0x0506` | `install_key_joins` | Of the admitted joins, associations admitted with a `SEC_SET_INSTALL_KEY` admission key (7.5) | all (0 without capability bit 27) |
 | `0x0701`–`0x0705` | queues | APS queue high-water, `BUSY` responses, indications dropped, log records dropped, malformed batches | all |
 | `0x0706` | `child_poll_events` | `EVT_CHILD_POLL` sent (7.2) | all |
 | `0x0707` | `child_polls_coalesced` | Child polls within the child's `child_poll_interval_ms` and with unchanged Frame Pending, not reported | all |
@@ -3646,7 +3760,7 @@ shadow-sink steps of 7.11.
 | `send_packet(packet)` | `APS_DATA_REQUEST`; `BUSY` ⇒ retry with backoff inside the concurrency limit. Wait for `EVT_APS_DATA_CONFIRM` (timeout 10 s mains, which covers the NCP's own APS retries of about 6 s; with `extended_timeout`, which sets `tx_options` bit5, up to 4 × (hold + 1.5 s): about 37 s for a sleepy device behind a router, longer for a long-polling child of the NCP, see 7.3). Non-success ⇒ `DeliveryError`. `packet.source_route` ⇒ relays (zigpy already reverses `device.relays`). ZDO requests to the coordinator itself are answered locally from `DIAG_*`/`NWK_GET_INFO` (7.4). GP sink transmissions are swallowed in NCP-sink mode (7.11 step 4). |
 | `permit_ncp(time_s)` | `NWK_PERMIT_JOIN{target 0x0000}` |
 | `permit(time_s, node)` | `NWK_PERMIT_JOIN{target 0xFFFC or the router}` + `GP_SINK_COMMISSIONING{enter, involve proxies, time_s}` |
-| `permit_with_link_key(node, key, time_s)` | `SEC_ADD_LINK_KEY{temporary}` + permit; or `SEC_ADD_INSTALL_CODE` when the host has a code |
+| `permit_with_link_key(node, key, time_s)` | `SEC_ADD_LINK_KEY{temporary}` + permit; or `SEC_ADD_INSTALL_CODE` when the host has a code; with capability bit 27 `SEC_SET_INSTALL_KEY{node, key, ttl_s ≥ time_s}` + permit (RAM only, nothing to clean up afterwards) |
 | `force_remove(dev)` | `NWK_REMOVE_DEVICE` + `TBL_INVALIDATE`; for a GP device `GP_SINK_REMOVE{send RemoveGPD}` |
 | `add_endpoint(desc)` | `NWK_ADD_ENDPOINT` |
 | `energy_scan(channels, duration_exp, count)` | `NWK_ENERGY_SCAN` → `EVT_ENERGY_SCAN_RESULT` |
@@ -3676,7 +3790,7 @@ transient link loss from zigpy whenever the NCP state can be reconciled:
 | 2. Hold | New `send_packet` calls wait, bounded by zigpy's concurrency limit, within the **resume budget** (default 20 s; 60 s while an NCP firmware update is activating). In-flight requests: after `PEER_RESYNC` they are re-sent with `RETRY` (6.5); after a restart they fail with `DeliveryError("NCP restarted, delivery unknown")`. | — |
 | 3. Reconnect | Reopen the port by stable identity (11.3). Handshake, then `SYS_NEGOTIATE`. A newer firmware is fine; a different major version is not. | `connection_lost` |
 | 4. Reconcile | `EVT_NCP_READY` and `NWK_GET_INFO` must match zigpy's `state.node_info` / `state.network_info`: IEEE, PAN ID, EPID, channel, security level, `nwk_update_id` ≥ known, key sequence ≥ known. `network_state` must be formed (1/2) and `table_epoch` must equal the sidecar's; when formed-down, `NWK_GET_INFO` reports the stored identity (7.2) and `NWK_INIT` follows; NCP images before the Z11 fix report the network only once it is up, so `NWK_INIT` comes first with them. A higher key sequence or update ID (rotation or channel change that completed during the outage) is accepted and copied into zigpy's state. | `connection_lost` (zigpy re-initializes and may restore from backup) |
-| 5. Replay | `NWK_INIT` with checkpoint floors (if not up). Then: `SEC_SET_TC_POLICY`, `NWK_ADD_ENDPOINT` ×n, `NWK_GROUP_MEMBERSHIP`, `NWK_SET_TX_POWER`, `NWK_CONCENTRATOR`, `NWK_SET_MANUFACTURER_CODE`, `GP_SINK_CONFIG`, the open permit-join and GP-commissioning remainders, `SEC_LOCK_KEY_EXPORT` if the user configured the lock, `TBL_SYNC`, and the GP shadow check. | `connection_lost` |
+| 5. Replay | `NWK_INIT` with checkpoint floors (if not up). Then: `SEC_SET_TC_POLICY`, `NWK_ADD_ENDPOINT` ×n, `NWK_GROUP_MEMBERSHIP`, `NWK_SET_TX_POWER`, `NWK_CONCENTRATOR`, `NWK_SET_MANUFACTURER_CODE`, `GP_SINK_CONFIG`, the pending install keys (`SEC_SET_INSTALL_KEY` with their remaining lifetimes), the open permit-join (with flags bit1 if it was install-codes-only) and GP-commissioning remainders, `SEC_LOCK_KEY_EXPORT` if the user configured the lock, `TBL_SYNC`, and the GP shadow check. | `connection_lost` |
 | 6. Release | Resume queued calls. Log the event and increment `state.counters["zrhp"]["ncp_resumed"]`. If the port did not come back within the budget, try the USJ hard reset (11.3) once before giving up. | `connection_lost` |
 
 #### 12.1.1 Notes from the zigpy library (proposals, 2026-11-20)
@@ -3870,7 +3984,7 @@ There is no network path (decision of 2026-11-18).
 | `supportsBackup()` | `BACKUP_RESTORE && KEY_EXPORT && !locked` |
 | `backup(ieeeAddressesInDatabase)` | `BKP_EXPORT_*` merged with the sidecar store, filtered to the IEEE list herdsman passes, converted to herdsman's internal `Models.Backup` |
 | `getNetworkParameters()` | `NWK_GET_INFO` → `{panID, extendedPanID, channel, nwkUpdateID}` |
-| `addInstallCode(ieee, key, hashed)` | `hashed=false` → `SEC_ADD_INSTALL_CODE`; `hashed=true` → `SEC_ADD_LINK_KEY` |
+| `addInstallCode(ieee, key, hashed)` | `hashed=false` → `SEC_ADD_INSTALL_CODE`; `hashed=true` → `SEC_ADD_LINK_KEY`; or, with capability bit 27, the derived key as `SEC_SET_INSTALL_KEY` (RAM only, with a lifetime) |
 | `waitFor(...)` | Host-side matcher on `zclPayload` events |
 | `sendZdo(ieee, nwk, clusterId, payload, disableResponse)` | `APS_DATA_REQUEST` (profile 0, EP 0, payload with the TSN; `hasZdoMessageOverhead = true`), then wait for the `0x8000 \| cluster` indication with the same TSN. Requests to the coordinator itself are answered locally (7.4). |
 | `permitJoin(seconds, networkAddress?)` | `NWK_PERMIT_JOIN{target networkAddress ?? 0xFFFC}` |
@@ -4025,6 +4139,7 @@ flash size at boot:
 | Paging | `HOST_TABLES` set; standalone until the NCP cache fills (8.1) |
 | GP | `NCP_SINK` with the hub as GP shadow (`host_caps` bit3), security level 0x00 |
 | Sleepy devices | `host_caps` bit4 when the NCP announces capability bit 25: on `EVT_CHILD_POLL` the hub marks the device awake and flushes its held frames (7.2, "Child poll events") |
+| Install codes | With capability bit 27: each pending code's derived key as `SEC_SET_INSTALL_KEY` with its remaining lifetime, replayed after an NCP restart; an install-codes-only permit join sets `NWK_PERMIT_JOIN` flags bit1 (7.5) |
 | PTA | `coex_enable` follows the hub's Wi-Fi state (decision N7), re-applied in resume |
 | NCP images | None on the S3. Updates are streamed into `FW_*`; rollback is the H2's A/B slots and bootloader (decision N6, amended 2026-11-18). H2 flash size from `SYS_GET_INFO.flash_size` (decision N4). |
 | Resume | Seamless (12.1 steps). The hub owns EN/BOOT, so after the resume budget it can reset the NCP itself. A ROM-path reflash happens only on an explicit operator request with a supplied image (11.5). |
@@ -4104,7 +4219,7 @@ Controls:
 | `crc32c.json` | Check value + edge inputs | Rust, Go, Python, TypeScript |
 | `cobs.json` | Empty, zeros, 254/255 runs, max frame | Encode **and** decode |
 | `link_frames.json` | RESET_REQ/ACK, DATA (single, batched, RETX\|POLL), ACK, NAK (gap, CRC), credits, keepalive, REJECT, max payload; epoch derivation | Build byte-exact and parse back to fields |
-| `messages.json` | NEGOTIATE, NCP_READY, APS request (plain, source-routed), accept/BUSY, confirm, indication, permit join, joined, route record, install code (+ derived key), FC checkpoint, `EVT_CHILD_POLL` (Frame Pending known and unknown), TBL lookup/writeback, `SEC_LOCK_KEY_EXPORT`, `SYS_SET_UART`, UTF-8 `EVT_LOG_RECORD`, `GP_SINK_CONFIG` (zigpy profile), `GP_SINK_COMMISSIONING`, `EVT_GP_COMMISSIONED` with `R_GP_SINK`, `EVT_GP_FRAME` | Build and parse |
+| `messages.json` | NEGOTIATE, NCP_READY, APS request (plain, source-routed), accept/BUSY, confirm, indication, permit join, joined, route record, install code (+ derived key), install key (`SEC_SET_INSTALL_KEY` add, remove, `NO_SPACE`), install-codes-only permit join, FC checkpoint, `EVT_CHILD_POLL` (Frame Pending known and unknown), TBL lookup/writeback, `SEC_LOCK_KEY_EXPORT`, `SYS_SET_UART`, UTF-8 `EVT_LOG_RECORD`, `GP_SINK_CONFIG` (zigpy profile), `GP_SINK_COMMISSIONING`, `EVT_GP_COMMISSIONED` with `R_GP_SINK`, `EVT_GP_FRAME` | Build and parse |
 | `arq_scenarios.json` | Timed receiver and sender traces (5.9) | State machine with a virtual clock emits exactly the expected frames |
 | `ocb_roundtrip.json` | OCB → records → NCP model (global APS counter) → export → OCB, restore message bytes | Host converters (Go, Python, TypeScript, Rust hub) byte- and JSON-equal |
 | `ocb_z2m_import.json` | Z2M-style backup (unpadded hex, `date`, no TCLK counter) → records with `aps_margin = 2²⁰` | Same |
@@ -4258,6 +4373,7 @@ This is simulation-level evidence, not hardware evidence.
 | H10 | **GP combo on the NCP:** direct and proxy-tunnelled commissioning into the NCP sink with zigpy as shadow, including an unsecured (level-0) FlowerX GP / BGT1 GP; a bidirectional GPD with the NCP as its own TempMaster; Sink Table across an NCP reboot (seamless resume) and across backup/restore. |
 | H11 | **Z2M end to end:** zigbee-herdsman adapter with 10+ real devices; Z2M backup → restore on a fresh NCP. |
 | H12 | **Embedded hub:** S3 hub with a synthetic 2 000-device store (PSRAM budget of 3.4), paging forced by a reduced NCP cache, power cuts during writebacks, store journal recovery. Candidate NCP image that fails its trial (no `FW_CONFIRM`) → the H2 bootloader returns to the previous slot, network state retained; an image larger than the H2 slot refused with `TOO_LARGE` before any erase. Hub app within its slot (3 MiB on 8 MB, 2 944 KiB on the 4 MB development layout). |
+| IK1 | **Install-code admission keys** (capability bit 27): a real device with a printed install code joins with `SEC_SET_INSTALL_KEY` (directly and through a router), the sniffer showing the Transport-Key under the install-code key-transport key and no well-known key on air; Request-Key/Verify-Key completes and the entry is dropped; a retried join after a factory reset reuses the entry; an install-codes-only window refuses a device without an entry; entries replayed by the host after an NCP reset. |
 
 ---
 
