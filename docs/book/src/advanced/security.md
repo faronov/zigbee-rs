@@ -426,13 +426,28 @@ trust_center.set_install_codes_only(true);
 
 While the entry exists, a MAC association of that device is admitted with
 the key: it becomes the device's committed admission key
-(`TrustCenterKeyOrigin::InstallCode`) and the network key is transported
-under it. The entry is kept separate from the committed keys and from any
-replacement key awaiting Verify-Key. It is dropped when Verify-Key commits
-the device's unique key, when it expires (counted down by
+(`TrustCenterKeyOrigin::ApplicationProvisioned`) and the network key is
+transported under it. The entry is kept separate from the committed keys and
+from any replacement key awaiting Verify-Key. It is dropped when Verify-Key
+commits the device's unique key, when it expires (counted down by
 `TrustCenterTable::tick`), when it is removed, or when the table is cleared;
 none of these removes or changes an admitted device. Secured and Trust
-Center rejoins ignore it. Host-tested only.
+Center rejoins ignore it.
+
+The entry is a one-time credential for associations: once it is gone, the
+key it left admits no further association while install codes are required
+(`TrustCenterInstallCodePolicy::Required`, or the install-codes-only window).
+The member it admitted keeps the key for its frames and its rejoins: with
+install codes required, a secured or Trust Center rejoin is admitted under an
+install-code, application-provisioned or verified unique key, never under the
+well-known key.
+
+Every Transport-Key admission has a delivery deadline of
+`bdbTrustCenterNodeJoinTimeout`: if no authenticated frame from the device
+follows, a new admission is removed and a member's Trust Center rejoin only
+stops being sent the key. At most `MAX_NETWORK_KEY_DELIVERIES` deliveries run
+at once; a further admission is refused and the device retries. Host-tested,
+and lab-tested over ZRHP (`host-protocol.md` 7.5).
 
 ---
 

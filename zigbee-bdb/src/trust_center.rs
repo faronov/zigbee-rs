@@ -1073,6 +1073,14 @@ impl TrustCenterTable {
             .ok_or(TrustCenterError::DeviceTableFull)
     }
 
+    /// The install-code policy for a rejoin (secured or Trust Center): with
+    /// install codes required, the device must hold a key that is not the
+    /// well-known one: provisioned from its install code, verified as a
+    /// unique key, or provisioned by the application, which includes the
+    /// key an admission entry left ([`Self::set_install_key`]): the entry is
+    /// a one-time credential for an association
+    /// ([`Self::install_code_policy_allows_association`]), but the member it
+    /// admitted keeps its key for its frames and rejoins.
     fn install_code_policy_allows_admission(
         &self,
         policy: TrustCenterPolicy,
@@ -1080,8 +1088,11 @@ impl TrustCenterTable {
     ) -> bool {
         policy.install_codes != TrustCenterInstallCodePolicy::Required
             || self.device(address).is_some_and(|device| {
-                device.key_origin == TrustCenterKeyOrigin::InstallCode
-                    || device.has_verified_replacement_key()
+                matches!(
+                    device.key_origin,
+                    TrustCenterKeyOrigin::InstallCode
+                        | TrustCenterKeyOrigin::ApplicationProvisioned
+                ) || device.has_verified_replacement_key()
             })
     }
 
@@ -3480,6 +3491,94 @@ mod install_key_tests {
                 INSTALL_KEY
             );
         }
+    }
+
+    /// The one-time rule is for associations only: with install codes
+    /// required, a member admitted by an entry that is gone still rejoins
+    /// under the key the entry left (secured and Trust Center rejoin), as
+    /// does a device with an application-provisioned key; a new association
+    /// of it needs a new entry.
+    #[test]
+    fn a_member_admitted_by_a_used_entry_still_rejoins_with_install_codes_required() {
+        let mut codes_only = required();
+        codes_only.require_link_key_update = false;
+        codes_only.allow_rejoins = false;
+        let mut table = TrustCenterTable::new();
+        table.set_install_key(DEVICE, INSTALL_KEY, 60).unwrap();
+        assert_eq!(
+            transported_key(associate(&mut table, codes_only, DEVICE)),
+            INSTALL_KEY
+        );
+        table.note_network_key_delivered(&DEVICE);
+        table.set_install_key(DEVICE, INSTALL_KEY, 0).unwrap();
+
+        assert_eq!(
+            table
+                .handle_update_device(
+                    codes_only,
+                    update(DEVICE, ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin)
+                )
+                .unwrap(),
+            TrustCenterAction::None,
+            "a secured rejoin keeps the member"
+        );
+        assert_eq!(table.device(&DEVICE).unwrap().link_key, INSTALL_KEY);
+        assert_eq!(
+            transported_key(
+                table
+                    .handle_update_device(
+                        codes_only,
+                        update(
+                            DEVICE,
+                            ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin
+                        )
+                    )
+                    .unwrap()
+            ),
+            INSTALL_KEY,
+            "a Trust Center rejoin gets the network key under its key"
+        );
+        table.note_network_key_delivered(&DEVICE);
+        assert_eq!(
+            associate(&mut table, codes_only, DEVICE),
+            TrustCenterAction::RejectedWithoutCommand {
+                device_address: DEVICE
+            },
+            "an association still needs a new entry"
+        );
+
+        // An application-provisioned key without an entry: rejoins as well.
+        table
+            .provision_link_key(
+                OTHER,
+                [0x5C; 16],
+                TrustCenterKeyOrigin::ApplicationProvisioned,
+            )
+            .unwrap();
+        let mut secured = update(OTHER, ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin);
+        secured.device_short_address = ShortAddress(0x4321);
+        let mut lenient = codes_only;
+        lenient.allow_rejoins = true;
+        assert_eq!(
+            table.handle_update_device(lenient, secured).unwrap(),
+            TrustCenterAction::None
+        );
+        assert_eq!(table.device(&OTHER).unwrap().link_key, [0x5C; 16]);
+        // The well-known key does not.
+        table
+            .provision_link_key(
+                OTHER,
+                DEFAULT_TC_LINK_KEY,
+                TrustCenterKeyOrigin::DefaultGlobal,
+            )
+            .unwrap();
+        assert!(matches!(
+            table.handle_update_device(lenient, secured).unwrap(),
+            TrustCenterAction::RemoveDevice {
+                device_address: OTHER,
+                ..
+            }
+        ));
     }
 
     /// An admission whose network key is never delivered (here: the host

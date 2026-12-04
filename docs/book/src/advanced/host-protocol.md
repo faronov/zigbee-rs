@@ -1670,7 +1670,9 @@ key durably as the device's Trust Center link key.
   it is gone, the key it left behind does not admit another association
   while install codes are required (the host adds the code again); the
   device's membership is not touched: its record, committed key and a
-  replacement awaiting Verify-Key stay. Only active deadlines remove a
+  replacement awaiting Verify-Key stay, and it rejoins (secured or Trust
+  Center rejoin) under that key also where the Trust Center requires
+  install codes. Only active deadlines remove a
   device: the key-exchange deadline when the exchange is required, and the
   network-key delivery deadline of every admission (below). A dropped
   entry's key is zeroed. A replaced entry has a new key and lifetime and
@@ -1687,7 +1689,11 @@ key durably as the device's Trust Center link key.
   member's Trust Center rejoin (a device that had announced itself or
   verified its key) only stops being sent the key; it stays a member. The
   deadline is kept in RAM: after an NCP restart a key still to be delivered
-  gets a new, equally long deadline. At most 16 keys (the compact tier;
+  gets a new, equally long deadline, as a member's if the device has a
+  verified key or its device type is known from an announcement (a
+  member's Trust Center rejoin keeps it); a member that has never
+  announced itself to this Trust Center (restored from a backup) is then
+  treated as a new admission. At most 16 keys (the compact tier;
   32 at full capacity) await delivery at once: a further association or
   Trust Center rejoin is denied (`EVT_DEVICE_JOINED` decision 1) until one
   is delivered or expires, and the device retries; a key restored after a
