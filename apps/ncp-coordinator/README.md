@@ -48,15 +48,20 @@ composition; this crate has no board, product or vendor dependency.
   layer sends the MTORRs (network start, period, repairs on route errors,
   delivery failures and Route Record misses, the latter at most one per
   maximum interval), stores Route Records and
-  source-routes the unicasts the NCP originates. Host-tested over the link
-  (coordinator → router → router → end device); not yet soaked on
-  hardware.
+  source-routes the unicasts the NCP originates. Turning it off forgets
+  the source routes. Host-tested over the link (coordinator → router →
+  router → end device); lab-tested on an nRF52840 NCP with two zigbee-rs
+  routers and a sleepy end device behind one of them (12 h, plus 3 h with
+  the final repair policy). Low-RAM mode and paths of more than one
+  router relay are not yet run on hardware.
 * Route Record events (capability bit 26, `src/route_record.rs`): for a
   host that sets `host_caps` bit5, `EVT_ROUTE_RECORD` for each accepted
   Route Record, at most one per device per discovery period unless its path
   changed (the NWK layer keeps the report time in the source-route entry),
   within a global budget (16, then 10/s); counters `0x070B`–`0x070D`.
-  Host-tested only.
+  Only while the concentrator runs (config 0x000D mode ≠ 0): a
+  coordinator that is no concentrator drops Route Records. Host-tested,
+  and lab-tested for 3 h in the concentrator setup above.
 * NWK: `NWK_INIT` (resume; host frame-counter floors raise the durable
   reservations first), `NWK_FORM` (NCP-chosen identity through BDB, or a
   host-supplied PAN ID/EPID/key/key_seq/update ID/manager/TX power on the
@@ -81,7 +86,11 @@ composition; this crate has no board, product or vendor dependency.
   association of that device gets the network key under its install key;
   dropped at its Verify-Key, expiry, removal, reset, wipe, formation or
   restore; the host replays them; DIAG `0x0506` counts these joins;
-  host-tested only); one global outgoing APS counter.
+  lab-tested with an nRF52840 NCP and a zigbee-rs router built with the
+  public example install code; no commercial install-code device yet).
+  Every Transport-Key admission has a delivery deadline of
+  `bdbTrustCenterNodeJoinTimeout` (at most 16, or 32 at full capacity, at
+  once). One global outgoing APS counter.
 * TABLES (standalone mode, 8.1): `TBL_READ`/`TBL_STATS` of the DEVICE table
   (Trust Center records and children) and of the APS group table (`0x0D`,
   read-only, capability `APS_GROUP_TABLE`), `TBL_PUSH` (unique TCLK
