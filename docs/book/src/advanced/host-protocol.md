@@ -1690,10 +1690,12 @@ key durably as the device's Trust Center link key.
   verified its key) only stops being sent the key; it stays a member. The
   deadline is kept in RAM: after an NCP restart a key still to be delivered
   gets a new, equally long deadline, as a member's if the device has a
-  verified key or its device type is known from an announcement (a
-  member's Trust Center rejoin keeps it); a member that has never
-  announced itself to this Trust Center (restored from a backup) is then
-  treated as a new admission. At most 16 keys (the compact tier;
+  verified key or its device type is known: from an announcement (a
+  member's Trust Center rejoin keeps it) or, for a child of the NCP
+  restored from a backup (`BKP_RESTORE_*` with its child block), from the
+  restored child table. A restored device that is no child of the NCP,
+  has not announced itself since and holds a key that is not verified is
+  then treated as a new admission. At most 16 keys (the compact tier;
   32 at full capacity) await delivery at once: a further association or
   Trust Center rejoin is denied (`EVT_DEVICE_JOINED` decision 1) until one
   is delivered or expires, and the device retries; a key restored after a

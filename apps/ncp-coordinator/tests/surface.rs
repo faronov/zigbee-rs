@@ -3398,6 +3398,101 @@ macro_rules! reboot {
     }};
 }
 
+/// A child of the NCP restored from a backup with a key that is not
+/// verified (provisional install-code key) gets its device type from its
+/// child block in the Trust Center record: the type an announcement would
+/// have given, which makes it a member if a restart interrupts the network
+/// key of its first Trust Center rejoin. A restored device that is no child
+/// gets none.
+#[test]
+fn a_restored_child_has_its_device_type_on_the_trust_center() {
+    use zigbee_runtime::trust_center_store::TrustCenterDeviceStore as _;
+    const ROUTER_CHILD: [u8; 8] = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
+    const BEHIND_ROUTER: [u8; 8] = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38];
+    let provisional = |key: u8| {
+        Some(LinkBlock {
+            key: [key; 16],
+            key_seq: 0,
+            attrs: 0,
+            origin: 1,
+            tx_counter: 0,
+            rx_floor: 0,
+        })
+    };
+    let device = |ieee, nwk, child: Option<u8>, key| {
+        tlv(&Record::Device(DeviceRecord {
+            ieee: Ieee(ieee),
+            nwk,
+            flags: 0,
+            child: child.map(|capability| zigbee_zrhp::records::ChildInfo {
+                capability,
+                timeout_exp: 8,
+            }),
+            link: provisional(key),
+        }))
+    };
+    let mut security = RamSecurityStateStore::new();
+    let mut children = RamChildTableStore::new();
+    let mut trust_center = RamTrustCenterDeviceStore::new();
+    reboot!(
+        security,
+        children,
+        trust_center,
+        |ncp, host, port, platform, pipe, log, now| {
+            let form = host.request(&form_request(0x5EA7, 1 << 15));
+            exchange(
+                &mut ncp,
+                &mut host,
+                &mut port,
+                &mut platform,
+                &mut pipe,
+                &log,
+                &mut now,
+            );
+            assert_eq!(host.response(form).status(), 0);
+            let stream = export_stream(
+                &mut ncp,
+                &mut host,
+                &mut port,
+                &mut platform,
+                &mut pipe,
+                &log,
+                &mut now,
+            );
+            let commit = restore_stream(
+                &mut ncp,
+                &mut host,
+                &mut port,
+                &mut platform,
+                &mut pipe,
+                &log,
+                &mut now,
+                &stream,
+                &[
+                    // A sleepy end device and a router, children of the NCP.
+                    device(DEVICE_IEEE, 0x4C21, Some(0x80), 0x61),
+                    device(ROUTER_CHILD, 0x4C22, Some(0x8E), 0x62),
+                    // A device behind a router.
+                    device(BEHIND_ROUTER, 0x4C23, None, 0x63),
+                ],
+            );
+            assert_eq!((commit.children, commit.link_keys_on_ncp), (2, 3));
+        }
+    );
+    let stored = trust_center
+        .load()
+        .unwrap()
+        .expect("a durable Trust Center");
+    let is_router = |ieee| stored.device(&ieee).map(|device| device.is_router);
+    assert_eq!(is_router(DEVICE_IEEE), Some(Some(false)));
+    assert_eq!(is_router(ROUTER_CHILD), Some(Some(true)));
+    assert_eq!(is_router(BEHIND_ROUTER), Some(None), "no child: unknown");
+    assert_eq!(
+        stored.device(&DEVICE_IEEE).unwrap().device.key_attributes,
+        zigbee_bdb::trust_center::TrustCenterKeyAttributes::Provisional
+    );
+}
+
 /// After a reboot the NCP reloads its children from the durable child
 /// table. A child restored with an undefined timeout was persisted with
 /// the default and ages out with it, a child with a known timeout ages out

@@ -626,7 +626,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         };
         self.table
             .restore_link_key(address, key, origin, attributes, location)?;
-        self.upsert_table_device(device, &address, false)
+        let child_type = restored_child_type(device, &address, location);
+        self.upsert_table_device_typed(device, &address, false, child_type)
     }
 
     /// Forget a device at the host's request (`TBL_INVALIDATE`, spec 8.3
@@ -778,13 +779,16 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             // A network key still to be delivered gets its deadline again
             // (the table keeps it in RAM only): a whole join timeout from
             // the restart, then the admission ends as without the restart.
-            // A device with a verified key, or one that announced itself in
-            // its membership (its device type is known; a member's Trust
-            // Center rejoin keeps it, see `upsert_table_device`), is a
-            // member: it only stops being sent it. A new admission has no
-            // known type and is removed at the deadline. (A member that has
-            // never announced itself to this Trust Center, e.g. one restored
-            // from a backup, counts as a new admission here.)
+            // A device with a verified key, or one whose device type is
+            // known, is a member: it only stops being sent it. The type is
+            // known from its announcement in its membership (a member's
+            // Trust Center rejoin keeps it, see `upsert_table_device`) or,
+            // for a child of this node restored from a backup, from the
+            // restored child table (`restored_child_type`). A new admission
+            // has no known type and is removed at the deadline. (A restored
+            // device that is no child of this node and has not announced
+            // itself yet, with a key that is not verified, counts as a new
+            // admission here.)
             // Without a free place the key is not sent again
             // ([`Self::resume_network_key`] ends the intent).
             if stored.network_key_pending {
@@ -2289,6 +2293,19 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         address: &IeeeAddress,
         network_key_pending: bool,
     ) -> Result<(), TrustCenterRuntimeError> {
+        self.upsert_table_device_typed(device, address, network_key_pending, None)
+    }
+
+    /// [`Self::upsert_table_device`] with the device type known from
+    /// elsewhere than an announcement (`known_type`: a restored child's,
+    /// [`restored_child_type`]), kept where no announced type is stored.
+    fn upsert_table_device_typed<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        address: &IeeeAddress,
+        network_key_pending: bool,
+        known_type: Option<bool>,
+    ) -> Result<(), TrustCenterRuntimeError> {
         if self.table.device(address).is_some_and(needs_private_key) {
             // Every path draws the private key before registering; a zero
             // key here would be a known one: drop the entry rather than keep
@@ -2331,6 +2348,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             // whose expired delivery only ends the resends.
             if network_key_pending && !self.table.network_key_delivery_for_member(address) {
                 stored.is_router = None;
+            } else if stored.is_router.is_none() {
+                stored.is_router = known_type;
             }
         } else if let Err(error) = state.upsert(PersistentTrustCenterDevice {
             device: table_device,
@@ -2342,7 +2361,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             confirm_key_pending: None,
             removal_pending: false,
             new_network_key_delivered: false,
-            is_router: None,
+            is_router: known_type,
             pending_link_key: None,
         }) {
             // The device is pushed before validation: drop it on a refusal.
@@ -3109,6 +3128,31 @@ fn reserve_end(start: u32) -> Result<u32, TrustCenterRuntimeError> {
         .ok_or(TrustCenterRuntimeError::CounterExhausted)
 }
 
+/// The device type of a restored child of this node, from the restored
+/// child table (`location` names this node as its parent and the NWK holds
+/// it as an authenticated child). It stands in for the type a Device_annce
+/// would have taught the Trust Center: a restored member that has not
+/// announced itself yet still counts as a member when a restart interrupts
+/// the network-key delivery of its Trust Center rejoin
+/// ([`TrustCenterRuntime::restore_before_replay`]). `None` for any other
+/// device (its type is unknown until it announces itself).
+fn restored_child_type<M: MacDriver>(
+    device: &ZigbeeDevice<M>,
+    address: &IeeeAddress,
+    location: Option<(IeeeAddress, ShortAddress)>,
+) -> Option<bool> {
+    let nwk = device.aps().nwk();
+    location
+        .filter(|(parent, _)| *parent == nwk.nib().ieee_address)
+        .and_then(|_| {
+            nwk.neighbor_table().children().find(|entry| {
+                entry.ieee_address == *address
+                    && entry.relationship == zigbee_nwk::neighbor::Relationship::Child
+            })
+        })
+        .map(|entry| entry.device_type == zigbee_nwk::neighbor::NeighborDeviceType::Router)
+}
+
 /// A device with an unknown key still gets an APS entry, under its private
 /// key: without one, APS would fall back to the default global key for it
 /// in both directions.
@@ -3480,6 +3524,113 @@ mod tests {
             assert!(
                 device.mac().tx_history().is_empty(),
                 "restart {restart}: nothing is resent afterwards"
+            );
+        }
+    }
+
+    /// A child of this node restored from a backup with a key that is not
+    /// verified (here the well-known one of a legacy device) has not
+    /// announced itself to this Trust Center: the restored child table gives
+    /// its device type. When its first rejoin after the restore is a Trust
+    /// Center rejoin and the coordinator restarts before it uses the key, it
+    /// stays a member: the resends end, its record and key stay.
+    #[test]
+    fn a_restored_child_rejoining_across_a_restart_stays_a_member() {
+        for restart in [false, true] {
+            let (mut device, mut security_store) = coordinator_with_security_store();
+            lenient(&mut device);
+            device
+                .bdb_mut()
+                .attributes_mut()
+                .trust_center_node_join_timeout = 15;
+            let short = ShortAddress(0x4C21);
+            restore_child_at(&mut device, CHILD_A, short);
+            let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+            block_on(runtime.initialize(&mut device)).unwrap();
+            runtime
+                .restore_link_key(
+                    &mut device,
+                    CHILD_A,
+                    DEFAULT_TC_LINK_KEY,
+                    zigbee_bdb::trust_center::TrustCenterKeyOrigin::DefaultGlobal,
+                    zigbee_bdb::trust_center::TrustCenterKeyAttributes::Provisional,
+                    Some((TC, short)),
+                )
+                .unwrap();
+            let restored = *runtime.live_state().unwrap().device(&CHILD_A).unwrap();
+            assert_eq!(
+                restored.is_router,
+                Some(false),
+                "the restored child table's type (an end device)"
+            );
+            // A device that is no child of this node gets no type.
+            runtime
+                .restore_link_key(
+                    &mut device,
+                    CHILD_B,
+                    DEFAULT_TC_LINK_KEY,
+                    zigbee_bdb::trust_center::TrustCenterKeyOrigin::DefaultGlobal,
+                    zigbee_bdb::trust_center::TrustCenterKeyAttributes::Provisional,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                runtime
+                    .live_state()
+                    .unwrap()
+                    .device(&CHILD_B)
+                    .unwrap()
+                    .is_router,
+                None
+            );
+
+            block_on(runtime.handle_indication(
+                &mut device,
+                ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                    source_address: TC,
+                    device_address: CHILD_A,
+                    device_short_address: short,
+                    status: ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin,
+                }),
+            ))
+            .unwrap();
+            assert!(runtime.table().network_key_delivery_for_member(&CHILD_A));
+            let (mut device, mut runtime) = if restart {
+                run_seconds(&mut runtime, &mut device, 3);
+                let saved = runtime.store_mut().load().unwrap().unwrap();
+                let mut reboot_store = RamTrustCenterDeviceStore::new();
+                reboot_store.store(&saved).unwrap();
+                let mut rebooted = restored_coordinator(&mut security_store);
+                lenient(&mut rebooted);
+                rebooted
+                    .bdb_mut()
+                    .attributes_mut()
+                    .trust_center_node_join_timeout = 15;
+                restore_child_at(&mut rebooted, CHILD_A, short);
+                let mut runtime = TrustCenterRuntime::new(reboot_store);
+                block_on(runtime.initialize(&mut rebooted)).unwrap();
+                assert!(
+                    runtime.table().network_key_delivery_for_member(&CHILD_A),
+                    "re-armed as a member"
+                );
+                (rebooted, runtime)
+            } else {
+                (device, runtime)
+            };
+            run_seconds(&mut runtime, &mut device, 60);
+            let kept = *runtime
+                .live_state()
+                .unwrap()
+                .device(&CHILD_A)
+                .unwrap_or_else(|| panic!("restart {restart}: the restored child was removed"));
+            assert!(
+                !kept.network_key_pending && !kept.removal_pending,
+                "restart {restart}"
+            );
+            assert_eq!(kept.device.link_key, DEFAULT_TC_LINK_KEY);
+            assert!(
+                runtime.table().device(&CHILD_A).is_some(),
+                "restart {restart}"
             );
         }
     }
