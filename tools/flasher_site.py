@@ -31,8 +31,10 @@ the erase manifest alone (`erase_only` in releases.json; the page forces
 the erase and keeps its backup advice), its USB lines erase the chip after
 the backup. A release with a compatibility passport (`compat-passport.json`, zigbee-rs-hub releases
 after 0.5.0: per image its updater's trust, its backends with their evidence level, the ways back)
-has it checked against the release's `SHA256SUMS` and its manifest, and each board gets its image's
-entry (`passport`), which the page shows before the install; releases without one say so. `resolve` decides
+has it checked against the release's `SHA256SUMS` (a mismatch leaves the release off the site, with a
+warning: its assets cannot be trusted) and read against its manifest (one this tool cannot read is
+left out, the release stays, `passport_error` says why); each board gets its image's entry
+(`passport`), which the page shows before the install; releases without one say so. `resolve` decides
 whether the site must be rebuilt (the release set changed) and on which base
 (the revision and CI run of the live site); `live` prints the live base.
 """
@@ -62,11 +64,14 @@ DEFAULT_KEEP = 5
 SITE = "https://faronov.github.io/zigbee-rs/"
 # The compatibility passport of a hub release (zigbee-rs-hub tools/passport.py).
 PASSPORT = "compat-passport.json"
-PASSPORT_LEVELS = ("built", "simulated", "field-reported", "hil-qualified")
 
 
 class SiteError(Exception):
     pass
+
+
+class PassportUnreadable(SiteError):
+    """A passport that matches SHA256SUMS but not the shape this tool reads (a newer format)."""
 
 
 def http_get(url: str, *, api: bool = False, attempts: int = 4) -> bytes:
@@ -171,31 +176,35 @@ def sha256sums(text: str) -> dict[str, str]:
 
 
 def validate_passport(passport: dict, manifest: dict, tag: str) -> None:
-    """A passport of this release, for its boards, in the shape the page reads."""
-    if passport.get("schema") != 1 or passport.get("tag") != tag or passport.get("commit") != manifest["commit"]:
-        raise SiteError(f"{tag}: {PASSPORT} is not this release's (schema, tag or commit)")
+    """A passport of this release, for its boards, in the shape the page reads (an evidence level it
+    does not know is shown as it is)."""
+    if passport.get("schema") != 1:
+        raise PassportUnreadable(f"{tag}: {PASSPORT} schema {passport.get('schema')!r}, this tool reads 1")
+    if passport.get("tag") != tag or passport.get("commit") != manifest["commit"]:
+        raise SiteError(f"{tag}: {PASSPORT} is another release's (tag or commit)")
     if passport.get("release_signature") not in ("signed", "unsigned"):
-        raise SiteError(f"{tag}: {PASSPORT} release_signature must be signed or unsigned")
+        raise PassportUnreadable(f"{tag}: {PASSPORT} release_signature must be signed or unsigned")
     boards = {b["id"] for b in manifest["boards"]}
     images = passport.get("images")
     if not isinstance(images, list):
-        raise SiteError(f"{tag}: {PASSPORT} has no images")
+        raise PassportUnreadable(f"{tag}: {PASSPORT} has no images")
     for image in images:
         what = f"{tag}/{image.get('board')}: {PASSPORT}"
         if image.get("board") not in boards:
             raise SiteError(f"{what}: no such board in the release")
         updater = image.get("updater") or {}
         if not isinstance(updater.get("kind"), str) or not isinstance(updater.get("trust"), str):
-            raise SiteError(f"{what}: updater needs kind and trust")
+            raise PassportUnreadable(f"{what}: updater needs kind and trust")
         backends = image.get("backends")
         if not isinstance(backends, list) or not backends:
-            raise SiteError(f"{what}: no backends")
+            raise PassportUnreadable(f"{what}: no backends")
         for backend in backends:
-            if (backend.get("evidence") or {}).get("level") not in PASSPORT_LEVELS:
-                raise SiteError(f"{what}: evidence level of {backend.get('backend')!r}")
+            level = (backend.get("evidence") or {}).get("level")
+            if not isinstance(level, str) or not level:
+                raise PassportUnreadable(f"{what}: evidence level of {backend.get('backend')!r}")
         for path in image.get("recovery") or []:
             if not isinstance(path.get("available"), bool) or not isinstance(path.get("how"), str):
-                raise SiteError(f"{what}: recovery entries need available and how")
+                raise PassportUnreadable(f"{what}: recovery entries need available and how")
 
 
 def fetch_passport(release: dict, manifest: dict) -> dict | None:
@@ -214,7 +223,7 @@ def fetch_passport(release: dict, manifest: dict) -> dict | None:
     try:
         passport = json.loads(raw)
     except json.JSONDecodeError as error:
-        raise SiteError(f"{tag}: {PASSPORT}: {error}") from error
+        raise PassportUnreadable(f"{tag}: {PASSPORT}: {error}") from error
     validate_passport(passport, manifest, tag)
     return passport
 
@@ -334,13 +343,22 @@ def cmd_fetch(args: argparse.Namespace) -> None:
         if manifest is None:
             print(f"skip {repo} {tag}: no release-manifest.json", file=sys.stderr)
             continue
+        passport, passport_error = None, None
+        try:
+            passport = fetch_passport(release, manifest)
+        except PassportUnreadable as error:
+            passport_error = str(error)
+            print(f"warning: {passport_error}; {tag} is listed without its passport", file=sys.stderr)
+        except SiteError as error:
+            # SHA256SUMS or the release itself disagree with it: nothing of this release is served.
+            print(f"skip {repo} {tag}: {error}", file=sys.stderr)
+            continue
+        passports = {image["board"]: image for image in (passport or {}).get("images", [])}
         entries.append((repo, tag, hashlib.sha256(raw).hexdigest()))
         directory = out / "releases" / tag
         directory.mkdir()
         boards = []
         downloads = {a["name"]: a["browser_download_url"] for a in release["assets"]}
-        passport = fetch_passport(release, manifest)
-        passports = {image["board"]: image for image in (passport or {}).get("images", [])}
         for board in manifest["boards"]:
             manifests = {}
             if not web_install(board):
@@ -400,6 +418,7 @@ def cmd_fetch(args: argparse.Namespace) -> None:
                 "release_gates": passport.get("release_gates"),
                 "download": downloads.get(PASSPORT),
             },
+            "passport_error": passport_error,
             "boards": boards,
         })
     index = {

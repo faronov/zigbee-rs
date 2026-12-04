@@ -43,9 +43,11 @@ before anything is written:
   whether the last nightly fuzz run was clean, crashed or did not run.
 
 `flasher_site.py fetch` checks the passport against the release's
-`SHA256SUMS` and its manifest (tag, commit, board IDs) and refuses the
-release otherwise; a hub release without one (0.5.0 and earlier) shows that
-it has none.
+`SHA256SUMS` and its manifest (tag, commit, board IDs): a mismatch leaves
+that release off the site (the other releases are served). A passport in a
+format the tool does not read (a newer schema) leaves the release listed
+without it, and the page says so; a hub release without one (0.5.0 and
+earlier) shows that it has none.
 
 ## Boards listed without an install button
 

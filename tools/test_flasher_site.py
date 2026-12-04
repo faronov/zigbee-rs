@@ -293,18 +293,33 @@ eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: connecting to \\"home\\"\\r\
         _, index = self.fetch([hub_release_with_dongle("ncp-v0.5.0", "0.5.0", published="2026-12-03T10:00:00Z")])
         self.assertIsNone(index["products"][0]["releases"][0]["passport"])
 
-    def test_a_tampered_or_foreign_passport_is_refused(self):
-        with self.assertRaisesRegex(SITE.SiteError, "does not match SHA256SUMS"):
-            self.fetch([hub_release_with_passport("ncp-v0.6.0", "0.6.0", published="2026-12-05T10:00:00Z", tamper=True)])
-        with self.assertRaisesRegex(SITE.SiteError, "no such board"):
-            self.fetch([hub_release_with_passport("ncp-v0.6.0", "0.6.0", published="2026-12-05T10:00:00Z",
-                                                  board="thread-br-s3-hub-16mb")])
+    def test_a_tampered_or_foreign_passport_leaves_its_release_off_the_site(self):
+        good = release("ncp-v0.1.0", "0.1.0", published="2026-11-21T10:00:00Z")
+        for bad in (hub_release_with_passport("ncp-v0.6.0", "0.6.0", published="2026-12-05T10:00:00Z", tamper=True),
+                    hub_release_with_passport("ncp-v0.6.0", "0.6.0", published="2026-12-05T10:00:00Z",
+                                              board="thread-br-s3-hub-16mb")):
+            _, index = self.fetch([good, bad])
+            self.assertEqual([r["tag"] for p in index["products"] for r in p["releases"]], ["ncp-v0.1.0"])
+
+    def test_a_passport_of_a_newer_format_leaves_the_release_listed_without_it(self):
+        tag, (m, assets, pre, published) = hub_release_with_passport("ncp-v0.6.0", "0.6.0",
+                                                                     published="2026-12-05T10:00:00Z")
+        raw = json.dumps({**json.loads(assets["compat-passport.json"]), "schema": 2}).encode()
+        assets["compat-passport.json"] = raw
+        assets["SHA256SUMS"] = f"{hashlib.sha256(raw).hexdigest()}  compat-passport.json\n".encode()
+        _, index = self.fetch([(tag, (m, assets, pre, published))])
+        rel = index["products"][0]["releases"][0]
+        self.assertIsNone(rel["passport"])
+        self.assertIn("schema 2", rel["passport_error"])
+        self.assertTrue(all(b["passport"] is None for b in rel["boards"]))
 
     def test_the_page_shows_the_passport_before_the_install(self):
         page = (ROOT / "docs/flasher/index.html").read_text()
         self.assertLess(page.index('id="passport-card"'), page.index('id="install-box"'))
         self.assertIn("$('passport').innerHTML = hub ? passportHtml(release, board) : '';", page)
-        self.assertIn("This release has no compatibility passport", page)
+        for why in ("This release has no compatibility passport", "This image has no entry in the release",
+                    "could not be read by this flasher"):
+            self.assertIn(why, page)
 
     def test_tampered_asset_is_refused(self):
         with self.assertRaisesRegex(SITE.SiteError, "does not match"):

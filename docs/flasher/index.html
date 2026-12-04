@@ -398,9 +398,11 @@
   function passportHtml(release, board) {
     const p = board.passport;
     if (!p) {
-      return `<div class="warn"><strong>This release has no compatibility passport</strong> (published before releases
-        carried one). What has run on this board, how its updates are checked and the ways back: its
-        <a href="${esc(release.url)}">release notes</a> and the hub's
+      const why = release.passport_error ? 'This release\'s compatibility passport could not be read by this flasher'
+        : release.passport ? 'This image has no entry in the release\'s compatibility passport'
+        : 'This release has no compatibility passport (published before releases carried one)';
+      return `<div class="warn"><strong>${why}.</strong> What has run on this board, how its updates are checked and
+        the ways back: its <a href="${esc(release.url)}">release notes</a> and the hub's
         <a href="https://github.com/faronov/zigbee-rs-hub/blob/main/docs/compatibility.md">compatibility page</a>.</div>`;
     }
     const rp = release.passport || {};
