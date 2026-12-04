@@ -2796,60 +2796,6 @@ fn route_record_events(session: &mut Session) -> Vec<(ShortAddress, [u8; 8], Vec
 /// `route_records_dropped` (0x070B..=0x070D).
 fn route_record_counters(session: &mut Session, port: &mut TcPort<impl TcApp>) -> [u32; 3] {
     let tid = session.host.request(&DiagGetCounters { group_mask: 0x40 });
-
-// ── Install-code admission keys (SEC_SET_INSTALL_KEY, spec 7.5) ──────
-
-/// The key the host derived from the Silicon Labs example install code
-/// (zigbee-crypto vector).
-const INSTALL_KEY: [u8; 16] = [
-    0xFA, 0x80, 0x81, 0xCA, 0xAA, 0x41, 0xD5, 0xAD, 0xE9, 0xB5, 0x65, 0x87, 0x99, 0x26, 0x8B, 0x88,
-];
-const IEEE_C: [u8; 8] = [0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8];
-
-fn rx_on_end_device() -> CapabilityInfo {
-    CapabilityInfo {
-        device_type_ffd: false,
-        mains_powered: true,
-        rx_on_when_idle: true,
-        security_capable: true,
-        allocate_address: true,
-    }
-}
-
-fn set_install_key(
-    session: &mut Session,
-    port: &mut TcPort<impl TcApp>,
-    ieee: [u8; 8],
-    key: [u8; 16],
-    ttl_s: u32,
-) -> u8 {
-    let tid = session.host.request(&SecSetInstallKey {
-        ieee: Ieee(ieee),
-        key,
-        ttl_s,
-    });
-    session.exchange(port);
-    session.host.status(tid)
-}
-
-fn permit_join(
-    session: &mut Session,
-    port: &mut TcPort<impl TcApp>,
-    duration_s: u8,
-    flags: u8,
-) -> u8 {
-    let tid = session.host.request(&NwkPermitJoin {
-        duration_s,
-        target: 0x0000,
-        flags,
-    });
-    session.exchange(port);
-    session.host.status(tid)
-}
-
-/// The security / TC counters (`0x05xx`).
-fn security_counters(session: &mut Session, port: &mut TcPort<impl TcApp>) -> Vec<(u16, u32)> {
-    let tid = session.host.request(&DiagGetCounters { group_mask: 0x10 });
     session.exchange(port);
     let response = session.host.response(tid);
     let counters: DiagGetCountersRsp = response
@@ -2965,7 +2911,69 @@ fn route_records_reach_an_opted_in_host_once_per_device_and_period() {
     plain.exchange(&mut port);
     assert!(route_record_events(&mut plain).is_empty());
     assert_eq!(route_record_counters(&mut plain, &mut port), [0, 0, 0]);
+}
 
+// ── Install-code admission keys (SEC_SET_INSTALL_KEY, spec 7.5) ──────
+
+/// The key the host derived from the Silicon Labs example install code
+/// (zigbee-crypto vector).
+const INSTALL_KEY: [u8; 16] = [
+    0xFA, 0x80, 0x81, 0xCA, 0xAA, 0x41, 0xD5, 0xAD, 0xE9, 0xB5, 0x65, 0x87, 0x99, 0x26, 0x8B, 0x88,
+];
+const IEEE_C: [u8; 8] = [0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8];
+
+fn rx_on_end_device() -> CapabilityInfo {
+    CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: true,
+        rx_on_when_idle: true,
+        security_capable: true,
+        allocate_address: true,
+    }
+}
+
+fn set_install_key(
+    session: &mut Session,
+    port: &mut TcPort<impl TcApp>,
+    ieee: [u8; 8],
+    key: [u8; 16],
+    ttl_s: u32,
+) -> u8 {
+    let tid = session.host.request(&SecSetInstallKey {
+        ieee: Ieee(ieee),
+        key,
+        ttl_s,
+    });
+    session.exchange(port);
+    session.host.status(tid)
+}
+
+fn permit_join(
+    session: &mut Session,
+    port: &mut TcPort<impl TcApp>,
+    duration_s: u8,
+    flags: u8,
+) -> u8 {
+    let tid = session.host.request(&NwkPermitJoin {
+        duration_s,
+        target: 0x0000,
+        flags,
+    });
+    session.exchange(port);
+    session.host.status(tid)
+}
+
+/// The security / TC counters (`0x05xx`).
+fn security_counters(session: &mut Session, port: &mut TcPort<impl TcApp>) -> Vec<(u16, u32)> {
+    let tid = session.host.request(&DiagGetCounters { group_mask: 0x10 });
+    session.exchange(port);
+    let response = session.host.response(tid);
+    let counters: DiagGetCountersRsp = response
+        .raw()
+        .decode_response::<DiagGetCountersRsp>()
+        .unwrap()
+        .body
+        .unwrap();
     counters
         .counters
         .iter()
