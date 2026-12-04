@@ -497,8 +497,10 @@ Without the feature a router keeps no source-route cache
 answers other concentrators' MTORRs, sends Route Records and relays
 source-routed frames. A build with the feature whose concentrator is off
 drops them the same way (R22 §3.6.3.5: they serve a concentrator's source
-routing, which it does not do), so a concentrator turned on again starts
-from the paths its own MTORRs bring in. The ZRHP NCP turns it on by default on its
+routing, which it does not do), and turning the concentrator off forgets
+its stored source routes (and the Route Records still queued for a host),
+so a concentrator turned on again starts from the paths its own MTORRs
+bring in. Reconfiguring a running concentrator keeps them. The ZRHP NCP turns it on by default on its
 full-capacity images (see the host protocol, config `0x000D`).
 
 | Field | Default | Meaning |
