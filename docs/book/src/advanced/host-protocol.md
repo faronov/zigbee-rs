@@ -1697,11 +1697,22 @@ the NCP (expiry or `duration_s` 0) and with an accepted `NWK_PERMIT_JOIN`
 without bit1; an NCP reset or a wipe clears it. It is set before the window
 opens, and stays set until joining closes if opening fails half-way.
 
-Validation: host-tested only (zigbee-bdb Trust Center unit tests,
+Validation: host-tested (zigbee-bdb Trust Center unit tests,
 zigbee-runtime tests, and NCP tests over the in-memory host link with a mock
 MAC, which decrypt the Transport-Key with the key-transport key of the
-install key and not with the well-known key's). No device has joined this
-path on hardware yet (gate IK1, 14.6).
+install key and not with the well-known key's), and lab-tested on hardware
+with an nRF52840 DK NCP, zigbee-rs-hub as the host and a zigbee-rs
+EFR32MG24 router built with the public Silicon Labs example install code:
+an install-codes-only window refused it without an entry
+(`EVT_DEVICE_JOINED` decision 1, no Transport-Key on air); with its entry
+it joined through a router and, after a factory reset and a new entry,
+directly, the sniffer showing every Transport-Key under the install key's
+key-transport key and none under the well-known key's; Request-Key /
+Verify-Key completed and the host removed the entry on its Device_annce;
+after an NCP reset the host replayed the waiting entry and the window's
+remainder with bit1, which still refused a device without an entry. A
+commercial device with a printed install code has not joined yet (gate
+IK1, 14.6).
 
 **Key export** (decision 3).
 
