@@ -29,7 +29,10 @@ HMG-01 Plus lite images) installs **with an erase only**: whatever its
 `web_install` (0.5.0's manifest says false, from before this rule), it gets
 the erase manifest alone (`erase_only` in releases.json; the page forces
 the erase and keeps its backup advice), its USB lines erase the chip after
-the backup. `resolve` decides
+the backup. A release with a compatibility passport (`compat-passport.json`, zigbee-rs-hub releases
+after 0.5.0: per image its updater's trust, its backends with their evidence level, the ways back)
+has it checked against the release's `SHA256SUMS` and its manifest, and each board gets its image's
+entry (`passport`), which the page shows before the install; releases without one say so. `resolve` decides
 whether the site must be rebuilt (the release set changed) and on which base
 (the revision and CI run of the live site); `live` prints the live base.
 """
@@ -57,6 +60,9 @@ SENSOR_JOBS = ("esp32c6", "esp32h2", "bl702")
 DEFAULT_REPOS = ["faronov/zigbee-rs:ncp-v", "faronov/zigbee-rs-hub:hub-v"]
 DEFAULT_KEEP = 5
 SITE = "https://faronov.github.io/zigbee-rs/"
+# The compatibility passport of a hub release (zigbee-rs-hub tools/passport.py).
+PASSPORT = "compat-passport.json"
+PASSPORT_LEVELS = ("built", "simulated", "field-reported", "hil-qualified")
 
 
 class SiteError(Exception):
@@ -151,6 +157,66 @@ def validate_manifest(manifest: dict, tag: str) -> None:
         if improv is not None and (not isinstance(improv, dict) or not isinstance(improv.get("wait_time", 0), int)
                                    or not isinstance(improv.get("firmware", ""), str)):
             raise SiteError(f"{tag}/{bid}: improv must be {{firmware, wait_time}}")
+
+
+def sha256sums(text: str) -> dict[str, str]:
+    """`SHA256SUMS` lines (`<hex>  <name>`, sha256sum's text or binary mode) by file name."""
+    out = {}
+    for line in text.splitlines():
+        digest, _, name = line.partition(" ")
+        name = name.lstrip(" *")
+        if re.fullmatch(r"[0-9a-f]{64}", digest) and name:
+            out[name] = digest
+    return out
+
+
+def validate_passport(passport: dict, manifest: dict, tag: str) -> None:
+    """A passport of this release, for its boards, in the shape the page reads."""
+    if passport.get("schema") != 1 or passport.get("tag") != tag or passport.get("commit") != manifest["commit"]:
+        raise SiteError(f"{tag}: {PASSPORT} is not this release's (schema, tag or commit)")
+    if passport.get("release_signature") not in ("signed", "unsigned"):
+        raise SiteError(f"{tag}: {PASSPORT} release_signature must be signed or unsigned")
+    boards = {b["id"] for b in manifest["boards"]}
+    images = passport.get("images")
+    if not isinstance(images, list):
+        raise SiteError(f"{tag}: {PASSPORT} has no images")
+    for image in images:
+        what = f"{tag}/{image.get('board')}: {PASSPORT}"
+        if image.get("board") not in boards:
+            raise SiteError(f"{what}: no such board in the release")
+        updater = image.get("updater") or {}
+        if not isinstance(updater.get("kind"), str) or not isinstance(updater.get("trust"), str):
+            raise SiteError(f"{what}: updater needs kind and trust")
+        backends = image.get("backends")
+        if not isinstance(backends, list) or not backends:
+            raise SiteError(f"{what}: no backends")
+        for backend in backends:
+            if (backend.get("evidence") or {}).get("level") not in PASSPORT_LEVELS:
+                raise SiteError(f"{what}: evidence level of {backend.get('backend')!r}")
+        for path in image.get("recovery") or []:
+            if not isinstance(path.get("available"), bool) or not isinstance(path.get("how"), str):
+                raise SiteError(f"{what}: recovery entries need available and how")
+
+
+def fetch_passport(release: dict, manifest: dict) -> dict | None:
+    """The release's passport, checked against its SHA256SUMS and manifest; None without one."""
+    tag = release["tag_name"]
+    item = asset(release, PASSPORT)
+    if item is None:
+        return None
+    sums = asset(release, "SHA256SUMS")
+    if sums is None:
+        raise SiteError(f"{tag}: {PASSPORT} without SHA256SUMS")
+    raw = http_get(item["browser_download_url"])
+    want = sha256sums(http_get(sums["browser_download_url"]).decode(errors="replace")).get(PASSPORT)
+    if want is None or hashlib.sha256(raw).hexdigest() != want:
+        raise SiteError(f"{tag}: {PASSPORT} does not match SHA256SUMS")
+    try:
+        passport = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise SiteError(f"{tag}: {PASSPORT}: {error}") from error
+    validate_passport(passport, manifest, tag)
+    return passport
 
 
 def erase_only(board: dict) -> bool:
@@ -273,6 +339,8 @@ def cmd_fetch(args: argparse.Namespace) -> None:
         directory.mkdir()
         boards = []
         downloads = {a["name"]: a["browser_download_url"] for a in release["assets"]}
+        passport = fetch_passport(release, manifest)
+        passports = {image["board"]: image for image in (passport or {}).get("images", [])}
         for board in manifest["boards"]:
             manifests = {}
             if not web_install(board):
@@ -307,6 +375,7 @@ def cmd_fetch(args: argparse.Namespace) -> None:
                 "files": files,
                 "fw_update": fw and {**fw, "download": downloads.get(fw["file"]["name"])},
                 "manifests": manifests,
+                "passport": passports.get(board["id"]),
             })
         mark_size_groups(boards, manifest["name"])
         product = products.setdefault(manifest["product"], {
@@ -324,6 +393,13 @@ def cmd_fetch(args: argparse.Namespace) -> None:
             "url": release["html_url"],
             "manifest_download": downloads.get("release-manifest.json"),
             "sha256sums_download": downloads.get("SHA256SUMS"),
+            # Release-wide parts of the passport; None: the release has none.
+            "passport": passport and {
+                "release_signature": passport["release_signature"],
+                "levels": passport.get("levels"),
+                "release_gates": passport.get("release_gates"),
+                "download": downloads.get(PASSPORT),
+            },
             "boards": boards,
         })
     index = {

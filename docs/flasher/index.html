@@ -43,6 +43,10 @@
     label.check input { margin-top: .3rem; transform: scale(1.2); }
     .badge { display: inline-block; font-size: .72rem; padding: .05rem .45rem; border-radius: 10px; border: 1px solid var(--border); color: var(--muted); margin-left: .4rem; }
     .badge.pre { border-color: var(--orange); color: var(--orange); }
+    .badge.lvl-simulated { border-color: var(--accent); color: var(--accent); }
+    .badge.lvl-field-reported { border-color: var(--orange); color: var(--orange); }
+    .badge.lvl-hil-qualified { border-color: var(--green); color: var(--green); }
+    ul.plain { list-style: none; padding-left: 0; margin: .2rem 0; }
     .install { text-align: center; }
     esp-web-install-button button, .button {
       background: var(--green); color: var(--bg); border: none; border-radius: 6px;
@@ -103,6 +107,11 @@
           for updates over ZRHP. Check downloads against <a id="sha256sums" href="#">SHA256SUMS</a>; every image is
           described in <a id="release-manifest" href="#">release-manifest.json</a>.</p>
       </details>
+    </section>
+
+    <section class="card hidden" id="passport-card">
+      <h2>Before you install: compatibility and recovery</h2>
+      <div id="passport"></div>
     </section>
 
     <section class="card" id="mode-card">
@@ -380,6 +389,46 @@
       ${steps.length ? `<details><summary>The same over USB, and what comes next</summary><ol>${steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol></details>` : ''}`;
   }
 
+  // The compatibility passport of a hub release (zigbee-rs-hub tools/passport.py, releases after 0.5.0): what has
+  // run on this image with which radio firmware, what its updates are checked against and the ways back, shown
+  // before anything is written.
+  const LEVEL_NAME = {'built': 'built only', 'simulated': 'simulated', 'field-reported': 'field-reported',
+    'hil-qualified': 'HIL-qualified'};
+  const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+  function passportHtml(release, board) {
+    const p = board.passport;
+    if (!p) {
+      return `<div class="warn"><strong>This release has no compatibility passport</strong> (published before releases
+        carried one). What has run on this board, how its updates are checked and the ways back: its
+        <a href="${esc(release.url)}">release notes</a> and the hub's
+        <a href="https://github.com/faronov/zigbee-rs-hub/blob/main/docs/compatibility.md">compatibility page</a>.</div>`;
+    }
+    const rp = release.passport || {};
+    const levels = rp.levels || {};
+    const tested = p.backends.map((b) => {
+      const ev = b.evidence;
+      return `<li><span class="badge lvl-${esc(ev.level)}" style="margin-left:0" title="${esc(levels[ev.level] || '')}">${esc(LEVEL_NAME[ev.level] || ev.level)}</span>${ev.as_of ? ` <span class="muted">as of ${esc(ev.as_of)}</span>` : ''}
+        <strong>${esc(b.name)}</strong> on ${esc(b.radio)}: ${esc(ev.detail)}</li>`;
+    }).join('');
+    const u = p.updater;
+    const unsigned = rp.release_signature === 'unsigned';
+    const unchecked = u.kind !== 'safeboot' || !u.release_key;
+    const trust = `<div class="${unsigned || unchecked ? 'warn' : 'note'}">
+        ${unsigned ? '<strong>Unsigned release.</strong> Check downloads against SHA256SUMS. ' : ''}${esc(cap(u.trust))}.
+        ${esc(u.installed || '')}</div>`;
+    const back = (p.recovery || []).map((x) => x.path === 'note' ? `<li>⚠ ${esc(x.how)}</li>`
+      : `<li>${x.available ? '✓' : '✗'} <strong>${esc(x.path)}</strong>: ${esc(x.how)}</li>`).join('');
+    const gates = ((rp.release_gates || {}).gates || []).map((g) => `<li>${esc(g.name)}: <strong>${esc(g.state)}</strong>${g.detail ? `, ${esc(g.detail)}` : ''}</li>`).join('');
+    return `<dl>
+        <dt>Tested</dt><dd><ul class="plain">${tested}</ul></dd>
+        <dt>Updates</dt><dd>${trust}</dd>
+        <dt>Ways back</dt><dd><ul class="plain">${back}</ul></dd>
+        ${gates ? `<dt>Release gates</dt><dd><ul class="plain">${gates}</ul></dd>` : ''}
+      </dl>
+      <p class="muted" style="font-size:.85rem;margin-bottom:0">Levels: ${Object.entries(levels).map(([k, v]) => `<em>${esc(LEVEL_NAME[k] || k)}</em>: ${esc(v)}`).join('; ')}.
+        ${rp.download ? `The whole <a href="${esc(rp.download)}">compat-passport.json</a> of this release.` : ''}</p>`;
+  }
+
   function render() {
     const {entry, product, release, r} = current();
     $('layout-box').classList.toggle('hidden', !entry.group);
@@ -429,6 +478,9 @@
       <dt>Changes</dt><dd><a href="${esc(release.url)}">release notes and changelog</a></dd>
       ${fw ? `<dt>FW_* update</dt><dd><a href="${esc(fw.download)}">${esc(fw.file.name)}</a>
         ${fw.signed ? '(signed)' : '<span class="badge pre">unsigned</span> accepted only by development NCP builds; flash over USB instead'}</dd>` : ''}`;
+    const hub = product.product === 'zigbee-rs-hub';
+    $('passport-card').classList.toggle('hidden', !hub);
+    $('passport').innerHTML = hub ? passportHtml(release, board) : '';
     const written = new Set(manual ? [] : board.flash.map((role) => board.files.find((f) => f.role === role).name));
     $('files').innerHTML = board.files.map((f) => `<tr>
         <td>${written.has(f.name) ? '● ' : ''}<a href="${esc(f.download)}">${esc(f.name)}</a></td>
