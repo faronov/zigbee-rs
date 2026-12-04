@@ -11,6 +11,8 @@
 //! * [`log_ring::LogRing`] — UTF-8 records for the LOG endpoint.
 //! * [`child_poll`] — `EVT_CHILD_POLL` rate limiting (per child and
 //!   globally).
+//! * [`concentrator`] — the many-to-one concentrator setting (config
+//!   `concentrator`, `NWK_CONCENTRATOR`).
 //! * [`gp`] — the GREEN POWER group over the runtime's GP combo (sink mode
 //!   switch, Sink/Proxy Table access, `EVT_GP_*`); [`gp_remote`] — remote
 //!   GP provisioning of other sinks and proxies (`EVT_GP_REMOTE_*`).
@@ -34,6 +36,7 @@ macro_rules! await_out_of_line {
 
 pub mod backup;
 pub mod child_poll;
+pub mod concentrator;
 pub mod diag;
 pub mod firmware;
 pub mod gp;

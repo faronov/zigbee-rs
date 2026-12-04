@@ -7582,6 +7582,39 @@ mod tests {
         assert_eq!(aps.consecutive_ack_failures(), 0);
     }
 
+    /// A concentrator coordinator whose APS-acknowledged unicast runs out of
+    /// retries schedules a repair MTORR (one minimum interval after the
+    /// previous one) instead of leaving a router that may be cut off from it
+    /// until the next discovery period.
+    #[test]
+    #[cfg(feature = "ncp-capacity")]
+    fn an_exhausted_unicast_schedules_a_concentrator_repair() {
+        let mut aps = aps_node(DeviceType::Coordinator, ShortAddress::COORDINATOR);
+        aps.nwk_mut().nib_mut().parent_address = ShortAddress::BROADCAST;
+        aps.nwk_mut()
+            .configure_concentrator(Some(zigbee_nwk::routing::ConcentratorConfig::new(
+                zigbee_nwk::routing::ConcentratorType::HighRam,
+            )))
+            .unwrap();
+        block_on(aps.nwk_mut().process_pending_routing());
+        assert_eq!(aps.nwk().concentrator_stats().mtorr_sent, 1, "startup");
+
+        aps.register_ack_pending(0x40, 0x1234, &[0xAA])
+            .expect("a free ACK slot");
+        for _ in 0..=3 {
+            advance_aps_clock(&mut aps, crate::APS_ACK_WAIT_DURATION_US);
+            let _ = aps.age_ack_table();
+        }
+        assert_eq!(aps.consecutive_ack_failures(), 1);
+        aps.nwk_mut().tick_router_maintenance(10);
+        block_on(aps.nwk_mut().process_pending_routing());
+        assert_eq!(
+            aps.nwk().concentrator_stats().mtorr_sent,
+            2,
+            "the repair, 10 s after startup rather than 60 s"
+        );
+    }
+
     /// An acknowledgement that arrives inside the wait window ends the
     /// transmission: no retry is ever put on the air and the slot is freed.
     #[test]

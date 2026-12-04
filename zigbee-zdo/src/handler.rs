@@ -2865,7 +2865,7 @@ mod tests {
     /// A concentrator reserves room for a source route, so a full child table
     /// does not fit: NumAssocDev must advertise only the serialized entries.
     #[test]
-    #[cfg(feature = "router")]
+    #[cfg(feature = "concentrator")]
     fn concentrator_extended_address_response_never_advertises_unserialized_children() {
         let mut zdo = test_zdo_for(DeviceType::Router);
         let children = zigbee_nwk::neighbor::MAX_NEIGHBORS as u16;

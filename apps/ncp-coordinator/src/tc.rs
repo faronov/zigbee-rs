@@ -56,7 +56,10 @@ use crate::port::{
     DeviceEvent, EndpointError, FormParams, FrameCounters, HostEndpoint, Indication,
     MAX_HOST_ENDPOINTS, NetworkInfo, NetworkState, OpError, joined, left,
 };
-use crate::port::{DeviceView, LinkView, NetworkImage, RestoredChild, RestoredKey};
+use crate::port::{
+    ConcentratorSetting, DeviceView, LinkView, NetworkImage, RestoredChild, RestoredKey,
+    SourceRouteView,
+};
 use zigbee_mac::{MacDriver as _, PlatformServices as _};
 
 /// NWK reservation size (`FRAME_COUNTER_RESERVATION_SIZE`).
@@ -383,6 +386,14 @@ pub struct TcPort<A: TcApp> {
     /// `mac_rx_retransmissions` at the last `DIAG_RESET_COUNTERS` (the MAC
     /// keeps its own wrapping count).
     mac_retransmissions_base: u32,
+    /// Many-to-one concentrator setting (host config `concentrator`,
+    /// `NWK_CONCENTRATOR`, volatile): the image default until the host
+    /// changes it.
+    concentrator: ConcentratorSetting,
+    /// The running network has had its startup MTORR scheduled. Cleared
+    /// whenever the stack stops, so every (re)start of a network announces
+    /// the concentrator again (R22 §3.6.3.5.1 "at start up").
+    concentrator_started: bool,
 }
 
 /// When the NCP may spend a flash erase (the ROM driver masks interrupts,
@@ -433,6 +444,8 @@ impl<A: TcApp> TcPort<A> {
             },
             require_key_exchange: false,
             mac_retransmissions_base: 0,
+            concentrator: ConcentratorSetting::image_default(),
+            concentrator_started: false,
         };
         port.apply_trust_center_policy();
         // Probed after construction so that the port is built in place in
@@ -452,6 +465,27 @@ impl<A: TcApp> TcPort<A> {
             .bdb_mut()
             .attributes_mut()
             .trust_center_require_key_exchange = self.require_key_exchange;
+    }
+
+    /// Hold the NWK layer to the host's concentrator setting, and schedule
+    /// the startup MTORR of a network that has just started. Runs before
+    /// every step, like the Trust Center policy: a wipe or a re-formation
+    /// may rebuild the NWK state behind the port.
+    fn apply_concentrator_policy(&mut self) {
+        if !zigbee_nwk::routing::CONCENTRATOR_SUPPORTED {
+            return;
+        }
+        let desired = self.concentrator.nwk_config();
+        let nwk = self.app.device_mut().aps_mut().nwk_mut();
+        if nwk.concentrator_config() != desired {
+            // Starting (or reconfiguring) schedules the startup MTORR.
+            if let Err(status) = nwk.configure_concentrator(desired) {
+                log::warn!("[NCP] Concentrator setting refused: {:?}", status);
+            }
+        } else if !self.concentrator_started && desired.is_some() {
+            let _ = nwk.request_many_to_one_route_discovery();
+        }
+        self.concentrator_started = true;
     }
 
     pub fn app(&self) -> &A {
@@ -481,6 +515,7 @@ impl<A: TcApp> TcPort<A> {
             return Err(RouterAppError::NotInitialized);
         }
         self.apply_trust_center_policy();
+        self.apply_concentrator_policy();
         self.app.step().await?;
         self.collect_device_events();
         self.poll_acks();
@@ -812,7 +847,26 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
             crate::port::DiagTable::Children => {
                 nwk.neighbor_table().iter().filter(|e| is_child(e)).count()
             }
+            crate::port::DiagTable::SourceRoutes => nwk.source_route_table().len(),
         }
+    }
+
+    /// The route record table keeps relays closest to the destination first
+    /// (R22 §3.3.1.9.3); the host gets them in path order from the
+    /// coordinator, as `SOURCE_ROUTE` records carry them.
+    fn diag_source_route(&self, index: usize) -> Option<SourceRouteView> {
+        let entry = self
+            .app
+            .device()
+            .aps()
+            .nwk()
+            .source_route_table()
+            .iter()
+            .nth(index)?;
+        Some(SourceRouteView {
+            dst: entry.destination.0,
+            relays: entry.relay_list.iter().rev().map(|relay| relay.0).collect(),
+        })
     }
 
     /// Mgmt_Lqi codes (R22 Table 2-127): device type 0 coordinator,
@@ -1040,6 +1094,24 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         Ok(())
     }
 
+    fn concentrator(&self) -> Option<ConcentratorSetting> {
+        zigbee_nwk::routing::CONCENTRATOR_SUPPORTED.then_some(self.concentrator)
+    }
+
+    fn set_concentrator(&mut self, setting: ConcentratorSetting) -> Result<(), OpError> {
+        if !zigbee_nwk::routing::CONCENTRATOR_SUPPORTED {
+            return Err(OpError::Unsupported);
+        }
+        if !setting.is_valid() {
+            return Err(OpError::InvalidParameter);
+        }
+        self.concentrator = setting;
+        if self.running {
+            self.apply_concentrator_policy();
+        }
+        Ok(())
+    }
+
     fn take_child_poll(&mut self) -> Option<ChildPoll> {
         if !self.running {
             return None;
@@ -1262,6 +1334,7 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         while self.app.take_tc_event().is_some() {}
         self.fail_pending_acks();
         self.running = false;
+        self.concentrator_started = false;
         self.stored = None;
         Ok(())
     }
@@ -1461,7 +1534,8 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
 
     /// MAC group: `0x0230` `mac_rx_retransmissions` when the MAC detects
     /// them (after the platform's radio counters, which are all lower).
-    /// NWK group (`0x0301..`): the NWK layer's receive-security counters.
+    /// NWK group (`0x0301..`): the NWK layer's receive-security counters
+    /// and the concentrator's (`0x0307..`).
     fn visit_counters(&self, group_mask: u8, sink: &mut dyn FnMut(u16, u32)) {
         if group_mask & 0x02 != 0
             && let Some(rejected) = self.mac_retransmissions()
@@ -1471,7 +1545,9 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         if group_mask & 0x04 == 0 {
             return;
         }
-        let stats = self.app.device().aps().nwk().rx_security_stats();
+        let nwk = self.app.device().aps().nwk();
+        let stats = nwk.rx_security_stats();
+        let concentrator = nwk.concentrator_stats();
         for (id, value) in [
             (0x0301, stats.secured_frames),
             (0x0302, stats.decrypt_failures),
@@ -1479,6 +1555,12 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
             (0x0304, stats.replay_rejections),
             (0x0305, stats.replay_table_full),
             (0x0306, stats.security_header_parse_failures),
+            (0x0307, concentrator.mtorr_sent),
+            (0x0308, concentrator.route_records),
+            (0x0309, concentrator.source_routed_tx),
+            (0x030A, concentrator.route_record_misses),
+            (0x030B, concentrator.route_errors),
+            (0x030C, concentrator.delivery_failures),
         ] {
             sink(id, value);
         }
@@ -1491,12 +1573,9 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
             self.mac_retransmissions_base = rejected;
         }
         if group_mask & 0x04 != 0 {
-            *self
-                .app
-                .device_mut()
-                .aps_mut()
-                .nwk_mut()
-                .rx_security_stats_mut() = Default::default();
+            let nwk = self.app.device_mut().aps_mut().nwk_mut();
+            *nwk.rx_security_stats_mut() = Default::default();
+            nwk.reset_concentrator_stats();
         }
     }
 

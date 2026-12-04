@@ -1472,6 +1472,9 @@ impl<M: MacDriver> ApsLayer<M> {
                 entry.active = false;
                 entry.original_frame.clear();
                 self.consecutive_ack_failures = self.consecutive_ack_failures.saturating_add(1);
+                // A concentrator repairs many-to-one routes on it.
+                self.nwk
+                    .note_aps_delivery_failure(zigbee_types::ShortAddress(entry.dst_addr));
             } else {
                 entry.retries = entry.retries.saturating_sub(1);
                 entry.waiting_since_us = now;

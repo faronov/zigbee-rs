@@ -481,7 +481,122 @@ pass ages them by elapsed seconds, and one unused for longer than
 `ROUTE_EXPIRY_SECS` (600 s) is retired. Each Route Record from the
 destination and each frame sent successfully along the source route restarts
 the age (`SourceRouteTable::note_used`). A MAC failure on a source-routed
-frame still drops the source route at once.
+frame still drops the source route at once. Leaving the network or an NLME
+reset forgets every source route.
+
+### Many-to-one and source routing (concentrator)
+
+A coordinator or router built with the `concentrator` feature (enabled by
+`ncp-capacity`, so every ZRHP NCP image has it) becomes a concentrator with
+`NwkLayer::configure_concentrator(Some(ConcentratorConfig))` (R22
+`nwkIsConcentrator`, `nwkConcentratorRadius`,
+`nwkConcentratorDiscoveryTime`, Table 3-58); `None` turns it off. An end
+device, or a build without the feature, refuses it with `InvalidRequest`.
+Without the feature a router keeps no source-route cache
+(`MAX_SOURCE_ROUTES` 0) and drops Route Records addressed to it, but still
+answers other concentrators' MTORRs, sends Route Records and relays
+source-routed frames. The ZRHP NCP turns it on by default on its
+full-capacity images (see the host protocol, config `0x000D`).
+
+| Field | Default | Meaning |
+|---|---|---|
+| `kind` | — | `HighRam` (many-to-one 1: a route record table is kept) or `LowRam` (2) |
+| `min_interval_secs` | 10 | Shortest time between two MTORRs; a repair MTORR waits for it |
+| `max_interval_secs` | 60 | `nwkConcentratorDiscoveryTime`; 0 = startup, repairs and requests only |
+| `radius` | 0 | `nwkConcentratorRadius`; 0 = 30 (`2 × nwkMaxDepth`) |
+| `route_error_threshold` | 1 | Network Status 0x0B/0x0C reports that trigger a repair |
+| `delivery_failure_threshold` | 1 | Delivery failures that trigger a repair: a source-routed frame the first relay did not ACK, or an APS-acknowledged unicast out of retries |
+
+The intervals and `delivery_failure_threshold` are the EmberZNet settings
+zigpy-bellows applies (`setConcentrator(minTime 10, maxTime 60,
+routeErrorThreshold 3, deliveryFailureThreshold 1, maxHops 0)`); EmberZNet
+also counts APS delivery failures. `route_error_threshold` is 1 rather than 3:
+a router whose many-to-one route failed reports a single 0x0C and stays cut
+off from the concentrator until the next MTORR (below), so a network with
+one or two routers never reaches three reports, and its routers would wait
+out the whole discovery period, or two of them when that MTORR is lost on
+air. Reports only follow real failures, and the minimum interval still
+bounds the repair rate.
+
+**Many-to-one Route Requests** (R22 §3.4.1, §3.6.3.5.1) go to NWK and payload
+destination `0xFFFC` with path cost 0, once (not retried): at startup (also
+each time the NCP starts a network), every `max_interval_secs`, on request
+(`request_many_to_one_route_discovery`), and as a repair no sooner than
+`min_interval_secs` after the previous one when
+
+- `route_error_threshold` Network Status 0x0B (source route failure) or 0x0C
+  (many-to-one route failure) reports reached this concentrator;
+- `delivery_failure_threshold` delivery failures happened: source-routed
+  frames that failed at their first relay, and APS-acknowledged unicasts
+  that ran out of retries (`NwkLayer::note_aps_delivery_failure`, called by
+  the APS layer; not for the concentrator's own end-device children, which
+  no many-to-one route serves); or
+- a unicast to a destination several hops away found neither a source route
+  nor a route (a Route Record miss). Misses as a class cause at most one
+  repair per discovery period (`max_interval_secs`, or 60 s when periodic
+  MTORRs are off): an MTORR at startup, on request, for a miss, or any MTORR
+  sent after a miss opens a window in which no miss schedules another, since
+  that MTORR already made every router record its path again. Any number of
+  destinations missing in rotation (devices that are gone, routers that
+  ignore many-to-one routing, the host's burst after a reboot) therefore adds
+  nothing to the periodic rate, and a reboot burst adds nothing to the
+  startup MTORR; a miss after a quiet period still gets its repair one
+  minimum interval later. A destination that already caused a repair does
+  not cause another one until it has recorded a path (the last 8 are
+  remembered).
+
+A send that fails (no key, MAC error) is retried one minimum interval later.
+
+**Routers** (R22 §3.6.3.5.2) install a many-to-one route to the concentrator
+through the neighbour they heard the request from and set Route Record
+required on every accepted request (CCB 1487; R23 drops the older "otherwise
+unchanged"), so a concentrator that lost its source routes relearns them with
+its next MTORR. Before its next unicast data frame to the concentrator a
+router sends a Route Record (§3.6.3.5.4); a high-RAM concentrator's requirement
+clears after one, a low-RAM one's never. A parent relaying an end-device
+child's data over a many-to-one route sends a Route Record on the child's
+behalf, with itself as first relay: to a high-RAM concentrator once per child
+until the next accepted MTORR (and at once for a child that associated or
+rejoined since; `NeighborEntry::route_recorded`), to a low-RAM one before
+every frame. Every router on the way appends itself.
+A router whose own frame (or Route Record) fails on its many-to-one route
+reports a Network Status 0x0C naming itself to the concentrator through a
+random other router neighbour (§3.6.3.7.1). A failed many-to-one route blocks
+route discovery toward its concentrator (many-to-one routes are not
+rediscovered on route errors) until a new MTORR, or for
+`MANY_TO_ONE_TOMBSTONE_SECS` (300 s) at most: a concentrator that stopped
+announcing itself is then an ordinary destination again.
+
+**The concentrator** stores each Route Record's path as the source route to its
+originator and the suffixes as the routes to the relays (§3.6.3.5.4). A
+unicast it originates goes, in this order of precedence:
+
+1. directly, to an end-device child or a neighbour with a link confirmed in
+   both directions;
+2. source-routed over the recorded path (§3.6.3.3.1: relay count `n`, relay
+   index `n − 1`, relays closest to the destination first, MAC destination the
+   last relay). R22 consults the source route table only without an ACTIVE
+   route, but every route the concentrator holds to such a destination is
+   either the next hop derived from the same Route Record or older evidence;
+   a next-hop route needs every relay to hold its own route to the
+   destination, which relaying a Route Record does not give it;
+3. by the routing table: a discovered route, or the route through the parent
+   that reported the device's join (`note_device_joined_through`). That join
+   report drops an older source route that does not end at the reporting
+   parent, so a newer join report beats an older path, and the device's next
+   Route Record beats the join report;
+4. by route discovery.
+
+A recorded path that does not fit the frame (`2 + 2n` header bytes) is skipped
+for that frame, which falls back to step 3 or 4.
+
+**Relays** of a source-routed frame (§3.6.3.3.2) check that the relay index
+names them, decrement it and forward to the previous list entry; index 0
+forwards to the destination; a relay whose end-device child is the destination
+delivers to it directly (indirectly to a sleepy child). Relaying a
+source-routed frame from a high-RAM concentrator clears the relay's own Route
+Record requirement toward it. A relay that cannot forward reports Network
+Status 0x0B to the concentrator; the concentrator then forgets that path.
 
 ## Neighbor Table
 
@@ -556,9 +671,11 @@ LQI (Link Quality Indicator, 0–255) maps to the incoming cost as:
 
 Route discovery uses the worse of the two directions,
 `max(incoming, outgoing)`. A many-to-one Route Request from a neighbor whose
-outgoing cost is still `0` is discarded (R22 §3.6.3.5.2): the reverse direction
-of that link has never been demonstrated, so a route built on it could not
-carry the concentrator's traffic back.
+outgoing cost is still `0` (no Link Status yet, e.g. a concentrator's first
+MTORR after boot) is costed with the incoming estimate alone instead of being
+discarded as R22 §3.6.3.5.2 would have it, so a freshly started network gets
+its many-to-one routes at once; the next MTORR, after Link Status has been
+exchanged, prices the link in both directions.
 
 ### Link Status (R22 §3.4.8, §3.6.3.4)
 

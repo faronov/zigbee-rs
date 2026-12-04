@@ -930,16 +930,47 @@ impl<M: MacDriver> NwkLayer<M> {
         .await
     }
 
-    /// Send a Many-to-One Route Request (RREQ) broadcast.
+    /// Send a Many-to-One Route Request (RREQ) broadcast now.
     ///
-    /// Used by concentrators (coordinators) to establish reverse routes
-    /// from all routers back to the concentrator.
+    /// R22 §3.6.3.5.1: command options many-to-one sub-field 1 (high-RAM,
+    /// a Route Record table is kept) or 2 (low-RAM), destination `0xFFFC` in
+    /// the NWK header and the payload, radius `nwkConcentratorRadius`, path
+    /// cost 0, sent once ("a many-to-one route request command frame is not
+    /// retried"). Every router installs a route to this concentrator through
+    /// the neighbour it heard the request from and arms its Route Record
+    /// (§3.6.3.5.2).
+    ///
+    /// `InvalidRequest` when this device is no concentrator
+    /// ([`NwkLayer::configure_concentrator`]).
     pub async fn send_many_to_one_rreq(&mut self) -> Result<(), NwkStatus> {
-        self.concentrator_rreq_due = false;
-        self.concentrator_counter = 0;
+        #[cfg(feature = "concentrator")]
+        {
+            let result = self.transmit_many_to_one_rreq().await;
+            match result {
+                Ok(()) => self
+                    .concentrator
+                    .note_sent(crate::routing::MtorrReason::Requested),
+                Err(_) => self
+                    .concentrator
+                    .note_send_failed(crate::routing::MtorrReason::Requested),
+            }
+            result
+        }
+        #[cfg(not(feature = "concentrator"))]
+        Err(NwkStatus::InvalidRequest)
+    }
+
+    #[cfg(feature = "concentrator")]
+    async fn transmit_many_to_one_rreq(&mut self) -> Result<(), NwkStatus> {
+        let Some(config) = self.concentrator.config() else {
+            return Err(NwkStatus::InvalidRequest);
+        };
+        if !self.joined {
+            return Err(NwkStatus::InvalidRequest);
+        }
         let rreq_id = self.nib.next_route_request_id();
         let rreq = RouteRequest {
-            command_options: self.concentrator_type.rreq_options(),
+            command_options: config.kind.rreq_options(),
             route_request_id: rreq_id,
             dst_addr: ALL_ROUTERS_AND_COORDINATOR,
             path_cost: 0,
@@ -949,19 +980,18 @@ impl<M: MacDriver> NwkLayer<M> {
         let len = rreq.serialize(&mut payload);
 
         log::info!(
-            "[NWK] Sending many-to-one RREQ (id={}, addr=0x{:04X}, {:?})",
+            "[NWK] Sending many-to-one RREQ (id={}, addr=0x{:04X}, {:?}, radius {})",
             rreq_id,
             self.nib.network_address.0,
-            self.concentrator_type,
+            config.kind,
+            config.effective_radius(),
         );
 
-        // Use concentrator_radius instead of default broadcast radius
-        let radius = self.concentrator_radius;
         self.send_nwk_command_with_radius(
             ALL_ROUTERS_AND_COORDINATOR,
             NwkCommandId::RouteRequest,
             &payload[..len],
-            radius,
+            config.effective_radius(),
         )
         .await
     }
@@ -1153,11 +1183,23 @@ impl<M: MacDriver> NwkLayer<M> {
             }
         }
 
-        // Send concentrator many-to-one RREQ if due
-        if self.concentrator_rreq_due && self.joined {
-            self.concentrator_rreq_due = false;
-            if let Err(e) = self.send_many_to_one_rreq().await {
-                log::warn!("[NWK] Failed to send concentrator RREQ: {:?}", e);
+        // Send the many-to-one Route Request that is due: at startup, every
+        // `nwkConcentratorDiscoveryTime`, and as a repair (route errors, a
+        // failed source-routed transmission, a Route Record miss) no sooner
+        // than the minimum interval after the previous one.
+        #[cfg(feature = "concentrator")]
+        if self.joined
+            && let Some(reason) = self.concentrator.due()
+        {
+            match zigbee_types::await_out_of_line!(self.transmit_many_to_one_rreq()) {
+                Ok(()) => {
+                    log::debug!("[NWK] MTORR sent ({:?})", reason);
+                    self.concentrator.note_sent(reason);
+                }
+                Err(e) => {
+                    log::warn!("[NWK] Failed to send concentrator RREQ: {:?}", e);
+                    self.concentrator.note_send_failed(reason);
+                }
             }
         }
 

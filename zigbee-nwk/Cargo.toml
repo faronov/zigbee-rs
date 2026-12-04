@@ -18,11 +18,18 @@ router = []
 trace = []
 # Green Power alias transmission (GP 1.1 A.3.6.3.3). Off by default.
 green-power = []
+# Many-to-one concentrator (R22 §3.6.3.5): originate MTORRs, keep a
+# source-route cache from Route Records and source-route originated
+# unicasts (`NwkLayer::configure_concentrator`). Routers without it still
+# answer MTORRs, send Route Records and relay source-routed frames. Off by
+# default: a plain router carries no source-route cache.
+concentrator = ["router"]
 # Coordinator network co-processor table sizes (ZRHP spec 8.2/8.9):
 # neighbor table 96 (64 children), address map 512, source-route cache 128,
 # indirect queue 16 frames, NWK replay-floor table 128 and a NIB default of
-# `max_children = 64`. Off by default: images without it are unchanged.
-ncp-capacity = ["router"]
+# `max_children = 64`. The NCP coordinator is a concentrator. Off by
+# default: images without it are unchanged.
+ncp-capacity = ["router", "concentrator"]
 # Hold indirect data for a sleepy child until its next expected poll: the
 # parent learns each child's poll interval from its Data Requests
 # (`poll_estimate`). Off by default: images without it are unchanged.

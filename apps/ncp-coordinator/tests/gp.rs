@@ -1124,10 +1124,18 @@ fn the_sink_table_resumes_with_the_network_after_a_reboot() {
     assert_eq!((next.frame_counter, next.command_id), (78, 0x22));
 }
 
-/// The NCP's frame `index` (from the end of its MAC history) as `proxy`'s
-/// MAC hands it up.
+/// The NCP's newest NWK data frame (not a NWK command such as its
+/// many-to-one Route Request) as `proxy`'s MAC hands it up.
 fn to_proxy<A: TcApp<Mac = MockMac>>(port: &TcPort<A>, pan_id: u16) -> McpsDataIndication {
-    let tx = port.app().device().mac().tx_history().last().unwrap();
+    let tx = port
+        .app()
+        .device()
+        .mac()
+        .tx_history()
+        .iter()
+        .rev()
+        .find(|tx| tx.payload.as_slice()[0] & 0x03 == 0)
+        .unwrap();
     McpsDataIndication {
         src_address: MacAddress::Short(PanId(pan_id), ShortAddress::COORDINATOR),
         dst_address: MacAddress::Short(PanId(pan_id), ShortAddress(PROXY)),

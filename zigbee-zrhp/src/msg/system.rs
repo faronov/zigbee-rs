@@ -158,6 +158,12 @@ pub mod config {
     /// timeout (BDB default, strict); 0 admits legacy devices that never
     /// request a key on the global key.
     pub const TC_REQUIRE_KEY_EXCHANGE: u16 = 0x000C;
+    /// `concentrator` (`u8 mode, u16 min_s, u16 max_s, u8 radius`, the
+    /// `NWK_CONCENTRATOR` layout; volatile): many-to-one concentrator mode
+    /// (0 off, 1 low-RAM, 2 high-RAM), the shortest and longest time between
+    /// two many-to-one Route Requests and their radius (0 = default). A
+    /// one-byte value sets the mode and keeps the intervals and radius.
+    pub const CONCENTRATOR: u16 = 0x000D;
 }
 
 /// `SYS_RESET` confirm word for factory reset ("FRES").

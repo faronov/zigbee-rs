@@ -30,12 +30,27 @@ composition; this crate has no board, product or vendor dependency.
   `SYS_GET_CONFIG` (log level, `coex_enable`, `coex_tx_priority_mask`,
   `child_poll_interval_ms`, `tc_require_key_exchange`: 0 by default, so
   legacy devices that never request a link key stay admitted on the global
-  key; 1 restores the BDB removal after the join timeout),
+  key; 1 restores the BDB removal after the join timeout; `concentrator`,
+  0x000D, below),
   `SYS_ECHO`, `SYS_SET_IEEE` (persisted override, applied to the MAC and NIB
   at once when no network runs; `FF…` reverts), `SYS_SET_UART` (UART
   images), `EVT_FATAL` on a flash-layout mismatch.
-* DIAG: `DIAG_GET_COUNTERS` (link group 0x01, NCP group 0x07),
-  `DIAG_RESET_COUNTERS`.
+* DIAG: `DIAG_GET_COUNTERS` (link group 0x01, NCP group 0x07; NWK group
+  0x04 with the concentrator counters 0x0307–0x030C),
+  `DIAG_RESET_COUNTERS`, `DIAG_GET_NEIGHBORS`/`_ROUTES`/`_CHILDREN`,
+  `DIAG_GET_SOURCE_ROUTES` (the source-route cache, path order from the
+  coordinator).
+* Concentrator (capability bit 1, `src/concentrator.rs`): config
+  `concentrator` (0x000D) and `NWK_CONCENTRATOR` set the many-to-one mode,
+  the MTORR minimum/maximum interval and radius (volatile). Default:
+  high-RAM, 10 s / 60 s, radius 30 (the EmberZNet settings of
+  zigpy-bellows) on the full-capacity images; off on `compact`. The NWK
+  layer sends the MTORRs (network start, period, repairs on route errors,
+  delivery failures and Route Record misses, the latter at most one per
+  maximum interval), stores Route Records and
+  source-routes the unicasts the NCP originates. Host-tested over the link
+  (coordinator → router → router → end device); not yet soaked on
+  hardware.
 * NWK: `NWK_INIT` (resume; host frame-counter floors raise the durable
   reservations first), `NWK_FORM` (NCP-chosen identity through BDB, or a
   host-supplied PAN ID/EPID/key/key_seq/update ID/manager/TX power on the
