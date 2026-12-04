@@ -112,8 +112,9 @@ EmberZNet and Z-Stack coordinators that Zigbee2MQTT and ZHA use run as
 concentrators. The zigbee-rs NCP now does too.
 
 - **Defaults.**
-  - **ESP32-H2/C6 and EFR32MG24 images:** high-RAM, MTORRs every 60 s at
-    most 10 s apart, radius 30. These are the EmberZNet settings
+  - **Every image except CC2652P7 (`compact`): ESP32-H2/C6, EFR32MG24 and
+    nRF52840:** high-RAM, an MTORR every 60 s, repairs no sooner than 10 s
+    after the previous one, radius 30. These are the EmberZNet settings
     zigpy-bellows applies.
   - **CC2652P7 (`compact`) images:** off. Their 64-entry source-route cache
     is half the 128-device network they are sized for; a host may turn it
@@ -341,11 +342,17 @@ release) against the `ncp-v0.1.7` tag (`6e29784a`):
 
 ## Upgrade notes
 
-- **Network-wide behaviour change.** On the ESP32-H2/C6 and EFR32MG24
-  images the concentrator is on by default. Expect:
+- **Network-wide behaviour change.** On every image except CC2652P7
+  (`compact`): ESP32-H2/C6, EFR32MG24 and nRF52840, the concentrator is on
+  by default. Expect:
   - an MTORR broadcast a minute;
   - each router's rebroadcast of it;
-  - a Route Record from each router after every MTORR.
+  - a Route Record from each router before its next frame to the
+    coordinator after every MTORR, and from each parent for each of its
+    end-device children once per period;
+  - while route errors or APS delivery failures keep coming (e.g. a host
+    repeatedly sending APS-acknowledged frames to a device that is gone),
+    up to one repair MTORR per 10 s, i.e. 6 a minute.
 
   If a vendor's routers misbehave with many-to-one routing, turn it off
   with config `0x000D` `[0]` (`SYS_SET_CONFIG`) and replay that after every
