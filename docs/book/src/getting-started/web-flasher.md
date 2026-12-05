@@ -16,7 +16,7 @@ Every image comes from a tagged GitHub release, never from a CI artifact:
 | Espressif Thread Border Router board, H2 | ZRHP NCP (UART 921 600, RTS/CTS on R19/R20) | `ncp-v*` | flash through the H2's own port USB1 |
 | Espressif Thread Border Router board, S3 (4 MB or 8 MB, detected) | `tbr-hub`: A/B production layout on 8 MB, dev layout without OTA on 4 MB | `hub-v*` (zigbee-rs-hub) | one entry; the image follows the chip's flash size |
 | Espressif Thread Border Router board, S3 (8 MB, detected): **Developer edition** | `tbr-hub` with feature `dev` (the web UI's developer tools always on), 8 MB layout | `hub-v*` (once built) | its own entry, labelled; same layout as the 8 MB image, so switching keeps the data |
-| SONOFF Dongle Max (experimental) | `zrh-donglem`: the hub on SONOFF's EmberZNet NCP, in `ota_1` of SONOFF's partition table | `hub-v*` (since 0.3.0) | **listed only, no install button** (below) |
+| SONOFF Dongle Max (experimental) | `zrh-donglem`: the hub on SONOFF's EmberZNet NCP, in `ota_1` of SONOFF's partition table | `hub-v*` (since 0.3.0) | **the page's own USB flow**, never ESP Web Tools: backup first, no erase (below) |
 
 There is no ESP32-C5 NCP image (the C5 port has router and sensor examples
 only).
@@ -57,17 +57,138 @@ earlier) shows that it has none.
 A board whose release manifest says `"web_install": false` is shown with its
 files, SHA-256, install steps and the esptool commands, but the page offers
 no ESP Web Tools install for it and the site has no ESP Web Tools manifest
-or copy of its images (the files link to the GitHub release). ESP Web Tools
+for it (the files link to the GitHub release). ESP Web Tools
 cannot write a few regions *without* the option to erase the chip: for a
 firmware that does not answer Improv Serial its install dialog either always
 erases (`new_install_prompt_erase: false`) or asks with an *Erase device*
 checkbox. On the **SONOFF Dongle Max** an erase removes SONOFF's bootloader,
 partition table, `nvs` and factory data, and the two hub parts alone do not
-boot. Its install is therefore SONOFF's own web console (*Upload & Flash
-Firmware* with `zrh-donglem-<version>-app.bin`) or esptool over USB:
-`zrh-donglem-<version>-app.bin` at 0x660000 (`ota_1`), then
-`zrh-donglem-<version>-otadata-ota1.bin` at 0x5D000 (`otadata` sector 1,
-selecting `ota_1`), each with its own `write-flash`, never an erase.
+boot. The Dongle Max is therefore installed by the page's own flow (next
+section); SONOFF's web console (*Upload & Flash Firmware* with
+`zrh-donglem-<version>-app.bin`) and esptool over USB
+(`zrh-donglem-<version>-app.bin` at 0x660000, then
+`zrh-donglem-<version>-otadata-ota1.bin` at 0x5D000, each with its own
+`write-flash`, never an erase) stay listed below it as the alternatives.
+
+## SONOFF Dongle Max: install, update and recovery over USB
+
+For the Dongle Max (`sonoff-dongle-max` and its developer edition, firmware
+`zrh-donglem`; classic ESP32, 16 MB flash, CP2102N with DTR/RTS auto-reset)
+the page has a third step of its own, *Install over USB from this page (no
+erase)*. It drives the vendored esptool-js directly and never ESP Web
+Tools; the decisions are a small pure module, `docs/flasher/dmax.js`,
+tested with Node. The rules are zigbee-rs-hub's
+[`docs/dongle-max.md`](https://github.com/faronov/zigbee-rs-hub/blob/main/docs/dongle-max.md)
+("Slots, installation and the way back", "No trial boot", "0.5.0 on
+SONOFF's EmberZNet NCP: boot loop").
+
+1. **Connect.** The port picker lists Silicon Labs CP210x ports only. The
+   page resets the ESP32 into its ROM loader (DTR/RTS), starts the flasher
+   stub and raises the baud rate to 921 600 (460 800, 230 400, 115 200 if a
+   rate does not hold). It refuses, before reading anything else, a chip
+   other than the ESP32, a flash ID other than 16 MiB, and a partition
+   table at 0x8000 other than SONOFF's stock one.
+2. **Backup, mandatory.** It reads all 16 MiB in 64 KiB reads. Every read
+   is checked against the MD5 the stub sends after it, and every MiB against
+   the chip's `SPI_FLASH_MD5`; a failed MiB is read again after a reconnect,
+   one baud rate lower from the second failure on. Progress, speed and the
+   time left are shown (about 5 minutes at 921 600 Bd). The file
+   `dongle-max-backup-<mac>-<date>.bin` is then saved with the browser's
+   save dialog and read back from disk (or downloaded, with a tick that it
+   was saved). It holds the dongle's credentials (Wi-Fi and SONOFF's
+   passwords in `nvs`, the MG24's factory data in `files`, the hub's token
+   and network data once it ran): keep it private. *Install* stays disabled
+   until the backup is saved.
+3. **What is on the dongle.** From the backup: the partition table (parsed
+   entry by entry: `nvs` 0x1C000, `otadata` 0x5C000 (2 × 4 KiB), `phy_init`
+   0x5E000, `ota_0` 0x60000, `ota_1` 0x660000, `files` 0xC60000; its MD5
+   entry; and its SHA-256 against the release manifest's
+   `stock_partition_table`), both `otadata` sectors
+   (`esp_ota_select_entry_t`, the CRC `esp_rom_crc32_le(UINT32_MAX,
+   &ota_seq, 4)`; valid = seq not 0xFFFFFFFF, state not INVALID/ABORTED,
+   CRC right; the slot that boots is `(seq - 1) % 2` of the valid entry
+   with the highest seq, as ESP-IDF's bootloader picks it), and both app
+   slots (image header, segments, checksum, appended SHA-256, and
+   `esp_app_desc_t` at image offset 0x20: version at +0x10, project name at
+   +0x30). A slot holds the hub when its version starts with `zrh-donglem-`,
+   SONOFF's application when its project is `Dongle-M`.
+4. **The decision**, for the release chosen in step 2 (its app must be a
+   valid `zrh-donglem` ESP32 image for the chip's revision):
+   - *The slot that boots holds the hub* (an update; also the recovery of
+     0.5.0, which restarts at every boot on SONOFF's EmberZNet NCP with
+     "stack overflow in task main"): the release's app goes into **that
+     slot**; `otadata` is not written.
+   - *SONOFF's application boots from `ota_0` with the stock `otadata`*
+     (sector 0: SONOFF's seq 1, sector 1 blank; the first install): the app
+     goes into `ota_1`, is verified, and only then the release's
+     `otadata-ota1` sector (seq 2, checked to be exactly that) goes to
+     0x5D000.
+   - *SONOFF's application boots in any other state* (its own update in
+     `ota_1`, whose seq 2 entry is byte-identical to the release's;
+     `stock confirm` or a hub self-update, seq 3 and up; a sector 1 that is
+     not blank): refused, as the hub's docs say ("flash nothing").
+   - *Anything else* (no valid `otadata` entry, another or damaged
+     application in the slot that boots, another table, chip or flash
+     size): refused.
+
+   Before writing, the page lists the slots and versions it found, each
+   region it will write (offset, size, what) and everything it keeps, the
+   known failures of the chosen version and of the installed one (from the
+   releases' compatibility passports), a downgrade, and the risk of an
+   interrupted write while SONOFF's application is in the other slot. It
+   also checks that the bootloader would start the release's app after the
+   writes, and asks for a tick.
+5. **Writing.** First the chip's MD5 of all 16 MiB must still equal the
+   backup's. Then each part through the stub's compressed write, which
+   erases exactly the 4 KiB sectors it covers: no `eraseAll`, flash mode,
+   frequency and size `keep` (the image header is written as it is), and
+   only after the module's check that the write lies inside an app slot or
+   is `otadata` sector 1. Each part is verified by the chip's MD5 before
+   the next one; `otadata` is read back and must select the slot written.
+   The page never writes the bootloader, the partition table, `nvs`,
+   `phy_init`, `otadata` sector 0 or `files`.
+6. **First boot.** *Reset and watch the boot* closes the loader, opens the
+   port at 115 200 Bd and resets the chip (RTS with GPIO0 released). The
+   hub's first boot claims SONOFF's `files` for its data, then logs
+   `hub: started on its own thread, … B of its 12288 B stack used` (its
+   `hub-start` thread); the page marks that line, and `stack overflow in
+   task main` as a failure. The [serial console](#serial-console-and-wi-fi-setup)
+   then sets up Wi-Fi and shows the API token.
+
+While the page holds the port, the dongle waits in its ROM loader (offline).
+The page restarts it into its firmware (RTS pulse, GPIO0 released) after
+the install, at once on a refusal that comes from the dongle's state (no
+other version would be accepted), with *Disconnect and restart the dongle*
+after a declined plan, and when another board is picked. Closing the tab
+leaves it in the loader until it is unplugged. It is **never restarted**
+(`dmax.js` `resetHazard`) while a write the page started has not completed
+and been verified, nor while the slot `otadata` selects holds no valid image
+or `otadata` selects none: its bootloader would start the other slot, and
+SONOFF's application there reformats the hub's data in `files`. The page
+then leaves it in the loader and says so.
+
+If a write fails, the page says what state the chip is in: before the
+`otadata` sector of a first install, SONOFF's firmware still starts; an app
+slot cut short is written again with the same button (do not unplug). Until
+that write completes, the board, the version and *Start again* stay locked;
+*Disconnect* then leaves the dongle in its ROM loader. The saved backup is
+the way back (`esptool write-flash 0 <file>`).
+
+`tools/flasher_site.py` copies the two parts of these boards onto the site
+(`"guided": "dongle-max"`, a `site` path per part) when the release
+manifest has SONOFF's stock layout (`sonoff-dongle-m-stock`, a 16 MB
+ESP32), the app at 0x660000, the 4 KiB `otadata` sector at 0x5D000 and
+`stock_partition_table`; `check` verifies their SHA-256. Every hub release
+with a Dongle Max entry (0.3.0 on) qualifies as published; no release needs
+to change. Tests:
+`node --test tools/test_flasher_dmax.mjs` (the module, on flash images
+built from ESP-IDF's formats: stock unit, hub in `ota_1` after a USB
+install, hub in `ota_0` after a self-update, the 0.5.0 boot-loop unit,
+SONOFF's own update, `stock confirm`, damaged `otadata` and INVALID/ABORTED
+entries, another table, another chip, flash size or revision, the restart
+rule) and `test_flasher_site.py`. No
+hardware run of the page itself is recorded yet: Web Serial needs a person
+at the browser.
 
 ## Boards installed with an erase only
 
@@ -376,7 +497,7 @@ above); `flash` then lists the
 parts in their USB write order, `install_steps` the instructions the page
 shows, `experimental` and `hardware_status` its state, and
 `stock_partition_table` (offset, size, SHA-256) the table the parts are
-for. `edition: "devtools"` marks a developer edition: it names its own
+for (the SONOFF Dongle Max flow compares the chip's table with it). `edition: "devtools"` marks a developer edition: it names its own
 `size_group`, so it is a separate, labelled entry and never joins (or
 replaces) the standard images' group.
 
@@ -390,9 +511,10 @@ The Pages build copies them onto the site instead:
   `tools/flasher_site.py fetch` takes the newest five releases of each
   repository that carry a `release-manifest.json`, downloads the parts,
   verifies size and SHA-256, and writes one ESP Web Tools manifest per board
-  and mode plus `releases.json` for the page. ESP Web Tools itself is
+  and mode plus `releases.json` for the page (for the SONOFF Dongle Max no
+  manifest, its two parts for the page's own flow). ESP Web Tools itself is
   vendored from npm (pinned version, integrity-checked), and so is
-  esptool-js for the flash-size detection.
+  esptool-js for the flash-size detection and the Dongle Max flow.
 - `ci.yml` calls it on every run: deployed on master pushes, a preview
   artifact (`github-pages`) on pull requests.
 - `site-refresh.yml` rebuilds the live site's revision with the current
