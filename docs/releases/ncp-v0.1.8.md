@@ -11,14 +11,126 @@ for 0.1.7 keep working. What is new:
 - The Trust Center no longer re-sends a network key forever to a joiner
   that never uses it.
 
-> **Draft: update and remove this note before tagging `ncp-v0.1.8`.** No
-> release candidate has been built or run yet, and the crate versions are
-> still 0.1.7. The lab runs below used images built from the pull-request
-> branches, not from a release tag. A release-candidate run (at least the
-> nRF52840 DK: update keeping the network, the concentrator and an
-> install-code join) and the final image sizes are still to add.
-
 ## Hardware validation
+
+### Release candidate
+
+The images came from the release workflow's dry run on the release pull
+request, built from the same source as this release (after the signing-key
+change #66 unless noted). zigbee-rs-hub ran from its main branch (hub API
+1.11) unless noted. Every probe access went through hwlab.
+
+- **nRF52840 DK** (`dk` image over the J-Link VCOM, the hub on a Linux PC;
+  the candidate from before #66, which differs only in the key files,
+  except the update below):
+  - **Start.** From erased NV: firmware 0.1.8, capability bits 1, 26 and
+    27, and the concentrator on by default (high-RAM, 10 s and 60 s,
+    radius 30). The hub offered install codes and the install-codes-only
+    window, and formed a new network.
+  - **Joins.** Two EFR32MG24 zigbee-rs routers built from the same source
+    and a TI CC2530 end device (cc2530-zigbee firmware) joined and were
+    interviewed. The end device joined the NCP directly.
+  - **Route Records** reached the hub. Its map showed both routers' exact
+    paths.
+  - **Wrong install code.** With an entry derived from a different valid
+    code, each of three associations in one window got three Transport-Key
+    attempts (0, 5 and 10 s). The Trust Center removed each at the 15 s
+    deadline. The install-codes-only restriction ended with the window.
+  - **Right install code.** With the right entry, the lab install-code
+    router joined through a router, and the hub used the code up on its
+    announcement.
+  - **Backup and restore.** The hub took a backup (three devices, one of
+    them a child of the NCP). The NCP's NV was then erased and the backup
+    restored. The three keys and the child came back, and every device
+    answered reads without rejoining.
+  - **Soak.** 1.3 h of the read workload after the restore, not counting
+    the first 10 minutes:
+    - Hub reads: 126 of 126 from the end device and 63 of 63 from each
+      router. One end-device read waited 339 s: the device sent nothing
+      for 5 minutes, then rejoined by itself (secured rejoin, same
+      address), and the NCP accepted it.
+    - 228 APS sends, none failed. No device became unavailable.
+    - About 59 MTORRs and 90 stored Route Records an hour. 134 Route
+      Record events (`0x070B`), 2 held back (`0x070C`), none dropped
+      (`0x070D`).
+    - `nwk_replay_rejects` (`0x0304`) stayed 0. `mac_rx_retransmissions`
+      (`0x0230`) counted 5: the MAC retransmission filter from 0.1.7
+      dropped repeated frames on hardware for the first time.
+    - The painted stack's high water was 33,088 B of 78,280 B.
+  - **Update keeping the network.** The release image with the new signing
+    key was programmed over the earlier candidate. The NCP logged "NV
+    journals preserved", and the hub resumed in 142 ms. The hub's
+    `NWK_INIT` frame-counter floors were above every checkpoint it had
+    logged. The routers and the end device answered reads without
+    rejoining.
+- **ESP32-H2** (`h2-thread-br` app on the lab's Thread border-router board,
+  written through its ESP32-S3's ROM bridge, with the S3 running
+  zigbee-rs-hub 0.5.0). This was the candidate from before #66. It differs
+  from the release app only in the embedded signing key and the build time.
+  - **Update keeping the network.** 0.1.8 was written over 0.1.7 in
+    `ota_0`. The hub's session came up with firmware 0.1.8 and capability
+    bits 1, 26 and 27. The network and its device were kept. In 26 minutes
+    there were 26 MTORRs (the concentrator is on by default), 3 of 3 APS
+    sends were delivered, and the NCP never restarted.
+  - **Back to 0.1.7.** The original 0.1.7 app, written back, resumed the
+    network from the NV that 0.1.8 had written.
+  - **Not run on the H2:** joins, Route Record events (hub 0.5.0 does not
+    ask for them), install codes and a soak.
+- **EFR32MG24** (`wstk-brd4187` image built from the release source, on a
+  BRD4187 radio board in a WSTK, with the hub on macOS). #66 does not
+  change the EFR32MG24 images: the Dongle-M `.gbl` is byte-identical before
+  and after it.
+  - **Start.** From erased NV: firmware 0.1.8, capability bits 1, 26 and
+    27, and the concentrator on by default. The hub formed a new network.
+  - **Joins.** An EFR32MG24 zigbee-rs router joined the NCP. The CC2530 end
+    device then joined through that router. For that window the NCP's TX
+    power was lowered so that the end device would pick the router; it was
+    restored afterwards.
+  - **Route Records.** The hub's map showed the end device's exact path
+    through the router.
+  - **Soak.** 1.7 h of the read workload, starting after the joins:
+    - Hub reads: 198 of 202 from the router. 22 of 22 from the end
+      device; the hub sends those when the sleeping device next checks in,
+      about every 5 minutes behind a router.
+    - 226 APS sends, 8 failed. Six were the router behaviour under Known
+      issues: one of the router's frames to the NCP failed every MAC
+      retry, and the router then refused frames to the concentrator. The
+      NCP's repair MTORR after the APS delivery failure ended each episode
+      in 6–15 s, and four of them cost one read each. The other two sends
+      found the channel busy.
+    - No device became unavailable.
+    - About 62 MTORRs, 67 stored Route Records, 63 Route Record events
+      (7 held back, none dropped) and 41 source-routed sends to the end
+      device an hour.
+    - `nwk_replay_rejects` stayed 0. The test network's airtime was
+      0.12–0.14 %.
+  - **Restart.** After a reset the NCP logged "NV journals preserved". The
+    hub resumed in 310 ms, the child table came back, the concentrator sent
+    its startup MTORR, and the router answered at once.
+- **Seen, as in earlier releases:**
+  - The Trust Center admits a new device only while the NCP's own
+    permit-join window is open. An association through a router whose
+    window was still open, after the NCP's had closed, got
+    `EVT_DEVICE_JOINED` decision 1.
+  - Frames from the EFR32MG24 zigbee-rs routers to the coordinator needed
+    a MAC retransmission 10–16 % of the time with either NCP, as in the
+    lab runs on 0.1.7 code. The CC2530's frames almost never did. Six
+    times in the 1.7 h EFR32MG24 soak every retry of one frame failed. The
+    router then refused frames to the concentrator until the next MTORR
+    (see Known issues).
+- **Not run in this round:**
+  - the CC2652P7 images (no board in the lab);
+  - the ESP32-C6 images, the nRF52840 USB images and the EFR32MG24
+    Dongle-M image;
+  - a Trust Center rejoin of a restored child (#63): no lab device does
+    one on demand.
+- **Boards restored.** Every lab board went back to its previous firmware
+  afterwards. The nRF52840 DK and the EFR32MG24 boards got their previous
+  flash back, checked byte for byte. The ESP32-H2's code partitions match
+  its backup, and its NV was kept so that its network's frame counters do
+  not go back. The end device was made to leave the test network.
+
+### During development
 
 The lab runs used images built from the pull-request branches. Each run is
 described with the change it validated.
@@ -63,7 +175,8 @@ described with the change it validated.
     retries counts as a delivery failure. On the final head, repair MTORRs
     followed a source-route failure at once and a parent's 0x0C report
     within the minimum interval. No device became unavailable. The
-    APS-retry trigger did not fire on hardware; host tests cover it.
+    APS-retry trigger did not fire in these runs; it did in the
+    release-candidate round (EFR32MG24 above).
   - **Child Route Records.** In the first run a parent sent a Route Record
     for its child before every relayed frame of that child. It now sends
     one per high-RAM MTORR period.
@@ -95,9 +208,8 @@ described with the change it validated.
     5 s, indefinitely.
 - **Boards restored.** All lab boards were restored to their previous
   flash afterwards.
-- **Not run on hardware:**
-  - the release candidate;
-  - the ESP32-H2/C6, EFR32MG24 and CC2652P7 NCP images with these changes;
+- **Not run on hardware** (in development or in the release-candidate
+  round):
   - low-RAM concentrator mode;
   - paths with more than one router relay;
   - a commercial device with a printed install code;
@@ -262,10 +374,14 @@ These changes apply to every join, with or without install codes:
 
 - **Docs and tests (#55, #57).** No lab network identifiers in the
   documentation; made-up identifiers in recorded frames and test vectors.
-- **Web flasher (#56, #60).** `usb_erase` for boards installed from an
+- **Web flasher (#56, #60, #62).** `usb_erase` for boards installed from an
   empty chip (the hub lite images). HMG-01 Plus installs with an erase. The
-  console sees USB-serial bridges. The web flasher still does not install
+  console sees USB-serial bridges. Before the install, the page shows a hub
+  release's compatibility passport: the evidence per radio backend, known
+  issues and the ways back. The web flasher still does not install
   the NCP images listed under `nrf_images` or the CC2652P7 images.
+- **Firmware-update signing key (#66).** A new ECDSA P-256 key for signed
+  `FW_*` updates; see [Upgrade notes](#upgrade-notes).
 
 ## Validation
 
@@ -286,7 +402,6 @@ These changes apply to every join, with or without install codes:
   - the concentrator turned off.
 - **Lab-tested on hardware:** see [Hardware validation](#hardware-validation).
 - **Host-tested only:**
-  - the APS-retry repair trigger;
   - a coordinator that is no concentrator dropping Route Records (#58
     follow-up);
   - turning the concentrator off (#61);
@@ -299,7 +414,10 @@ These changes apply to every join, with or without install codes:
     coordinator is a confirmed direct neighbour (unchanged router
     behaviour). The repair MTORR that the router's 0x0C report triggers
     shortens this. It goes out no sooner than the minimum interval (10 s)
-    after the previous MTORR.
+    after the previous MTORR. A router with no other router neighbour
+    cannot send that report; then the NCP's repair after an APS delivery
+    failure ends it (six times in the 1.7 h release-candidate soak, after
+    6–15 s each).
   - After a repair for a 0x0C, the Route Record miss that follows can add
     one more repair MTORR one minimum interval later. This is the
     documented miss rule: a repair for route errors opens no miss window.
@@ -308,26 +426,28 @@ These changes apply to every join, with or without install codes:
 
 ## Images
 
-CI builds of master (`6a5eb6bc`, before the restored-child fix of this
-release) against the `ncp-v0.1.7` tag (`6e29784a`):
+CI builds of this release's source (the release pull request, after #66)
+against the `ncp-v0.1.7` tag (`6e29784a`). The release workflow's own
+builds of the same source can differ by a few bytes (the two ESP32-H2
+Thread BR and USJ apps by +16 B).
 
 | Image | 0.1.7 | 0.1.8 | Change |
 |---|---|---|---|
-| ESP32-C6 USJ (app) | 768,704 B | 783,136 B | +14,432 B |
-| ESP32-H2 USJ (app) | 751,728 B | 766,224 B | +14,496 B |
-| ESP32-H2 Thread BR (app) | 760,160 B | 774,512 B | +14,352 B |
-| ESP32-H2 Thread BR, no flow control (app) | 758,976 B | 773,360 B | +14,384 B |
-| ESP32-H2 Thread BR, PTA (app) | 770,112 B | 784,464 B | +14,352 B |
-| ESP32-H2 Thread BR, 2 MB (app, of 917,504 B) | 760,160 B | 774,512 B (84.4 %) | +14,352 B |
-| EFR32MG24 Dongle-M | 468,824 B | 476,712 B | +7,888 B |
-| EFR32MG24 BRD4187 | 468,816 B | 476,752 B | +7,936 B |
-| EFR32MG24 RF-BM-MG24B1 | 468,664 B | 476,544 B | +7,880 B |
-| CC2652P7 dongle, flash | 461,656 B | 469,336 B | +7,680 B |
-| CC2652P7 RF-BM-2652P4I, flash | 461,672 B | 469,352 B | +7,680 B |
+| ESP32-C6 USJ (app) | 768,704 B | 783,344 B | +14,640 B |
+| ESP32-H2 USJ (app) | 751,728 B | 766,416 B | +14,688 B |
+| ESP32-H2 Thread BR (app) | 760,160 B | 774,752 B | +14,592 B |
+| ESP32-H2 Thread BR, no flow control (app) | 758,976 B | 773,584 B | +14,608 B |
+| ESP32-H2 Thread BR, PTA (app) | 770,112 B | 784,672 B | +14,560 B |
+| ESP32-H2 Thread BR, 2 MB (app, of 917,504 B) | 760,160 B | 774,752 B (84.4 %) | +14,592 B |
+| EFR32MG24 Dongle-M | 468,824 B | 476,824 B | +8,000 B |
+| EFR32MG24 BRD4187 | 468,816 B | 476,848 B | +8,032 B |
+| EFR32MG24 RF-BM-MG24B1 | 468,664 B | 476,656 B | +7,992 B |
+| CC2652P7 dongle, flash | 461,656 B | 469,440 B | +7,784 B |
+| CC2652P7 RF-BM-2652P4I, flash | 461,672 B | 469,456 B | +7,784 B |
 | CC2652P7, static RAM | 121,224 B | 120,396 B | −828 B |
-| nRF52840 DK (VCOM), flash | 464,632 B | 472,764 B | +8,132 B |
+| nRF52840 DK (VCOM), flash | 464,632 B | 472,868 B | +8,236 B |
 | nRF52840 DK (VCOM), static RAM | 185,988 B | 183,864 B | −2,124 B |
-| nRF52840 USB images, flash | 474,904–474,960 B | 483,028–483,092 B | +8,124…+8,132 B |
+| nRF52840 USB images, flash | 474,904–474,960 B | 483,132–483,204 B | +8,228…+8,244 B |
 | nRF52840 USB images, static RAM | 175,428 B | 173,308 B | −2,120 B |
 
 - **What grows.** The concentrator, the Route Record events and the install
@@ -362,7 +482,7 @@ release) against the `ncp-v0.1.7` tag (`6e29784a`):
   - capability bit 27 for install-code keys and the install-codes-only
     window.
 
-  zigbee-rs-hub uses both from its release after 0.5.0 (hub API 1.11).
+  zigbee-rs-hub uses both from 0.6.0 (hub API 1.11).
 - **Joiners that never answer.** A device that does not announce itself or
   start the link-key exchange within 15 s of its Transport-Key is removed.
   Before, it was sent the key indefinitely. It joins again when joining is
@@ -371,8 +491,13 @@ release) against the `ncp-v0.1.7` tag (`6e29784a`):
   key (`bootloaders/keys/own-ec-p256.*`) for signed `FW_*` updates; the
   previous key never signed a release. Images up to 0.1.7 trust only the
   previous key, so they reach a signed release over a serial or USB flash
-  once; from 0.1.8 on, signed releases install over `FW_*`.
+  once; from 0.1.8 on, signed releases install over `FW_*`. This
+  release's own `FW_*` files are still unsigned, as 0.1.7's were (only
+  `dev-unsigned-fw` builds take them over `FW_*`); the hub's radio
+  firmware update and serial or USB flashing install it as before.
 - **Going back to 0.1.7.** No stored data format changed. The concentrator
   setting, install-key entries and delivery deadlines are RAM only. A
   device admitted with an install key keeps its committed key in the
-  journaled Trust Center record, as for any provisioned key.
+  journaled Trust Center record, as for any provisioned key. On the
+  release-candidate ESP32-H2, 0.1.7 resumed the network from the NV that
+  0.1.8 had written.
