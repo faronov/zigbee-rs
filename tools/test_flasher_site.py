@@ -109,6 +109,31 @@ def hub_release_with_lite(tag, version, *, published, web_install=False, improv=
     return tag, (m, assets, pre, published)
 
 
+def hub_release_with_passport(tag, version, *, published, tamper=False, board="sonoff-dongle-max"):
+    """A hub release with its compatibility passport (zigbee-rs-hub tools/passport.py) in SHA256SUMS."""
+    tag, (m, assets, pre, published) = hub_release_with_dongle(tag, version, published=published)
+    passport = {
+        "schema": 1, "product": "zigbee-rs-hub", "tag": tag, "version": version, "commit": m["commit"],
+        "release_signature": "unsigned", "levels": {"built": "b", "simulated": "s", "field-reported": "f",
+                                                     "hil-qualified": "h"},
+        "release_gates": {"gates": [{"name": "Fuzz (nightly)", "state": "did not run"}]},
+        "images": [{
+            "board": board, "updater": {"kind": "app", "trust": "no signature is checked", "release_key": False},
+            "backends": [{"backend": "ezsp", "name": "EZSP", "radio": "stock NCP",
+                          "evidence": {"level": "field-reported", "as_of": "0.4.0", "detail": "one unit"},
+                          "known_issue": {"affects": ["0.6.0"], "basis": "field-reported", "summary": "boot loop",
+                                          "fixed_in": None, "fix": "hub PR", "recovery": "USB",
+                                          "this_release": True}}],
+            "recovery": [{"path": "USB", "available": True, "how": "esptool"}],
+        }],
+    }
+    raw = json.dumps(passport).encode()
+    assets["compat-passport.json"] = raw
+    digest = hashlib.sha256(b"tampered" if tamper else raw).hexdigest()
+    assets["SHA256SUMS"] = f"{'0' * 64}  other.bin\n{digest}  compat-passport.json\n".encode()
+    return tag, (m, assets, pre, published)
+
+
 class FlasherSiteTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -258,6 +283,51 @@ eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: connecting to \\"home\\"\\r\
         self.assertEqual(tags, ["ncp-v0.2.0-rc.1", "ncp-v0.1.1", "ncp-v0.1.0"])
         self.assertTrue(index["products"][0]["releases"][0]["prerelease"])
         self.assertFalse((out / "releases/ncp-v0.0.9").exists())
+
+    def test_the_passport_reaches_each_board_checked_against_sha256sums(self):
+        _, index = self.fetch([hub_release_with_passport("ncp-v0.6.0", "0.6.0", published="2026-12-05T10:00:00Z")])
+        rel = index["products"][0]["releases"][0]
+        self.assertEqual(rel["passport"]["release_signature"], "unsigned")
+        self.assertEqual(rel["passport"]["download"], "https://dl/ncp-v0.6.0/compat-passport.json")
+        boards = {b["id"]: b for b in rel["boards"]}
+        ezsp = boards["sonoff-dongle-max"]["passport"]["backends"][0]
+        self.assertEqual(ezsp["evidence"]["level"], "field-reported")
+        self.assertTrue(ezsp["known_issue"]["this_release"])
+        # A board the passport does not describe has none; a release without one says so.
+        self.assertIsNone(boards["esp32h2-devkit-ncp"]["passport"])
+        _, index = self.fetch([hub_release_with_dongle("ncp-v0.5.0", "0.5.0", published="2026-12-03T10:00:00Z")])
+        self.assertIsNone(index["products"][0]["releases"][0]["passport"])
+
+    def test_a_tampered_or_foreign_passport_leaves_its_release_off_the_site(self):
+        good = release("ncp-v0.1.0", "0.1.0", published="2026-11-21T10:00:00Z")
+        for bad in (hub_release_with_passport("ncp-v0.6.0", "0.6.0", published="2026-12-05T10:00:00Z", tamper=True),
+                    hub_release_with_passport("ncp-v0.6.0", "0.6.0", published="2026-12-05T10:00:00Z",
+                                              board="thread-br-s3-hub-16mb")):
+            _, index = self.fetch([good, bad])
+            self.assertEqual([r["tag"] for p in index["products"] for r in p["releases"]], ["ncp-v0.1.0"])
+
+    def test_a_passport_of_a_newer_format_leaves_the_release_listed_without_it(self):
+        tag, (m, assets, pre, published) = hub_release_with_passport("ncp-v0.6.0", "0.6.0",
+                                                                     published="2026-12-05T10:00:00Z")
+        raw = json.dumps({**json.loads(assets["compat-passport.json"]), "schema": 2}).encode()
+        assets["compat-passport.json"] = raw
+        assets["SHA256SUMS"] = f"{hashlib.sha256(raw).hexdigest()}  compat-passport.json\n".encode()
+        _, index = self.fetch([(tag, (m, assets, pre, published))])
+        rel = index["products"][0]["releases"][0]
+        self.assertIsNone(rel["passport"])
+        self.assertIn("schema 2", rel["passport_error"])
+        self.assertTrue(all(b["passport"] is None for b in rel["boards"]))
+
+    def test_the_page_shows_the_passport_before_the_install(self):
+        page = (ROOT / "docs/flasher/index.html").read_text()
+        self.assertLess(page.index('id="passport-card"'), page.index('id="install-box"'))
+        self.assertIn("$('passport').innerHTML = hub ? passportHtml(release, board) : '';", page)
+        # A known failure of the release is shown first, in red.
+        self.assertIn("return `${issues}<dl>", page)
+        self.assertIn("k.this_release ? 'danger' : 'warn'", page)
+        for why in ("This release has no compatibility passport", "This image has no entry in the release",
+                    "could not be read by this flasher"):
+            self.assertIn(why, page)
 
     def test_tampered_asset_is_refused(self):
         with self.assertRaisesRegex(SITE.SiteError, "does not match"):

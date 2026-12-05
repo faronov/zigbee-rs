@@ -21,6 +21,37 @@ Every image comes from a tagged GitHub release, never from a CI artifact:
 There is no ESP32-C5 NCP image (the C5 port has router and sensor examples
 only).
 
+## Before you install: the compatibility passport
+
+A hub release after 0.5.0 carries `compat-passport.json` (zigbee-rs-hub
+`tools/passport.py`; the same table is in its release notes and in the
+hub's `docs/compatibility.md`). For the chosen image the page shows it
+before anything is written:
+
+- **Known failures** first: a backend that is broken in this release (in
+  red) or in another one, field-reported or found by analysis, with its
+  fix and the way out.
+- **Tested**: per radio backend and radio firmware, the evidence level:
+  *built* (CI only), *simulated* (the hub's backend code against a
+  simulated radio; for ZRHP the zigbee-rs NCP's own code), *field-reported*
+  (a unit ran it, no complete checklist) or *HIL-qualified* (the release's
+  hardware checklist passed), with the release it was seen on.
+- **Updates**: what the image's updater checks. An updater without the
+  release key installs releases unchecked (SHA-256 only), and an installed
+  updater is never updated in the field, so this is fixed by the USB
+  install; an unsigned release says so.
+- **Ways back**: online through the updater, a local upload, USB, and the
+  board's own warnings (a Dongle Max backup before any USB write).
+- **Release gates**: whether the commit's ZRHP version-skew check passed and
+  whether the last nightly fuzz run was clean, crashed or did not run.
+
+`flasher_site.py fetch` checks the passport against the release's
+`SHA256SUMS` and its manifest (tag, commit, board IDs): a mismatch leaves
+that release off the site (the other releases are served). A passport in a
+format the tool does not read (a newer schema) leaves the release listed
+without it, and the page says so; a hub release without one (0.5.0 and
+earlier) shows that it has none.
+
 ## Boards listed without an install button
 
 A board whose release manifest says `"web_install": false` is shown with its
