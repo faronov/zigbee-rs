@@ -20,7 +20,9 @@ request, built from the same source as this release (after the signing-key
 change #66 unless noted). zigbee-rs-hub ran from its main branch (hub API
 1.11) unless noted. Every probe access went through hwlab.
 
-- **nRF52840 DK** (`dk` image over the J-Link VCOM, the hub on a Linux PC):
+- **nRF52840 DK** (`dk` image over the J-Link VCOM, the hub on a Linux PC;
+  the candidate from before #66, which differs only in the key files,
+  except the update below):
   - **Start.** From erased NV: firmware 0.1.8, capability bits 1, 26 and
     27, and the concentrator on by default (high-RAM, 10 s and 60 s,
     radius 30). The hub offered install codes and the install-codes-only
@@ -425,7 +427,9 @@ These changes apply to every join, with or without install codes:
 ## Images
 
 CI builds of this release's source (the release pull request, after #66)
-against the `ncp-v0.1.7` tag (`6e29784a`):
+against the `ncp-v0.1.7` tag (`6e29784a`). The release workflow's own
+builds of the same source can differ by a few bytes (the two ESP32-H2
+Thread BR and USJ apps by +16 B).
 
 | Image | 0.1.7 | 0.1.8 | Change |
 |---|---|---|---|
@@ -478,7 +482,7 @@ against the `ncp-v0.1.7` tag (`6e29784a`):
   - capability bit 27 for install-code keys and the install-codes-only
     window.
 
-  zigbee-rs-hub uses both from its release after 0.5.0 (hub API 1.11).
+  zigbee-rs-hub uses both from 0.6.0 (hub API 1.11).
 - **Joiners that never answer.** A device that does not announce itself or
   start the link-key exchange within 15 s of its Transport-Key is removed.
   Before, it was sent the key indefinitely. It joins again when joining is
@@ -487,7 +491,10 @@ against the `ncp-v0.1.7` tag (`6e29784a`):
   key (`bootloaders/keys/own-ec-p256.*`) for signed `FW_*` updates; the
   previous key never signed a release. Images up to 0.1.7 trust only the
   previous key, so they reach a signed release over a serial or USB flash
-  once; from 0.1.8 on, signed releases install over `FW_*`.
+  once; from 0.1.8 on, signed releases install over `FW_*`. This
+  release's own `FW_*` files are still unsigned, as 0.1.7's were (only
+  `dev-unsigned-fw` builds take them over `FW_*`); the hub's radio
+  firmware update and serial or USB flashing install it as before.
 - **Going back to 0.1.7.** No stored data format changed. The concentrator
   setting, install-key entries and delivery deadlines are RAM only. A
   device admitted with an install key keeps its committed key in the
