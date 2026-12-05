@@ -4,9 +4,10 @@ sensor flasher, publishing sensor firmware only when every required job passes.
 
 Layout of the site:
   /                     the mdBook
-  /flasher/             release flasher (docs/flasher/index.html), images of
-                        tagged releases (tools/flasher_site.py fetch) and a
-                        vendored ESP Web Tools and esptool-js
+  /flasher/             release flasher (docs/flasher/index.html, its SONOFF
+                        Dongle Max module dmax.js), images of tagged releases
+                        (tools/flasher_site.py fetch) and a vendored ESP Web
+                        Tools and esptool-js
   /flasher/console/     Web Serial console with Wi-Fi setup (docs/flasher/console.html)
   /flasher/sensor/      CI sensor flasher (docs/flasher/sensor.html)
 """
@@ -108,6 +109,8 @@ def prepare(
     page = (flasher / "index.html").read_text()
     page = page.replace("@REVISION@", revision).replace("@RUN_URL@", run_url)
     (site / "index.html").write_text(page)
+    # The SONOFF Dongle Max flow's decisions (an ES module the page imports).
+    shutil.copyfile(flasher / "dmax.js", site / "dmax.js")
     (site / "console").mkdir()
     shutil.copyfile(flasher / "console.html", site / "console" / "index.html")
     shutil.copyfile(releases / "releases.json", site / "releases.json")

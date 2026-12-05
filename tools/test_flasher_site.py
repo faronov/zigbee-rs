@@ -67,11 +67,12 @@ def release(tag, version, *, published, prerelease=False, corrupt=None, manifest
     return tag, (m, assets, prerelease, published)
 
 
-def hub_release_with_dongle(tag, version, *, published):
-    """A hub release whose second board must not be installed through ESP Web Tools."""
+def hub_release_with_dongle(tag, version, *, published, stock_table=False):
+    """A hub release whose second board must not be installed through ESP Web Tools; with the stock partition
+    table's SHA-256 (as every hub release has it) the page's own Dongle Max flow installs it."""
     tag, (m, assets, pre, published) = release(tag, version, published=published)
     m["product"], m["name"] = "zigbee-rs-hub", "zigbee-rs hub"
-    dongle = {"app": (0x660000, b"\xe9dongle-app"), "otadata_ota1": (0x5D000, b"\x02\0\0\0" + b"\xff" * 28)}
+    dongle = {"app": (0x660000, b"\xe9dongle-app"), "otadata_ota1": (0x5D000, b"\x02\0\0\0" + b"\xff" * 4092)}
     files = {role: {"name": f"zrh-donglem-{version}-{role}.bin", "offset": off, "size": len(data),
                     "sha256": hashlib.sha256(data).hexdigest()} for role, (off, data) in dongle.items()}
     m["boards"].append({
@@ -82,6 +83,8 @@ def hub_release_with_dongle(tag, version, *, published):
         "install_steps": ["SONOFF's web console: Upload & Flash Firmware with the app file."],
         "files": files, "flash": ["app", "otadata_ota1"], "fw_update": None,
     })
+    if stock_table:
+        m["boards"][-1]["stock_partition_table"] = {"offset": 0x8000, "size": 0xC00, "sha256": "6" * 64}
     assets.update({files[role]["name"]: data for role, (_, data) in dongle.items()})
     assets["release-manifest.json"] = json.dumps(m).encode()
     return tag, (m, assets, pre, published)
@@ -182,11 +185,61 @@ class FlasherSiteTests(unittest.TestCase):
         ])
         self.assertEqual(dongle["install_steps"], ["SONOFF's web console: Upload & Flash Firmware with the app file."])
         self.assertNotIn("size_group", dongle)
+        # Without the stock table's SHA-256 to compare the chip's with, the page has no flow for it.
+        self.assertIsNone(dongle["guided"])
+        self.assertTrue(all("site" not in f for f in dongle["files"]))
         SITE.cmd_check(mock.Mock(dir=str(out)))
         # A stray manifest for it fails the check.
         (out / "releases/ncp-v0.3.0/sonoff-dongle-max.erase.json").write_text("{}")
         with self.assertRaisesRegex(SITE.SiteError, "without web install"):
             SITE.cmd_check(mock.Mock(dir=str(out)))
+
+    def test_dongle_max_parts_go_onto_the_site_for_its_own_flow(self):
+        out, index = self.fetch([hub_release_with_dongle("ncp-v0.6.0", "0.6.0", published="2026-12-05T10:00:00Z",
+                                                         stock_table=True)])
+        installable, dongle = index["products"][0]["releases"][0]["boards"]
+        self.assertIsNone(installable["guided"])
+        # Still no ESP Web Tools install; the page's Dongle Max flow writes the two parts from the site.
+        self.assertEqual((dongle["web_install"], dongle["guided"], dongle["manifests"]), (False, "dongle-max", {}))
+        self.assertEqual(list((out / "releases/ncp-v0.6.0").glob("sonoff-dongle-max.*")), [])
+        self.assertEqual([(f["role"], f["site"]) for f in dongle["files"]], [
+            ("app", "releases/ncp-v0.6.0/zrh-donglem-0.6.0-app.bin"),
+            ("otadata_ota1", "releases/ncp-v0.6.0/zrh-donglem-0.6.0-otadata_ota1.bin"),
+        ])
+        for f in dongle["files"]:
+            self.assertEqual(hashlib.sha256((out / f["site"]).read_bytes()).hexdigest(), f["sha256"])
+        self.assertEqual(dongle["stock_partition_table"]["sha256"], "6" * 64)
+        SITE.cmd_check(mock.Mock(dir=str(out)))
+        app = out / "releases/ncp-v0.6.0/zrh-donglem-0.6.0-app.bin"
+        app.write_bytes(b"\xe9tampered")
+        with self.assertRaisesRegex(SITE.SiteError, "SHA-256 mismatch"):
+            SITE.cmd_check(mock.Mock(dir=str(out)))
+        # A board without the flow carries no site copies, and the flow's board both parts.
+        index["products"][0]["releases"][0]["boards"][1]["guided"] = None
+        (out / "releases.json").write_text(json.dumps(index))
+        with self.assertRaisesRegex(SITE.SiteError, "site copies"):
+            SITE.cmd_check(mock.Mock(dir=str(out)))
+        # Only SONOFF's stock layout on a 16 MB ESP32, with the parts at their places and the table's SHA-256.
+        tag, (m, *_rest) = hub_release_with_dongle("ncp-v0.6.0", "0.6.0", published="2026-12-05T10:00:00Z",
+                                                    stock_table=True)
+        board = m["boards"][1]
+        self.assertTrue(SITE.dongle_max_flow(board))
+        for change in ({"layout": "other"}, {"flash_size": "8MB"}, {"web_install": True}, {"stock_partition_table": None},
+                       {"files": {**board["files"], "app": {**board["files"]["app"], "offset": 0x60000}}}):
+            with self.subTest(change=change):
+                self.assertFalse(SITE.dongle_max_flow({**board, **change}))
+
+    def test_the_dongle_max_flow_never_erases(self):
+        page = (ROOT / "docs/flasher/index.html").read_text()
+        # Its own flow (./dmax.js decides), never ESP Web Tools; esptool-js writes without an erase-all, the image
+        # headers as they are, and only after the module's region check; the backup comes first.
+        self.assertIn("import('./dmax.js')", page)
+        self.assertIn("eraseAll: false, compress: true", page)
+        self.assertIn("flashMode: 'keep', flashFreq: 'keep', flashSize: 'keep'", page)
+        self.assertIn("dm.checkWrite(w);", page)
+        self.assertIn("const ready = !!(s?.loader && s.saved && p && p.action !== 'refuse' && !D.done);", page)
+        for forbidden in ("eraseFlash", "eraseAll: true", "eraseRegion", "erase_flash"):
+            self.assertNotIn(forbidden, page)
 
     def test_board_without_web_install_needs_its_assets_and_a_boolean(self):
         tag, (m, assets, pre, published) = hub_release_with_dongle("ncp-v0.3.0", "0.3.0", published="2026-11-25T10:00:00Z")
