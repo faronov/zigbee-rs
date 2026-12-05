@@ -367,6 +367,11 @@ release) against the `ncp-v0.1.7` tag (`6e29784a`):
   start the link-key exchange within 15 s of its Transport-Key is removed.
   Before, it was sent the key indefinitely. It joins again when joining is
   next open.
+- **New firmware-update signing key.** The images trust a new ECDSA P-256
+  key (`bootloaders/keys/own-ec-p256.*`) for signed `FW_*` updates; the
+  previous key never signed a release. Images up to 0.1.7 trust only the
+  previous key, so they reach a signed release over a serial or USB flash
+  once; from 0.1.8 on, signed releases install over `FW_*`.
 - **Going back to 0.1.7.** No stored data format changed. The concentrator
   setting, install-key entries and delivery deadlines are RAM only. A
   device admitted with an install key keeps its committed key in the
