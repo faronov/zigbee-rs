@@ -98,6 +98,9 @@ test('otadata selects the slot the way the bootloader does', () => {
   // Equal seq: sector 0 wins. INVALID/ABORTED entries and bad CRCs are not valid; both blank: ota_0 ("initial").
   assert.equal(dmax.parseOtadata(two(dmax.otadataSector(2), dmax.otadataSector(2))).active, 0);
   assert.equal(dmax.parseOtadata(two(dmax.otadataSector(1), dmax.otadataSector(2, dmax.OTA_STATE.ABORTED))).slot, 0);
+  assert.deepEqual(pick(dmax.parseOtadata(two(dmax.otadataSector(1), dmax.otadataSector(2, dmax.OTA_STATE.INVALID)))),
+    {active: 0, slot: 0, rule: 'entry', stock: false});
+  assert.equal(dmax.parseOtadata(two(dmax.otadataSector(2, dmax.OTA_STATE.INVALID), BLANK)).rule, 'initial');
   assert.deepEqual(pick(dmax.parseOtadata(two(BLANK, BLANK))), {active: -1, slot: 0, rule: 'initial', stock: false});
   const badCrc = dmax.otadataSector(1);
   badCrc[28] ^= 1;
@@ -182,6 +185,41 @@ test("SONOFF's own update in ota_1 is refused", async () => {
   const p = await plan(flash({otadata: [dmax.otadataSector(1), RELEASE_OTADATA], ota1: SONOFF_NEWER}));
   assert.deepEqual([p.action, p.code, p.writes], ['refuse', 'sonoff-state', []]);
   assert.match(p.detail, /flash nothing/);
+});
+
+test('seq 3 in sector 0 with sector 1 blank is not the stock state; the first-install writes would not boot the hub there', async () => {
+  const state = flash({otadata: [dmax.otadataSector(3), BLANK]});
+  const p = await plan(state);
+  assert.deepEqual([p.action, p.code, p.device], ['refuse', 'sonoff-state', true]);
+  // The stock unit's plan applied to it: seq 3 (ota_0) still outranks the release's seq 2, SONOFF's app keeps booting.
+  const stock = await plan(flash({}));
+  const after = await dmax.expectedAfter(state, stock, DATA);
+  assert.equal(after.ok, false);
+  assert.equal(after.otadata.slot, 0);
+  // And a plan whose data are not the release's app: not what the bootloader would then start.
+  assert.equal((await dmax.expectedAfter(flash({}), stock, {...DATA, app: hub('0.5.0')})).ok, false);
+});
+
+test('the dongle is reset into its application only when the bootloader would start a valid image', async () => {
+  // Never after a write that started and did not complete; always after one that completed.
+  assert.equal(dmax.resetHazard({}), null);
+  assert.match(dmax.resetHazard({writeStarted: true}), /has not completed/);
+  assert.equal(dmax.mayResetToApp({writeStarted: true}), false);
+  assert.equal(dmax.mayResetToApp({writeStarted: true, writeCompleted: true}), true);
+  const analysis = async (f) => dmax.analyzeFlash(f);
+  assert.equal(dmax.resetHazard({flash: await analysis(flash({}))}), null);
+  assert.match(dmax.resetHazard({writeStarted: true, flash: await analysis(flash({}))}), /has not completed/);
+  // Nothing written yet, but the slot otadata selects holds no valid image (a write cut short earlier) or none is
+  // selected: a restart would start the other slot.
+  const cut = RELEASE_APP.slice(0, RELEASE_APP.length >> 1);
+  for (const f of [flash({otadata: [dmax.otadataSector(1), RELEASE_OTADATA], ota1: cut}),
+    flash({otadata: [dmax.otadataSector(1), RELEASE_OTADATA]}), flash({otadata: [BLANK, BLANK]})]) {
+    assert.equal(dmax.mayResetToApp({flash: await analysis(f)}), false);
+  }
+  // Refusals from the dongle's state end the session; those of the chosen release do not.
+  assert.equal((await plan(flash({}), {chip: {...CHIP, revMajor: 1}})).device, false);
+  assert.equal((await plan(flash({}), {app: SONOFF})).device, false);
+  assert.equal((await plan(flash({otadata: [BLANK, BLANK]}))).device, true);
 });
 
 test('SONOFF back in ota_0 after stock confirm (seq 3) is refused', async () => {

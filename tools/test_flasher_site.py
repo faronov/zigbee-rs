@@ -240,6 +240,12 @@ class FlasherSiteTests(unittest.TestCase):
         self.assertIn("const ready = !!(s?.loader && s.saved && p && p.action !== 'refuse' && !D.done);", page)
         for forbidden in ("eraseFlash", "eraseAll: true", "eraseRegion", "erase_flash"):
             self.assertNotIn(forbidden, page)
+        # Never a restart into the application after an incomplete write or onto a slot that is not valid
+        # (dmax.js resetHazard); nothing but Install and Disconnect until the write completes.
+        self.assertIn("left = dmaxHazard(s) ? 'loader' : 'app';", page)
+        self.assertEqual(page.count("await dmaxResetToApp("), 2)
+        self.assertIn("$('board').disabled = D.busy || locked;", page)
+        self.assertIn("$('dmax-start').disabled = D.busy || !!D.boot || locked;", page)
 
     def test_board_without_web_install_needs_its_assets_and_a_boolean(self):
         tag, (m, assets, pre, published) = hub_release_with_dongle("ncp-v0.3.0", "0.3.0", published="2026-11-25T10:00:00Z")

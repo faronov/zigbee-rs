@@ -125,8 +125,8 @@ SONOFF's EmberZNet NCP: boot loop").
      0x5D000.
    - *SONOFF's application boots in any other state* (its own update in
      `ota_1`, whose seq 2 entry is byte-identical to the release's;
-     `stock confirm` or a hub self-update, seq 3 and up): refused, as the
-     hub's docs say ("flash nothing").
+     `stock confirm` or a hub self-update, seq 3 and up; a sector 1 that is
+     not blank): refused, as the hub's docs say ("flash nothing").
    - *Anything else* (no valid `otadata` entry, another or damaged
      application in the slot that boots, another table, chip or flash
      size): refused.
@@ -155,10 +155,24 @@ SONOFF's EmberZNet NCP: boot loop").
    task main` as a failure. The [serial console](#serial-console-and-wi-fi-setup)
    then sets up Wi-Fi and shows the API token.
 
+While the page holds the port, the dongle waits in its ROM loader (offline).
+The page restarts it into its firmware (RTS pulse, GPIO0 released) after
+the install, at once on a refusal that comes from the dongle's state (no
+other version would be accepted), with *Disconnect and restart the dongle*
+after a declined plan, and when another board is picked. Closing the tab
+leaves it in the loader until it is unplugged. It is **never restarted**
+(`dmax.js` `resetHazard`) while a write the page started has not completed
+and been verified, nor while the slot `otadata` selects holds no valid image
+or `otadata` selects none: its bootloader would start the other slot, and
+SONOFF's application there reformats the hub's data in `files`. The page
+then leaves it in the loader and says so.
+
 If a write fails, the page says what state the chip is in: before the
 `otadata` sector of a first install, SONOFF's firmware still starts; an app
-slot cut short is written again with the same button (do not unplug). The
-saved backup is the way back (`esptool write-flash 0 <file>`).
+slot cut short is written again with the same button (do not unplug). Until
+that write completes, the board, the version and *Start again* stay locked;
+*Disconnect* then leaves the dongle in its ROM loader. The saved backup is
+the way back (`esptool write-flash 0 <file>`).
 
 `tools/flasher_site.py` copies the two parts of these boards onto the site
 (`"guided": "dongle-max"`, a `site` path per part) when the release
@@ -170,8 +184,9 @@ to change. Tests:
 `node --test tools/test_flasher_dmax.mjs` (the module, on flash images
 built from ESP-IDF's formats: stock unit, hub in `ota_1` after a USB
 install, hub in `ota_0` after a self-update, the 0.5.0 boot-loop unit,
-SONOFF's own update, `stock confirm`, damaged `otadata`, another table,
-another chip, flash size or revision) and `test_flasher_site.py`. No
+SONOFF's own update, `stock confirm`, damaged `otadata` and INVALID/ABORTED
+entries, another table, another chip, flash size or revision, the restart
+rule) and `test_flasher_site.py`. No
 hardware run of the page itself is recorded yet: Web Serial needs a person
 at the browser.
 

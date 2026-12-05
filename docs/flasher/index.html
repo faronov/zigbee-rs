@@ -147,14 +147,18 @@
             <code>phy_init</code> or <code>files</code>: only one app slot and, for the first install, one
             <code>otadata</code> sector. It shows what it will write and keep, and asks before writing.</li>
         </ol>
-        While it runs (about 5 minutes for the backup at 921 600 Bd), the dongle's ESP32 waits in its ROM loader: its
-        firmware, web UI and network are offline until the reset at the end.
+        While the page holds the port (the backup takes about 5 minutes at 921 600 Bd), the dongle's ESP32 waits in its
+        ROM loader: its firmware, web UI and network are offline until the page restarts it (after the install, on a
+        refusal, with <em>Disconnect and restart</em>, or when you pick another board). Closing the tab instead leaves it
+        in the loader until it is unplugged. After a write that did not complete it is never restarted: the
+        bootloader would start the other slot.
       </div>
       <ol id="dmax-connect-steps"></ol>
 
       <h3>a. Connect and back up</h3>
       <button class="button" id="dmax-start">Connect and back up the whole flash (16 MiB)</button>
       <button class="button secondary hidden" id="dmax-cancel">Cancel</button>
+      <button class="button secondary hidden" id="dmax-disconnect">Disconnect and restart the dongle</button>
       <div id="dmax-status" class="muted" style="margin-top:.5rem"></div>
       <div id="dmax-progress-box" class="hidden" style="margin-top:.4rem">
         <progress id="dmax-progress" max="1" value="0"></progress>
@@ -690,7 +694,7 @@
   const MIB = 1 << 20;
   const READ_CHUNK = 0x10000;         // per READ_FLASH command (esptool-js appends each 4 KiB packet to its result)
   const D = {session: null, plan: null, planKey: null, token: 0, busy: false, cancel: false, done: false, boot: null,
-    mod: null, parts: new Map()};
+    mod: null, parts: new Map(), verified: new Set()};
   class Cancelled extends Error {}
   class Refusal extends Error {
     constructor({title, detail}) { super(title); this.title = title; this.detail = detail; }
@@ -722,16 +726,25 @@
 
   function dmaxBusy(on, {cancel = false} = {}) {
     D.busy = on;
-    $('board').disabled = on;
-    $('version').disabled = on;
     $('dmax-cancel').classList.toggle('hidden', !(on && cancel));
     dmaxButtons();
   }
 
+  // Why the dongle must not be reset into its application now (dmax.js resetHazard), or null.
+  const dmaxHazard = (s) => s ? D.mod.resetHazard({writeStarted: !!s.writing, writeCompleted: D.done, flash: s.analysis}) : null;
+  // A write started and not completed while the page holds the port: only Install (again) and Disconnect (without a
+  // restart) are offered, no other board, version or new backup.
+  const dmaxLocked = () => !!(D.session?.loader && !D.mod.mayResetToApp({writeStarted: !!D.session.writing, writeCompleted: D.done}));
+
   function dmaxButtons() {
     const s = D.session, p = D.plan?.plan;
     const ready = !!(s?.loader && s.saved && p && p.action !== 'refuse' && !D.done);
-    $('dmax-start').disabled = D.busy || !!D.boot;
+    const locked = dmaxLocked();
+    $('board').disabled = D.busy || locked;
+    $('version').disabled = D.busy || locked;
+    $('dmax-start').disabled = D.busy || !!D.boot || locked;
+    $('dmax-disconnect').classList.toggle('hidden', !s?.transport || D.busy || !!D.boot);
+    $('dmax-disconnect').textContent = s?.transport && dmaxHazard(s) ? 'Disconnect, leaving the dongle in its ROM loader' : 'Disconnect and restart the dongle';
     $('dmax-start').textContent = s?.backup ? 'Start again (new backup)' : 'Connect and back up the whole flash (16 MiB)';
     $('dmax-confirm').disabled = !ready || D.busy;
     if ($('dmax-confirm').disabled) $('dmax-confirm').checked = false;
@@ -851,14 +864,17 @@
     return D.parts.get(f.site);
   }
 
-  // Leaves the dongle running its firmware (RTS pulse with GPIO0 released) and frees the port; `keep` keeps the
-  // backup and the plan on the page.
+  // Frees the port and, unless a write started and did not complete (dmax.js mayResetToApp), restarts the dongle
+  // into its firmware (RTS pulse with GPIO0 released); otherwise it stays in its ROM loader. `keep` keeps the backup
+  // and the plan on the page. Returns 'app' (restarted), 'loader' (left in the loader) or null (no port held).
   async function dmaxEnd(keep = false) {
     D.cancel = true;
     await dmaxBootStop();
     const s = D.session;
+    let left = null;
     if (s?.transport) {
-      try { await dmaxResetToApp(s.port); } catch { /* gone */ }
+      left = dmaxHazard(s) ? 'loader' : 'app';
+      if (left === 'app') { try { await dmaxResetToApp(s.port); } catch { /* gone */ } }
       try { await s.transport.disconnect(); } catch { /* closed */ }
     }
     if (s) s.loader = s.transport = null;
@@ -875,6 +891,25 @@
       dmaxRenderPlan();
     }
     dmaxButtons();
+    return left;
+  }
+
+  // Said whenever the page lets go of a dongle it must not restart.
+  function dmaxStayText(hazard) {
+    const p = D.plan?.plan;
+    const region = D.session?.writing ? p?.writes.find((w) => !D.verified.has(w.offset))?.label : null;
+    return `The dongle was not restarted: ${esc(region ? `${region} may hold a partly written image` : hazard)}, so its
+      bootloader would start the other slot (SONOFF's application there reformats the hub's data in files). It stays in its
+      ROM loader: do not unplug it yet. <em>Start again</em> (a new backup) and <em>Install</em> write the slot; or restore
+      the saved backup with <code>esptool write-flash 0 ${esc(D.session?.fileName || '<backup>.bin')}</code>.`;
+  }
+
+  async function dmaxDisconnect() {
+    if (D.busy || D.boot || !D.session?.transport) return;
+    const hazard = dmaxHazard(D.session);
+    const left = await dmaxEnd(true);
+    dstatus(left === 'loader' ? `<div class="danger"><strong>Disconnected.</strong> ${dmaxStayText(hazard)}</div>`
+      : 'Disconnected: the dongle restarted into its firmware. The backup and the plan stay on the page; a new install starts with a new backup.', '');
   }
 
   async function dmaxStart() {
@@ -1023,8 +1058,11 @@
     }
     const p = P.plan;
     if (p.action === 'refuse') {
+      const port = p.left === 'app' ? ' The dongle was restarted into its firmware and its port released.'
+        : p.left === 'loader' ? ` ${dmaxStayText(p.hazard)}`
+        : s?.transport ? ' The dongle waits in its ROM loader: pick another version, or <em>Disconnect</em> (step a).' : '';
       $('dmax-plan').innerHTML = `<div class="danger"><strong>Nothing will be written: ${esc(p.title)}</strong> ${esc(p.detail)}
-        (<a href="${dm.DOCS}#slots-installation-and-the-way-back">docs/dongle-max.md</a>). The backup stays valid: keep it.</div>`;
+        (<a href="${dm.DOCS}#slots-installation-and-the-way-back">docs/dongle-max.md</a>). The backup stays valid: keep it.${port}</div>`;
       $('dmax-confirm-box').classList.add('hidden');
       dmaxButtons();
       return;
@@ -1046,7 +1084,9 @@
       <ol>${p.writes.map((w) => `<li><code>${hex(w.offset)}</code> to <code>${hex(w.offset + w.length - 1)}</code> (${kib(w.length)}): ${esc(w.what)}</li>`).join('')}</ol>
       <p style="margin:.6rem 0 .2rem"><strong>Kept</strong> (neither written nor erased):</p>
       <ul>${p.keeps.map((k) => `<li>${esc(k)}</li>`).join('')}</ul>
-      ${p.notes.map((n) => `<div class="warn">${esc(n)}</div>`).join('')}`;
+      ${p.notes.map((n) => `<div class="warn">${esc(n)}</div>`).join('')}
+      ${s?.transport && dmaxHazard(s) ? `<div class="warn">Until it is written, the page does not restart the dongle
+        (${esc(dmaxHazard(s))}): leaving this board or <em>Disconnect</em> leave it in its ROM loader.</div>` : ''}`;
     $('dmax-confirm-text').textContent = `I have saved the backup. Write ${p.writes.length === 1 ? 'this region' : `these ${p.writes.length} regions`}
       now (${p.action === 'install' ? 'first install' : 'update'} to ${release.version}), nothing else.`;
     $('dmax-confirm-box').classList.remove('hidden');
@@ -1077,6 +1117,12 @@
     if (token !== D.token) return;
     D.plan = {plan, data, release, board, entry};
     dmaxRenderPlan();
+    // A refusal that no other version changes: nothing to do with the loader, the dongle goes back to its firmware.
+    if (plan.action === 'refuse' && plan.device && s.transport && !D.busy) {
+      plan.hazard = dmaxHazard(s);
+      plan.left = await dmaxEnd(true);
+      if (D.plan?.plan === plan) dmaxRenderPlan();
+    }
   }
 
   function dmaxRender(board, release, entry) {
@@ -1098,6 +1144,7 @@
     const p = P.plan;
     const say = (html, cls = 'muted') => { $('dmax-write').className = cls; $('dmax-write').innerHTML = html; };
     let verified = 0;
+    D.verified = new Set();
     dmaxBusy(true);
     try {
       // A retry after a failed write starts from a fresh loader (a reset into the ROM loader, the stub again).
@@ -1128,6 +1175,7 @@
         const got = await dmaxMd5(s, w.offset, padTo4(data).length);
         if (got !== want) throw new Error(`${w.label} at ${hex(w.offset)} does not verify: the chip's MD5 is ${got}, expected ${want}`);
         verified++;
+        D.verified.add(w.offset);
         dlog(`${w.label}: ${data.length} B written at ${hex(w.offset)} and verified (MD5 ${got})`);
       }
       say('Reading otadata back…');
@@ -1140,7 +1188,7 @@
     } catch (e) {
       const where = e instanceof Refusal ? '' : verified === p.writes.length ? ' Every part was written and verified, but the check after it failed.'
         : p.action === 'install' && verified === 0 ? ' otadata was not written: SONOFF\'s firmware still starts from ota_0.'
-        : ` ${esc(p.writes[verified].label)} may hold a partial image now: do not unplug or reset the dongle; press <em>${esc($('dmax-install').textContent)}</em> again (the plan is unchanged).`;
+        : ` ${esc(p.writes[verified].label)} may hold a partial image now: do not unplug or reset the dongle; press <em>${esc($('dmax-install').textContent)}</em> again (the plan is unchanged). Until a write completes, the page does not restart the dongle.`;
       say(`<div class="danger"><strong>${e instanceof Refusal ? esc(e.title) : 'Install stopped'}:</strong> ${esc(e instanceof Refusal ? e.detail : e.message || e)}.${where}
         If the port is gone: the saved backup is the way back (<code>esptool write-flash 0 ${esc(s.fileName)}</code>); this page needs a new backup.</div>`, '');
     } finally {
@@ -1220,6 +1268,7 @@
 
   $('dmax-start').addEventListener('click', dmaxStart);
   $('dmax-cancel').addEventListener('click', () => { D.cancel = true; });
+  $('dmax-disconnect').addEventListener('click', dmaxDisconnect);
   $('dmax-save-file').addEventListener('click', dmaxSave);
   $('dmax-download').addEventListener('click', dmaxDownload);
   $('dmax-saved-tick').addEventListener('change', () => {
@@ -1234,8 +1283,14 @@
   navigator.serial?.addEventListener('disconnect', (ev) => {
     const s = D.session;
     if (!s || ev.target !== s.port || (!s.loader && !D.boot)) return;
+    const incomplete = dmaxLocked();
     s.loader = s.transport = null;
-    dstatus(`The dongle's port went away (unplugged, or it reset).${s.backup ? ' The backup on this page stays (save it if you have not); a new install starts with a new backup.' : ''}`, 'warn');
+    dstatus(incomplete
+      ? `<div class="danger"><strong>The dongle's port went away during an incomplete write.</strong> If it was unplugged, the
+        bootloader may start the other slot. The saved backup is the way back (<code>esptool write-flash 0
+        ${esc(s.fileName)}</code>); <em>Start again</em> takes a new backup and writes the release again.</div>`
+      : `The dongle's port went away (unplugged, or it reset).${s.backup ? ' The backup on this page stays (save it if you have not); a new install starts with a new backup.' : ''}`,
+      incomplete ? '' : 'warn');
     dmaxButtons();
   });
   // Leaving while the loader holds the dongle (it would stay in its ROM loader until unplugged) or while it works.

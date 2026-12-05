@@ -376,12 +376,33 @@ export function checkChip(chip) {
   return null;
 }
 
+// Refusals that come from the dongle itself, not from the chosen release: no other version would be accepted.
+export const DEVICE_REFUSALS = new Set(['chip', 'flash-size', 'partition-table', 'otadata', 'sonoff-state', 'unrecognised']);
+
+// Why the page must not reset the dongle into its application now (leaving the flow, a refusal, Disconnect), or
+// null when it may. The bootloader rejects a slot whose image is not valid and starts the other one, and SONOFF's
+// application there reformats the hub's data in files. So the dongle stays in its ROM loader while a write the page
+// started has not completed and been verified, and, before any write, while the slot otadata selects holds no
+// valid image or otadata selects none (`flash`: analyzeFlash() of the backup; unknown before the backup).
+export function resetHazard({writeStarted = false, writeCompleted = false, flash = null} = {}) {
+  if (writeCompleted) return null;
+  if (writeStarted) return 'a write the page started has not completed: its region may hold a partly written image';
+  if (!flash) return null;
+  if (flash.otadata.active < 0) return 'otadata selects no slot';
+  const image = flash.slots[flash.otadata.slot];
+  return image.valid ? null : `${slotName(flash.otadata.slot)}, the slot otadata selects, holds ${describeImage(image)}`;
+}
+
+export const mayResetToApp = (state) => resetHazard(state) === null;
+
 // What to write, or why not. `chip`: {name (esptool-js CHIP_NAME), flashBytes (from the flash ID), revMajor}.
-// Returns {action: 'update' | 'install' | 'refuse', code, title, detail, slot, writes, keeps, notes, ...}.
+// Returns {action: 'update' | 'install' | 'refuse', code, title, detail, slot, writes, keeps, notes, ...}; a refusal
+// has `device: true` when it comes from the dongle's state (DEVICE_REFUSALS).
 // Writes are only ever an app into ota_0/ota_1 and, for the first install, otadata sector 1; nothing is erased
 // beyond the 4 KiB sectors a write covers.
 export function decide({chip, flash, release}) {
-  const refuse = (code, title, detail) => ({action: 'refuse', code, title, detail, writes: [], keeps: [], notes: []});
+  const refuse = (code, title, detail) => ({action: 'refuse', code, device: DEVICE_REFUSALS.has(code), title, detail,
+    writes: [], keeps: [], notes: []});
   const wrongChip = checkChip(chip);
   if (wrongChip) return refuse(wrongChip.code, wrongChip.title, wrongChip.detail);
   if (!flash.table.ok) {
