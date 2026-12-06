@@ -175,6 +175,25 @@ Thread BR board, 2026-11-20). The slice now starts at the last chunk plus
 the read offset (`buffer.len() - last.size() + offset`, length `length`).
 Still present in esp-hal 1.1.2; to be reported upstream.
 
+## RNG data register on ESP32-H2 v1.2 (ECO5) (`h2-eco5-rng`)
+
+ESP32-H2 v1.2 (ECO5, ROM `esp32h2-eco5-20240613`) inserted
+`LPPERI_RNG_CFG_REG` at offset 0x08 of LPPERI, the `RNG` peripheral's base
+(0x600B2800), and moved the random data register to 0x0C. The PAC
+(`esp32h2` 0.18) has the data at 0x08, the older revisions' place, so
+`Rng::random` read the new configuration register there: 0 on every call.
+The ZRHP NCP's boot draws a non-zero link cookie in a loop and hung there on
+a SONOFF ZBBridge-PR2's H2 (v1.2, 2026-12-06: boot trace stage 5, the RTC
+watchdog resetting it every 3 s); every other random draw (keys, MAC
+backoff through esp-radio's `random`) would have been 0. `rng::ll::read_data`
+reads the data register at the offset of the chip's layout, as ESP-IDF
+v5.5.1 does (`soc/esp32h2/register/soc/lpperi_reg.h`, `LPPERI_REG_OFFSET`:
+`LPPERI_DATE_REG` at 0x3FC, bits 30:0, 0x2308030 or later is the v1.2
+layout). Other chips read through the PAC as before. After the fix the NCP
+runs on that H2 (a ZRHP session, a network formed with a random network
+key). Still present in esp-hal 1.1.2's PAC (`esp32h2` 0.20); to be reported
+upstream.
+
 ## H2 sleep entry superseded (pending removal)
 
 The product no longer calls the H2 light/deep sleep entry points of this

@@ -53,13 +53,41 @@ fn current_cpu_cycles() -> usize {
 
 static LAST_READ: NonReentrantMutex<usize> = NonReentrantMutex::new(0);
 
+/// The RNG's data register.
+#[cfg(not(esp32h2))]
+#[inline]
+fn read_data() -> u32 {
+    RNG::regs().data().read().bits()
+}
+
+/// The RNG's data register. ESP32-H2 v1.2 (ECO5) inserted `LPPERI_RNG_CFG_REG`
+/// at offset 0x08, where the PAC (and older revisions) have the data, which
+/// moved to 0x0C: a read at 0x08 there returns 0 every time. The layout is
+/// told by `LPPERI_DATE_REG` (0x3FC, bits 30:0) as ESP-IDF v5.5.1 does
+/// (`soc/esp32h2/register/soc/lpperi_reg.h`, `LPPERI_REG_OFFSET`): 0x2308030
+/// or later is the v1.2 layout.
+#[cfg(esp32h2)]
+#[inline]
+fn read_data() -> u32 {
+    const REV1_2_DATE: u32 = 0x0230_8030;
+    let base = RNG::regs() as *const _ as usize;
+    // SAFETY: LPPERI registers, read only (`date` and the data register).
+    let date = unsafe { core::ptr::read_volatile((base + 0x3FC) as *const u32) } & 0x7FFF_FFFF;
+    let data = if date >= REV1_2_DATE {
+        base + 0x0C
+    } else {
+        base + 0x08
+    };
+    unsafe { core::ptr::read_volatile(data as *const u32) }
+}
+
 fn read_one(wait_cycles: usize) -> u32 {
     loop {
         let random = LAST_READ.with(|last_wait_start| {
             let now: usize = current_cpu_cycles();
             if now.wrapping_sub(*last_wait_start) >= wait_cycles {
                 *last_wait_start = now;
-                Some(RNG::regs().data().read().bits())
+                Some(read_data())
             } else {
                 None
             }
