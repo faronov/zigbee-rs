@@ -192,7 +192,12 @@ v5.5.1 does (`soc/esp32h2/register/soc/lpperi_reg.h`, `LPPERI_REG_OFFSET`:
 layout). Other chips read through the PAC as before. After the fix the NCP
 runs on that H2 (a ZRHP session, a network formed with a random network
 key). Still present in esp-hal 1.1.2's PAC (`esp32h2` 0.20); to be reported
-upstream.
+upstream. Should a layout ever be read wrongly again (0 at 0x08 on a v1.2
+part, `LPPERI_CPU_REG`'s reset value 0x8000_0000 at 0x0C on an older one),
+zigbee-mac's `esp_entropy` health check (outside this crate) refuses the
+words: a start-up test of 16 distinct words and a repetition count test on
+every word `EspRadioPhy::fill_random` hands out; formation, key switches and
+link keys then fail instead of using them.
 
 ## H2 sleep entry superseded (pending removal)
 

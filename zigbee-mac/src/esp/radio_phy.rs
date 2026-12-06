@@ -83,6 +83,7 @@ use zigbee_types::IeeeAddress;
 use super::{AesEngineError, EspAesEngine, EspHardwareAes128};
 #[cfg(feature = "esp-parent")]
 use crate::ack_pending::{AckPendingError, AckPendingTable, PollAckLog, data_request_source};
+use crate::esp_entropy::Entropy;
 use crate::esp_phy_track::{Decision, PhyTrackStats, Tracker};
 use crate::pib::{MacPib, PibAttribute, PibValue};
 use crate::{
@@ -437,6 +438,9 @@ pub struct EspRadioPhy<'a> {
     rssi_compensation_db: i8,
     /// ESP-IDF's periodic PHY temperature tracking (`crate::esp_phy_track`).
     phy_track: Tracker,
+    /// The hardware RNG's words, health-checked before they become keys
+    /// (`crate::esp_entropy`).
+    entropy: Entropy,
 }
 
 /// The RSSI compensation ESP-IDF v5.5.1 applies on this chip
@@ -466,6 +470,21 @@ const fn rssi_compensation_db() -> i8 {
     0
 }
 
+/// The RNG's start-up test (`crate::esp_entropy`); a failure is logged
+/// here and refuses every later `fill_random`.
+fn start_entropy() -> Entropy {
+    let rng = esp_hal::rng::Rng::new();
+    let entropy = Entropy::start(|| rng.random());
+    if let Some(failure) = entropy.failed() {
+        log::error!(
+            "[RADIO] hardware RNG failed its {} (0x{:08x} repeated): no keys, no formation until reset",
+            failure.test(),
+            failure.word()
+        );
+    }
+    entropy
+}
+
 impl<'a> EspRadioPhy<'a> {
     pub fn new(mut ieee802154: Ieee802154<'a>, mut config: Config) -> Self {
         // Filtered mode from the start: the software MAC programs PAN ID,
@@ -492,6 +511,8 @@ impl<'a> EspRadioPhy<'a> {
             rssi_compensation_db: rssi_compensation_db(),
             // `Ieee802154::new` enabled and calibrated the PHY just now.
             phy_track: Tracker::new(Instant::now().as_micros()),
+            // With the RF on, as the RNG needs it for true random words.
+            entropy: start_entropy(),
         };
         this.rearm_receive();
         this
@@ -1235,8 +1256,17 @@ impl PlatformServices for EspRadioPhy<'_> {
     }
 
     fn fill_random(&mut self, output: &mut [u8]) -> Result<(), MacError> {
-        esp_hal::rng::Rng::new().read(output);
-        Ok(())
+        let rng = esp_hal::rng::Rng::new();
+        self.entropy
+            .fill(output, || rng.random())
+            .map_err(|failure| {
+                log::error!(
+                    "[RADIO] hardware RNG failed its {} (0x{:08x} repeated): random bytes refused until reset",
+                    failure.test(),
+                    failure.word()
+                );
+                MacError::SecurityError
+            })
     }
 }
 

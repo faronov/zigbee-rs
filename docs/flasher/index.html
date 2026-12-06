@@ -579,7 +579,9 @@
     const hub = product.product === 'zigbee-rs-hub';
     $('passport-card').classList.toggle('hidden', !hub);
     $('passport').innerHTML = hub ? passportHtml(release, board) : '';
-    const written = new Set(manual ? board.files.filter((f) => f.site).map((f) => f.name)
+    // A manual board's site copies are written by this page only in the Dongle Max flow; a host firmware
+    // (`host_install`) downloads its own.
+    const written = new Set(manual ? board.files.filter((f) => f.site && board.guided).map((f) => f.name)
       : board.flash.map((role) => board.files.find((f) => f.role === role).name));
     $('files').innerHTML = board.files.map((f) => `<tr>
         <td>${written.has(f.name) ? '● ' : ''}<a href="${esc(f.download)}">${esc(f.name)}</a></td>

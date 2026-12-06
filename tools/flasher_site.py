@@ -29,7 +29,12 @@ page installs it with its own flow (docs/flasher/dmax.js: a verified backup
 of the whole flash first, then the app into the slot that boots, or into
 ota_1 plus otadata sector 1 on a stock unit; never an erase), so its `app`
 and `otadata_ota1` parts are copied (`site` in their file entries,
-`"guided": "dongle-max"`). A board with
+`"guided": "dongle-max"`). A board with `"host_install"` (a host firmware
+that writes the image itself: `zigbee-rs-hub` downloads the H2 NCP's app from
+this site, as its page cannot fetch release assets either) gets the parts
+that host downloads copied too (`HOST_INSTALL_PARTS`, `site` in their file
+entries), with or without web install: the SONOFF ZBBridge-PR2's H2 (no USB
+port: `web_install` false) and the Thread BR board's. A board with
 `"usb_erase": true` whose `flash` is the full image at 0x0 (the hub's
 HMG-01 Plus lite images) installs **with an erase only**: whatever its
 `web_install` (0.5.0's manifest says false, from before this rule), it gets
@@ -74,6 +79,10 @@ PASSPORT = "compat-passport.json"
 # parts it may write, the app (written into the slot that boots, or ota_1) and otadata sector 1.
 DONGLE_MAX_LAYOUT = "sonoff-dongle-m-stock"
 DONGLE_MAX_PARTS = {"app": 0x660000, "otadata_ota1": 0x5D000}
+# Per `host_install`, the parts that host downloads from this site
+# (zigbee-rs-hub's web UI: `releases/<tag>/<app>`, Settings › Zigbee radio
+# firmware).
+HOST_INSTALL_PARTS = {"zigbee-rs-hub": ("app",)}
 
 
 class SiteError(Exception):
@@ -162,6 +171,10 @@ def validate_manifest(manifest: dict, tag: str) -> None:
             check_file(fw.get("file"), f"{tag}/{bid}/fw_update", offset=False)
         if not isinstance(board.get("web_install", True), bool):
             raise SiteError(f"{tag}/{bid}: web_install must be true or false")
+        host = board.get("host_install")
+        if host is not None and (host not in HOST_INSTALL_PARTS
+                                 or any(role not in files for role in HOST_INSTALL_PARTS[host])):
+            raise SiteError(f"{tag}/{bid}: host_install {host!r} unknown or without its parts")
         # A board without web install whose USB install erases the chip after the backup (the page's lines).
         if not isinstance(board.get("usb_erase", False), bool):
             raise SiteError(f"{tag}/{bid}: usb_erase must be true or false")
@@ -268,6 +281,11 @@ def dongle_max_flow(board: dict) -> bool:
             and files["otadata_ota1"].get("size") == 0x1000
             and table.get("offset") == 0x8000 and table.get("size") == 0xC00
             and re.fullmatch(r"[0-9a-f]{64}", str(table.get("sha256", ""))) is not None)
+
+
+def host_parts(board: dict) -> tuple[str, ...]:
+    """The roles of the parts the board's `host_install` firmware downloads from the site."""
+    return HOST_INSTALL_PARTS.get(board.get("host_install"), ())
 
 
 def copy_image(release: dict, item: dict, directory: Path) -> None:
@@ -407,7 +425,7 @@ def cmd_fetch(args: argparse.Namespace) -> None:
             guided = dongle_max_flow(board)
             if not web_install(board):
                 # Only linked: the page offers no ESP Web Tools install, so nothing of it goes onto the site
-                # but the Dongle Max parts its own flow writes.
+                # but the Dongle Max parts its own flow writes and the parts its host downloads.
                 for item in board["files"].values():
                     if item["name"] not in downloads:
                         raise SiteError(f"{tag}: asset {item['name']} missing")
@@ -422,6 +440,9 @@ def cmd_fetch(args: argparse.Namespace) -> None:
                     (directory / name).write_text(json.dumps(
                         esp_web_tools_manifest(manifest, board, mode == "erase"), indent=2) + "\n")
                     manifests[mode] = f"releases/{tag}/{name}"
+            for role in host_parts(board):
+                copy_image(release, board["files"][role], directory)
+                on_site[role] = f"releases/{tag}/{board['files'][role]['name']}"
             files = [{"role": role, **item, "download": downloads.get(item["name"]),
                       **({"site": on_site[role]} if role in on_site else {})}
                      for role, item in board["files"].items()]
@@ -475,30 +496,36 @@ def cmd_fetch(args: argparse.Namespace) -> None:
 
 def cmd_check(args: argparse.Namespace) -> None:
     """Every ESP Web Tools manifest resolves to files whose SHA-256 is the
-    one the release manifest promised; so do the SONOFF Dongle Max flow's parts."""
+    one the release manifest promised; so do the SONOFF Dongle Max flow's parts
+    and the parts a host firmware downloads (`host_install`)."""
     root = Path(args.dir)
     index = json.loads((root / "releases.json").read_text())
-    count = guided = 0
+    count = guided = hosted = 0
     for product in index["products"]:
         for release in product["releases"]:
             for board in release["boards"]:
                 sums = {f["name"]: f["sha256"] for f in board["files"]}
+                where = f"{release['tag']}/{board['id']}"
+                # The copies on the site: the Dongle Max flow's (exactly the app and otadata sector 1, at the
+                # release's places) and the host's, as the release has them; nothing else.
+                dongle = board.get("guided") == "dongle-max" and board.get("web_install") is False
+                host = set(host_parts(board))
+                want = (set(DONGLE_MAX_PARTS) if dongle else set()) | host
+                on_site = {f["role"]: f for f in board["files"] if f.get("site")}
+                if set(on_site) != want:
+                    raise SiteError(f"{where}: site copies {sorted(on_site)}, expected {sorted(want)}")
+                for role, f in on_site.items():
+                    if (f["site"] != f"releases/{release['tag']}/{f['name']}"
+                            or dongle and role in DONGLE_MAX_PARTS and f.get("offset") != DONGLE_MAX_PARTS[role]):
+                        raise SiteError(f"{where}: {f['name']} is not the release's {role}")
+                    if hashlib.sha256((root / f["site"]).read_bytes()).hexdigest() != f["sha256"]:
+                        raise SiteError(f"{where}: {f['name']} SHA-256 mismatch")
+                guided += dongle
+                hosted += bool(host)
                 if board.get("web_install") is False:
                     stray = [p.name for p in (root / "releases" / release["tag"]).glob(f"{board['id']}.*.json")]
                     if board["manifests"] or stray:
-                        raise SiteError(f"{release['tag']}/{board['id']}: ESP Web Tools manifest for a board "
-                                        "without web install")
-                    # The Dongle Max flow's parts: exactly the app and otadata sector 1, as the release has them.
-                    on_site = {f["role"]: f for f in board["files"] if f.get("site")}
-                    want = set(DONGLE_MAX_PARTS) if board.get("guided") == "dongle-max" else set()
-                    if set(on_site) != want:
-                        raise SiteError(f"{release['tag']}/{board['id']}: site copies {sorted(on_site)}, expected {sorted(want)}")
-                    for role, f in on_site.items():
-                        if f["site"] != f"releases/{release['tag']}/{f['name']}" or f.get("offset") != DONGLE_MAX_PARTS[role]:
-                            raise SiteError(f"{release['tag']}/{board['id']}: {f['name']} is not the release's {role}")
-                        if hashlib.sha256((root / f["site"]).read_bytes()).hexdigest() != f["sha256"]:
-                            raise SiteError(f"{release['tag']}/{board['id']}: {f['name']} SHA-256 mismatch")
-                    guided += bool(want)
+                        raise SiteError(f"{where}: ESP Web Tools manifest for a board without web install")
                     continue
                 if board.get("erase_only") and set(board["manifests"]) != {"erase"}:
                     raise SiteError(f"{release['tag']}/{board['id']}: an erase-only board with an update manifest")
@@ -519,7 +546,8 @@ def cmd_check(args: argparse.Namespace) -> None:
                             if not isinstance(part["offset"], int):
                                 raise SiteError(f"{rel}: offset must be a number")
                     count += 1
-    print(f"{count} ESP Web Tools manifest(s) verified, {guided} SONOFF Dongle Max part set(s)")
+    print(f"{count} ESP Web Tools manifest(s) verified, {guided} SONOFF Dongle Max part set(s), "
+          f"{hosted} host download set(s)")
 
 
 def live_status(site: str) -> dict | None:

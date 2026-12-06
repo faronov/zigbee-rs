@@ -56,6 +56,10 @@ LAYOUT = "esp32h2-ncp-4mb"
 PARTITIONS, FLASH_SIZE = LAYOUTS[LAYOUT]
 PARTITION_TABLE_OFFSET = 0x8000
 SCHEMA = 1
+# Host firmware that downloads a board's image from the web flasher's site
+# and writes it itself (`host_install`): the site keeps a copy of its app
+# (tools/flasher_site.py), as the browser cannot fetch release assets.
+HOST_INSTALLS = ("zigbee-rs-hub",)
 
 ESP_IMAGE_MAGIC = 0xE9
 APP_DESC_MAGIC = 0xABCD5432
@@ -84,6 +88,24 @@ def board_layout(spec: dict) -> tuple[str, Path, str]:
         raise ReleaseError(f"{spec['name']}: features {spec['features']!r} do not match layout {name!r}")
     csv, size = LAYOUTS[name]
     return name, csv, size
+
+
+def install_fields(spec: dict) -> dict:
+    """The manifest fields of how a board is installed: nothing for the web
+    flasher's own install; a chip without a USB port of its own (reached
+    only through its host's firmware) is listed with its steps, never
+    installed by the web flasher (`web_install` false). `host_install` names
+    the host firmware that downloads the image from the flasher's site."""
+    fields = {}
+    if spec.get("web_install") is False:
+        fields["web_install"] = False
+        fields["install_steps"] = [spec["connect"]]
+    host = spec.get("host_install")
+    if host is not None:
+        if host not in HOST_INSTALLS:
+            raise ReleaseError(f"{spec['name']}: unknown host_install {host!r}")
+        fields["host_install"] = host
+    return fields
 
 
 def read_partitions(csv: Path) -> dict[str, tuple[int, int]]:
@@ -518,12 +540,7 @@ def cmd_assemble(args: argparse.Namespace) -> None:
                        "what": "Zigbee network, Trust Center keys, NCP identity"}],
         "fw_update": None,
     }
-    # A board whose chip has no USB port of its own (reached only through
-    # its host's firmware) is listed with its steps, never installed by the
-    # web flasher.
-    if spec.get("web_install") is False:
-        entry["web_install"] = False
-        entry["install_steps"] = [spec["connect"]]
+    entry.update(install_fields(spec))
     (out / "board.json").write_text(json.dumps(entry, indent=2) + "\n")
     print(f"{stem}: app {version}, bootloader {boot.stat().st_size} B, "
           f"app {len(app_bytes)} B, merged {len(image)} B")

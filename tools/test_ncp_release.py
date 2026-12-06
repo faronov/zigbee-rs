@@ -475,6 +475,16 @@ class LayoutTest(unittest.TestCase):
         with self.assertRaises(REL.ReleaseError):
             REL.board_layout({**br, "layout": "esp32h2-ncp-8mb"})
 
+    def test_boards_the_hub_installs_say_so(self):
+        # zigbee-rs-hub downloads these from the flasher's site (which then keeps a copy of the app); the PR2's H2
+        # has no USB port, so the web flasher lists it with its steps only.
+        self.assertEqual(REL.install_fields(REL.board("h2-pr2")), {
+            "web_install": False, "install_steps": [REL.board("h2-pr2")["connect"]], "host_install": "zigbee-rs-hub"})
+        self.assertEqual(REL.install_fields(REL.board("h2-br")), {"host_install": "zigbee-rs-hub"})
+        self.assertEqual(REL.install_fields(REL.board("h2-usj")), {})
+        with self.assertRaisesRegex(REL.ReleaseError, "unknown host_install"):
+            REL.install_fields({**REL.board("h2-br"), "host_install": "other-hub"})
+
 
 class VersionsTest(unittest.TestCase):
     def test_the_tree_has_one_ncp_version(self):

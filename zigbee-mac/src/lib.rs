@@ -55,6 +55,9 @@ mod esp_aes;
 mod esp_identity;
 
 #[cfg(any(test, feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+mod esp_entropy;
+
+#[cfg(any(test, feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
 mod esp_rssi;
 
 #[cfg(any(test, feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
