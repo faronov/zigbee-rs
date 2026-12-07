@@ -10,10 +10,15 @@ faronov/zigbee-rs-hub's `keys/`; the design, rotation, revocation and the
 maintainer's checklist are in its
 [docs/release-signing.md](https://github.com/faronov/zigbee-rs-hub/blob/main/docs/release-signing.md).
 
-Neither file exists yet: the maintainer creates the keys. The private keys
-are never committed; the release key exists online only as the environment
-secret `RELEASE_MANIFEST_SIGNING_KEY` of the protected environment
-`release-signing`.
+| Slot | File | Key id | Raw public key (hex) |
+|---|---|---|---|
+| 0, current (signs) | `release-manifest-ed25519.pub.pem` | `9f5af66f6b888699` | `cc7005fc5da1e02f873335f7fd11d68ad93e722a6d080442622d817a5e063de0` |
+| 1, next (offline, for a rotation) | `release-manifest-ed25519-2.pub.pem` | `67bc87d9f9844409` | `9b28e5b2be4c0a5837cf309d9c895a5c6912a9d0cc3e106edc37b9d69d7ab4dd` |
+
+The private keys are never committed; the current key exists online only as
+the environment secret `RELEASE_MANIFEST_SIGNING_KEY` of the protected
+environment `release-signing` (required reviewer, `ncp-v*` tags only),
+next to `NCP_FW_SIGNING_KEY`.
 
 Used here by:
 
