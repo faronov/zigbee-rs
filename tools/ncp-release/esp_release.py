@@ -45,11 +45,21 @@ import zlib
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 BOARDS = json.loads((HERE / "boards.json").read_text())
-PARTITIONS = ROOT / "products/esp32-zigbee-ncp/partitions/esp32h2-ncp-4mb.csv"
+# Partition tables of the ESP NCP images by layout name (a board's `layout`
+# in boards.json; the 4 MB one by default): the table and the flash size.
+LAYOUTS = {
+    "esp32h2-ncp-4mb": (ROOT / "products/esp32-zigbee-ncp/partitions/esp32h2-ncp-4mb.csv", "4MB"),
+    # ESP32-H2 with 2 MB of flash (the NCP's feature `flash-2mb`).
+    "esp32h2-ncp-2mb": (ROOT / "products/esp32-zigbee-ncp/partitions/esp32h2-ncp-2mb.csv", "2MB"),
+}
 LAYOUT = "esp32h2-ncp-4mb"
-FLASH_SIZE = "4MB"
+PARTITIONS, FLASH_SIZE = LAYOUTS[LAYOUT]
 PARTITION_TABLE_OFFSET = 0x8000
 SCHEMA = 1
+# Host firmware that downloads a board's image from the web flasher's site
+# and writes it itself (`host_install`): the site keeps a copy of its app
+# (tools/flasher_site.py), as the browser cannot fetch release assets.
+HOST_INSTALLS = ("zigbee-rs-hub",)
 
 ESP_IMAGE_MAGIC = 0xE9
 APP_DESC_MAGIC = 0xABCD5432
@@ -64,6 +74,38 @@ def board(name: str) -> dict:
         if entry["name"] == name:
             return entry
     raise ReleaseError(f"unknown board {name!r}")
+
+
+def board_layout(spec: dict) -> tuple[str, Path, str]:
+    """A board's layout name, partition table and flash size. A `flash-2mb`
+    build must name the 2 MB layout and only it: the image refuses to start
+    its stack on a part smaller than its table."""
+    name = spec.get("layout", LAYOUT)
+    if name not in LAYOUTS:
+        raise ReleaseError(f"{spec['name']}: unknown layout {name!r}")
+    two_mb = "flash-2mb" in spec["features"].split(",")
+    if two_mb != (name == "esp32h2-ncp-2mb"):
+        raise ReleaseError(f"{spec['name']}: features {spec['features']!r} do not match layout {name!r}")
+    csv, size = LAYOUTS[name]
+    return name, csv, size
+
+
+def install_fields(spec: dict) -> dict:
+    """The manifest fields of how a board is installed: nothing for the web
+    flasher's own install; a chip without a USB port of its own (reached
+    only through its host's firmware) is listed with its steps, never
+    installed by the web flasher (`web_install` false). `host_install` names
+    the host firmware that downloads the image from the flasher's site."""
+    fields = {}
+    if spec.get("web_install") is False:
+        fields["web_install"] = False
+        fields["install_steps"] = [spec["connect"]]
+    host = spec.get("host_install")
+    if host is not None:
+        if host not in HOST_INSTALLS:
+            raise ReleaseError(f"{spec['name']}: unknown host_install {host!r}")
+        fields["host_install"] = host
+    return fields
 
 
 def read_partitions(csv: Path) -> dict[str, tuple[int, int]]:
@@ -440,11 +482,12 @@ def cmd_assemble(args: argparse.Namespace) -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     stem = args.stem
-    parts = read_partitions(PARTITIONS)
+    layout, partitions, flash_size = board_layout(spec)
+    parts = read_partitions(partitions)
     otadata_off, otadata_len = parts["otadata"]
     app_off, app_slot = parts["ota_0"]
-    common = ["--skip-update-check", "--chip", chip, "--flash-size", FLASH_SIZE.lower(),
-              "--partition-table", str(PARTITIONS), "--target-app-partition", "ota_0", args.elf]
+    common = ["--skip-update-check", "--chip", chip, "--flash-size", flash_size.lower(),
+              "--partition-table", str(partitions), "--target-app-partition", "ota_0", args.elf]
     app = out / f"{stem}-app.bin"
     merged = out / f"{stem}-merged.bin"
     table = out / f"{stem}-partition-table.bin"
@@ -452,7 +495,7 @@ def cmd_assemble(args: argparse.Namespace) -> None:
     otadata = out / f"{stem}-otadata-blank.bin"
     run("espflash", "save-image", *common, str(app))
     run("espflash", "save-image", "--merge", *common, str(merged))
-    run("espflash", "partition-table", "--to-binary", "--output", str(table), str(PARTITIONS))
+    run("espflash", "partition-table", "--to-binary", "--output", str(table), str(partitions))
 
     image = merged.read_bytes()
     boot.write_bytes(image[:esp_image_len(image, 0)])
@@ -477,8 +520,8 @@ def cmd_assemble(args: argparse.Namespace) -> None:
         "firmware": "esp32-ncp",
         "chip": chip,
         "chip_family": spec["chip_family"],
-        "flash_size": FLASH_SIZE,
-        "layout": LAYOUT,
+        "flash_size": flash_size,
+        "layout": layout,
         "transport": spec["transport"],
         "connect": spec["connect"],
         "features": spec["features"],
@@ -497,6 +540,7 @@ def cmd_assemble(args: argparse.Namespace) -> None:
                        "what": "Zigbee network, Trust Center keys, NCP identity"}],
         "fw_update": None,
     }
+    entry.update(install_fields(spec))
     (out / "board.json").write_text(json.dumps(entry, indent=2) + "\n")
     print(f"{stem}: app {version}, bootloader {boot.stat().st_size} B, "
           f"app {len(app_bytes)} B, merged {len(image)} B")
@@ -523,7 +567,7 @@ def cmd_sign(args: argparse.Namespace) -> None:
     if m is None:
         raise ReleaseError(f"version {args.version!r} is not major.minor.patch")
     major, minor, patch = (int(x) for x in m.groups())
-    slot = read_partitions(PARTITIONS)["ota_0"][1]
+    slot = read_partitions(LAYOUTS.get(entry.get("layout", LAYOUT), (PARTITIONS, FLASH_SIZE))[0])["ota_0"][1]
     run(imgtool, "sign", "--header-size", "0x20", "--pad-header", "--align", "4",
         "--slot-size", hex(slot), "--version", f"{major}.{minor}.{patch}+0",
         "--key", args.key, str(app), str(signed))

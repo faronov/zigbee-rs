@@ -90,6 +90,26 @@ def hub_release_with_dongle(tag, version, *, published, stock_table=False):
     return tag, (m, assets, pre, published)
 
 
+def ncp_release_with_host_install(tag, version, *, published):
+    """An NCP release with the boards zigbee-rs-hub writes itself: the first one (the Thread BR board's H2, also
+    web-installed) and the ZBBridge-PR2's H2, which has no USB port (`web_install: false`)."""
+    tag, (m, assets, pre, published) = release(tag, version, published=published)
+    m["boards"][0]["host_install"] = "zigbee-rs-hub"
+    pr2 = {role: (off, data + b"-pr2") for role, (off, data) in PARTS.items()}
+    files = {role: {"name": f"zrhp-ncp-h2-pr2-{version}-{role}.bin", "offset": off, "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest()} for role, (off, data) in pr2.items()}
+    m["boards"].append({
+        "id": "sonoff-zbbridge-pr2-h2-ncp", "title": "SONOFF ZBBridge-PR2, H2", "chip_family": "ESP32-H2",
+        "flash_size": "2MB", "layout": "esp32h2-ncp-2mb", "features": "esp32h2,transport-uart,flash-2mb",
+        "app_version": version, "web_install": False, "host_install": "zigbee-rs-hub",
+        "install_steps": ["zigbee-rs-hub on the S3 writes it."], "files": files, "flash": list(files),
+        "fw_update": None,
+    })
+    assets.update({files[role]["name"]: data for role, (_, data) in pr2.items()})
+    assets["release-manifest.json"] = json.dumps(m).encode()
+    return tag, (m, assets, pre, published)
+
+
 def hub_release_with_lite(tag, version, *, published, web_install=False, improv=None):
     """A hub release with the HMG-01 Plus lite image: the full image at 0x0 after an erase (`usb_erase`); 0.5.0's
     manifest says `web_install: false` (from before erase-only installs)."""
@@ -228,6 +248,51 @@ class FlasherSiteTests(unittest.TestCase):
                        {"files": {**board["files"], "app": {**board["files"]["app"], "offset": 0x60000}}}):
             with self.subTest(change=change):
                 self.assertFalse(SITE.dongle_max_flow({**board, **change}))
+
+    def test_the_app_a_host_installs_goes_onto_the_site(self):
+        # zigbee-rs-hub's web UI downloads the H2 NCP's app from the site (release assets have no CORS headers):
+        # REL + "releases/" + tag + "/" + the app's name, also for the PR2's H2 that the page does not install.
+        out, index = self.fetch([ncp_release_with_host_install("ncp-v0.1.9", "0.1.9", published="2026-12-06T10:00:00Z")])
+        br, pr2 = index["products"][0]["releases"][0]["boards"]
+        self.assertEqual((pr2["web_install"], pr2["guided"], pr2["manifests"]), (False, None, {}))
+        self.assertEqual(list((out / "releases/ncp-v0.1.9").glob("sonoff-zbbridge-pr2-h2-ncp.*")), [])
+        self.assertEqual(pr2["install_steps"], ["zigbee-rs-hub on the S3 writes it."])
+        for board, name in ((br, "ncp-v0.1.9-app.bin"), (pr2, "zrhp-ncp-h2-pr2-0.1.9-app.bin")):
+            with self.subTest(board=board["id"]):
+                self.assertEqual(board["host_install"], "zigbee-rs-hub")
+                self.assertEqual({f["role"]: f["site"] for f in board["files"] if "site" in f},
+                                 {"app": f"releases/ncp-v0.1.9/{name}"})
+                app = next(f for f in board["files"] if f["role"] == "app")
+                self.assertEqual(hashlib.sha256((out / app["site"]).read_bytes()).hexdigest(), app["sha256"])
+        # Only the app of the PR2's parts: the page installs none of them.
+        self.assertFalse((out / "releases/ncp-v0.1.9/zrhp-ncp-h2-pr2-0.1.9-bootloader.bin").exists())
+        self.assertEqual(set(br["manifests"]), {"update", "erase"})
+        SITE.cmd_check(mock.Mock(dir=str(out)))
+        app = out / "releases/ncp-v0.1.9/zrhp-ncp-h2-pr2-0.1.9-app.bin"
+        app.write_bytes(b"\xe9tampered")
+        with self.assertRaisesRegex(SITE.SiteError, "SHA-256 mismatch"):
+            SITE.cmd_check(mock.Mock(dir=str(out)))
+        # A host-installed board without its copy fails the check (the hub would get a 404).
+        for board in (1, 0):
+            with self.subTest(board=board):
+                broken = json.loads(json.dumps(index))
+                for f in broken["products"][0]["releases"][0]["boards"][board]["files"]:
+                    f.pop("site", None)
+                (out / "releases.json").write_text(json.dumps(broken))
+                with self.assertRaisesRegex(SITE.SiteError, r"site copies \[\], expected \['app'\]"):
+                    SITE.cmd_check(mock.Mock(dir=str(out)))
+        # A host this tool does not know, or one without its part, is refused.
+        tag, (m, *_rest) = ncp_release_with_host_install("ncp-v0.1.9", "0.1.9", published="2026-12-06T10:00:00Z")
+        for change in ({"host_install": "other-hub"}, {"files": {"merged": m["boards"][1]["files"]["app"]}}):
+            with self.subTest(change=change):
+                bad = json.loads(json.dumps(m))
+                bad["boards"][1].update(change)
+                bad["boards"][1]["flash"] = list(bad["boards"][1]["files"])
+                with self.assertRaisesRegex(SITE.SiteError, "host_install"):
+                    SITE.validate_manifest(bad, tag)
+        # The page marks no file of it as written: only its Dongle Max flow writes site copies itself.
+        page = (ROOT / "docs/flasher/index.html").read_text()
+        self.assertIn("board.files.filter((f) => f.site && board.guided)", page)
 
     def test_the_dongle_max_flow_never_erases(self):
         page = (ROOT / "docs/flasher/index.html").read_text()

@@ -175,6 +175,45 @@ Thread BR board, 2026-11-20). The slice now starts at the last chunk plus
 the read offset (`buffer.len() - last.size() + offset`, length `length`).
 Still present in esp-hal 1.1.2; to be reported upstream.
 
+## RNG data register on ESP32-H2 v1.2 (ECO5) (`h2-eco5-rng`)
+
+ESP32-H2 v1.2 (ECO5, ROM `esp32h2-eco5-20240613`) inserted
+`LPPERI_RNG_CFG_REG` at offset 0x08 of LPPERI, the `RNG` peripheral's base
+(0x600B2800), and moved the random data register to 0x0C. The PAC
+(`esp32h2` 0.18) has the data at 0x08, the older revisions' place, so
+`Rng::random` read the new configuration register there: 0 on every call.
+The ZRHP NCP's boot draws a non-zero link cookie in a loop and hung there on
+a SONOFF ZBBridge-PR2's H2 (v1.2, 2026-12-06: boot trace stage 5, the RTC
+watchdog resetting it every 3 s); every other random draw (keys, MAC
+backoff through esp-radio's `random`) would have been 0. `rng::ll::read_data`
+reads the data register at the offset of the chip's layout, as ESP-IDF
+v5.5.1 does (`soc/esp32h2/register/soc/lpperi_reg.h`, `LPPERI_REG_OFFSET`:
+`LPPERI_DATE_REG` at 0x3FC, bits 30:0, 0x2308030 or later is the v1.2
+layout). Other chips read through the PAC as before. After the fix the NCP
+runs on that H2 (a ZRHP session, a network formed with a random network
+key).
+
+Upstream fixed it already: the PAC still reads 0x08 (`esp32h2` 0.18 and
+0.20), but esp-hal 1.1.2 corrects it in its RNG overlay
+(`esp-hal/src/peripherals/overlay_h2.rs`, `RngRegisterBlock::data()`: one
+word further when `chip_revision_above(ChipRevision::from_combined(102))`,
+from esp-rs/esp-hal#4969). This patch is needed only because the workspace
+vendors esp-hal 1.0.0 (`[patch.crates-io] esp-hal = { path =
+"vendor/esp-hal" }`: every build, `cargo metadata` shows `esp-hal 1.0.0`
+from this directory). The revision tests differ and agree: upstream reads
+the eFuse wafer revision (at least v1.2; `chip_revision_above` is "at
+least", and a build whose minimum revision is v1.2 or later decides at
+compile time), this patch the LPPERI block's own date register, as ESP-IDF
+does; both name the ECO5 silicon (the lab's PR2 H2: eFuse v1.2, the new
+layout). This one stays: it tests the block that moved, without an eFuse
+read. **Removal**: with the move to esp-hal 1.1.2 or later drop this patch
+(upstream's overlay covers it). Should a layout ever be read wrongly again (0 at 0x08 on a v1.2
+part, `LPPERI_CPU_REG`'s reset value 0x8000_0000 at 0x0C on an older one),
+zigbee-mac's `esp_entropy` health check (outside this crate) refuses the
+words: a start-up test of 16 distinct words and a repetition count test on
+every word `EspRadioPhy::fill_random` hands out; formation, key switches and
+link keys then fail instead of using them.
+
 ## H2 sleep entry superseded (pending removal)
 
 The product no longer calls the H2 light/deep sleep entry points of this

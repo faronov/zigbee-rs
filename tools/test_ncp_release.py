@@ -450,6 +450,42 @@ class ManifestTest(unittest.TestCase):
             self.manifest([self.esp_board("0.1.3")], [gecko])
 
 
+class LayoutTest(unittest.TestCase):
+    """Each ESP board's image is assembled with its own partition table: the
+    ZBBridge-PR2's H2 (2 MB) gets the 2 MB layout, the others the 4 MB one."""
+
+    def test_boards_get_their_layout(self):
+        for spec in REL.BOARDS:
+            name, csv, size = REL.board_layout(spec)
+            parts = REL.read_partitions(csv)
+            end = max(off + length for off, length in parts.values())
+            self.assertEqual(end, int(size.removesuffix("MB")) * 1024 * 1024, spec["name"])
+        pr2 = REL.board("h2-pr2")
+        self.assertEqual(REL.board_layout(pr2)[0], "esp32h2-ncp-2mb")
+        self.assertIs(pr2["web_install"], False)
+        self.assertNotIn("rtscts-reserved-lines", pr2["features"])
+        self.assertEqual(REL.board_layout(REL.board("h2-br"))[0], "esp32h2-ncp-4mb")
+
+    def test_a_layout_must_match_the_flash_feature(self):
+        br = REL.board("h2-br")
+        with self.assertRaises(REL.ReleaseError):
+            REL.board_layout({**br, "layout": "esp32h2-ncp-2mb"})
+        with self.assertRaises(REL.ReleaseError):
+            REL.board_layout({**br, "features": br["features"] + ",flash-2mb"})
+        with self.assertRaises(REL.ReleaseError):
+            REL.board_layout({**br, "layout": "esp32h2-ncp-8mb"})
+
+    def test_boards_the_hub_installs_say_so(self):
+        # zigbee-rs-hub downloads these from the flasher's site (which then keeps a copy of the app); the PR2's H2
+        # has no USB port, so the web flasher lists it with its steps only.
+        self.assertEqual(REL.install_fields(REL.board("h2-pr2")), {
+            "web_install": False, "install_steps": [REL.board("h2-pr2")["connect"]], "host_install": "zigbee-rs-hub"})
+        self.assertEqual(REL.install_fields(REL.board("h2-br")), {"host_install": "zigbee-rs-hub"})
+        self.assertEqual(REL.install_fields(REL.board("h2-usj")), {})
+        with self.assertRaisesRegex(REL.ReleaseError, "unknown host_install"):
+            REL.install_fields({**REL.board("h2-br"), "host_install": "other-hub"})
+
+
 class VersionsTest(unittest.TestCase):
     def test_the_tree_has_one_ncp_version(self):
         versions = set(REL.ncp_versions().values())
