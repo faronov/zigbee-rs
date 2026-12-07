@@ -400,7 +400,9 @@ workflow* and on pull requests that touch the workflow, `tools/ncp-release`,
 every image under the version the tree carries. It uploads the release
 directory and the notes as the `ncp-release-dry-run` artifact. It
 publishes and deploys nothing, and only rehearses the signing on a copy
-with a throwaway key made in the job.
+with throwaway keys made in the job: the `FW_*` envelopes (imgtool, P-256),
+the release set again, the manifest and statements (Ed25519), their
+verification and the notes.
 
 **Signing** ([design: faronov/zigbee-rs-hub docs/release-signing.md](https://github.com/faronov/zigbee-rs-hub/blob/main/docs/release-signing.md)).
 A `-dev.N` tag is a development build: published unsigned, as a
@@ -433,8 +435,13 @@ not verify fails the build) and lists every release as **signed** (with
 the key id), **unsigned** (from before signing) or **development build,
 unsigned**. Before it offers the install of a signed release, the page
 verifies the mirrored manifest's signature again in the browser
-(WebCrypto Ed25519) and the SHA-256 of every file it is about to write.
-The recommended version is the newest signed stable release.
+(WebCrypto Ed25519) and the SHA-256 of every file it is about to write
+(the SONOFF Dongle Max flow: its app and otadata parts, before it plans
+the writes); a failure blocks the install. A browser without Ed25519 in
+WebCrypto relies on the site build's check and still compares the files'
+SHA-256s. Releases from before signing (up to NCP 0.1.8 and hub 0.6.0)
+stay installable, marked **unsigned**. The recommended version is the
+newest signed stable release.
 
 ### `release-manifest.json`
 

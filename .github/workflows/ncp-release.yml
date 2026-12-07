@@ -360,24 +360,45 @@ jobs:
                   tools/ncp-release/release-set.sh
                   python3 tools/ncp-release/release_notes.py dist/release-manifest.json >notes.md
                   cat notes.md
-            - name: Signing rehearsal (dry run, throwaway key)
+            # What `sign` does, on copies, with throwaway keys made here: the FW_* envelopes (imgtool,
+            # P-256; esp_release.py sign --rehearsal skips only the check that the key is the firmware's),
+            # the release set again, the manifest and statements (Ed25519), the verification and the
+            # notes. The committed keys must not verify it. Nothing of it is uploaded.
+            - name: Signing rehearsal (dry run, throwaway keys)
               if: needs.meta.outputs.dry_run == 'true'
+              env:
+                  VERSION: ${{ needs.meta.outputs.version }}
+                  TAG: ${{ needs.meta.outputs.tag }}
               run: |
                   set -euo pipefail
                   r="$RUNNER_TEMP/rehearsal"
                   mkdir -p "$r"
-                  cp dist/release-manifest.json "$r/"
+                  cp -r boards gecko ti nrf "$r/"
+                  python3 -m venv "$r/imgtool"
+                  "$r/imgtool/bin/pip" install --quiet "imgtool==${IMGTOOL_VERSION}"
+                  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$r/fw.pem"
+                  for d in "$r"/boards/ncp-*; do
+                    PATH="$r/imgtool/bin:$PATH" python3 tools/ncp-release/esp_release.py sign --rehearsal \
+                      --dir "$d" --key "$r/fw.pem" --version "$VERSION"
+                  done
+                  SET_IN="$r" SET_OUT="$r/dist" tools/ncp-release/release-set.sh
+                  m="$r/dist/release-manifest.json"
+                  test "$(jq '[.boards[].fw_update.signed] | all' "$m")" = true
                   openssl genpkey -algorithm ed25519 -out "$r/throwaway.pem"
                   openssl pkey -in "$r/throwaway.pem" -pubout -out "$r/throwaway.pub.pem"
-                  python3 tools/ncp-release/sign_manifest.py --key "$r/throwaway.pem" --manifest "$r/release-manifest.json" --images
-                  python3 tools/ncp-release/sign_manifest.py --verify --pubkey "$r/throwaway.pub.pem" --manifest "$r/release-manifest.json" --require-images
+                  python3 tools/ncp-release/sign_manifest.py --key "$r/throwaway.pem" --manifest "$m" --images --sums "$r/dist/SHA256SUMS"
+                  python3 tools/ncp-release/sign_manifest.py --verify --pubkey "$r/throwaway.pub.pem" --manifest "$m" --require-images
+                  (cd "$r/dist" && sha256sum -c --quiet SHA256SUMS)
+                  python3 tools/ncp-release/release_notes.py "$m" >"$r/notes.md"
+                  grep -q '^\*\*Signed:\*\*' "$r/notes.md"
                   for pub in keys/release-manifest-ed25519.pub.pem keys/release-manifest-ed25519-2.pub.pem; do
                     [ -f "$pub" ] || continue
-                    if python3 tools/ncp-release/sign_manifest.py --verify --pubkey "$pub" --manifest "$r/release-manifest.json" 2>/dev/null; then
+                    if python3 tools/ncp-release/sign_manifest.py --verify --pubkey "$pub" --manifest "$m" 2>/dev/null; then
                       echo "::error::$pub verifies a throwaway key's signature"; exit 1
                     fi
                   done
                   rm -rf "$r"
+                  test ! -e dist/release-manifest.json.sig && test ! -e dist/image-signatures.json
             - name: Dry run result
               if: needs.meta.outputs.dry_run == 'true'
               uses: actions/upload-artifact@v4
