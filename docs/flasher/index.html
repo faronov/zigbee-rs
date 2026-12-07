@@ -270,35 +270,54 @@
   const unhex = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16)));
   const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
   const hexOf = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
-  const checks = new Map();       // `${tag}/${board}` -> {pending} | {ok, text}
+  const checks = new Map();       // `${tag}/${board}` -> {pending, promise} | {ok, text}
+  // The files a board's install writes: ESP Web Tools' `flash` roles, or the SONOFF Dongle Max flow's two parts.
+  const writtenRoles = (board) => board.guided === 'dongle-max' ? ['app', 'otadata_ota1'] : board.flash;
   async function browserCheck(release, board) {
     const sig = release.signature || {};
     const key = (index.trust?.release_keys || []).find((k) => k.id === sig.key_id);
     if (!key) return {ok: false, text: 'its key is not one this site trusts'};
-    let ed;
+    const base = `releases/${release.tag}/`;
+    let ed = null;
     try {
       ed = await crypto.subtle.importKey('raw', unhex(key.public_key), {name: 'Ed25519'}, false, ['verify']);
     } catch {
-      return {ok: true, text: 'this browser cannot check Ed25519 itself; the site build checked it'};
+      ed = null;
     }
-    const base = `releases/${release.tag}/`;
-    const [raw, file] = await Promise.all([
-      fetch(base + 'release-manifest.json', {cache: 'no-cache'}).then((r) => r.arrayBuffer()),
-      fetch(base + 'release-manifest.json.sig', {cache: 'no-cache'}).then((r) => r.json()),
-    ]);
-    if (file.key_id !== sig.key_id || !await crypto.subtle.verify({name: 'Ed25519'}, ed, unb64(file.signature), raw)) {
-      return {ok: false, text: "the release manifest's signature does not verify"};
+    // Without Ed25519 here the site build's check stands, and the files are compared with releases.json's
+    // SHA-256s (the ones it verified); with it, with the signed manifest's own.
+    let signed = null;
+    if (ed) {
+      const [raw, file] = await Promise.all([
+        fetch(base + 'release-manifest.json', {cache: 'no-cache'}).then((r) => r.arrayBuffer()),
+        fetch(base + 'release-manifest.json.sig', {cache: 'no-cache'}).then((r) => r.json()),
+      ]);
+      if (file.key_id !== sig.key_id || !await crypto.subtle.verify({name: 'Ed25519'}, ed, unb64(file.signature), raw)) {
+        return {ok: false, text: "the release manifest's signature does not verify"};
+      }
+      const m = JSON.parse(new TextDecoder().decode(raw));
+      signed = m.tag === release.tag && (m.boards || []).find((b) => b.id === board.id);
+      if (!signed) return {ok: false, text: 'the signed manifest does not list this image'};
     }
-    const m = JSON.parse(new TextDecoder().decode(raw));
-    const signed = m.tag === release.tag && (m.boards || []).find((b) => b.id === board.id);
-    if (!signed) return {ok: false, text: 'the signed manifest does not list this image'};
-    for (const role of board.flash) {
-      const f = board.files.find((x) => x.role === role), s = (signed.files || {})[role];
-      if (!s || s.name !== f.name || s.sha256 !== f.sha256) return {ok: false, text: `${f.name} is not the signed manifest's file`};
+    for (const role of writtenRoles(board)) {
+      const f = board.files.find((x) => x.role === role), s = signed ? (signed.files || {})[role] : f;
+      if (!f || !s || s.name !== f.name || s.sha256 !== f.sha256) return {ok: false, text: `${f ? f.name : role} is not the signed manifest's file`};
       const data = await fetch(base + f.name).then((r) => r.arrayBuffer());
       if (hexOf(await crypto.subtle.digest('SHA-256', data)) !== s.sha256) return {ok: false, text: `${f.name}: its SHA-256 is not the signed one`};
     }
-    return {ok: true, text: `verified in this browser, key ${sig.key_id}`};
+    return {ok: true, text: ed ? `verified in this browser, key ${sig.key_id}`
+      : "this browser cannot check Ed25519 itself (the site build did); the files match the signed SHA-256s"};
+  }
+  // Starts (once per release and board) the check above; render() runs again when it ends.
+  function startCheck(release, board) {
+    const k = `${release.tag}/${board.id}`;
+    let c = checks.get(k);
+    if (!c) {
+      const promise = browserCheck(release, board).catch((e) => ({ok: false, text: `the check failed: ${e.message || e}`}))
+        .then((result) => { checks.set(k, result); render(); return result; });
+      checks.set(k, c = {pending: true, promise});
+    }
+    return c;
   }
   function signatureText(release, check) {
     const st = release.signature?.state;
@@ -562,7 +581,7 @@
     }).join('');
     const u = p.updater;
     const unsigned = rp.release_signature === 'unsigned';
-    const unchecked = u.kind !== 'safeboot' || !u.release_key;
+    const unchecked = u.kind === 'none' || !u.release_key;
     const trust = `<div class="${unsigned || unchecked ? 'warn' : 'note'}">
         ${unsigned ? '<strong>Unsigned release.</strong> Check downloads against SHA256SUMS. ' : ''}${esc(cap(u.trust))}.
         ${esc(u.installed || '')}</div>`;
@@ -586,13 +605,12 @@
     const chosen = choose(entry, r);
     const board = chosen.board;
     let blocked = chosen.blocked;
-    // A signed release is installed only once this browser checked it (or cannot: the site build did).
-    const checkKey = `${release.tag}/${board.id}`;
-    let check = checks.get(checkKey);
-    if (!check && !blocked && release.signature?.state === 'verified' && board.web_install !== false) {
-      checks.set(checkKey, check = {pending: true});
-      browserCheck(release, board).catch((e) => ({ok: false, text: `the check failed: ${e.message || e}`}))
-        .then((result) => { checks.set(checkKey, result); render(); });
+    // A signed release is installed only once this browser checked it (or cannot: the site build did); the
+    // SONOFF Dongle Max flow waits for the same check before it plans (dmaxPlanNow).
+    let check = checks.get(`${release.tag}/${board.id}`);
+    if (!check && !blocked && release.signature?.state === 'verified'
+        && (board.web_install !== false || board.guided === 'dongle-max')) {
+      check = startCheck(release, board);
     }
     if (!blocked && check?.pending) blocked = 'Checking the signature…';
     else if (!blocked && check && !check.ok) blocked = 'Signature check failed: not installed';
@@ -1169,6 +1187,11 @@
     const dm = await dmaxModule();
     let plan, data = null;
     try {
+      if (release.signature?.state === 'verified') {
+        const c = startCheck(release, board);
+        const result = c.pending ? await c.promise : c;
+        if (!result.ok) throw new Refusal({title: 'The release\'s signature check failed: nothing is written.', detail: result.text});
+      }
       const part = (role) => dmaxPart(board.files.find((f) => f.role === role));
       const [app, otadata] = await Promise.all([part('app'), part('otadata_ota1')]);
       data = {app, otadata_ota1: otadata};
@@ -1179,7 +1202,8 @@
           detail: 'Please report it with the analysis above (not the backup).', writes: [], keeps: [], notes: []};
       }
     } catch (e) {
-      plan = {action: 'refuse', title: 'The release\'s parts could not be loaded.', detail: String(e.message || e), writes: [], keeps: [], notes: []};
+      plan = e instanceof Refusal ? {action: 'refuse', title: e.title, detail: e.detail, writes: [], keeps: [], notes: []}
+        : {action: 'refuse', title: 'The release\'s parts could not be loaded.', detail: String(e.message || e), writes: [], keeps: [], notes: []};
     }
     if (token !== D.token) return;
     D.plan = {plan, data, release, board, entry};
