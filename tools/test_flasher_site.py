@@ -430,6 +430,22 @@ eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: connecting to \\"home\\"\\r\
             _, index = self.fetch([good, bad])
             self.assertEqual([r["tag"] for p in index["products"] for r in p["releases"]], ["ncp-v0.1.0"])
 
+    def test_a_passport_the_manifest_lists_is_checked_against_the_manifest(self):
+        # A signed hub release lists it in extra_files (its signature covers it); SHA256SUMS is not consulted.
+        def listed(sha256=None):
+            tag, (m, assets, pre, published) = hub_release_with_passport("ncp-v0.7.0", "0.7.0",
+                                                                         published="2026-12-08T10:00:00Z")
+            raw = assets["compat-passport.json"]
+            m = {**m, "extra_files": [{"name": "compat-passport.json", "size": len(raw),
+                                       "sha256": sha256 or hashlib.sha256(raw).hexdigest()}]}
+            assets = {**assets, "release-manifest.json": json.dumps(m).encode(), "SHA256SUMS": b""}
+            return tag, (m, assets, pre, published)
+        _, index = self.fetch([listed()])
+        self.assertEqual(index["products"][0]["releases"][0]["passport"]["release_signature"], "unsigned")
+        good = release("ncp-v0.1.0", "0.1.0", published="2026-11-21T10:00:00Z")
+        _, index = self.fetch([good, listed("0" * 64)])
+        self.assertEqual([r["tag"] for p in index["products"] for r in p["releases"]], ["ncp-v0.1.0"])
+
     def test_a_passport_of_a_newer_format_leaves_the_release_listed_without_it(self):
         tag, (m, assets, pre, published) = hub_release_with_passport("ncp-v0.6.0", "0.6.0",
                                                                      published="2026-12-05T10:00:00Z")

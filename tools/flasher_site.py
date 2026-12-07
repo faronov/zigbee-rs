@@ -42,8 +42,9 @@ the erase manifest alone (`erase_only` in releases.json; the page forces
 the erase and keeps its backup advice), its USB lines erase the chip after
 the backup. A release with a compatibility passport (`compat-passport.json`, zigbee-rs-hub releases
 after 0.5.0: per image its updater's trust, its backends with their evidence level, the ways back)
-has it checked against the release's `SHA256SUMS` (a mismatch leaves the release off the site, with a
-warning: its assets cannot be trusted) and read against its manifest (one this tool cannot read is
+has it checked against the manifest's `extra_files` entry (signed releases list it there, so the
+manifest's signature covers it) or else the release's `SHA256SUMS` (a mismatch leaves the release off
+the site, with a warning: its assets cannot be trusted) and read against its manifest (one this tool cannot read is
 left out, the release stays, `passport_error` says why); each board gets its image's entry
 (`passport`), which the page shows before the install; releases without one say so. `resolve` decides
 whether the site must be rebuilt (the release set changed) and on which base
@@ -256,18 +257,26 @@ def validate_passport(passport: dict, manifest: dict, tag: str) -> None:
 
 
 def fetch_passport(release: dict, manifest: dict) -> dict | None:
-    """The release's passport, checked against its SHA256SUMS and manifest; None without one."""
+    """The release's passport, checked against its manifest's `extra_files` entry (a signed release lists it
+    there, so its signature covers it) or else its SHA256SUMS, and read against its manifest; None without
+    one."""
     tag = release["tag_name"]
     item = asset(release, PASSPORT)
     if item is None:
         return None
-    sums = asset(release, "SHA256SUMS")
-    if sums is None:
-        raise SiteError(f"{tag}: {PASSPORT} without SHA256SUMS")
     raw = http_get(item["browser_download_url"])
-    want = sha256sums(http_get(sums["browser_download_url"]).decode(errors="replace")).get(PASSPORT)
-    if want is None or hashlib.sha256(raw).hexdigest() != want:
-        raise SiteError(f"{tag}: {PASSPORT} does not match SHA256SUMS")
+    listed = next((f for f in manifest.get("extra_files") or [] if isinstance(f, dict) and f.get("name") == PASSPORT),
+                  None)
+    if listed is not None:
+        if len(raw) != listed.get("size") or hashlib.sha256(raw).hexdigest() != listed.get("sha256"):
+            raise SiteError(f"{tag}: {PASSPORT} does not match release-manifest.json")
+    else:
+        sums = asset(release, "SHA256SUMS")
+        if sums is None:
+            raise SiteError(f"{tag}: {PASSPORT} without SHA256SUMS")
+        want = sha256sums(http_get(sums["browser_download_url"]).decode(errors="replace")).get(PASSPORT)
+        if want is None or hashlib.sha256(raw).hexdigest() != want:
+            raise SiteError(f"{tag}: {PASSPORT} does not match SHA256SUMS")
     try:
         passport = json.loads(raw)
     except json.JSONDecodeError as error:
