@@ -191,8 +191,23 @@ v5.5.1 does (`soc/esp32h2/register/soc/lpperi_reg.h`, `LPPERI_REG_OFFSET`:
 `LPPERI_DATE_REG` at 0x3FC, bits 30:0, 0x2308030 or later is the v1.2
 layout). Other chips read through the PAC as before. After the fix the NCP
 runs on that H2 (a ZRHP session, a network formed with a random network
-key). Still present in esp-hal 1.1.2's PAC (`esp32h2` 0.20); to be reported
-upstream. Should a layout ever be read wrongly again (0 at 0x08 on a v1.2
+key).
+
+Upstream fixed it already: the PAC still reads 0x08 (`esp32h2` 0.18 and
+0.20), but esp-hal 1.1.2 corrects it in its RNG overlay
+(`esp-hal/src/peripherals/overlay_h2.rs`, `RngRegisterBlock::data()`: one
+word further when `chip_revision_above(ChipRevision::from_combined(102))`,
+from esp-rs/esp-hal#4969). This patch is needed only because the workspace
+vendors esp-hal 1.0.0 (`[patch.crates-io] esp-hal = { path =
+"vendor/esp-hal" }`: every build, `cargo metadata` shows `esp-hal 1.0.0`
+from this directory). The revision tests differ and agree: upstream reads
+the eFuse wafer revision (at least v1.2; `chip_revision_above` is "at
+least", and a build whose minimum revision is v1.2 or later decides at
+compile time), this patch the LPPERI block's own date register, as ESP-IDF
+does; both name the ECO5 silicon (the lab's PR2 H2: eFuse v1.2, the new
+layout). This one stays: it tests the block that moved, without an eFuse
+read. **Removal**: with the move to esp-hal 1.1.2 or later drop this patch
+(upstream's overlay covers it). Should a layout ever be read wrongly again (0 at 0x08 on a v1.2
 part, `LPPERI_CPU_REG`'s reset value 0x8000_0000 at 0x0C on an older one),
 zigbee-mac's `esp_entropy` health check (outside this crate) refuses the
 words: a start-up test of 16 distinct words and a repetition count test on

@@ -65,7 +65,11 @@ fn read_data() -> u32 {
 /// moved to 0x0C: a read at 0x08 there returns 0 every time. The layout is
 /// told by `LPPERI_DATE_REG` (0x3FC, bits 30:0) as ESP-IDF v5.5.1 does
 /// (`soc/esp32h2/register/soc/lpperi_reg.h`, `LPPERI_REG_OFFSET`): 0x2308030
-/// or later is the v1.2 layout.
+/// or later is the v1.2 layout. Upstream esp-hal 1.1.2 has the same fix in
+/// its RNG overlay (`src/peripherals/overlay_h2.rs`,
+/// `RngRegisterBlock::data()`, esp-rs/esp-hal#4969), by the eFuse chip
+/// revision (at least v1.2); both name the ECO5 silicon. This copy is the
+/// vendored 1.0.0's (`vendor/esp-hal/LOCAL-PATCHES.md`).
 #[cfg(esp32h2)]
 #[inline]
 fn read_data() -> u32 {
