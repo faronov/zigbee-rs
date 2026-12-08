@@ -42,24 +42,47 @@ the erase manifest alone (`erase_only` in releases.json; the page forces
 the erase and keeps its backup advice), its USB lines erase the chip after
 the backup. A release with a compatibility passport (`compat-passport.json`, zigbee-rs-hub releases
 after 0.5.0: per image its updater's trust, its backends with their evidence level, the ways back)
-has it checked against the release's `SHA256SUMS` (a mismatch leaves the release off the site, with a
-warning: its assets cannot be trusted) and read against its manifest (one this tool cannot read is
+has it checked against the manifest's `extra_files` entry (signed releases list it there, so the
+manifest's signature covers it) or else the release's `SHA256SUMS` (a mismatch leaves the release off
+the site, with a warning: its assets cannot be trusted) and read against its manifest (one this tool cannot read is
 left out, the release stays, `passport_error` says why); each board gets its image's entry
 (`passport`), which the page shows before the install; releases without one say so. `resolve` decides
 whether the site must be rebuilt (the release set changed) and on which base
 (the revision and CI run of the live site); `live` prints the live base.
+
+**Signatures** (faronov/zigbee-rs-hub docs/release-signing.md): `fetch`
+checks each release's `release-manifest.json.sig` and `image-signatures.json`
+against the release keys committed here (`keys/release-manifest-ed25519.pub.pem`,
+`-2.pub.pem`; `--keys DIR`) before it mirrors anything: a signature that does
+not verify, an unknown key, or statements that do not match the manifest
+fail the build (the live site stays as it was), and so does an unsigned
+production release from after signing (above `UNSIGNED_UNTIL`: ncp-v0.1.8,
+hub-v0.6.0, or newer than the repository's newest signed release; a
+`-dev.N` tag published as a GitHub pre-release is listed as a development
+build). Version and channel come from the tag (and GitHub's pre-release
+flag), never from the manifest: a manifest whose version is not its tag's
+fails the build. `releases.json` says per
+release `signature` {`state`: `verified` (with `key_id`), `unsigned`, or
+`unchecked` while no key is committed} and `channel`, per file its signed
+`statement` and `statement_signature` (the hub's web UI passes them on with
+an upload), and `trust.release_keys` (id, raw public key) for the page, which
+verifies the mirrored manifest and the board's files again in the browser
+before it offers the install.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime
+import functools
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -83,6 +106,15 @@ DONGLE_MAX_PARTS = {"app": 0x660000, "otadata_ota1": 0x5D000}
 # (zigbee-rs-hub's web UI: `releases/<tag>/<app>`, Settings › Zigbee radio
 # firmware).
 HOST_INSTALL_PARTS = {"zigbee-rs-hub": ("app",)}
+ROOT = Path(__file__).resolve().parent.parent
+# The release keys (slot 0 current, slot 1 next), as in faronov/zigbee-rs-hub keys/.
+KEY_FILES = ("keys/release-manifest-ed25519.pub.pem", "keys/release-manifest-ed25519-2.pub.pem")
+SIG_ASSET = "release-manifest.json.sig"
+# The last release of each tag prefix published before signing (faronov/zigbee-rs-hub docs/release-signing.md):
+# with committed keys an unsigned production release above it, or newer than the newest signed release of its
+# repository, is refused (someone who can publish releases but has no key).
+UNSIGNED_UNTIL = {"ncp-v": "0.1.8", "hub-v": "0.6.0"}
+IMAGES_ASSET = "image-signatures.json"
 
 
 class SiteError(Exception):
@@ -141,6 +173,12 @@ def check_file(item: dict, what: str, *, offset: bool) -> None:
         raise SiteError(f"{what}: {item['name']} needs a 4 KiB aligned offset")
 
 
+def tag_version(tag: str) -> str | None:
+    """The version of a release tag (`0.2.0-rc.1` of `ncp-v0.2.0-rc.1`); None: not `<prefix>-vX.Y.Z[-PRE]`."""
+    m = re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*-v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)", tag)
+    return m.group(1) if m else None
+
+
 def validate_manifest(manifest: dict, tag: str) -> None:
     if manifest.get("schema") != SCHEMA:
         raise SiteError(f"{tag}: release-manifest.json schema {manifest.get('schema')!r}, expected {SCHEMA}")
@@ -149,6 +187,12 @@ def validate_manifest(manifest: dict, tag: str) -> None:
     for key in ("product", "name", "version", "commit"):
         if not isinstance(manifest.get(key), str) or not manifest[key]:
             raise SiteError(f"{tag}: release-manifest.json lacks {key}")
+    # The version is the tag's: what the site and the signing checks compare is never the manifest's own word.
+    version = tag_version(tag)
+    if version is None:
+        raise SiteError(f"{tag}: not a <prefix>-vMAJOR.MINOR.PATCH[-PRE] tag")
+    if manifest["version"] != version:
+        raise SiteError(f"{tag}: release-manifest.json says version {manifest['version']!r}, its tag {version}")
     if not manifest.get("boards"):
         raise SiteError(f"{tag}: no boards")
     for board in manifest["boards"]:
@@ -235,18 +279,26 @@ def validate_passport(passport: dict, manifest: dict, tag: str) -> None:
 
 
 def fetch_passport(release: dict, manifest: dict) -> dict | None:
-    """The release's passport, checked against its SHA256SUMS and manifest; None without one."""
+    """The release's passport, checked against its manifest's `extra_files` entry (a signed release lists it
+    there, so its signature covers it) or else its SHA256SUMS, and read against its manifest; None without
+    one."""
     tag = release["tag_name"]
     item = asset(release, PASSPORT)
     if item is None:
         return None
-    sums = asset(release, "SHA256SUMS")
-    if sums is None:
-        raise SiteError(f"{tag}: {PASSPORT} without SHA256SUMS")
     raw = http_get(item["browser_download_url"])
-    want = sha256sums(http_get(sums["browser_download_url"]).decode(errors="replace")).get(PASSPORT)
-    if want is None or hashlib.sha256(raw).hexdigest() != want:
-        raise SiteError(f"{tag}: {PASSPORT} does not match SHA256SUMS")
+    listed = next((f for f in manifest.get("extra_files") or [] if isinstance(f, dict) and f.get("name") == PASSPORT),
+                  None)
+    if listed is not None:
+        if len(raw) != listed.get("size") or hashlib.sha256(raw).hexdigest() != listed.get("sha256"):
+            raise SiteError(f"{tag}: {PASSPORT} does not match release-manifest.json")
+    else:
+        sums = asset(release, "SHA256SUMS")
+        if sums is None:
+            raise SiteError(f"{tag}: {PASSPORT} without SHA256SUMS")
+        want = sha256sums(http_get(sums["browser_download_url"]).decode(errors="replace")).get(PASSPORT)
+        if want is None or hashlib.sha256(raw).hexdigest() != want:
+            raise SiteError(f"{tag}: {PASSPORT} does not match SHA256SUMS")
     try:
         passport = json.loads(raw)
     except json.JSONDecodeError as error:
@@ -377,7 +429,9 @@ def fingerprint(entries: list[tuple[str, str, str]]) -> str:
     return hashlib.sha256(json.dumps(sorted(entries)).encode()).hexdigest()
 
 
-def collect(repos: list[str], keep: int) -> list[tuple[str, dict, dict | None, bytes | None]]:
+def collect(repos: list[str], keep: int, signatures: bool = False) -> list[tuple]:
+    """(repo, release, manifest, its bytes, signature bytes, statements bytes) per release; the last two
+    only with `signatures` and when the release has them."""
     out = []
     for spec in repos:
         repo, prefix = parse_repo(spec)
@@ -387,8 +441,107 @@ def collect(repos: list[str], keep: int) -> list[tuple[str, dict, dict | None, b
             manifest = json.loads(raw) if raw else None
             if manifest is not None:
                 validate_manifest(manifest, release["tag_name"])
-            out.append((repo, release, manifest, raw))
+            extra = [None, None]
+            if signatures and manifest is not None:
+                for i, name in enumerate((SIG_ASSET, IMAGES_ASSET)):
+                    a = asset(release, name)
+                    extra[i] = http_get(a["browser_download_url"]) if a else None
+            out.append((repo, release, manifest, raw, *extra))
     return out
+
+
+@functools.lru_cache(maxsize=None)
+def signing_tool():
+    """tools/ncp-release/sign_manifest.py, loaded on use: `resolve` and `live` run from a sparse checkout of
+    this file alone."""
+    spec = importlib.util.spec_from_file_location("sign_manifest", Path(__file__).resolve().parent / "ncp-release/sign_manifest.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def release_keys(root: Path) -> list[Path]:
+    """The committed release keys (none yet: every release `unchecked` or `unsigned`)."""
+    return [root / name for name in KEY_FILES if (root / name).is_file()]
+
+
+def trust_keys(keys: list[Path]) -> list[dict]:
+    """The page's anchors: each key's id and raw public key (hex)."""
+    if not keys:
+        return []
+    sm = signing_tool()
+    return [{"id": sm.key_id(raw), "public_key": raw.hex()} for raw in (sm.raw_public_key(k, public=True) for k in keys)]
+
+
+def channel(tag: str, prerelease: bool) -> str:
+    """From the tag and GitHub's pre-release flag, never from the manifest (an unsigned one is anyone's):
+    `dev` only for a `-dev…` tag published as a pre-release; any other suffix `prerelease`."""
+    pre = (tag_version(tag) or "").partition("-")[2]
+    if not pre:
+        return "stable"
+    return "dev" if prerelease and pre.split(".")[0].startswith("dev") else "prerelease"
+
+
+def check_signature(tag: str, manifest: dict, raw: bytes, sig_raw: bytes | None, images_raw: bytes | None,
+                    keys: list[Path], prerelease: bool = False) -> tuple[dict, dict]:
+    """The release's signature for releases.json and its file statements by (board, role). With committed
+    keys a signature or a statement that does not verify is an error (nothing of the release is published)."""
+    sm = signing_tool()
+    info = {"state": "unsigned" if sig_raw is None else "unchecked", "channel": channel(tag, prerelease)}
+    statements = {}
+    if images_raw is not None:
+        try:
+            doc = json.loads(images_raw)
+            wanted = {s["statement"] for s in sm.statements(manifest)}
+            statements = {(e["board"], e["role"]): e for e in doc.get("images", [])
+                          if isinstance(e, dict) and e.get("statement") in wanted}
+        except (ValueError, KeyError, TypeError, sm.SignError) as error:
+            raise SiteError(f"{tag}: {IMAGES_ASSET}: {error}") from None
+    if not keys:
+        return info, statements
+    if sig_raw is None:
+        if images_raw is not None:
+            raise SiteError(f"{tag}: {IMAGES_ASSET} without {SIG_ASSET}")
+        return info, {}
+    with tempfile.TemporaryDirectory() as d:
+        mpath = Path(d, "release-manifest.json")
+        mpath.write_bytes(raw)
+        try:
+            info["key_id"] = sm.verify_bytes(keys, raw, json.loads(sig_raw), f"{tag}: {SIG_ASSET}")
+            if images_raw is not None:
+                Path(d, IMAGES_ASSET).write_bytes(images_raw)
+                sm.verify_images(keys, mpath, Path(d, IMAGES_ASSET))
+        except (sm.SignError, ValueError) as error:
+            raise SiteError(f"{tag}: {error}") from None
+    info["state"] = "verified"
+    return info, statements
+
+
+def version_key(version: str) -> tuple | None:
+    """A sortable `MAJOR.MINOR.PATCH[-PRE]` (a pre-release before its release); None: not one."""
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.]+))?", str(version))
+    if m is None:
+        return None
+    pre = m.group(4)
+    parts = tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre.split(".")) if pre else ()
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if pre else 1, parts)
+
+
+def check_unsigned(repo: str, tag: str, manifest: dict, signature: dict, newest_signed: tuple | None,
+                   keys: list[Path]) -> None:
+    """With committed keys, an unsigned production release must be one from before signing: at most its tag
+    prefix's `UNSIGNED_UNTIL` and not newer than its repository's newest signed release, by the tag's version
+    (validate_manifest: the manifest's is the same). A development build (a `-dev.N` tag published as a GitHub
+    pre-release, never signed) is listed as such; without keys nothing is checked."""
+    if not keys or signature["state"] != "unsigned" or signature["channel"] == "dev":
+        return
+    version = version_key(tag_version(tag))
+    until = next((v for prefix, v in UNSIGNED_UNTIL.items() if tag.startswith(prefix)), None)
+    if version is None or (until is not None and version > version_key(until)) \
+            or (newest_signed is not None and version > newest_signed):
+        limit = f"{tag.split('v', 1)[0]}v{until}" if until else "the newest signed release"
+        raise SiteError(f"{repo} {tag}: unsigned, and newer than {limit}: a production release from after signing "
+                        f"must be signed (docs/release-signing.md); refused")
 
 
 def cmd_fetch(args: argparse.Namespace) -> None:
@@ -398,11 +551,26 @@ def cmd_fetch(args: argparse.Namespace) -> None:
     (out / "releases").mkdir(parents=True)
     products: dict[str, dict] = {}
     entries = []
-    for repo, release, manifest, raw in collect(args.repo, args.keep):
+    keys_dir = getattr(args, "keys", None)
+    keys = release_keys(Path(keys_dir) if isinstance(keys_dir, str) else ROOT)
+    checked = []
+    newest_signed: dict[str, tuple] = {}
+    for repo, release, manifest, raw, sig_raw, images_raw in collect(args.repo, args.keep, signatures=True):
         tag = release["tag_name"]
         if manifest is None:
             print(f"skip {repo} {tag}: no release-manifest.json", file=sys.stderr)
             continue
+        signature, statements = check_signature(tag, manifest, raw, sig_raw, images_raw, keys,
+                                                prerelease=bool(release["prerelease"]))
+        print(f"{repo} {tag}: signature {signature['state']}{' ' + signature.get('key_id', '') if 'key_id' in signature else ''}, "
+              f"{len(statements)} statement(s)", file=sys.stderr)
+        version = version_key(tag_version(tag))
+        if signature["state"] == "verified" and version is not None:
+            newest_signed[repo] = max(version, newest_signed.get(repo, version))
+        checked.append((repo, release, manifest, raw, sig_raw, signature, statements))
+    for repo, release, manifest, raw, sig_raw, signature, statements in checked:
+        tag = release["tag_name"]
+        check_unsigned(repo, tag, manifest, signature, newest_signed.get(repo), keys)
         passport, passport_error = None, None
         try:
             passport = fetch_passport(release, manifest)
@@ -417,6 +585,10 @@ def cmd_fetch(args: argparse.Namespace) -> None:
         entries.append((repo, tag, hashlib.sha256(raw).hexdigest()))
         directory = out / "releases" / tag
         directory.mkdir()
+        # The page verifies the manifest it reads here, in the browser, before it offers an install.
+        (directory / "release-manifest.json").write_bytes(raw)
+        if sig_raw is not None:
+            (directory / SIG_ASSET).write_bytes(sig_raw)
         boards = []
         downloads = {a["name"]: a["browser_download_url"] for a in release["assets"]}
         for board in manifest["boards"]:
@@ -443,9 +615,15 @@ def cmd_fetch(args: argparse.Namespace) -> None:
             for role in host_parts(board):
                 copy_image(release, board["files"][role], directory)
                 on_site[role] = f"releases/{tag}/{board['files'][role]['name']}"
-            files = [{"role": role, **item, "download": downloads.get(item["name"]),
-                      **({"site": on_site[role]} if role in on_site else {})}
-                     for role, item in board["files"].items()]
+            files = []
+            for role, item in board["files"].items():
+                entry = {"role": role, **item, "download": downloads.get(item["name"]),
+                         **({"site": on_site[role]} if role in on_site else {})}
+                stmt = statements.get((board["id"], role))
+                if stmt is not None:
+                    entry["statement"] = stmt["statement"]
+                    entry["statement_signature"] = stmt["signature"]
+                files.append(entry)
             fw = board.get("fw_update")
             boards.append({
                 **{k: v for k, v in board.items() if k not in ("files", "fw_update")},
@@ -464,6 +642,8 @@ def cmd_fetch(args: argparse.Namespace) -> None:
             "tag": tag,
             "version": manifest["version"],
             "prerelease": bool(release["prerelease"]),
+            "channel": signature["channel"],
+            "signature": {k: v for k, v in signature.items() if k != "channel"},
             "date": manifest.get("date") or release["published_at"],
             "published": release["published_at"],
             "commit": manifest["commit"],
@@ -472,6 +652,7 @@ def cmd_fetch(args: argparse.Namespace) -> None:
             "components": manifest.get("components"),
             "url": release["html_url"],
             "manifest_download": downloads.get("release-manifest.json"),
+            "signature_download": downloads.get(SIG_ASSET),
             "sha256sums_download": downloads.get("SHA256SUMS"),
             # Release-wide parts of the passport; None: the release has none.
             "passport": passport and {
@@ -488,6 +669,7 @@ def cmd_fetch(args: argparse.Namespace) -> None:
         "generated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "keep": args.keep,
         "fingerprint": fingerprint(entries),
+        "trust": {"release_keys": trust_keys(keys)},
         "products": list(products.values()),
     }
     (out / "releases.json").write_text(json.dumps(index, indent=2) + "\n")
@@ -585,7 +767,7 @@ def cmd_resolve(args: argparse.Namespace) -> None:
     if not revision:
         raise SiteError("no live site status and no --revision")
     entries = [(repo, release["tag_name"], hashlib.sha256(raw).hexdigest())
-               for repo, release, manifest, raw in collect(args.repo, args.keep) if manifest is not None]
+               for repo, release, manifest, raw, *_ in collect(args.repo, args.keep) if manifest is not None]
     wanted = fingerprint(entries)
     live = live_fingerprint(args.site)
     changed = args.force or live != wanted
@@ -604,6 +786,7 @@ def main() -> None:
     p.add_argument("--repo", action="append")
     p.add_argument("--keep", type=int, default=DEFAULT_KEEP)
     p.add_argument("--out", required=True)
+    p.add_argument("--keys", help="the repository root whose keys/ has the release keys (default: this checkout)")
     p.set_defaults(func=cmd_fetch)
     p = sub.add_parser("check")
     p.add_argument("dir")

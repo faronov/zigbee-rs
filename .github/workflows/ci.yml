@@ -52,10 +52,17 @@ jobs:
       - name: Test fail-closed Pages firmware publication
         run: python3 -m unittest discover -s tools -p 'test_prepare_pages.py' -v
       - name: Test the release web flasher site
+        # The signature tests must run here, never be skipped (ZRH_REQUIRE_ED25519).
+        env:
+          ZRH_REQUIRE_ED25519: "1"
         run: python3 -m unittest discover -s tools -p 'test_flasher_site.py' -v
       # docs/flasher/dmax.js: the SONOFF Dongle Max flow's decisions (the runner's preinstalled Node).
       - name: Test the web flasher's SONOFF Dongle Max decisions
         run: node --version && node --test tools/test_flasher_dmax.mjs
+      - name: Release signing tool (tools/ncp-release/sign_manifest.py, throwaway keys)
+        env:
+          ZRH_REQUIRE_ED25519: "1"
+        run: python3 -m unittest discover -s tools -p 'test_sign_manifest.py' -v
       - name: Test NCP release tooling (versions, Gecko images, manifest)
         run: python3 -m unittest discover -s tools -p 'test_ncp_release.py' -v
       - name: Test nRF52840 NCP release packaging (HEX, UF2, DFU zip)

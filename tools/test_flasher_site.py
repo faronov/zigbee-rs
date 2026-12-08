@@ -2,6 +2,7 @@ import hashlib
 import subprocess
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -166,7 +167,10 @@ class FlasherSiteTests(unittest.TestCase):
     def fetch(self, releases, keep=5):
         fake = FakeGitHub(dict(releases))
         out = self.root / f"out-{len(list(self.root.iterdir()))}"
-        args = mock.Mock(repo=["o/r:ncp-v"], keep=keep, out=str(out))
+        # The site's mechanics on unsigned releases of any version: no committed keys (SignatureTests has them).
+        keys = self.root / "no-keys"
+        keys.mkdir(exist_ok=True)
+        args = mock.Mock(repo=["o/r:ncp-v"], keep=keep, out=str(out), keys=str(keys))
         with mock.patch.object(SITE, "http_get", fake.get):
             SITE.cmd_fetch(args)
         return out, json.loads((out / "releases.json").read_text())
@@ -430,6 +434,22 @@ eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: connecting to \\"home\\"\\r\
             _, index = self.fetch([good, bad])
             self.assertEqual([r["tag"] for p in index["products"] for r in p["releases"]], ["ncp-v0.1.0"])
 
+    def test_a_passport_the_manifest_lists_is_checked_against_the_manifest(self):
+        # A signed hub release lists it in extra_files (its signature covers it); SHA256SUMS is not consulted.
+        def listed(sha256=None):
+            tag, (m, assets, pre, published) = hub_release_with_passport("ncp-v0.7.0", "0.7.0",
+                                                                         published="2026-12-08T10:00:00Z")
+            raw = assets["compat-passport.json"]
+            m = {**m, "extra_files": [{"name": "compat-passport.json", "size": len(raw),
+                                       "sha256": sha256 or hashlib.sha256(raw).hexdigest()}]}
+            assets = {**assets, "release-manifest.json": json.dumps(m).encode(), "SHA256SUMS": b""}
+            return tag, (m, assets, pre, published)
+        _, index = self.fetch([listed()])
+        self.assertEqual(index["products"][0]["releases"][0]["passport"]["release_signature"], "unsigned")
+        good = release("ncp-v0.1.0", "0.1.0", published="2026-11-21T10:00:00Z")
+        _, index = self.fetch([good, listed("0" * 64)])
+        self.assertEqual([r["tag"] for p in index["products"] for r in p["releases"]], ["ncp-v0.1.0"])
+
     def test_a_passport_of_a_newer_format_leaves_the_release_listed_without_it(self):
         tag, (m, assets, pre, published) = hub_release_with_passport("ncp-v0.6.0", "0.6.0",
                                                                      published="2026-12-05T10:00:00Z")
@@ -553,3 +573,155 @@ eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: connecting to \\"home\\"\\r\
 
 if __name__ == "__main__":
     unittest.main()
+
+
+SIGN_SPEC = importlib.util.spec_from_file_location("sign_manifest", ROOT / "tools/ncp-release/sign_manifest.py")
+SM = importlib.util.module_from_spec(SIGN_SPEC)
+SIGN_SPEC.loader.exec_module(SM)
+
+
+def openssl_has_ed25519():
+    p = subprocess.run([SM.OPENSSL, "genpkey", "-algorithm", "ed25519"], capture_output=True)
+    return p.returncode == 0 and b"PRIVATE KEY" in p.stdout
+
+
+@unittest.skipUnless(os.environ.get("ZRH_REQUIRE_ED25519") == "1" or openssl_has_ed25519(),
+                     "OpenSSL with Ed25519 (3.x) needed")
+class SignatureTests(unittest.TestCase):
+    """The site build checks signatures against the committed keys; throwaway keys made here only."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.repo = self.root / "repo"
+        (self.repo / "keys").mkdir(parents=True)
+        self.current = self.keypair("current", SITE.KEY_FILES[0])
+        self.next = self.keypair("next", SITE.KEY_FILES[1])
+
+    def keypair(self, name, pub_name):
+        key = self.root / f"{name}.pem"
+        subprocess.run([SM.OPENSSL, "genpkey", "-algorithm", "ed25519", "-out", str(key)], check=True)
+        pub = self.root / f"{name}.pub.pem"
+        subprocess.run([SM.OPENSSL, "pkey", "-in", str(key), "-pubout", "-out", str(pub)], check=True)
+        self.pubs = getattr(self, "pubs", {})
+        self.pubs[pub_name] = pub
+        return key
+
+    def commit(self, *names):
+        for name in SITE.KEY_FILES:
+            (self.repo / name).unlink(missing_ok=True)
+        for name in names:
+            (self.repo / name).write_bytes(self.pubs[name].read_bytes())
+
+    def signed(self, key, tag="ncp-v0.6.0", tamper=None):
+        tag, (m, assets, pre, published) = release(tag, tag[5:], published="2026-12-04T10:00:00Z")
+        m["repository"] = "o/r"
+        raw = json.dumps(m).encode()
+        assets["release-manifest.json"] = raw
+        d = self.root / f"sign-{len(list(self.root.iterdir()))}"
+        d.mkdir()
+        (d / "release-manifest.json").write_bytes(raw)
+        assets[SITE.SIG_ASSET] = json.dumps(SM.sign(key, d / "release-manifest.json")).encode()
+        images = SM.sign_images(key, d / "release-manifest.json")
+        if tamper == "statement":
+            images["images"][0]["signature"] = images["images"][1]["signature"]
+        assets[SITE.IMAGES_ASSET] = json.dumps(images).encode()
+        if tamper == "manifest":
+            m = {**m, "commit": "d" * 40}
+            assets["release-manifest.json"] = json.dumps(m).encode()
+        return tag, (m, assets, pre, published)
+
+    def fetch(self, releases):
+        fake = FakeGitHub(dict(releases))
+        out = self.root / f"out-{len(list(self.root.iterdir()))}"
+        args = mock.Mock(repo=["o/r:ncp-v"], keep=5, out=str(out), keys=str(self.repo))
+        with mock.patch.object(SITE, "http_get", fake.get):
+            SITE.cmd_fetch(args)
+        return out, json.loads((out / "releases.json").read_text())
+
+    def test_a_signed_release_is_verified_and_its_statements_listed(self):
+        self.commit(*SITE.KEY_FILES)
+        out, index = self.fetch([self.signed(self.current)])
+        rel = index["products"][0]["releases"][0]
+        self.assertEqual(rel["signature"]["state"], "verified")
+        self.assertEqual(rel["signature"]["key_id"], SM.key_id(SM.raw_public_key(self.current)))
+        self.assertEqual(rel["channel"], "stable")
+        app = next(f for f in rel["boards"][0]["files"] if f["role"] == "app")
+        self.assertIn("role app\n", app["statement"])
+        self.assertEqual(app["statement_signature"]["alg"], "ed25519")
+        self.assertEqual([k["id"] for k in index["trust"]["release_keys"]],
+                         [SM.key_id(SM.raw_public_key(k)) for k in (self.current, self.next)])
+        # Mirrored for the page's own check.
+        self.assertTrue((out / "releases/ncp-v0.6.0/release-manifest.json.sig").is_file())
+        SITE.cmd_check(mock.Mock(dir=str(out)))
+
+    def test_rotation_the_next_key_verifies_while_both_are_committed(self):
+        self.commit(*SITE.KEY_FILES)
+        _, index = self.fetch([self.signed(self.next)])
+        self.assertEqual(index["products"][0]["releases"][0]["signature"]["state"], "verified")
+        # With the current key alone, a release signed with the next one fails the build.
+        self.commit(SITE.KEY_FILES[0])
+        with self.assertRaisesRegex(SITE.SiteError, "not a trusted one"):
+            self.fetch([self.signed(self.next)])
+
+    def test_a_wrong_signature_or_statement_fails_the_build(self):
+        self.commit(*SITE.KEY_FILES)
+        with self.assertRaisesRegex(SITE.SiteError, "does not verify"):
+            self.fetch([self.signed(self.current, tamper="manifest")])
+        with self.assertRaisesRegex(SITE.SiteError, "does not verify"):
+            self.fetch([self.signed(self.current, tamper="statement")])
+        stranger = self.keypair("stranger", "stranger.pub.pem")
+        with self.assertRaises(SITE.SiteError):
+            self.fetch([self.signed(stranger)])
+
+    def test_an_unsigned_release_from_after_signing_fails_the_build(self):
+        self.commit(*SITE.KEY_FILES)
+        # From before signing: listed, unsigned.
+        _, index = self.fetch([release("ncp-v0.1.8", "0.1.8", published="2026-12-04T10:00:00Z")])
+        self.assertEqual(index["products"][0]["releases"][0]["signature"]["state"], "unsigned")
+        # Above the cutoff (a release, a pre-release): refused, the live site stays.
+        for tag in ("ncp-v0.1.9", "ncp-v0.2.0-rc.1"):
+            with self.assertRaisesRegex(SITE.SiteError, "newer than ncp-v0.1.8"):
+                self.fetch([release(tag, tag[5:], published="2026-12-08T10:00:00Z")])
+        # Newer than the newest signed release of a repository without a cutoff.
+        with mock.patch.dict(SITE.UNSIGNED_UNTIL, clear=True):
+            with self.assertRaisesRegex(SITE.SiteError, "newer than the newest signed release"):
+                self.fetch([self.signed(self.current, tag="ncp-v0.6.0"),
+                            release("ncp-v0.6.1", "0.6.1", published="2026-12-08T10:00:00Z")])
+            _, index = self.fetch([self.signed(self.current, tag="ncp-v0.6.0"),
+                                   release("ncp-v0.5.9", "0.5.9", published="2026-12-01T10:00:00Z")])
+            self.assertEqual([r["signature"]["state"] for r in index["products"][0]["releases"]],
+                             ["verified", "unsigned"])
+        # The manifest's own word counts for nothing: a version that is not the tag's fails the build, and a
+        # manifest "channel": "dev" on a production tag (no -dev suffix, not a GitHub pre-release) does not make
+        # it a development build; nor does a -dev tag that GitHub does not mark as a pre-release.
+        tag, (m, assets, pre, published) = release("ncp-v9.9.9", "0.1.0", published="2026-12-08T10:00:00Z")
+        with self.assertRaisesRegex(SITE.SiteError, "says version '0.1.0', its tag 9.9.9"):
+            self.fetch([(tag, (m, assets, pre, published))])
+        tag, (m, assets, pre, published) = release("ncp-v9.9.9", "9.9.9", published="2026-12-08T10:00:00Z")
+        m["channel"] = "dev"
+        assets["release-manifest.json"] = json.dumps(m).encode()
+        with self.assertRaisesRegex(SITE.SiteError, "newer than ncp-v0.1.8"):
+            self.fetch([(tag, (m, assets, pre, published))])
+        with self.assertRaisesRegex(SITE.SiteError, "newer than ncp-v0.1.8"):
+            self.fetch([release("ncp-v0.2.0-dev.1", "0.2.0-dev.1", published="2026-12-08T10:00:00Z")])
+        # A development build is listed as one; without committed keys nothing is refused.
+        _, index = self.fetch([release("ncp-v0.2.0-dev.1", "0.2.0-dev.1", published="2026-12-08T10:00:00Z",
+                                       prerelease=True)])
+        self.assertEqual(index["products"][0]["releases"][0]["channel"], "dev")
+        self.commit()
+        _, index = self.fetch([release("ncp-v0.1.9", "0.1.9", published="2026-12-08T10:00:00Z")])
+        self.assertEqual(index["products"][0]["releases"][0]["signature"]["state"], "unsigned")
+
+    def test_an_unsigned_release_is_listed_as_unsigned(self):
+        self.commit(*SITE.KEY_FILES)
+        _, index = self.fetch([release("ncp-v0.5.0-dev.1", "0.5.0-dev.1", published="2026-12-04T10:00:00Z", prerelease=True)])
+        rel = index["products"][0]["releases"][0]
+        self.assertEqual((rel["signature"]["state"], rel["channel"]), ("unsigned", "dev"))
+        self.assertNotIn("statement", rel["boards"][0]["files"][0])
+        # Without committed keys nothing can be checked: a signed release is `unchecked`.
+        self.commit()
+        _, index = self.fetch([self.signed(self.current)])
+        self.assertEqual(index["products"][0]["releases"][0]["signature"]["state"], "unchecked")
+        self.assertEqual(index["trust"]["release_keys"], [])

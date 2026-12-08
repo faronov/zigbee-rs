@@ -548,7 +548,9 @@ def cmd_assemble(args: argparse.Namespace) -> None:
 
 def cmd_sign(args: argparse.Namespace) -> None:
     """Wrap the app in the `FW_*` envelope (imgtool, P-256), refusing a key
-    the firmware does not trust."""
+    the firmware does not trust (`--rehearsal`: any key, for a dry run's
+    throwaway one on a copy of the build's output; never in ncp-release.yml's
+    `sign`)."""
     sys.path.insert(0, str(ROOT / "tools"))
     from bl702_ota import imgtool_public_xy  # noqa: E402
     from zrs_boot_ota import parse_xy  # noqa: E402
@@ -560,7 +562,9 @@ def cmd_sign(args: argparse.Namespace) -> None:
     imgtool = shutil.which("imgtool") or "imgtool"
     trusted = parse_xy("bootloaders/keys/own-ec-p256.xy.hex",
                        (ROOT / "bootloaders/keys/own-ec-p256.xy.hex").read_text())
-    if imgtool_public_xy(imgtool, Path(args.key)) != trusted:
+    if args.rehearsal:
+        print(f"{directory}: signing rehearsal, the key is not checked against own-ec-p256.xy.hex")
+    elif imgtool_public_xy(imgtool, Path(args.key)) != trusted:
         raise ReleaseError("the signing key is not the key the NCP firmware trusts "
                            "(bootloaders/keys/own-ec-p256.xy.hex)")
     m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+].*)?", args.version)
@@ -592,6 +596,15 @@ def unsigned_update(entry: dict) -> dict:
         "file": entry["files"]["app"],
         "version_word": f"0x{major << 24 | minor << 16 | patch:08x}",
     }
+
+
+def channel(version: str) -> str:
+    """`stable`, `prerelease` (`-rc.1`) or `dev` (`-dev.1`: a development build, never signed;
+    faronov/zigbee-rs-hub docs/release-signing.md)."""
+    pre = version.partition("-")[2]
+    if not pre:
+        return "stable"
+    return "dev" if pre.split(".")[0].startswith("dev") else "prerelease"
 
 
 def zrhp_version() -> str:
@@ -656,6 +669,7 @@ def cmd_manifest(args: argparse.Namespace) -> None:
         "tag": args.tag,
         "version": args.version,
         "prerelease": "-" in args.version,
+        "channel": channel(args.version),
         "commit": args.commit,
         "build_id": args.commit[:16],
         "date": args.date or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -697,6 +711,8 @@ def main() -> None:
     p.add_argument("--dir", required=True)
     p.add_argument("--key", required=True)
     p.add_argument("--version", required=True)
+    p.add_argument("--rehearsal", action="store_true",
+                   help="a dry run's throwaway key: skip the check against own-ec-p256.xy.hex")
     p.set_defaults(func=cmd_sign)
     p = sub.add_parser("versions", help="check that every NCP version source agrees; print it")
     p.add_argument("--expect")

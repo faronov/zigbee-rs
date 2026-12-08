@@ -28,14 +28,25 @@ name: NCP release
 # Dry run (`workflow_dispatch`, and pull requests that touch this workflow,
 # tools/ncp-release, docs/releases or the NCP versions): every image is
 # built, checked and described, and the release directory and notes are
-# uploaded as the `ncp-release-dry-run` artifact; nothing is signed,
-# published or deployed.
+# uploaded as the `ncp-release-dry-run` artifact; nothing is published or
+# deployed, and the signing is only rehearsed on a copy with a throwaway key
+# made in the job.
 #
-# FW_* update files are signed only when the repository secret
+# Signing (faronov/zigbee-rs-hub docs/release-signing.md). A tag with a
+# `-dev.N` suffix is a development build: published unsigned, as a
+# pre-release titled so, its manifest `"channel": "dev"`. Every other tag
+# (`ncp-vX.Y.Z`, `-rc.N`) is a production release and **fails closed**:
+# keys/release-manifest-ed25519.pub.pem must be committed, and the job
+# `sign` (the protected environment `release-signing`, a required reviewer,
+# its environment secrets) signs the FW_* update files with
 # NCP_FW_SIGNING_KEY (PEM, ECDSA P-256, the key behind
-# bootloaders/keys/own-ec-p256.xy.hex) exists. Without it the update file is
-# the plain app image, which shipped NCP firmware refuses over FW_* (only
-# `dev-unsigned-fw` builds accept it); serial flashing is unaffected.
+# bootloaders/keys/own-ec-p256.xy.hex: the NCP refuses an unsigned FW_* file
+# unless built with `dev-unsigned-fw`), assembles the release set, and signs
+# release-manifest.json (release-manifest.json.sig) and every file's
+# statement (image-signatures.json) with RELEASE_MANIFEST_SIGNING_KEY
+# (Ed25519; tools/ncp-release/sign_manifest.py), then verifies them with the
+# committed keys. `publish` verifies them again before anything is
+# published. The build jobs never see a secret.
 #
 # After publishing, the Pages site (web flasher) is rebuilt through
 # site-refresh.yml on master.
@@ -48,6 +59,7 @@ on:
         paths:
             - .github/workflows/ncp-release.yml
             - tools/ncp-release/**
+            - keys/**
             - docs/releases/**
             - examples/esp32-ncp/Cargo.toml
             - examples/cc26x2-ncp/Cargo.toml
@@ -84,6 +96,8 @@ jobs:
             tag: ${{ steps.meta.outputs.tag }}
             dry_run: ${{ steps.meta.outputs.dry_run }}
             prerelease: ${{ steps.meta.outputs.prerelease }}
+            channel: ${{ steps.meta.outputs.channel }}
+            signed: ${{ steps.meta.outputs.signed }}
             matrix: ${{ steps.meta.outputs.matrix }}
             epoch: ${{ steps.meta.outputs.epoch }}
         steps:
@@ -110,6 +124,21 @@ jobs:
                   if [[ "$version" != *-* ]] && [ ! -s "$notes" ]; then
                     echo "::error::$notes (the release notes) is missing"; exit 1
                   fi
+                  # Channel: -dev.N is a development build, never signed; any other tag fails closed
+                  # without the release key (faronov/zigbee-rs-hub docs/release-signing.md).
+                  channel=$(python3 -c 'import sys; sys.path.insert(0, "tools/ncp-release"); import esp_release; print(esp_release.channel(sys.argv[1]))' "$version")
+                  signed=false
+                  if [ "$channel" = dev ]; then
+                    echo "::notice::$tag is a development build: published unsigned, as a pre-release marked so"
+                  elif [ -f keys/release-manifest-ed25519.pub.pem ]; then
+                    [ "$dry_run" = false ] && signed=true
+                  elif [ "$dry_run" = false ]; then
+                    echo "::error::keys/release-manifest-ed25519.pub.pem is not committed: a $channel release must be signed; only a -dev.N tag is published unsigned"; exit 1
+                  else
+                    echo "::warning::keys/release-manifest-ed25519.pub.pem is not committed: a tag of this version would fail"
+                  fi
+                  echo "channel=$channel" >>"$GITHUB_OUTPUT"
+                  echo "signed=$signed" >>"$GITHUB_OUTPUT"
                   echo "version=$version" >>"$GITHUB_OUTPUT"
                   echo "tag=$tag" >>"$GITHUB_OUTPUT"
                   echo "dry_run=$dry_run" >>"$GITHUB_OUTPUT"
@@ -153,24 +182,6 @@ jobs:
                     --elf examples/esp32-ncp/target/riscv32imac-unknown-none-elf/release/esp32-ncp \
                     --stem "zrhp-ncp-${{ matrix.name }}-${{ needs.meta.outputs.version }}" \
                     --out "out/${{ matrix.name }}" --expect-version "${{ needs.meta.outputs.version }}"
-            - name: Sign the FW_* update file
-              if: needs.meta.outputs.dry_run != 'true'
-              env:
-                  NCP_FW_SIGNING_KEY: ${{ secrets.NCP_FW_SIGNING_KEY }}
-              run: |
-                  set -euo pipefail
-                  if [ -z "$NCP_FW_SIGNING_KEY" ]; then
-                    echo "::warning::NCP_FW_SIGNING_KEY is not set: the FW_* update file is the unsigned app image"
-                    exit 0
-                  fi
-                  python3 -m venv "$RUNNER_TEMP/imgtool"
-                  "$RUNNER_TEMP/imgtool/bin/pip" install --quiet "imgtool==${IMGTOOL_VERSION}"
-                  export PATH="$RUNNER_TEMP/imgtool/bin:$PATH"
-                  key="$RUNNER_TEMP/ncp-fw.pem"
-                  (umask 077 && printf '%s\n' "$NCP_FW_SIGNING_KEY" >"$key")
-                  trap 'rm -f "$key"' EXIT
-                  python3 tools/ncp-release/esp_release.py sign --dir "out/${{ matrix.name }}" \
-                    --key "$key" --version "${{ needs.meta.outputs.version }}"
             - uses: actions/upload-artifact@v4
               with:
                   name: ncp-${{ matrix.name }}
@@ -315,17 +326,15 @@ jobs:
                   path: out/nrf/
                   if-no-files-found: error
 
-    release:
-        name: GitHub release
+    # The release set without any secret: the manifest and notes of a dry run
+    # (with a signing rehearsal) or of a development build; for a production
+    # release the inputs of `sign`.
+    assemble:
+        name: Release set${{ needs.meta.outputs.dry_run == 'true' && ' (dry run, signing rehearsal)' || '' }}
         needs: [meta, build, gecko, ti, nrf]
         runs-on: ubuntu-latest
-        permissions:
-            contents: write
-            actions: write
         steps:
             - uses: actions/checkout@v4
-              with:
-                  fetch-depth: 0
             - uses: actions/download-artifact@v4
               with:
                   pattern: ncp-*
@@ -342,86 +351,54 @@ jobs:
               with:
                   name: nrf52840-images
                   path: nrf/nrf52840
-            - name: Release manifest and checksums
+            - name: Release manifest, checksums and notes (FW_* unsigned)
               env:
                   VERSION: ${{ needs.meta.outputs.version }}
                   TAG: ${{ needs.meta.outputs.tag }}
               run: |
                   set -euo pipefail
-                  toolchain=$(jq -cn --arg rust "$ESP_PHY_RUST_TOOLCHAIN" --arg espflash "$ESPFLASH_VERSION" \
-                    --arg rust_efr32 "$MG24_RUST_TOOLCHAIN" --arg rust_cc26x2 "$CC26X2_RUST_TOOLCHAIN" \
-                    --arg rust_nrf "$NRF_RUST_TOOLCHAIN" \
-                    '{rust: $rust, espflash: $espflash, rust_efr32: $rust_efr32, rust_cc26x2: $rust_cc26x2, rust_nrf: $rust_nrf}')
-                  python3 tools/ncp-release/esp_release.py manifest --dirs boards/ncp-* --gecko gecko/mg24 \
-                    --ti ti/cc2652p7 --nrf nrf/nrf52840 --out dist \
-                    --tag "$TAG" --version "$VERSION" --commit "$GITHUB_SHA" \
-                    --date "$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
-                    --toolchain "$toolchain"
-                  ls -l dist
-            - name: Release notes
-              env:
-                  VERSION: ${{ needs.meta.outputs.version }}
-                  TAG: ${{ needs.meta.outputs.tag }}
-              run: |
-                  set -euo pipefail
-                  python3 - <<'EOF' >notes.md
-                  import json, os, pathlib
-                  m = json.load(open("dist/release-manifest.json"))
-                  written = pathlib.Path(f"docs/releases/ncp-v{m['version'].split('-')[0]}.md")
-                  if written.exists():
-                      print(written.read_text().rstrip() + "\n\n---\n")
-                  print(f"ZRHP NCP {m['version']} (ZRHP {m['zrhp']['protocol']}), commit `{m['commit'][:12]}`, build_id `{m['build_id']}`.\n")
-                  print("**Web flasher:** https://faronov.github.io/zigbee-rs/flasher/ (Chrome or Edge; updates keep the Zigbee network unless you choose to erase).\n")
-                  print("| Board | Chip | Full flash image (offset 0x0, erases the network) | App (update, offset 0x10000) | FW_* update |")
-                  print("|---|---|---|---|---|")
-                  for b in m["boards"]:
-                      fw = b["fw_update"]
-                      print(f"| {b['title']} | {b['chip_family']} | `{b['files']['merged']['name']}` | `{b['files']['app']['name']}` | "
-                            f"`{fw['file']['name']}` ({'signed' if fw['signed'] else 'unsigned: dev firmware only'}) |")
-                  print("\nWith esptool (v5: `write-flash`; v4: `write_flash`). Factory-new NCP, wipes the stored network:")
-                  print("```\nesptool --chip <esp32h2|esp32c6> --port <PORT> write-flash 0x0 <...-merged.bin>\n```")
-                  print("Update keeping the network (also resets `otadata` so the new app in ota_0 boots):")
-                  print("```\nesptool --chip <chip> --port <PORT> write-flash 0x0 <...-bootloader.bin> 0x8000 <...-partition-table.bin> 0x9000 <...-otadata-blank.bin> 0x10000 <...-app.bin>\n```")
-                  gecko = m.get("gecko_images", [])
-                  if gecko:
-                      print("\n**SONOFF Dongle Max (EFR32MG24):** Gecko bootloader images, not in the web flasher (the browser cannot reach that chip). "
-                            "Install them through the Gecko bootloader (UART XMODEM), e.g. the hub's NCP update.\n")
-                      print("| Image | File | Writes | Version / build ID |")
-                      print("|---|---|---|---|")
-                      for g in gecko:
-                          writes = ", ".join(f"{p['start']}..{p['end']}" for p in g["program"])
-                          ident = f"{g['app_version']} / `{g['build_id']}`" if g["kind"] == "application" else "maintenance (no application)"
-                          print(f"| {g['title']} | `{g['file']['name']}` | {writes} | {ident} |")
-                  ti = m.get("ti_images", [])
-                  if ti:
-                      print("\n**CC2652P7 gateways (RF-BM-2652P4I: HamGeek HMG-01 Plus, ZigStar UZG-01 v0.2+):** "
-                            "images for the TI ROM bootloader, not in the web flasher. Flashing, TX power and the way "
-                            "back to Z-Stack: https://faronov.github.io/zigbee-rs/platform-guides/cc26x2.html "
-                            "(\"RF-BM-2652P4I gateways\"). Not yet run on hardware.\n")
-                      print("| Image | Full flash image (from 0x0, erases the network) | Intel HEX (application + CCFG) | CCFG bootloader |")
-                      print("|---|---|---|---|")
-                      for t in ti:
-                          c = t["ccfg"]
-                          print(f"| {t['title']} | `{t['files']['bin']['name']}` | `{t['files']['hex']['name']}` | "
-                                f"`BL_CONFIG {c['bl_config']}`, backdoor DIO{c['backdoor_dio']} active low |")
-                  nrf = m.get("nrf_images", [])
-                  if nrf:
-                      print("\n**nRF52840 (DK, PCA10059, MDK dongle, ProMicro):** not in the web flasher. "
-                            "J-Link for the DK (`.hex`), UF2 drag-and-drop for the MDK dongle and ProMicro boards (`.uf2`), "
-                            "`nrfutil dfu usb-serial -pkg FILE.zip -p PORT` for the PCA10059 and the MDK dongle with the Open Bootloader (`.zip`); "
-                            "with a debug probe on those two, `*-probe.hex` (application + bootloader settings page), not the `.hex`. "
-                            "The NV journals (the network) stay where they are.\n")
-                      print("| Board | Host link | Files | Install |")
-                      print("|---|---|---|---|")
-                      for n in nrf:
-                          files = ", ".join(f"`{f['name']}`" for f in n["files"].values())
-                          print(f"| {n['title']} | {n['transport']} | {files} | {n['install']} |")
-                  print("\nVerify downloads with `SHA256SUMS`. `release-manifest.json` describes every image (offsets, layout, versions).\n")
-                  EOF
-                  prev=$(git tag --list 'ncp-v*' --sort=-v:refname | grep -vx "$TAG" | head -1 || true)
-                  echo "previous tag: ${prev:-none}"
-                  echo "prev=$prev" >>"$GITHUB_ENV"
+                  tools/ncp-release/release-set.sh
+                  python3 tools/ncp-release/release_notes.py dist/release-manifest.json >notes.md
                   cat notes.md
+            # What `sign` does, on copies, with throwaway keys made here: the FW_* envelopes (imgtool,
+            # P-256; esp_release.py sign --rehearsal skips only the check that the key is the firmware's),
+            # the release set again, the manifest and statements (Ed25519), the verification and the
+            # notes. The committed keys must not verify it. Nothing of it is uploaded.
+            - name: Signing rehearsal (dry run, throwaway keys)
+              if: needs.meta.outputs.dry_run == 'true'
+              env:
+                  VERSION: ${{ needs.meta.outputs.version }}
+                  TAG: ${{ needs.meta.outputs.tag }}
+              run: |
+                  set -euo pipefail
+                  r="$RUNNER_TEMP/rehearsal"
+                  mkdir -p "$r"
+                  cp -r boards gecko ti nrf "$r/"
+                  python3 -m venv "$r/imgtool"
+                  "$r/imgtool/bin/pip" install --quiet "imgtool==${IMGTOOL_VERSION}"
+                  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$r/fw.pem"
+                  for d in "$r"/boards/ncp-*; do
+                    PATH="$r/imgtool/bin:$PATH" python3 tools/ncp-release/esp_release.py sign --rehearsal \
+                      --dir "$d" --key "$r/fw.pem" --version "$VERSION"
+                  done
+                  SET_IN="$r" SET_OUT="$r/dist" tools/ncp-release/release-set.sh
+                  m="$r/dist/release-manifest.json"
+                  test "$(jq '[.boards[].fw_update.signed] | all' "$m")" = true
+                  openssl genpkey -algorithm ed25519 -out "$r/throwaway.pem"
+                  openssl pkey -in "$r/throwaway.pem" -pubout -out "$r/throwaway.pub.pem"
+                  python3 tools/ncp-release/sign_manifest.py --key "$r/throwaway.pem" --manifest "$m" --images --sums "$r/dist/SHA256SUMS"
+                  python3 tools/ncp-release/sign_manifest.py --verify --pubkey "$r/throwaway.pub.pem" --manifest "$m" --require-images
+                  (cd "$r/dist" && sha256sum -c --quiet SHA256SUMS)
+                  python3 tools/ncp-release/release_notes.py "$m" >"$r/notes.md"
+                  grep -q '^\*\*Signed:\*\*' "$r/notes.md"
+                  for pub in keys/release-manifest-ed25519.pub.pem keys/release-manifest-ed25519-2.pub.pem; do
+                    [ -f "$pub" ] || continue
+                    if python3 tools/ncp-release/sign_manifest.py --verify --pubkey "$pub" --manifest "$m" 2>/dev/null; then
+                      echo "::error::$pub verifies a throwaway key's signature"; exit 1
+                    fi
+                  done
+                  rm -rf "$r"
+                  test ! -e dist/release-manifest.json.sig && test ! -e dist/image-signatures.json
             - name: Dry run result
               if: needs.meta.outputs.dry_run == 'true'
               uses: actions/upload-artifact@v4
@@ -431,19 +408,172 @@ jobs:
                       dist/
                       notes.md
                   if-no-files-found: error
+            - name: The development build's release set
+              if: needs.meta.outputs.dry_run != 'true' && needs.meta.outputs.channel == 'dev'
+              uses: actions/upload-artifact@v4
+              with:
+                  name: ncp-release-unsigned
+                  path: |
+                      dist/
+                      notes.md
+                  if-no-files-found: error
+            - name: The production release's inputs (for sign)
+              if: needs.meta.outputs.signed == 'true'
+              uses: actions/upload-artifact@v4
+              with:
+                  name: ncp-release-inputs
+                  path: |
+                      boards/
+                      gecko/
+                      ti/
+                      nrf/
+                  if-no-files-found: error
+
+    # The only job with the signing keys: the environment secrets
+    # NCP_FW_SIGNING_KEY and RELEASE_MANIFEST_SIGNING_KEY of the protected
+    # environment `release-signing` (a required reviewer; ncp-v* tags only).
+    sign:
+        name: Sign (environment release-signing)
+        needs: [meta, assemble]
+        if: needs.meta.outputs.signed == 'true'
+        runs-on: ubuntu-latest
+        environment: release-signing
+        permissions:
+            contents: read
+            actions: read
+        steps:
+            # GitHub creates a missing environment on first use, unprotected: refuse to sign there.
+            - name: The environment release-signing has a required reviewer
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  set -euo pipefail
+                  rules=$(gh api "repos/$GITHUB_REPOSITORY/environments/release-signing" --jq '[.protection_rules[]?.type] | join(",")')
+                  echo "protection rules: ${rules:-none}"
+                  [[ ",$rules," == *,required_reviewers,* ]] \
+                    || { echo "::error::the environment release-signing has no required reviewer"; exit 1; }
+            - uses: actions/checkout@v4
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ncp-release-inputs
+            - name: Sign the FW_* update files
+              env:
+                  NCP_FW_SIGNING_KEY: ${{ secrets.NCP_FW_SIGNING_KEY }}
+                  VERSION: ${{ needs.meta.outputs.version }}
+              run: |
+                  set -euo pipefail
+                  if [ -z "$NCP_FW_SIGNING_KEY" ]; then
+                    echo "::error::NCP_FW_SIGNING_KEY is not set in the environment release-signing: a production release fails closed"
+                    exit 1
+                  fi
+                  python3 -m venv "$RUNNER_TEMP/imgtool"
+                  "$RUNNER_TEMP/imgtool/bin/pip" install --quiet "imgtool==${IMGTOOL_VERSION}"
+                  export PATH="$RUNNER_TEMP/imgtool/bin:$PATH"
+                  key="$RUNNER_TEMP/ncp-fw.pem"
+                  (umask 077 && printf '%s\n' "$NCP_FW_SIGNING_KEY" >"$key")
+                  trap 'rm -f "$key"' EXIT
+                  for d in boards/ncp-*; do
+                    python3 tools/ncp-release/esp_release.py sign --dir "$d" --key "$key" --version "$VERSION"
+                  done
+            - name: Release manifest and checksums
+              env:
+                  VERSION: ${{ needs.meta.outputs.version }}
+                  TAG: ${{ needs.meta.outputs.tag }}
+              run: |
+                  set -euo pipefail
+                  tools/ncp-release/release-set.sh
+                  m=dist/release-manifest.json
+                  test "$(jq -r .tag "$m")" = "$GITHUB_REF_NAME"
+                  test "$(jq -r .commit "$m")" = "$GITHUB_SHA"
+                  test "$(jq '[.boards[].fw_update.signed] | all' "$m")" = true
+            - name: Sign the manifest and the image statements
+              env:
+                  RELEASE_MANIFEST_SIGNING_KEY: ${{ secrets.RELEASE_MANIFEST_SIGNING_KEY }}
+              run: |
+                  set -euo pipefail
+                  if [ -z "$RELEASE_MANIFEST_SIGNING_KEY" ]; then
+                    echo "::error::RELEASE_MANIFEST_SIGNING_KEY is not set in the environment release-signing: a production release fails closed"
+                    exit 1
+                  fi
+                  key="$RUNNER_TEMP/release-key.pem"
+                  (umask 077 && printf '%s\n' "$RELEASE_MANIFEST_SIGNING_KEY" >"$key")
+                  trap 'rm -f "$key"' EXIT
+                  python3 tools/ncp-release/sign_manifest.py --key "$key" --manifest dist/release-manifest.json --images --sums dist/SHA256SUMS
+            - name: Verify with the committed keys, then the notes
+              run: |
+                  set -euo pipefail
+                  args=()
+                  for pub in keys/release-manifest-ed25519.pub.pem keys/release-manifest-ed25519-2.pub.pem; do
+                    [ -f "$pub" ] && args+=(--pubkey "$pub")
+                  done
+                  python3 tools/ncp-release/sign_manifest.py --verify "${args[@]}" --manifest dist/release-manifest.json --require-images
+                  (cd dist && sha256sum -c SHA256SUMS)
+                  python3 tools/ncp-release/release_notes.py dist/release-manifest.json >notes.md
+                  cat notes.md
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: ncp-release-signed
+                  path: |
+                      dist/
+                      notes.md
+                  if-no-files-found: error
+
+    publish:
+        name: GitHub release
+        needs: [meta, assemble, sign]
+        if: >-
+            ${{ !cancelled() && needs.meta.outputs.dry_run != 'true' && needs.assemble.result == 'success'
+            && (needs.sign.result == 'success' || (needs.sign.result == 'skipped' && needs.meta.outputs.channel == 'dev')) }}
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+            actions: write
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  fetch-depth: 0
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ${{ needs.meta.outputs.channel == 'dev' && 'ncp-release-unsigned' || 'ncp-release-signed' }}
+            # Fail closed: a production release only with a signature the committed keys verify and
+            # signed FW_* files; a development build only unsigned.
+            - name: Verify the release before publishing
+              env:
+                  CHANNEL: ${{ needs.meta.outputs.channel }}
+              run: |
+                  set -euo pipefail
+                  m=dist/release-manifest.json
+                  test "$(jq -r .tag "$m")" = "$GITHUB_REF_NAME"
+                  if [ "$CHANNEL" = dev ]; then
+                    test "$(jq -r .channel "$m")" = dev
+                    test ! -e dist/release-manifest.json.sig && test ! -e dist/image-signatures.json
+                  else
+                    args=()
+                    for pub in keys/release-manifest-ed25519.pub.pem keys/release-manifest-ed25519-2.pub.pem; do
+                      [ -f "$pub" ] && args+=(--pubkey "$pub")
+                    done
+                    [ "${#args[@]}" -gt 0 ] || { echo "::error::no committed release key"; exit 1; }
+                    python3 tools/ncp-release/sign_manifest.py --verify "${args[@]}" --manifest "$m" --require-images
+                    test "$(jq '[.boards[].fw_update.signed] | all' "$m")" = true
+                  fi
+                  (cd dist && sha256sum -c SHA256SUMS)
             - name: Publish
-              if: needs.meta.outputs.dry_run != 'true'
               env:
                   GH_TOKEN: ${{ github.token }}
                   PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+                  CHANNEL: ${{ needs.meta.outputs.channel }}
+                  TAG: ${{ needs.meta.outputs.tag }}
               run: |
                   set -euo pipefail
-                  args=(--verify-tag --title "ZRHP NCP ${{ needs.meta.outputs.version }}" --notes-file notes.md --generate-notes)
+                  prev=$(git tag --list 'ncp-v*' --sort=-v:refname | grep -vx "$TAG" | head -1 || true)
+                  echo "previous tag: ${prev:-none}"
+                  title="ZRHP NCP ${{ needs.meta.outputs.version }}"
+                  [ "$CHANNEL" = dev ] && title="$title (development build, unsigned)"
+                  args=(--verify-tag --title "$title" --notes-file notes.md --generate-notes)
                   [ -n "$prev" ] && args+=(--notes-start-tag "$prev")
                   [ "$PRERELEASE" = true ] && args+=(--prerelease)
                   gh release create "$GITHUB_REF_NAME" "${args[@]}" dist/*
             - name: Rebuild the web flasher
-              if: needs.meta.outputs.dry_run != 'true'
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |

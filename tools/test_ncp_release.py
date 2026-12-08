@@ -434,6 +434,8 @@ class ManifestTest(unittest.TestCase):
         manifest = self.manifest([self.esp_board("0.2.0-rc.1")],
                                  [self.gecko_dir(fw="0.2.0-rc.1", word=0x0002_0000)], version="0.2.0-rc.1")
         self.assertTrue(manifest["prerelease"])
+        self.assertEqual(manifest["channel"], "prerelease")
+        self.assertEqual([REL.channel(v) for v in ("0.2.0", "0.2.0-rc.1", "0.2.0-dev.3")], ["stable", "prerelease", "dev"])
         app = manifest["gecko_images"][0]
         self.assertEqual((app["app_version"], app["gecko_version"]), ("0.2.0-rc.1", "0.2.0"))
         SITE.validate_manifest(manifest, "ncp-v0.2.0-rc.1")
