@@ -1,0 +1,21 @@
+[package]
+name = "device-zoo"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Simulated Zigbee devices of rarer kinds (window covering, thermostat, door lock, fan, metering plug, smoke and CO alarms, air quality, remote) on one node's endpoints, for coordinator and bridge tests"
+repository = "https://github.com/faronov/zigbee-rs"
+publish = false
+
+[dependencies]
+heapless = { workspace = true }
+log = { workspace = true }
+zigbee-mac = { path = "../../zigbee-mac" }
+zigbee-runtime = { path = "../../zigbee-runtime", default-features = false }
+zigbee-zcl = { path = "../../zigbee-zcl", default-features = false, features = ["float32"] }
+
+[dev-dependencies]
+zigbee-mac = { path = "../../zigbee-mac", features = ["mock"] }
+# A router's capacity (8 endpoints, 16 application clusters), as the
+# firmware that hosts the zoo.
+zigbee-runtime = { path = "../../zigbee-runtime", default-features = false, features = ["router"] }

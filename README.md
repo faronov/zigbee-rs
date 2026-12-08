@@ -169,6 +169,22 @@ instead of searching again. The nRF52840 image maps it to a Button 1 short
 press. The TB-04 router has no fitted button and recovers by power cycle. See
 [the router guide](docs/book/src/advanced/coordinator-router.md#leave-and-the-commissioning-button).
 
+### Device zoo
+
+[`apps/device-zoo`](apps/device-zoo) simulates the device kinds one rarely
+has at hand to test a coordinator, a hub or a bridge against: a window
+covering (lift and tilt, a motor that travels), a thermostat (heating and
+cooling a simulated room), a door lock, a fan, a metering plug (voltage,
+current, power, energy), smoke and CO alarms (IAS zones that enrol with
+their CIE), an air quality sensor (CO2, PM2.5, PM10, TVOC, formaldehyde)
+and a remote (On/Off and Level Control commands), one per endpoint of a
+router, with standard ZCL clusters and default reporting. A demo timeline
+raises the alarms and presses the remote now and then.
+[`examples/efr32mg24-device-zoo`](examples/efr32mg24-device-zoo) runs it on
+an EK2703A or a BRD4187A (features `actuators` or `sensors`), with a line
+console on the board's VCOM (`help`, `status`, `smoke 1`, `remote toggle`,
+`temp 23.5`, `cover 40`, `join`…) and its two buttons.
+
 ## Feature boundaries
 
 - `sleepy-end-device` is the truthful End Device polling/power feature name.
