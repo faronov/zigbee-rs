@@ -440,8 +440,10 @@ verifies the mirrored manifest's signature again in the browser
 the writes); a failure blocks the install. A browser without Ed25519 in
 WebCrypto relies on the site build's check and still compares the files'
 SHA-256s. Releases from before signing (up to NCP 0.1.8 and hub 0.6.0)
-stay installable, marked **unsigned**. The recommended version is the
-newest signed stable release.
+stay installable, marked **unsigned**; an unsigned production release
+after them (or newer than the newest signed release) fails the site build,
+so a release published without the key never reaches this page. The
+recommended version is the newest signed stable release.
 
 ### `release-manifest.json`
 

@@ -166,7 +166,10 @@ class FlasherSiteTests(unittest.TestCase):
     def fetch(self, releases, keep=5):
         fake = FakeGitHub(dict(releases))
         out = self.root / f"out-{len(list(self.root.iterdir()))}"
-        args = mock.Mock(repo=["o/r:ncp-v"], keep=keep, out=str(out))
+        # The site's mechanics on unsigned releases of any version: no committed keys (SignatureTests has them).
+        keys = self.root / "no-keys"
+        keys.mkdir(exist_ok=True)
+        args = mock.Mock(repo=["o/r:ncp-v"], keep=keep, out=str(out), keys=str(keys))
         with mock.patch.object(SITE, "http_get", fake.get):
             SITE.cmd_fetch(args)
         return out, json.loads((out / "releases.json").read_text())
@@ -669,6 +672,32 @@ class SignatureTests(unittest.TestCase):
         stranger = self.keypair("stranger", "stranger.pub.pem")
         with self.assertRaises(SITE.SiteError):
             self.fetch([self.signed(stranger)])
+
+    def test_an_unsigned_release_from_after_signing_fails_the_build(self):
+        self.commit(*SITE.KEY_FILES)
+        # From before signing: listed, unsigned.
+        _, index = self.fetch([release("ncp-v0.1.8", "0.1.8", published="2026-12-04T10:00:00Z")])
+        self.assertEqual(index["products"][0]["releases"][0]["signature"]["state"], "unsigned")
+        # Above the cutoff (a release, a pre-release): refused, the live site stays.
+        for tag in ("ncp-v0.1.9", "ncp-v0.2.0-rc.1"):
+            with self.assertRaisesRegex(SITE.SiteError, "newer than ncp-v0.1.8"):
+                self.fetch([release(tag, tag[5:], published="2026-12-08T10:00:00Z")])
+        # Newer than the newest signed release of a repository without a cutoff.
+        with mock.patch.dict(SITE.UNSIGNED_UNTIL, clear=True):
+            with self.assertRaisesRegex(SITE.SiteError, "newer than the newest signed release"):
+                self.fetch([self.signed(self.current, tag="ncp-v0.6.0"),
+                            release("ncp-v0.6.1", "0.6.1", published="2026-12-08T10:00:00Z")])
+            _, index = self.fetch([self.signed(self.current, tag="ncp-v0.6.0"),
+                                   release("ncp-v0.5.9", "0.5.9", published="2026-12-01T10:00:00Z")])
+            self.assertEqual([r["signature"]["state"] for r in index["products"][0]["releases"]],
+                             ["verified", "unsigned"])
+        # A development build is listed as one; without committed keys nothing is refused.
+        _, index = self.fetch([release("ncp-v0.2.0-dev.1", "0.2.0-dev.1", published="2026-12-08T10:00:00Z",
+                                       prerelease=True)])
+        self.assertEqual(index["products"][0]["releases"][0]["channel"], "dev")
+        self.commit()
+        _, index = self.fetch([release("ncp-v0.1.9", "0.1.9", published="2026-12-08T10:00:00Z")])
+        self.assertEqual(index["products"][0]["releases"][0]["signature"]["state"], "unsigned")
 
     def test_an_unsigned_release_is_listed_as_unsigned(self):
         self.commit(*SITE.KEY_FILES)

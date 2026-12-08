@@ -55,7 +55,10 @@ checks each release's `release-manifest.json.sig` and `image-signatures.json`
 against the release keys committed here (`keys/release-manifest-ed25519.pub.pem`,
 `-2.pub.pem`; `--keys DIR`) before it mirrors anything: a signature that does
 not verify, an unknown key, or statements that do not match the manifest
-fail the build (the live site stays as it was). `releases.json` says per
+fail the build (the live site stays as it was), and so does an unsigned
+production release from after signing (above `UNSIGNED_UNTIL`: ncp-v0.1.8,
+hub-v0.6.0, or newer than the repository's newest signed release; a
+`-dev.N` development build is listed as one). `releases.json` says per
 release `signature` {`state`: `verified` (with `key_id`), `unsigned`, or
 `unchecked` while no key is committed} and `channel`, per file its signed
 `statement` and `statement_signature` (the hub's web UI passes them on with
@@ -104,6 +107,10 @@ ROOT = Path(__file__).resolve().parent.parent
 # The release keys (slot 0 current, slot 1 next), as in faronov/zigbee-rs-hub keys/.
 KEY_FILES = ("keys/release-manifest-ed25519.pub.pem", "keys/release-manifest-ed25519-2.pub.pem")
 SIG_ASSET = "release-manifest.json.sig"
+# The last release of each tag prefix published before signing (faronov/zigbee-rs-hub docs/release-signing.md):
+# with committed keys an unsigned production release above it, or newer than the newest signed release of its
+# repository, is refused (someone who can publish releases but has no key).
+UNSIGNED_UNTIL = {"ncp-v": "0.1.8", "hub-v": "0.6.0"}
 IMAGES_ASSET = "image-signatures.json"
 
 
@@ -493,6 +500,32 @@ def check_signature(tag: str, manifest: dict, raw: bytes, sig_raw: bytes | None,
     return info, statements
 
 
+def version_key(version: str) -> tuple | None:
+    """A sortable `MAJOR.MINOR.PATCH[-PRE]` (a pre-release before its release); None: not one."""
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.]+))?", str(version))
+    if m is None:
+        return None
+    pre = m.group(4)
+    parts = tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre.split(".")) if pre else ()
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if pre else 1, parts)
+
+
+def check_unsigned(repo: str, tag: str, manifest: dict, signature: dict, newest_signed: tuple | None,
+                   keys: list[Path]) -> None:
+    """With committed keys, an unsigned production release must be one from before signing: at most its tag
+    prefix's `UNSIGNED_UNTIL` and not newer than its repository's newest signed release. A development build
+    (`-dev.N`, never signed) is listed as such; without keys nothing is checked."""
+    if not keys or signature["state"] != "unsigned" or signature["channel"] == "dev":
+        return
+    version = version_key(manifest.get("version"))
+    until = next((v for prefix, v in UNSIGNED_UNTIL.items() if tag.startswith(prefix)), None)
+    if version is None or (until is not None and version > version_key(until)) \
+            or (newest_signed is not None and version > newest_signed):
+        limit = f"{tag.split('v', 1)[0]}v{until}" if until else "the newest signed release"
+        raise SiteError(f"{repo} {tag}: unsigned, and newer than {limit}: a production release from after signing "
+                        f"must be signed (docs/release-signing.md); refused")
+
+
 def cmd_fetch(args: argparse.Namespace) -> None:
     out = Path(args.out)
     if out.exists():
@@ -502,6 +535,8 @@ def cmd_fetch(args: argparse.Namespace) -> None:
     entries = []
     keys_dir = getattr(args, "keys", None)
     keys = release_keys(Path(keys_dir) if isinstance(keys_dir, str) else ROOT)
+    checked = []
+    newest_signed: dict[str, tuple] = {}
     for repo, release, manifest, raw, sig_raw, images_raw in collect(args.repo, args.keep, signatures=True):
         tag = release["tag_name"]
         if manifest is None:
@@ -510,6 +545,13 @@ def cmd_fetch(args: argparse.Namespace) -> None:
         signature, statements = check_signature(tag, manifest, raw, sig_raw, images_raw, keys)
         print(f"{repo} {tag}: signature {signature['state']}{' ' + signature.get('key_id', '') if 'key_id' in signature else ''}, "
               f"{len(statements)} statement(s)", file=sys.stderr)
+        version = version_key(manifest.get("version"))
+        if signature["state"] == "verified" and version is not None:
+            newest_signed[repo] = max(version, newest_signed.get(repo, version))
+        checked.append((repo, release, manifest, raw, sig_raw, signature, statements))
+    for repo, release, manifest, raw, sig_raw, signature, statements in checked:
+        tag = release["tag_name"]
+        check_unsigned(repo, tag, manifest, signature, newest_signed.get(repo), keys)
         passport, passport_error = None, None
         try:
             passport = fetch_passport(release, manifest)
