@@ -109,7 +109,9 @@ static HOST: Mutex<RefCell<Option<HostUart>>> = Mutex::new(RefCell::new(None));
 /// when full, never blocking the radio's loop).
 fn host_write(bytes: &[u8]) {
     cortex_m::interrupt::free(|cs| {
-        if let Some(uart) = HOST.borrow(cs).borrow_mut().as_mut() {
+        if let Ok(mut host) = HOST.borrow(cs).try_borrow_mut()
+            && let Some(uart) = host.as_mut()
+        {
             let _ = uart.try_write(bytes);
         }
     });
@@ -124,15 +126,15 @@ fn host_read(buf: &mut [u8]) -> usize {
     })
 }
 
-/// Let the transmit ring drain (before a reset), at most ~0.2 s.
+/// Let the transmit ring drain (before a reset): its 2 KiB take ~180 ms
+/// at 115 200; bounded by spins, not the time driver (a panic may come
+/// before it runs). Needs interrupts enabled (thread mode).
 fn host_flush() {
-    let start = Instant::now();
-    while start.elapsed().as_millis() < 200 {
+    for _ in 0..4_000_000u32 {
         let idle = cortex_m::interrupt::free(|cs| {
             HOST.borrow(cs)
-                .borrow()
-                .as_ref()
-                .is_none_or(|uart| uart.tx_idle())
+                .try_borrow()
+                .map_or(true, |host| host.as_ref().is_none_or(|uart| uart.tx_idle()))
         });
         if idle {
             break;
@@ -164,7 +166,11 @@ impl log::Log for HostLogger {
 static LOGGER: HostLogger = HostLogger;
 
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    let mut line = heapless::String::<192>::new();
+    let _ = write!(line, "PANIC {}\r\n", info.message());
+    host_write(line.as_bytes());
+    host_flush();
     product::fatal::reset(Fatal::Panic)
 }
 
@@ -240,6 +246,11 @@ async fn main(_spawner: Spawner) {
     if product::board::init_clocks(clocks).is_err() {
         halt()
     }
+    // The host UART's bounded waits read the TIMER0 time base: an
+    // unclocked TIMER0 read bus-faults (a boot loop before any log).
+    efr32s2_hal::delay::enable_cycle_counter();
+    let Ok(rtcc) = rtcc.start() else { halt() };
+    efr32s2_hal::time_driver::init(rtcc);
     let Ok(uart) = host_uart.open(VCOM_BAUD) else {
         halt()
     };
@@ -247,11 +258,6 @@ async fn main(_spawner: Spawner) {
     // SAFETY: called once before anything logs.
     unsafe { log::set_logger_racy(&LOGGER) }.ok();
     log::set_max_level(log::LevelFilter::Info);
-    let rtcc = rtcc.start().unwrap_or_else(|error| {
-        log::error!("[ZOO] SYSRTC start failed: {error:?}");
-        halt()
-    });
-    efr32s2_hal::time_driver::init(rtcc);
     log::info!(
         "[ZOO] {MODEL} on {} ({}), TX {} dBm, reset {cause:?} ({raw:#x})",
         product::BOARD_NAME,
@@ -274,7 +280,7 @@ async fn main(_spawner: Spawner) {
     for (ep, kind) in app.node().profile().endpoints() {
         log::info!("[ZOO] endpoint {ep}: {}", kind.name());
     }
-    log::info!("[ZOO] {}", console::HELP);
+    log_help();
     let (btn0, btn1) = buttons.into_inputs();
     let mut buttons = [Button::new(btn0), Button::new(btn1)];
     let (mut led0, mut led1) = leds.into_outputs();
@@ -326,6 +332,13 @@ async fn main(_spawner: Spawner) {
     }
 }
 
+/// The console's commands, a log line each (a line holds 192 bytes).
+fn log_help() {
+    for part in console::HELP.split(" | ") {
+        log::info!("[ZOO] help: {part}");
+    }
+}
+
 fn run_command(app: &mut App, line: &str) {
     let cmd = match console::parse(line) {
         Ok(cmd) => cmd,
@@ -335,7 +348,7 @@ fn run_command(app: &mut App, line: &str) {
         }
     };
     match cmd {
-        Command::Help => log::info!("[ZOO] {}", console::HELP),
+        Command::Help => log_help(),
         Command::Status => {
             log_summary(app);
             app.node().profile().log_status();
