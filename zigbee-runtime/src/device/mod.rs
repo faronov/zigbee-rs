@@ -7,6 +7,7 @@
 
 mod accessors;
 mod aps_tables;
+mod end_device;
 mod leave;
 #[cfg(feature = "legacy-nv")]
 mod legacy_nv;
