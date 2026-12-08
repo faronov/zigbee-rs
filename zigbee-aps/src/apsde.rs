@@ -6,6 +6,18 @@
 //! - `APSDE-DATA.request`:    send data from upper layer to a peer
 //! - `APSDE-DATA.confirm`:    transmission result
 //! - `APSDE-DATA.indication`: received data delivered to upper layer
+//!
+//! This file keeps the service types, frame and security helpers; the
+//! `impl ApsLayer` items are split by concern into child modules that
+//! `use super::*`, so names resolve exactly as here:
+//!
+//! | Module | Concern |
+//! |---|---|
+//! | `data_request` | APSDE-DATA.request, security, fragmentation |
+//! | `receive` | incoming frames, replay, duplicates, reassembly, APS acks |
+//! | `incoming_commands` | received APS security commands, Transport Key, Tunnel |
+//! | `outgoing_commands` | sent APS security commands and key transport |
+//! | `key_material` | link-key material and frame-counter selection |
 
 #[cfg(any(feature = "router", test))]
 use crate::PendingApsTunnel;
