@@ -465,6 +465,8 @@ class LayoutTest(unittest.TestCase):
         pr2 = REL.board("h2-pr2")
         self.assertEqual(REL.board_layout(pr2)[0], "esp32h2-ncp-2mb")
         self.assertIs(pr2["web_install"], False)
+        # Its own RTS/CTS lines (zbbridge-pr2), never the Thread BR board's R19/R20.
+        self.assertIn("zbbridge-pr2", pr2["features"].split(","))
         self.assertNotIn("rtscts-reserved-lines", pr2["features"])
         self.assertEqual(REL.board_layout(REL.board("h2-br"))[0], "esp32h2-ncp-4mb")
 

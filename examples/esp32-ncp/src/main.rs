@@ -199,6 +199,11 @@ fn main() -> ! {
         peripherals.GPIO4,
         #[cfg(feature = "rtscts-reserved-lines")]
         peripherals.GPIO5,
+        // ZBBridge-PR2: RTS on GPIO11 (to S3 GPIO16), CTS on GPIO12.
+        #[cfg(feature = "zbbridge-pr2")]
+        peripherals.GPIO11,
+        #[cfg(feature = "zbbridge-pr2")]
+        peripherals.GPIO12,
         peripherals.UHCI0,
         peripherals.DMA_CH0,
     );
@@ -283,6 +288,8 @@ fn uart_host(
     rx: esp_hal::peripherals::GPIO23<'static>,
     #[cfg(feature = "rtscts-reserved-lines")] rts: esp_hal::peripherals::GPIO4<'static>,
     #[cfg(feature = "rtscts-reserved-lines")] cts: esp_hal::peripherals::GPIO5<'static>,
+    #[cfg(feature = "zbbridge-pr2")] rts: esp_hal::peripherals::GPIO11<'static>,
+    #[cfg(feature = "zbbridge-pr2")] cts: esp_hal::peripherals::GPIO12<'static>,
     uhci: esp_hal::peripherals::UHCI0<'static>,
     dma: esp_hal::peripherals::DMA_CH0<'static>,
 ) -> &'static mut product::host::Host {
@@ -296,9 +303,9 @@ fn uart_host(
         uart0,
         tx,
         rx,
-        #[cfg(feature = "rtscts-reserved-lines")]
+        #[cfg(any(feature = "rtscts-reserved-lines", feature = "zbbridge-pr2"))]
         rts,
-        #[cfg(feature = "rtscts-reserved-lines")]
+        #[cfg(any(feature = "rtscts-reserved-lines", feature = "zbbridge-pr2"))]
         cts,
         config,
     )
@@ -477,6 +484,7 @@ async fn run(
 ) -> ! {
     loop {
         lab::tick(host);
+        lab::stall(now_us());
         radio_watch(now_us());
         radio_stats(now_us());
         phy_track_log(now_us());

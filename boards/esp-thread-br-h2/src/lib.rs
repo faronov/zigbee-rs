@@ -1,4 +1,6 @@
-//! Espressif Thread Border Router / Zigbee Gateway board, ESP32-H2 side.
+//! Espressif Thread Border Router / Zigbee Gateway board, ESP32-H2 side,
+//! and the SONOFF ZBBridge-PR2, whose H2 is wired the same way except for
+//! its flow-control lines.
 //!
 //! The board's ESP32-H2-MINI-1 (2 MB `-H2S` or 4 MB `-H4S` flash) is wired
 //! to the ESP32-S3 host (schematic v1.3, "Interface" sheet). This crate
@@ -20,8 +22,34 @@
 //! 2026-11-19); H2 GPIO4/5 (MTCK/MTDI) are then UART pins, not pad JTAG
 //! (USB-JTAG stays). The H2's CTS input has a pull-down, so a host that
 //! does not drive its RTS never blocks the H2's transmitter.
+//!
+//! **SONOFF ZBBridge-PR2** (feature `zbbridge-pr2`): the same H2 UART0
+//! (GPIO24/23), EN, GPIO9 strap and PTA lines; the S3 side has its UART
+//! pins swapped (TX GPIO17, RX GPIO18), which the H2 does not see. It has
+//! no R19/R20 links (H2 GPIO4/5 reach no S3 pad); its two spare S3 ↔ H2
+//! lines carry RTS/CTS instead (ZRHP decision N11):
+//!
+//! | Signal | ESP32-S3 | ESP32-H2 |
+//! |---|---|---|
+//! | H2 RTS → S3 CTS | GPIO16 | GPIO11 |
+//! | S3 RTS → H2 CTS | GPIO15 | GPIO12 |
+//!
+//! H2 GPIO11 (VDDPST1, analog function ZCD1) and GPIO12 (VDDA_PMU/VBAT
+//! domain) are no strapping pins (ESP32-H2 datasheet v1.3, chapter 3: GPIO8,
+//! GPIO9, GPIO25), no flash or USB pins (GPIO26/27) and have no pull at
+//! reset; both are routed through the GPIO matrix. The ROM loader leaves
+//! them floating, so the S3's CTS input has a pull-down too.
 
 #![cfg_attr(not(test), no_std)]
+
+#[cfg(all(feature = "rtscts-reserved-lines", feature = "zbbridge-pr2"))]
+compile_error!("one board: rtscts-reserved-lines (Thread BR) or zbbridge-pr2");
+
+/// The host UART has RTS/CTS wired (either board's lines).
+pub const RTS_CTS_WIRED: bool = cfg!(any(
+    feature = "rtscts-reserved-lines",
+    feature = "zbbridge-pr2"
+));
 
 /// UART wiring as fitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,17 +71,23 @@ pub struct PtaWiring {
     pub tx_line_gpio: u8,
 }
 
-/// Thread BR board, H2 side.
+/// Thread BR board, H2 side (and the ZBBridge-PR2's with `zbbridge-pr2`).
 pub const THREAD_BR_H2_UART: HostUartWiring = HostUartWiring {
     uart: 0,
     tx_gpio: 24,
     rx_gpio: 23,
     rts_cts_gpio: if cfg!(feature = "rtscts-reserved-lines") {
         Some((4, 5))
+    } else if cfg!(feature = "zbbridge-pr2") {
+        Some(ZBBRIDGE_PR2_RTS_CTS)
     } else {
         None
     },
 };
+
+/// ZBBridge-PR2, H2 side: RTS on GPIO11 (to S3 GPIO16), CTS on GPIO12
+/// (from S3 GPIO15).
+pub const ZBBRIDGE_PR2_RTS_CTS: (u8, u8) = (11, 12);
 
 /// Thread BR board PTA wiring (H2 side; the H2 is the 4-wire follower,
 /// driven by `esp32-zigbee-ncp-product`'s `pta::Pta`, feature `pta`).
@@ -65,16 +99,20 @@ pub const THREAD_BR_H2_PTA: PtaWiring = PtaWiring {
 };
 
 /// The configured host UART of the Thread BR board's H2 (UART0 on
-/// GPIO24/23; with `rtscts-reserved-lines` RTS on GPIO4 and CTS, pulled
-/// down, on GPIO5, both through the GPIO matrix). Whether flow control is
-/// enabled is the UART configuration's (product) decision.
+/// GPIO24/23). With RTS/CTS wired ([`RTS_CTS_WIRED`]) `rts` and `cts` are
+/// the board's pins: GPIO4/GPIO5 with `rtscts-reserved-lines`, GPIO11/GPIO12
+/// with `zbbridge-pr2`; both through the GPIO matrix, the CTS input pulled
+/// down. Whether flow control is enabled is the UART configuration's
+/// (product) decision.
 #[cfg(target_os = "none")]
 pub fn thread_br_h2_uart(
     uart0: esp_hal::peripherals::UART0<'static>,
     tx: esp_hal::peripherals::GPIO24<'static>,
     rx: esp_hal::peripherals::GPIO23<'static>,
-    #[cfg(feature = "rtscts-reserved-lines")] rts: esp_hal::peripherals::GPIO4<'static>,
-    #[cfg(feature = "rtscts-reserved-lines")] cts: esp_hal::peripherals::GPIO5<'static>,
+    #[cfg(any(feature = "rtscts-reserved-lines", feature = "zbbridge-pr2"))]
+    rts: impl esp_hal::gpio::interconnect::PeripheralOutput<'static>,
+    #[cfg(any(feature = "rtscts-reserved-lines", feature = "zbbridge-pr2"))]
+    cts: impl esp_hal::gpio::InputPin + 'static,
     config: esp_hal::uart::Config,
 ) -> Result<esp_hal::uart::Uart<'static, esp_hal::Blocking>, esp_hal::uart::ConfigError> {
     let uart = esp_hal::uart::Uart::new(uart0, config)?
@@ -82,7 +120,7 @@ pub fn thread_br_h2_uart(
         .with_rx(rx);
     // The pull-down is set first and the signal frozen, so `with_cts` keeps
     // it: an undriven host RTS reads as "ready" instead of stalling TX.
-    #[cfg(feature = "rtscts-reserved-lines")]
+    #[cfg(any(feature = "rtscts-reserved-lines", feature = "zbbridge-pr2"))]
     let uart = {
         use esp_hal::gpio::{Input, InputConfig, Pull};
         let cts = Input::new(cts, InputConfig::default().with_pull(Pull::Down));
@@ -102,9 +140,24 @@ mod tests {
             (THREAD_BR_H2_UART.tx_gpio, THREAD_BR_H2_UART.rx_gpio),
             (24, 23)
         );
-        assert_eq!(
-            THREAD_BR_H2_UART.rts_cts_gpio.is_some(),
-            cfg!(feature = "rtscts-reserved-lines")
-        );
+        assert_eq!(THREAD_BR_H2_UART.rts_cts_gpio.is_some(), RTS_CTS_WIRED);
+    }
+
+    #[test]
+    fn each_board_has_its_flow_control_pins() {
+        let pins = THREAD_BR_H2_UART.rts_cts_gpio;
+        if cfg!(feature = "rtscts-reserved-lines") {
+            assert_eq!(pins, Some((4, 5)));
+        } else if cfg!(feature = "zbbridge-pr2") {
+            assert_eq!(pins, Some((11, 12)));
+        } else {
+            assert_eq!(pins, None);
+        }
+        // Never a strapping (8, 9, 25), USB (26, 27), UART or PTA pin.
+        if let Some((rts, cts)) = pins {
+            for pin in [rts, cts] {
+                assert!(![0, 1, 2, 3, 8, 9, 23, 24, 25, 26, 27].contains(&pin));
+            }
+        }
     }
 }

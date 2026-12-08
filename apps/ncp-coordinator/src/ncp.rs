@@ -2642,10 +2642,15 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 }
             }
             Some(at_switch) if rx_frames != at_switch => self.uart_switch = None,
-            Some(_) if now_us >= switch.applied_at_us + UART_REVERT_US => {
+            Some(_) if now_us >= switch.applied_at_us + UART_REVERT_US && self.tx_len == 0 => {
                 let (baud, flow) = switch.previous;
-                let _ = transport.apply_uart(baud, flow);
-                self.uart_switch = None;
+                match transport.apply_uart(baud, flow) {
+                    // A transmit transfer (a retransmission at the new rate)
+                    // is still draining: revert on a later pass, or the NCP
+                    // stays on a rate the host has left.
+                    Err(UartChangeError::Busy) => {}
+                    _ => self.uart_switch = None,
+                }
             }
             _ => {}
         }

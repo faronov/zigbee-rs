@@ -625,6 +625,85 @@ fn a_uart_switch_waits_for_a_busy_transmitter_and_commits_on_traffic() {
     assert_eq!(pipe.uart, Some((2_000_000, true)));
 }
 
+/// `SYS_SET_UART` (spec 7.1): with no valid frame at the new rate the NCP
+/// reverts after 3 s, and a revert that finds the transmitter busy is
+/// retried rather than dropped (the NCP would stay on a rate the host has
+/// left).
+#[test]
+fn a_uart_revert_waits_for_a_busy_transmitter() {
+    let mut security = RamSecurityStateStore::new();
+    let mut gp_store = zigbee_runtime::gp_store::RamGpProxyStore::new();
+    let mut profile = profile();
+    let mut device = device(&profile);
+    let node = ZigbeeNode::new(&mut device, &mut security, &mut profile);
+    let mut app = TrustCenterCoordinatorApp::new(
+        node,
+        PersistentChildren::new(RamChildTableStore::new()),
+        RamTrustCenterDeviceStore::new(),
+        &POLICY,
+        RouterParts::new(NoStatus, NoSupervisor, NoDiagnostics),
+    )
+    .unwrap();
+    app.set_green_power_store(&mut gp_store);
+    let mut port = TcPort::new(app, IEEE, clock_ms);
+    let log = LogRing::<8>::new();
+    let mut pipe = Pipe {
+        uart: Some((921_600, true)),
+        ..Pipe::default()
+    };
+    let mut now = 1_000u64;
+    let mut ncp = Ncp::<8>::new(identity(), 0xC0FF_EE03, now);
+    let mut host = Host::new(now);
+    macro_rules! exchange {
+        () => {
+            exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now)
+        };
+    }
+    exchange!();
+    host.event(ids::EVT_NCP_READY).expect("EVT_NCP_READY");
+    let negotiate = host.request(&SysNegotiateReq {
+        major_min: 1,
+        major_max: 1,
+        host_caps: 0,
+        name: Bytes8(b"pipe-host"),
+    });
+    exchange!();
+    let _: SysNegotiateRsp = host.response(negotiate).body();
+    let switch = host.request(&SysSetUart {
+        baud: 2_000_000,
+        flow: 1,
+        apply_delay_ms: 5,
+    });
+    exchange!();
+    assert_eq!(host.response(switch).status(), Status::Success.to_u8());
+    exchange!();
+    assert_eq!(pipe.uart_applied, [(2_000_000, true)]);
+
+    // The host never reaches the NCP at the new rate: only the NCP runs,
+    // and its transmitter is busy when the revert falls due.
+    let mut service = |pipe: &mut Pipe, now: u64| {
+        pipe.to_ncp.clear();
+        ncp.service(now, pipe, &mut port, &log);
+    };
+    for _ in 0..29 {
+        now += 100_000;
+        service(&mut pipe, now);
+    }
+    assert_eq!(pipe.uart, Some((2_000_000, true)), "not before 3 s");
+    pipe.uart_busy = 3;
+    for _ in 0..3 {
+        now += 100_000;
+        service(&mut pipe, now);
+    }
+    assert_eq!(pipe.uart_busy, 0, "retried while busy");
+    for _ in 0..3 {
+        now += 1_000;
+        service(&mut pipe, now);
+    }
+    assert_eq!(pipe.uart_applied, [(2_000_000, true), (921_600, true)]);
+    assert_eq!(pipe.uart, Some((921_600, true)), "back on the old rate");
+}
+
 /// A negotiated session on a factory-new NCP: binds `ncp`, `host`, `port`,
 /// `pipe`, `log`, `now` and an `exchange!()` macro in the caller.
 macro_rules! negotiated_session {
