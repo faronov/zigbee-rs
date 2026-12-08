@@ -5,6 +5,7 @@ absent signature, statements that do not match the manifest."""
 import hashlib
 import importlib.util
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -27,6 +28,17 @@ def openssl_has_ed25519() -> bool:
         return False
     p = subprocess.run([sm.OPENSSL, "genpkey", "-algorithm", "ed25519"], capture_output=True)
     return p.returncode == 0 and b"PRIVATE KEY" in p.stdout
+
+
+# CI sets ZRH_REQUIRE_ED25519=1: there the round trips run, and fail instead of being skipped when the
+# runner's OpenSSL cannot do Ed25519 (macOS's LibreSSL skips them locally; OPENSSL=<an OpenSSL 3> runs them).
+REQUIRED = os.environ.get("ZRH_REQUIRE_ED25519") == "1"
+
+
+class OpenSslTest(unittest.TestCase):
+    @unittest.skipUnless(REQUIRED, "ZRH_REQUIRE_ED25519 is not set")
+    def test_the_signing_round_trips_are_not_skipped(self):
+        self.assertTrue(openssl_has_ed25519(), f"{sm.OPENSSL} cannot make an Ed25519 key (OpenSSL 3 needed)")
 
 
 def f(name: str, size: int = 10) -> dict:
@@ -60,7 +72,7 @@ class StatementTextTest(unittest.TestCase):
             ("-", "extra", "extra.tar.zst")})
 
 
-@unittest.skipUnless(openssl_has_ed25519(), "OpenSSL with Ed25519 (3.x) needed")
+@unittest.skipUnless(REQUIRED or openssl_has_ed25519(), "OpenSSL with Ed25519 (3.x) needed")
 class SignManifestTest(unittest.TestCase):
     def setUp(self):
         self.dir = pathlib.Path(tempfile.mkdtemp())

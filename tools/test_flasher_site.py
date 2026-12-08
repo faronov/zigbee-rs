@@ -2,6 +2,7 @@ import hashlib
 import subprocess
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -584,7 +585,8 @@ def openssl_has_ed25519():
     return p.returncode == 0 and b"PRIVATE KEY" in p.stdout
 
 
-@unittest.skipUnless(openssl_has_ed25519(), "OpenSSL with Ed25519 (3.x) needed")
+@unittest.skipUnless(os.environ.get("ZRH_REQUIRE_ED25519") == "1" or openssl_has_ed25519(),
+                     "OpenSSL with Ed25519 (3.x) needed")
 class SignatureTests(unittest.TestCase):
     """The site build checks signatures against the committed keys; throwaway keys made here only."""
 
