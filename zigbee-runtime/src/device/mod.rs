@@ -6,5 +6,8 @@
 //! are `pub(crate)`, the public API is unchanged.
 
 mod accessors;
+mod leave;
 mod receive;
+mod rejoin;
+mod startup;
 mod zcl;
