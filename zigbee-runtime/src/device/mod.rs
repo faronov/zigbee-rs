@@ -10,6 +10,7 @@ mod aps_tables;
 mod leave;
 #[cfg(feature = "legacy-nv")]
 mod legacy_nv;
+mod parent;
 mod receive;
 mod rejoin;
 mod security_state;
