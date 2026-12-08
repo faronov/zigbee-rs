@@ -14,4 +14,5 @@ mod receive;
 mod rejoin;
 mod security_state;
 mod startup;
+mod store_loop;
 mod zcl;
