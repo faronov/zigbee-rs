@@ -6,8 +6,12 @@
 //! are `pub(crate)`, the public API is unchanged.
 
 mod accessors;
+mod aps_tables;
 mod leave;
+#[cfg(feature = "legacy-nv")]
+mod legacy_nv;
 mod receive;
 mod rejoin;
+mod security_state;
 mod startup;
 mod zcl;
