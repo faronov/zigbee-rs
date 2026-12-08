@@ -4,6 +4,20 @@
 //! - NLDE-DATA.request: send NWK data to a destination
 //! - NLDE-DATA.indication: receive NWK data from the network
 //! - Frame relay for routers/coordinators
+//!
+//! This file keeps the indication types and the source-route helpers; the
+//! `impl NwkLayer` items are split by concern into child modules that
+//! `use super::*`, so names resolve exactly as here:
+//!
+//! | Module | Concern |
+//! |---|---|
+//! | `data_request` | NLDE-DATA.request, direct/indirect delivery, parent responses |
+//! | `receive` | parsing, replay admission/commit, authentication, local delivery |
+//! | `relay` | unicast relay, source routes, route records, relay failures |
+//! | `broadcast` | broadcast transaction table and rebroadcasts |
+//! | `next_hop` | next-hop selection and link failures |
+//! | `commands` | NWK command dispatch, Leave/Rejoin/ED Timeout, conflicts |
+//! | `route_commands` | Route Request/Reply/Record, Link Status, Network Status |
 
 use crate::frames::{NwkCommandId, NwkFrameControl, NwkFrameType, NwkHeader};
 use crate::{DeviceType, IndirectFrameKind, NwkLayer, NwkStatus, RejoinResponseDelivery};
