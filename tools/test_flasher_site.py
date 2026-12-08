@@ -693,6 +693,19 @@ class SignatureTests(unittest.TestCase):
                                    release("ncp-v0.5.9", "0.5.9", published="2026-12-01T10:00:00Z")])
             self.assertEqual([r["signature"]["state"] for r in index["products"][0]["releases"]],
                              ["verified", "unsigned"])
+        # The manifest's own word counts for nothing: a version that is not the tag's fails the build, and a
+        # manifest "channel": "dev" on a production tag (no -dev suffix, not a GitHub pre-release) does not make
+        # it a development build; nor does a -dev tag that GitHub does not mark as a pre-release.
+        tag, (m, assets, pre, published) = release("ncp-v9.9.9", "0.1.0", published="2026-12-08T10:00:00Z")
+        with self.assertRaisesRegex(SITE.SiteError, "says version '0.1.0', its tag 9.9.9"):
+            self.fetch([(tag, (m, assets, pre, published))])
+        tag, (m, assets, pre, published) = release("ncp-v9.9.9", "9.9.9", published="2026-12-08T10:00:00Z")
+        m["channel"] = "dev"
+        assets["release-manifest.json"] = json.dumps(m).encode()
+        with self.assertRaisesRegex(SITE.SiteError, "newer than ncp-v0.1.8"):
+            self.fetch([(tag, (m, assets, pre, published))])
+        with self.assertRaisesRegex(SITE.SiteError, "newer than ncp-v0.1.8"):
+            self.fetch([release("ncp-v0.2.0-dev.1", "0.2.0-dev.1", published="2026-12-08T10:00:00Z")])
         # A development build is listed as one; without committed keys nothing is refused.
         _, index = self.fetch([release("ncp-v0.2.0-dev.1", "0.2.0-dev.1", published="2026-12-08T10:00:00Z",
                                        prerelease=True)])

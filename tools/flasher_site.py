@@ -58,7 +58,10 @@ not verify, an unknown key, or statements that do not match the manifest
 fail the build (the live site stays as it was), and so does an unsigned
 production release from after signing (above `UNSIGNED_UNTIL`: ncp-v0.1.8,
 hub-v0.6.0, or newer than the repository's newest signed release; a
-`-dev.N` development build is listed as one). `releases.json` says per
+`-dev.N` tag published as a GitHub pre-release is listed as a development
+build). Version and channel come from the tag (and GitHub's pre-release
+flag), never from the manifest: a manifest whose version is not its tag's
+fails the build. `releases.json` says per
 release `signature` {`state`: `verified` (with `key_id`), `unsigned`, or
 `unchecked` while no key is committed} and `channel`, per file its signed
 `statement` and `statement_signature` (the hub's web UI passes them on with
@@ -170,6 +173,12 @@ def check_file(item: dict, what: str, *, offset: bool) -> None:
         raise SiteError(f"{what}: {item['name']} needs a 4 KiB aligned offset")
 
 
+def tag_version(tag: str) -> str | None:
+    """The version of a release tag (`0.2.0-rc.1` of `ncp-v0.2.0-rc.1`); None: not `<prefix>-vX.Y.Z[-PRE]`."""
+    m = re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*-v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)", tag)
+    return m.group(1) if m else None
+
+
 def validate_manifest(manifest: dict, tag: str) -> None:
     if manifest.get("schema") != SCHEMA:
         raise SiteError(f"{tag}: release-manifest.json schema {manifest.get('schema')!r}, expected {SCHEMA}")
@@ -178,6 +187,12 @@ def validate_manifest(manifest: dict, tag: str) -> None:
     for key in ("product", "name", "version", "commit"):
         if not isinstance(manifest.get(key), str) or not manifest[key]:
             raise SiteError(f"{tag}: release-manifest.json lacks {key}")
+    # The version is the tag's: what the site and the signing checks compare is never the manifest's own word.
+    version = tag_version(tag)
+    if version is None:
+        raise SiteError(f"{tag}: not a <prefix>-vMAJOR.MINOR.PATCH[-PRE] tag")
+    if manifest["version"] != version:
+        raise SiteError(f"{tag}: release-manifest.json says version {manifest['version']!r}, its tag {version}")
     if not manifest.get("boards"):
         raise SiteError(f"{tag}: no boards")
     for board in manifest["boards"]:
@@ -458,19 +473,21 @@ def trust_keys(keys: list[Path]) -> list[dict]:
     return [{"id": sm.key_id(raw), "public_key": raw.hex()} for raw in (sm.raw_public_key(k, public=True) for k in keys)]
 
 
-def channel(manifest: dict) -> str:
-    if manifest.get("channel") in ("stable", "prerelease", "dev"):
-        return manifest["channel"]
-    pre = str(manifest.get("version", "")).partition("-")[2]
-    return "stable" if not pre else "dev" if pre.split(".")[0].startswith("dev") else "prerelease"
+def channel(tag: str, prerelease: bool) -> str:
+    """From the tag and GitHub's pre-release flag, never from the manifest (an unsigned one is anyone's):
+    `dev` only for a `-dev…` tag published as a pre-release; any other suffix `prerelease`."""
+    pre = (tag_version(tag) or "").partition("-")[2]
+    if not pre:
+        return "stable"
+    return "dev" if prerelease and pre.split(".")[0].startswith("dev") else "prerelease"
 
 
 def check_signature(tag: str, manifest: dict, raw: bytes, sig_raw: bytes | None, images_raw: bytes | None,
-                    keys: list[Path]) -> tuple[dict, dict]:
+                    keys: list[Path], prerelease: bool = False) -> tuple[dict, dict]:
     """The release's signature for releases.json and its file statements by (board, role). With committed
     keys a signature or a statement that does not verify is an error (nothing of the release is published)."""
     sm = signing_tool()
-    info = {"state": "unsigned" if sig_raw is None else "unchecked", "channel": channel(manifest)}
+    info = {"state": "unsigned" if sig_raw is None else "unchecked", "channel": channel(tag, prerelease)}
     statements = {}
     if images_raw is not None:
         try:
@@ -513,11 +530,12 @@ def version_key(version: str) -> tuple | None:
 def check_unsigned(repo: str, tag: str, manifest: dict, signature: dict, newest_signed: tuple | None,
                    keys: list[Path]) -> None:
     """With committed keys, an unsigned production release must be one from before signing: at most its tag
-    prefix's `UNSIGNED_UNTIL` and not newer than its repository's newest signed release. A development build
-    (`-dev.N`, never signed) is listed as such; without keys nothing is checked."""
+    prefix's `UNSIGNED_UNTIL` and not newer than its repository's newest signed release, by the tag's version
+    (validate_manifest: the manifest's is the same). A development build (a `-dev.N` tag published as a GitHub
+    pre-release, never signed) is listed as such; without keys nothing is checked."""
     if not keys or signature["state"] != "unsigned" or signature["channel"] == "dev":
         return
-    version = version_key(manifest.get("version"))
+    version = version_key(tag_version(tag))
     until = next((v for prefix, v in UNSIGNED_UNTIL.items() if tag.startswith(prefix)), None)
     if version is None or (until is not None and version > version_key(until)) \
             or (newest_signed is not None and version > newest_signed):
@@ -542,10 +560,11 @@ def cmd_fetch(args: argparse.Namespace) -> None:
         if manifest is None:
             print(f"skip {repo} {tag}: no release-manifest.json", file=sys.stderr)
             continue
-        signature, statements = check_signature(tag, manifest, raw, sig_raw, images_raw, keys)
+        signature, statements = check_signature(tag, manifest, raw, sig_raw, images_raw, keys,
+                                                prerelease=bool(release["prerelease"]))
         print(f"{repo} {tag}: signature {signature['state']}{' ' + signature.get('key_id', '') if 'key_id' in signature else ''}, "
               f"{len(statements)} statement(s)", file=sys.stderr)
-        version = version_key(manifest.get("version"))
+        version = version_key(tag_version(tag))
         if signature["state"] == "verified" and version is not None:
             newest_signed[repo] = max(version, newest_signed.get(repo, version))
         checked.append((repo, release, manifest, raw, sig_raw, signature, statements))
