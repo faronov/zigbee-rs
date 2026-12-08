@@ -5,4 +5,6 @@
 //! `impl ZigbeeDevice` items of one concern; methods shared between concerns
 //! are `pub(crate)`, the public API is unchanged.
 
+mod accessors;
 mod receive;
+mod zcl;
