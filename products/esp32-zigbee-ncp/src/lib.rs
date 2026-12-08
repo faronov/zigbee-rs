@@ -34,6 +34,10 @@ compile_error!("select exactly one chip: esp32h2 or esp32c6");
 compile_error!("the selected board carries an ESP32-H2");
 #[cfg(all(feature = "thread-br-h2", feature = "waveshare-h2-zero"))]
 compile_error!("select one board");
+#[cfg(all(feature = "zbbridge-pr2", feature = "rtscts-reserved-lines"))]
+compile_error!(
+    "rtscts-reserved-lines are the Thread BR board's links: the ZBBridge-PR2 has its own (zbbridge-pr2)"
+);
 
 #[cfg(target_os = "none")]
 pub mod flash;
@@ -71,8 +75,11 @@ pub const MODEL: &str = "ESP32-H2-NCP";
 pub const MODEL: &str = "ESP32-C6-NCP";
 /// `SYS_NEGOTIATE.chip`: 1 = ESP32-H2, 2 = ESP32-C6.
 pub const CHIP: u8 = if cfg!(feature = "esp32c6") { 2 } else { 1 };
-/// `SYS_GET_INFO.board`.
-pub const BOARD_NAME: &str = if cfg!(feature = "thread-br-h2") {
+/// `SYS_GET_INFO.board`: the ZBBridge-PR2's own name, so its hub tells this
+/// image (RTS/CTS on GPIO11/12, 2 MB) from the Thread BR board's.
+pub const BOARD_NAME: &str = if cfg!(feature = "zbbridge-pr2") {
+    "sonoff-zbbridge-pr2"
+} else if cfg!(feature = "thread-br-h2") {
     "esp-thread-br-zigbee-gw"
 } else if cfg!(feature = "waveshare-h2-zero") {
     "waveshare-esp32-h2-zero"

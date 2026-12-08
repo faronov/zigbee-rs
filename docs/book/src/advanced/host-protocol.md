@@ -356,10 +356,12 @@ USB-Serial-JTAG CDC-ACM and UART.
 - **Format.** 8N1. Defaults:
   - **921 600 baud** with RTS/CTS for desktop hosts behind a USB-UART bridge;
   - **921 600 baud** with RTS/CTS on the Espressif Thread BR board, over
-    its reserved 0 Ω links (11.5, decision N10).
+    its reserved 0 Ω links (11.5, decision N10), and on the SONOFF
+    ZBBridge-PR2 over its spare lines (11.6, decision N11).
 
-  Supported rates are 460 800, 921 600, 2 000 000 and 3 000 000 (C6 only),
-  subject to 4.4. The NCP does not autobaud.
+  Supported rates are 460 800, 921 600, 1 500 000 (ESP32-H2, RTS/CTS
+  only), 2 000 000 and 3 000 000 (C6 only), subject to 4.4. The NCP does
+  not autobaud.
 - **Changing the rate.** A host may change the rate at runtime with
   `SYS_SET_UART` (7.1). The new rate is volatile; the product default is
   restored on reboot.
@@ -3741,6 +3743,50 @@ are kept, and the size is detected at runtime:
 - **Validation.** Gate PTA1 (14.6) measures PER and latency with Wi-Fi load,
   with coexistence on and off.
 
+### 11.6 SONOFF Zigbee Bridge Pro Gen2 (ZBBridge-PR2)
+
+An ESP32-S3 (16 MB flash, 8 MB octal PSRAM) with an ESP32-H2 v1.2 (2 MB
+flash) wired as the Thread BR board (11.5): the same H2 UART0 pins, EN,
+GPIO9 strap and four PTA lines; on the S3 side the UART is swapped (TX
+GPIO17, RX GPIO18). There are no R19/R20 links. Two other S3 ↔ H2 lines
+are wired and unused by SONOFF's firmware (found with a probe image that
+toggled each H2 GPIO while the S3 counted its pads' changes, and checked
+from the S3 side too); zigbee-rs-hub `docs/sonoff-zbbridge-pr2.md`.
+
+**Flow control** (decision N11):
+
+| Signal | ESP32-S3 | ESP32-H2 |
+|---|---|---|
+| UART host → NCP | GPIO17 (U1TXD) | GPIO23 (U0RXD) |
+| UART NCP → host | GPIO18 (U1RXD) | GPIO24 (U0TXD) |
+| S3 RTS → H2 CTS | GPIO15 (U1RTS, matrix) | GPIO12 (U0CTS, matrix, pull-down) |
+| H2 RTS → S3 CTS | GPIO16 (U1CTS, matrix, pull-down) | GPIO11 (U0RTS, matrix) |
+
+- **Pin safety.** H2 GPIO11 (VDDPST1, analog ZCD1) and GPIO12 (VDDA_PMU/VBAT
+  domain) are no strapping pins (ESP32-H2 datasheet v1.3, chapter 3: GPIO8
+  and GPIO9 boot mode, GPIO25 JTAG source), no USB pins (GPIO26/27), not the
+  in-package flash's, and have no pull at reset; the ROM loader leaves them
+  floating. S3 GPIO15/16 (XTAL_32K_P/N, unused: the hub runs the RTC from
+  its internal oscillator) are no strapping (0, 3, 45, 46), flash, octal
+  PSRAM (33–37) or USB pins. Both CTS inputs have a pull-down, so either
+  side running without flow control (the H2's ROM loader, an NCP image
+  without the feature, the hub's H2 updater) never blocks the other.
+- **NCP image:** features `zbbridge-pr2,flash-2mb` (release board
+  `sonoff-zbbridge-pr2-h2-ncp`). It starts at **921 600 with RTS/CTS** (as
+  the Thread BR board, N10) and reports `SYS_GET_INFO.board`
+  `sonoff-zbbridge-pr2`, so the PR2's hub tells it from the Thread BR
+  board's image (`esp-thread-br-zigbee-gw`, RTS/CTS on GPIO4/5, 4 MB).
+  Images before N11 started at 460 800 without flow control.
+- **Rate.** The image accepts `SYS_SET_UART` to 1 500 000 and 2 000 000
+  with RTS/CTS. The PR2's hub switches the line after the session comes up
+  (7.1 rule, with both reverts); after any NCP reboot the NCP is back at
+  921 600, where the hub finds it again. A host that knows nothing of this
+  board still finds the NCP at 921 600 (without flow control on its side:
+  the H2's CTS pull-down lets the NCP send).
+- **Host lines tried in order:** 921 600 with RTS/CTS, then 460 800 without
+  (an NCP from before N11), each for 4 s; the H2 updater's ROM-loader path
+  turns flow control off and is unchanged (115 200, then 460 800).
+
 ---
 
 ## 12. Host integration
@@ -4440,6 +4486,7 @@ two requirements. Each decision is applied in the sections listed.
 | N8 | USB identity: **keep Espressif's VID/PID**. | 4.3, 11.3, H1 |
 | N9 | (2026-11-18, amended 2026-11-20) S3 flash: **detect 4 MB / 8 MB at boot, one partition table per size.** 8 MB is the product: hub app ×2 at 3 MiB (A/B OTA) + `hubdata` 1 920 KiB. 4 MB samples: development layout, one 2 944 KiB app slot without OTA + 1 MiB `hubdata` (host store, configuration, declarative converter database); no 1.5 MiB app target (superseded). No NCP image partition. | 3.4, 12.4, H12 |
 | N10 | (2026-11-19, proposal) BR board UART: **921 600 with RTS/CTS** on the reserved links R19/R20 by default (verified fitted; RX stalls lose nothing with flow control and lose data without it at every rate), 2 000 000 allowed, 460 800 without flow control as the fallback. Supersedes the UART part of N4. | 4.1, 4.4, 11.5, H8 |
+| N11 | (2026-12-08, proposal) SONOFF ZBBridge-PR2: **RTS/CTS on the spare lines** S3 GPIO15 → H2 GPIO12 (H2 CTS) and H2 GPIO11 → S3 GPIO16 (S3 CTS). The NCP image (`zbbridge-pr2`) starts at 921 600 with RTS/CTS like the BR board's and reports board `sonoff-zbbridge-pr2`; the hub raises the rate with `SYS_SET_UART` (1 500 000 added to the H2's RTS/CTS rates) and falls back to 460 800 without flow control for older images. | 4.1, 7.1, 11.6 |
 
 **Open questions.** None block the start of implementation. The remaining
 unknowns are hardware facts tracked as gates:

@@ -199,6 +199,11 @@ fn main() -> ! {
         peripherals.GPIO4,
         #[cfg(feature = "rtscts-reserved-lines")]
         peripherals.GPIO5,
+        // ZBBridge-PR2: RTS on GPIO11 (to S3 GPIO16), CTS on GPIO12.
+        #[cfg(feature = "zbbridge-pr2")]
+        peripherals.GPIO11,
+        #[cfg(feature = "zbbridge-pr2")]
+        peripherals.GPIO12,
         peripherals.UHCI0,
         peripherals.DMA_CH0,
     );
@@ -283,6 +288,8 @@ fn uart_host(
     rx: esp_hal::peripherals::GPIO23<'static>,
     #[cfg(feature = "rtscts-reserved-lines")] rts: esp_hal::peripherals::GPIO4<'static>,
     #[cfg(feature = "rtscts-reserved-lines")] cts: esp_hal::peripherals::GPIO5<'static>,
+    #[cfg(feature = "zbbridge-pr2")] rts: esp_hal::peripherals::GPIO11<'static>,
+    #[cfg(feature = "zbbridge-pr2")] cts: esp_hal::peripherals::GPIO12<'static>,
     uhci: esp_hal::peripherals::UHCI0<'static>,
     dma: esp_hal::peripherals::DMA_CH0<'static>,
 ) -> &'static mut product::host::Host {
@@ -296,9 +303,9 @@ fn uart_host(
         uart0,
         tx,
         rx,
-        #[cfg(feature = "rtscts-reserved-lines")]
+        #[cfg(any(feature = "rtscts-reserved-lines", feature = "zbbridge-pr2"))]
         rts,
-        #[cfg(feature = "rtscts-reserved-lines")]
+        #[cfg(any(feature = "rtscts-reserved-lines", feature = "zbbridge-pr2"))]
         cts,
         config,
     )
@@ -477,6 +484,7 @@ async fn run(
 ) -> ! {
     loop {
         lab::tick(host);
+        lab::stall(now_us());
         radio_watch(now_us());
         radio_stats(now_us());
         phy_track_log(now_us());
@@ -667,8 +675,9 @@ fn mac_counters() -> product::radio::MacCounters {
 }
 
 /// Host UART counters once a minute when the receive side saw faults
-/// (LOG endpoint): line errors (framing/parity/glitch) and overflows (FIFO
-/// overflow or DMA restart: bytes lost). With RTS/CTS both stay 0.
+/// (LOG endpoint): line errors (framing/parity/glitch), overflows (FIFO
+/// overflow or DMA restart: bytes lost) and full receive rings RTS covered
+/// (nothing lost). With RTS/CTS the first two stay 0.
 #[cfg(feature = "transport-uart")]
 #[inline(never)]
 fn uart_stats(now_us: u64, host: &product::host::Host) {
@@ -682,14 +691,18 @@ fn uart_stats(now_us: u64, host: &product::host::Host) {
     }
     NEXT_US.store(now_us + PERIOD_US, Relaxed);
     let c = host.counters();
-    let faults = c.rx_line_errors.wrapping_add(c.rx_overflow);
+    let faults = c
+        .rx_line_errors
+        .wrapping_add(c.rx_overflow)
+        .wrapping_add(c.rx_ring_full);
     if LAST_FAULTS.swap(faults, Relaxed) != faults {
         log::info!(
-            "[UART] rx {} tx {} line-errors {} overflow {}",
+            "[UART] rx {} tx {} line-errors {} overflow {} ring-full {}",
             c.rx_bytes,
             c.tx_bytes,
             c.rx_line_errors,
-            c.rx_overflow
+            c.rx_overflow,
+            c.rx_ring_full
         );
     }
 }

@@ -21,6 +21,9 @@ esp-hal = { version = "=1.0.0", features = ["unstable"] }
 default = []
 esp32h2 = ["esp-hal/esp32h2"]
 esp32c6 = ["esp-hal/esp32c6"]
+# Lab only (the NCP's `uart-stall-lab`): a 4-descriptor (512-byte) UART
+# receive ring, so a stalled reader runs the DMA out of room.
+lab-small-rx-ring = []
 
 # Same esp-hal as the products when this crate is the root (host tests).
 [patch.crates-io]

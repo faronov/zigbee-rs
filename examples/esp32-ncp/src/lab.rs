@@ -16,6 +16,15 @@
 //! * [`panic`] keeps the panic message for the next boot.
 //!
 //! Raw FIFO writes bypass the link framing; the host sees them as noise.
+//!
+//! With `uart-stall-lab` (HIL of the host UART's flow control; never in
+//! shipped images) [`stall`] stops the run loop for `NCP_LAB_STALL_MS`
+//! (build-time environment, default 20) every `NCP_LAB_STALL_EVERY_MS`
+//! (default 250) with every interrupt masked, as a flash erase does. The
+//! feature also cuts the UART receive ring to 512 bytes, so the stalled
+//! reader exhausts it: the UART FIFO then fills and the H2's RTS must hold
+//! the host (`rx_ring_full` counts it); a missing or broken RTS line shows as
+//! `rx_overflow`.
 
 #[cfg(feature = "boot-trace")]
 mod imp {
@@ -173,3 +182,44 @@ pub fn tick(_host: &crate::product::host::Host) {}
 #[cfg(not(feature = "boot-trace"))]
 #[inline(always)]
 pub fn panic(_info: &core::panic::PanicInfo) {}
+
+#[cfg(feature = "uart-stall-lab")]
+mod stall_imp {
+    use core::sync::atomic::Ordering::Relaxed;
+    use portable_atomic::AtomicU64;
+
+    const fn parse(text: Option<&str>, default: u64) -> u64 {
+        let Some(text) = text else { return default };
+        let bytes = text.as_bytes();
+        let mut value = 0u64;
+        let mut i = 0;
+        while i < bytes.len() {
+            assert!(bytes[i].is_ascii_digit(), "NCP_LAB_STALL_*: digits only");
+            value = value * 10 + (bytes[i] - b'0') as u64;
+            i += 1;
+        }
+        value
+    }
+
+    const STALL_US: u64 = parse(option_env!("NCP_LAB_STALL_MS"), 20) * 1000;
+    const EVERY_US: u64 = parse(option_env!("NCP_LAB_STALL_EVERY_MS"), 250) * 1000;
+
+    pub fn stall(now_us: u64) {
+        static NEXT_US: AtomicU64 = AtomicU64::new(EVERY_US);
+        if STALL_US == 0 || now_us < NEXT_US.load(Relaxed) {
+            return;
+        }
+        critical_section::with(|_| {
+            let start = crate::now_us();
+            while crate::now_us().wrapping_sub(start) < STALL_US {}
+        });
+        NEXT_US.store(crate::now_us() + EVERY_US, Relaxed);
+    }
+}
+
+#[cfg(feature = "uart-stall-lab")]
+pub use stall_imp::stall;
+
+#[cfg(not(feature = "uart-stall-lab"))]
+#[inline(always)]
+pub fn stall(_now_us: u64) {}

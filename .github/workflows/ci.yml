@@ -325,6 +325,10 @@ jobs:
             manifest: boards/esp-thread-br-h2/Cargo.toml
             workspace: boards/esp-thread-br-h2
             features: rtscts-reserved-lines
+          - name: SONOFF ZBBridge-PR2 H2 board (RTS/CTS on GPIO11/12)
+            manifest: boards/esp-thread-br-h2/Cargo.toml
+            workspace: boards/esp-thread-br-h2
+            features: zbbridge-pr2
           - name: ESP32-H2 NCP product (USB-Serial-JTAG)
             manifest: products/esp32-zigbee-ncp/Cargo.toml
             workspace: products/esp32-zigbee-ncp
@@ -337,6 +341,10 @@ jobs:
             manifest: products/esp32-zigbee-ncp/Cargo.toml
             workspace: products/esp32-zigbee-ncp
             features: esp32h2,transport-uart,thread-br-h2
+          - name: ESP32-H2 NCP product (ZBBridge-PR2 UART RTS/CTS, 2 MB)
+            manifest: products/esp32-zigbee-ncp/Cargo.toml
+            workspace: products/esp32-zigbee-ncp
+            features: esp32h2,transport-uart,zbbridge-pr2,flash-2mb
           # PTA follower: the fail-closed OS adapter and state machine
           # (`pta::os_adapter`, `pta::Follower`) are host-tested here.
           - name: ESP32-H2 NCP product (Thread BR, PTA)
@@ -1945,6 +1953,16 @@ jobs:
           - name: h2-thread-br-2mb
             chip: esp32h2
             features: esp32h2,transport-uart,thread-br-h2,rtscts-reserved-lines,flash-2mb
+            csv: esp32h2-ncp-2mb.csv
+          # SONOFF ZBBridge-PR2's 2 MB H2: 921 600 with RTS/CTS on its spare
+          # lines (decision N11); `-stall-lab` is its flow-control HIL image.
+          - name: h2-pr2
+            chip: esp32h2
+            features: esp32h2,transport-uart,zbbridge-pr2,flash-2mb
+            csv: esp32h2-ncp-2mb.csv
+          - name: h2-pr2-stall-lab
+            chip: esp32h2
+            features: esp32h2,transport-uart,zbbridge-pr2,flash-2mb,uart-stall-lab
             csv: esp32h2-ncp-2mb.csv
           # PTA coexistence follower (`pta`; off until the host sets
           # coex_enable). Not yet proven on hardware.

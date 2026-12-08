@@ -13,6 +13,9 @@ publish = false
 # ZRHP decision N10; without `rtscts-reserved-lines` the 460 800 fallback
 # without flow control):
 #   cargo build --release --no-default-features --features esp32h2,transport-uart,thread-br-h2,rtscts-reserved-lines
+# SONOFF ZBBridge-PR2's 2 MB H2 (921 600 with RTS/CTS on its spare lines
+# H2 GPIO11/12, decision N11; the hub raises the rate with SYS_SET_UART):
+#   cargo build --release --no-default-features --features esp32h2,transport-uart,zbbridge-pr2,flash-2mb
 [[bin]]
 name = "esp32-ncp"
 path = "src/main.rs"
@@ -64,6 +67,8 @@ static_cell = "2"
 log = "0.4"
 embassy-time = "0.4"
 portable-atomic = { version = "1", features = ["unsafe-assume-single-core"] }
+# `uart-stall-lab` only (the masked stall).
+critical-section = { version = "1.2", optional = true }
 
 [features]
 default = ["esp32h2", "transport-usj"]
@@ -89,6 +94,7 @@ transport-usj = ["esp32-zigbee-ncp-product/transport-usj"]
 transport-uart = ["esp32-zigbee-ncp-product/transport-uart"]
 thread-br-h2 = ["esp32-zigbee-ncp-product/thread-br-h2", "dep:esp-thread-br-h2"]
 rtscts-reserved-lines = ["thread-br-h2", "esp32-zigbee-ncp-product/rtscts-reserved-lines"]
+zbbridge-pr2 = ["thread-br-h2", "esp32-zigbee-ncp-product/zbbridge-pr2"]
 flash-2mb = ["esp32-zigbee-ncp-product/flash-2mb"]
 # Development firmware policy (never in shipped images): FW_* accepts
 # unsigned images and, with FW_BEGIN flags bit0, downgrades.
@@ -102,6 +108,12 @@ pta-lab = ["pta", "dep:esp-println"]
 # Lab: boot markers, panic/stage/transport records across resets and a
 # boot watchdog on UART0 (src/lab.rs; never in shipped images).
 boot-trace = []
+# Lab: host-UART stall test (src/lab.rs; never in shipped images). The run
+# loop stops for `NCP_LAB_STALL_MS` (default 20) every
+# `NCP_LAB_STALL_EVERY_MS` (default 250) with interrupts masked, as during a
+# flash erase, and the receive ring is cut to 4 descriptors, so the DMA
+# runs out of room and RTS has to hold the host (with flow control on).
+uart-stall-lab = ["dep:critical-section", "esp-serial-stream/lab-small-rx-ring"]
 
 [profile.release]
 opt-level = "s"
