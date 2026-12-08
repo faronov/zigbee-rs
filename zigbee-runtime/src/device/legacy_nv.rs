@@ -264,3 +264,282 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         Ok(true)
     }
 }
+
+/// Legacy item-by-item NV persistence of `nwkUpdateId` (R22 §3.6.1.4.1).
+///
+/// The item is optional in that format: records written before it existed
+/// carry no update state at all. Restoring such a record as a *known* `0`
+/// would arm the rejoin staleness gate against a value the device never
+/// learned, and every beacon in `0x81..=0xFF` would then look stale.
+#[cfg(all(test, feature = "legacy-nv"))]
+#[allow(deprecated)]
+mod legacy_nv_update_id_tests {
+    use super::ZigbeeDevice;
+    use crate::nv_storage::{NvError, NvItemId, NvStorage, RamNvStorage};
+    use zigbee_mac::mock::MockMac;
+    use zigbee_nwk::DeviceType;
+
+    const IEEE: [u8; 8] = [0x21; 8];
+
+    fn new_device() -> ZigbeeDevice<MockMac> {
+        ZigbeeDevice::builder(MockMac::new(IEEE))
+            .device_type(DeviceType::EndDevice)
+            .build()
+    }
+
+    /// A minimal legacy record that `restore_state` accepts, without the
+    /// `NwkUpdateId` item.
+    fn write_legacy_record(nv: &mut RamNvStorage) {
+        nv.write(NvItemId::BdbNodeIsOnNetwork, &[1]).unwrap();
+        nv.write(NvItemId::NwkPanId, &0x1A2Bu16.to_le_bytes())
+            .unwrap();
+        nv.write(NvItemId::NwkChannel, &[15]).unwrap();
+        nv.write(NvItemId::NwkShortAddress, &0x4321u16.to_le_bytes())
+            .unwrap();
+        nv.write(NvItemId::NwkExtendedPanId, &[0xAA; 8]).unwrap();
+        nv.write(NvItemId::NwkIeeeAddress, &IEEE).unwrap();
+        nv.write(NvItemId::NwkDepth, &[1]).unwrap();
+        nv.write(NvItemId::NwkParentAddress, &0x0000u16.to_le_bytes())
+            .unwrap();
+    }
+
+    #[test]
+    fn legacy_restore_without_the_item_leaves_the_update_id_unknown() {
+        let mut nv = RamNvStorage::new();
+        write_legacy_record(&mut nv);
+        assert!(!nv.exists(NvItemId::NwkUpdateId).unwrap());
+
+        let mut device = new_device();
+        assert_eq!(device.restore_state(&mut nv), Ok(true));
+
+        let nib = device.bdb.zdo().nwk().nib();
+        assert_eq!(
+            nib.nwk_update_id(),
+            None,
+            "an absent NwkUpdateId item must restore as unknown, never as a known 0"
+        );
+        assert!(!nib.update_id_valid);
+
+        // The rest of the record still restored.
+        assert_eq!(nib.logical_channel, 15);
+        assert_eq!(nib.network_address.0, 0x4321);
+    }
+
+    #[test]
+    fn legacy_restore_with_the_item_marks_the_update_id_known() {
+        let mut nv = RamNvStorage::new();
+        write_legacy_record(&mut nv);
+        nv.write(NvItemId::NwkUpdateId, &[0x2A]).unwrap();
+
+        let mut device = new_device();
+        assert_eq!(device.restore_state(&mut nv), Ok(true));
+        assert_eq!(device.bdb.zdo().nwk().nib().nwk_update_id(), Some(0x2A));
+
+        // Including a genuine, authoritative 0.
+        let mut nv = RamNvStorage::new();
+        write_legacy_record(&mut nv);
+        nv.write(NvItemId::NwkUpdateId, &[0]).unwrap();
+        let mut device = new_device();
+        assert_eq!(device.restore_state(&mut nv), Ok(true));
+        assert_eq!(device.bdb.zdo().nwk().nib().nwk_update_id(), Some(0));
+    }
+
+    /// A malformed item is not authoritative either.
+    #[test]
+    fn legacy_restore_ignores_a_wrong_length_item() {
+        let mut nv = RamNvStorage::new();
+        write_legacy_record(&mut nv);
+        nv.write(NvItemId::NwkUpdateId, &[0x07, 0x08]).unwrap();
+
+        let mut device = new_device();
+        assert_eq!(device.restore_state(&mut nv), Ok(true));
+        assert_eq!(device.bdb.zdo().nwk().nib().nwk_update_id(), None);
+    }
+
+    #[test]
+    fn saving_an_unknown_update_id_removes_the_item_instead_of_writing_zero() {
+        let mut nv = RamNvStorage::new();
+        // A stale item from a previous commissioning.
+        nv.write(NvItemId::NwkUpdateId, &[0x2A]).unwrap();
+
+        let mut device = new_device();
+        assert_eq!(device.bdb.zdo().nwk().nib().nwk_update_id(), None);
+        device.save_state(&mut nv).unwrap();
+
+        assert!(
+            !nv.exists(NvItemId::NwkUpdateId).unwrap(),
+            "an unknown update state must not be persisted as a known value"
+        );
+    }
+
+    #[test]
+    fn saving_a_known_update_id_writes_the_item() {
+        let mut nv = RamNvStorage::new();
+        let mut device = new_device();
+        device
+            .bdb
+            .zdo_mut()
+            .nwk_mut()
+            .nib_mut()
+            .set_nwk_update_id(0x2A);
+        device.save_state(&mut nv).unwrap();
+
+        let mut buf = [0u8; 4];
+        assert_eq!(nv.read(NvItemId::NwkUpdateId, &mut buf).unwrap(), 1);
+        assert_eq!(buf[0], 0x2A);
+    }
+
+    /// Save/reboot/restore round trip: an unknown state stays unknown across a
+    /// reboot, and cannot be promoted to a known `0`.
+    #[test]
+    fn an_unknown_update_id_survives_a_save_and_restore_cycle_as_unknown() {
+        let mut nv = RamNvStorage::new();
+        write_legacy_record(&mut nv);
+        nv.write(NvItemId::NwkUpdateId, &[0x2A]).unwrap();
+
+        let mut device = new_device();
+        assert_eq!(device.restore_state(&mut nv), Ok(true));
+        assert_eq!(device.bdb.zdo().nwk().nib().nwk_update_id(), Some(0x2A));
+
+        // Something clears the update state (a leave, say) and the record is
+        // saved again.
+        device
+            .bdb
+            .zdo_mut()
+            .nwk_mut()
+            .nib_mut()
+            .clear_nwk_update_id();
+        write_legacy_record(&mut nv);
+        device.save_state(&mut nv).unwrap();
+
+        let mut rebooted = new_device();
+        assert_eq!(rebooted.restore_state(&mut nv), Ok(true));
+        assert_eq!(rebooted.bdb.zdo().nwk().nib().nwk_update_id(), None);
+    }
+
+    /// Fails every write to one item; everything else is RAM-backed.
+    struct FailingItemNv {
+        inner: RamNvStorage,
+        fail: NvItemId,
+    }
+
+    impl NvStorage for FailingItemNv {
+        fn read(&mut self, id: NvItemId, buf: &mut [u8]) -> Result<usize, NvError> {
+            self.inner.read(id, buf)
+        }
+        fn write(&mut self, id: NvItemId, data: &[u8]) -> Result<(), NvError> {
+            if id == self.fail {
+                return Err(NvError::HardwareError);
+            }
+            self.inner.write(id, data)
+        }
+        fn delete(&mut self, id: NvItemId) -> Result<(), NvError> {
+            self.inner.delete(id)
+        }
+        fn exists(&mut self, id: NvItemId) -> Result<bool, NvError> {
+            self.inner.exists(id)
+        }
+        fn item_length(&mut self, id: NvItemId) -> Result<usize, NvError> {
+            self.inner.item_length(id)
+        }
+        fn compact(&mut self) -> Result<(), NvError> {
+            self.inner.compact()
+        }
+    }
+
+    fn stored_counter(nv: &mut dyn NvStorage) -> u32 {
+        let mut buf = [0u8; 4];
+        assert_eq!(nv.read(NvItemId::NwkFrameCounter, &mut buf).unwrap(), 4);
+        u32::from_le_bytes(buf)
+    }
+
+    fn write_secured_record(nv: &mut RamNvStorage, counter: u32) {
+        write_legacy_record(nv);
+        nv.write(NvItemId::NwkKey, &[0x5A; 16]).unwrap();
+        nv.write(NvItemId::NwkKeySeqNum, &[3]).unwrap();
+        nv.write(NvItemId::NwkFrameCounter, &counter.to_le_bytes())
+            .unwrap();
+    }
+
+    #[test]
+    fn restore_writes_the_counter_reservation_ahead_of_use() {
+        let mut nv = RamNvStorage::new();
+        write_secured_record(&mut nv, 500);
+
+        let mut device = new_device();
+        assert_eq!(device.restore_state(&mut nv), Ok(true));
+        let nib = device.bdb.zdo().nwk().nib();
+        let current = 500 + super::LEGACY_NV_FRAME_COUNTER_MARGIN;
+        let limit = current + super::LEGACY_NV_FRAME_COUNTER_RESERVATION;
+        assert_eq!(nib.outgoing_frame_counter, current);
+        assert_eq!(nib.outgoing_frame_counter_limit, limit);
+        assert_eq!(nib.active_key_seq_number, 3);
+        // Durable before any counter of the reservation is used: a reset
+        // right now resumes above every counter this boot can transmit.
+        assert_eq!(stored_counter(&mut nv), limit);
+
+        let mut rebooted = new_device();
+        assert_eq!(rebooted.restore_state(&mut nv), Ok(true));
+        assert!(rebooted.bdb.zdo().nwk().nib().outgoing_frame_counter >= limit);
+    }
+
+    #[test]
+    fn a_failed_counter_write_ahead_restores_nothing() {
+        let mut ram = RamNvStorage::new();
+        write_secured_record(&mut ram, 500);
+        let mut nv = FailingItemNv {
+            inner: ram,
+            fail: NvItemId::NwkFrameCounter,
+        };
+
+        let mut device = new_device();
+        assert_eq!(device.restore_state(&mut nv), Err(NvError::HardwareError));
+        assert!(!device.bdb.is_on_network());
+        assert_ne!(device.bdb.zdo().nwk().nib().network_address.0, 0x4321);
+        assert_eq!(device.bdb.zdo().nwk().nib().outgoing_frame_counter_limit, 0);
+    }
+
+    #[test]
+    fn save_reports_write_errors_and_extends_only_a_durable_reservation() {
+        let mut ram = RamNvStorage::new();
+        write_secured_record(&mut ram, 500);
+        let mut device = new_device();
+        assert_eq!(device.restore_state(&mut ram), Ok(true));
+        let before = device.bdb.zdo().nwk().nib().outgoing_frame_counter_limit;
+        // Consume most of the reservation.
+        let current = before - 10;
+        device
+            .bdb
+            .zdo_mut()
+            .nwk_mut()
+            .nib_mut()
+            .set_frame_counter_reservation(current, before);
+
+        let mut failing = FailingItemNv {
+            inner: ram,
+            fail: NvItemId::NwkFrameCounter,
+        };
+        assert_eq!(device.save_state(&mut failing), Err(NvError::HardwareError));
+        assert_eq!(
+            device.bdb.zdo().nwk().nib().outgoing_frame_counter_limit,
+            before,
+            "a reservation must not grow past what is durably stored"
+        );
+
+        let mut ram = failing.inner;
+        assert_eq!(device.save_state(&mut ram), Ok(()));
+        let extended = current + super::LEGACY_NV_FRAME_COUNTER_RESERVATION;
+        assert_eq!(
+            device.bdb.zdo().nwk().nib().outgoing_frame_counter_limit,
+            extended
+        );
+        assert_eq!(stored_counter(&mut ram), extended);
+
+        // Any later item failure is reported, not swallowed.
+        let mut failing = FailingItemNv {
+            inner: ram,
+            fail: NvItemId::BdbNodeIsOnNetwork,
+        };
+        assert_eq!(device.save_state(&mut failing), Err(NvError::HardwareError));
+    }
+}
