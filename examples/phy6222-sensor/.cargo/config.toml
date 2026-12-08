@@ -10,6 +10,8 @@ rustflags = [
 ]
 
 [unstable]
+# Enables `trim-paths` in `[profile.release]` below.
+trim-paths = true
 build-std = ["core"]
 # Required by the `immediate-abort` panic strategy below.
 panic-immediate-abort = true
@@ -23,6 +25,11 @@ panic-immediate-abort = true
 # radio) stop as well and the faulting PC identifies the panic site.
 [profile.release]
 panic = "immediate-abort"
+# Panic and `log` locations name sources relative to their package
+# (`zigbee-runtime-0.1.0/src/lib.rs`, `src/main.rs`, `/rustc/<hash>/...`)
+# instead of the build machine's absolute paths: shorter strings that do not
+# depend on the checkout location. Debug info keeps absolute paths (BUILD.md).
+trim-paths = "macro"
 
 [env]
 DEFMT_LOG = "info"

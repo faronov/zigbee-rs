@@ -69,6 +69,44 @@ jobs also upload `*.size.json` measurements with their artifacts (PHY62x2 is
 measured by its layout check instead); those describe the exact commit that
 was built, whereas the book's tables are dated snapshots.
 
+### Source paths in firmware images
+
+Every embedded build configuration (the `.cargo/config.toml` of each
+example, lab tool and bootloader) sets Cargo's `trim-paths = "macro"` for
+the `release` profile, enabled by `[unstable] trim-paths = true`. All of them
+already build with a pinned nightly or the TC32 toolchain; a stable `cargo`
+stops with "feature `trim-paths` is required".
+
+The paths compiled into an image (panic and `log` record locations,
+`file!()`) then name each source relative to its package instead of the
+build machine's absolute path. Panic messages keep `file:line:column`, and
+`log`/`defmt` targets (module paths) are unchanged:
+
+| path in the image | source file |
+|---|---|
+| `src/main.rs` | the crate being built, e.g. `examples/nrf52840-sensor/src/main.rs` |
+| `zigbee-runtime-0.1.0/src/lib.rs` | a path dependency: `<package>-<version>` is that package's directory, here `zigbee-runtime/` |
+| `index.crates.io-<hash>/embassy-nrf-0.3.1/src/...` | `$CARGO_HOME/registry/src/index.crates.io-<hash>/embassy-nrf-0.3.1/src/...` |
+| `/rustc/<commit>/library/core/src/...` | `$(rustc --print sysroot)/lib/rustlib/src/rust/library/core/src/...` |
+
+Only the `macro` scope is trimmed: debug info keeps absolute paths, so
+probe-rs, gdb and defmt location printing work exactly as before, with no
+source mapping. Anyone who widens the setting to `"object"` or `"all"`
+remaps the debug info as well and has to map it back, e.g. in gdb with one
+`set substitute-path zigbee-runtime-0.1.0 <repo>/zigbee-runtime` per package
+and `set substitute-path /rustc/<commit> <sysroot>/lib/rustlib/src/rust`.
+
+No string in the image depends on where the repository is checked out any
+more, so local and CI sizes of the same commit agree to within about 150 B.
+They are not byte-identical: Cargo derives the crate hash of a path
+dependency outside the example's own workspace from its absolute path, and
+the different symbol names reorder functions and can move a few small ones
+in or out of line (measured: nRF52840 sensor 132 B, ESP32-H2 sensor 0 B
+between two checkouts). A rebuild in the same checkout is unchanged. A Cargo
+registry mirror configured through source replacement names its directory
+differently from `index.crates.io-<hash>`, which changes the length of
+registry-crate paths.
+
 Both PHY62x2 EVK variants fit their mandatory 187,104 B XIP slot and the
 PB-03F-Kit image its 200,448 B slot (see [PHY6222 / PHY6252](#phy6222--phy6252)).
 
