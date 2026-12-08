@@ -3783,9 +3783,30 @@ from the S3 side too); zigbee-rs-hub `docs/sonoff-zbbridge-pr2.md`.
   921 600, where the hub finds it again. A host that knows nothing of this
   board still finds the NCP at 921 600 (without flow control on its side:
   the H2's CTS pull-down lets the NCP send).
-- **Host lines tried in order:** 921 600 with RTS/CTS, then 460 800 without
-  (an NCP from before N11), each for 4 s; the H2 updater's ROM-loader path
-  turns flow control off and is unchanged (115 200, then 460 800).
+- **Host lines tried in order:** 921 600 with RTS/CTS, 2 000 000 with
+  RTS/CTS (an NCP left there by a host that restarted), then 460 800
+  without (an NCP from before N11), each for 4 s; the H2 updater's
+  ROM-loader path turns flow control off and is unchanged (115 200, then
+  460 800).
+- **Measured on the lab unit** (2026-12-08, zigbee-rs-hub's `hub echo` and
+  `hub flood`; errors from both link ends and the S3's UART driver):
+
+  | Line | Echo 32 B mean / worst | Flood 64 B ×8 | Line errors |
+  |---|---|---|---|
+  | 460 800, no flow control (before N11) | 19.1 / 25.6 ms | 131/s (30 s) | 14 S3 FIFO overflows, 21 bad frames |
+  | 921 600, RTS/CTS | 13.0 / 25.0 ms | 193/s | 0 |
+  | 1 500 000, RTS/CTS | 12.9 / 24.3 ms | 215/s | 0 |
+  | 2 000 000, RTS/CTS | 12.9 / 22.6 ms | 225/s | 0 |
+
+  At 2 000 000 with RTS/CTS: the S3's receive interrupts off 50 ms every
+  250 ms, 60 s: 0 overflows, 0 bad frames (at 460 800 without flow
+  control: 191 overflows, 68 bad frames in 30 s); large frames both ways
+  (480-byte requests, ~400-byte answers) at 33 KiB/s each way, 0 errors;
+  the NCP's `uart-stall-lab` image (masked 20 ms run-loop stalls, RTS held
+  300 ms every 2 s) together with the S3's stalls: 0 line errors, the S3
+  held its transmitter for the RTS windows (worst echo 316 ms); a 31-minute
+  soak with S3 stalls: 402 129 echoes, 0 lost, 0 overflows. 2 000 000 is
+  the PR2 hub's line.
 
 ---
 
@@ -4486,7 +4507,7 @@ two requirements. Each decision is applied in the sections listed.
 | N8 | USB identity: **keep Espressif's VID/PID**. | 4.3, 11.3, H1 |
 | N9 | (2026-11-18, amended 2026-11-20) S3 flash: **detect 4 MB / 8 MB at boot, one partition table per size.** 8 MB is the product: hub app ×2 at 3 MiB (A/B OTA) + `hubdata` 1 920 KiB. 4 MB samples: development layout, one 2 944 KiB app slot without OTA + 1 MiB `hubdata` (host store, configuration, declarative converter database); no 1.5 MiB app target (superseded). No NCP image partition. | 3.4, 12.4, H12 |
 | N10 | (2026-11-19, proposal) BR board UART: **921 600 with RTS/CTS** on the reserved links R19/R20 by default (verified fitted; RX stalls lose nothing with flow control and lose data without it at every rate), 2 000 000 allowed, 460 800 without flow control as the fallback. Supersedes the UART part of N4. | 4.1, 4.4, 11.5, H8 |
-| N11 | (2026-12-08, proposal) SONOFF ZBBridge-PR2: **RTS/CTS on the spare lines** S3 GPIO15 → H2 GPIO12 (H2 CTS) and H2 GPIO11 → S3 GPIO16 (S3 CTS). The NCP image (`zbbridge-pr2`) starts at 921 600 with RTS/CTS like the BR board's and reports board `sonoff-zbbridge-pr2`; the hub raises the rate with `SYS_SET_UART` (1 500 000 added to the H2's RTS/CTS rates) and falls back to 460 800 without flow control for older images. | 4.1, 7.1, 11.6 |
+| N11 | (2026-12-08, measured on the lab unit, 11.6) SONOFF ZBBridge-PR2: **RTS/CTS on the spare lines** S3 GPIO15 → H2 GPIO12 (H2 CTS) and H2 GPIO11 → S3 GPIO16 (S3 CTS). The NCP image (`zbbridge-pr2`) starts at 921 600 with RTS/CTS like the BR board's and reports board `sonoff-zbbridge-pr2`; the hub raises the rate with `SYS_SET_UART` (1 500 000 added to the H2's RTS/CTS rates) and falls back to 460 800 without flow control for older images. | 4.1, 7.1, 11.6 |
 
 **Open questions.** None block the start of implementation. The remaining
 unknowns are hardware facts tracked as gates:
