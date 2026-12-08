@@ -10,7 +10,16 @@ rustflags = [
 ]
 
 [unstable]
+# Enables `trim-paths` in `[profile.release]` below.
+trim-paths = true
 build-std = ["core", "alloc"]
 
 [env]
 DEFMT_LOG = "info"
+
+# Panic and `log` locations name sources relative to their package
+# (`zigbee-runtime-0.1.0/src/lib.rs`, `src/main.rs`, `/rustc/<hash>/...`)
+# instead of the build machine's absolute paths: shorter strings that do not
+# depend on the checkout location. Debug info keeps absolute paths (BUILD.md).
+[profile.release]
+trim-paths = "macro"

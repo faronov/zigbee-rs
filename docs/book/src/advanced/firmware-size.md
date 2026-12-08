@@ -9,6 +9,73 @@ longer enforced. A larger image does not fail a build merely for exceeding a
 previous snapshot's budget. Physical Flash/RAM limits, protected partitions,
 OTA-slot bounds, stack reserves, and linker/layout checks remain mandatory.
 
+## Trimmed source paths (2026-12-08)
+
+Panic and `log` locations used to embed the absolute path of every source
+file on the build machine, so an image's size depended on where the
+repository was checked out, and local and CI measurements of the same commit
+differed. Every embedded `.cargo/config.toml` now sets
+`[profile.release] trim-paths = "macro"` (see "Source paths in firmware
+images" in `BUILD.md`): those strings name sources relative to their package
+(`zigbee-runtime-0.1.0/src/lib.rs`, `src/main.rs`, `/rustc/<commit>/...`), and
+no string in the image depends on the checkout location any more. Debug
+info is unchanged. Two checkouts at different paths still differ by up to
+about 150 B, because Cargo hashes the absolute path of path dependencies into
+their symbol names, which reorders functions (see `BUILD.md`).
+
+Release builds of the same commit (`17b7758`), before and after, with the
+pinned toolchains. "Before" was built from a checkout whose absolute path is
+55 characters long; CI's `/home/runner/work/zigbee-rs/zigbee-rs/` is 38, so
+CI saves about 17 B less per embedded path. Sizes are `text + data` from
+`llvm-size`; `.bss` is unchanged everywhere.
+
+| image | text + data before | after | change |
+|---|---:|---:|---:|
+| nrf52840-sensor | 232,992 | 230,096 | -2,896 |
+| nrf52840-router | 229,840 | 227,272 | -2,568 |
+| nrf52833-sensor | 232,984 | 230,100 | -2,884 |
+| nrf52840-ncp | 472,860 | 472,844 | -16 |
+| efr32mg1-sensor | 179,316 | 179,336 | +20 |
+| efr32mg1-ed | 162,252 | 162,264 | +12 |
+| efr32mg21-sensor | 237,628 | 234,928 | -2,700 |
+| efr32mg21-router | 389,564 | 386,120 | -3,444 |
+| efr32mg22-sensor | 236,496 | 234,104 | -2,392 |
+| efr32mg24-ncp | 476,668 | 476,652 | -16 |
+| efr32mg24-router | 347,752 | 347,808 | +56 |
+| zbt1-ed | 231,036 | 228,568 | -2,468 |
+| zbt1-router | 389,440 | 386,088 | -3,352 |
+| cc2340-sensor | 225,636 | 224,468 | -1,168 |
+| phy6222-sensor | 141,436 | 141,432 | -4 |
+| pb03f-ed | 198,100 | 197,148 | -952 |
+| bl702-sensor | 228,046 | 228,046 | +0 |
+| bl702-router | 313,902 | 313,902 | +0 |
+| cc26x2-router | 284,204 | 284,224 | +20 |
+| cc26x2-ncp | 469,544 | 469,548 | +4 |
+| stm32wb5mm-router | 484,398 | 479,862 | -4,536 |
+| nucleo-wb55-router | 423,338 | 419,202 | -4,136 |
+| esp32c6-sensor | 793,452 | 789,136 | -4,316 |
+| esp32h2-sensor | 584,896 | 580,624 | -4,272 |
+| esp32c5-sensor | 684,642 | 680,250 | -4,392 |
+| esp32h2-ncp | 845,654 | 843,876 | -1,778 |
+| tlsr8258-sensor | 163,047 | 163,047 | +0 |
+| tlsr8258-sensor-retention | 166,963 | 166,963 | +0 |
+| tlsr8258-sensor-retention-10s | 166,975 | 166,975 | +0 |
+| tlsr8258-router-core | 265,011 | 265,011 | +0 |
+| tlsr8258-router | 292,561 | 292,561 | +0 |
+| tlsr8258-ed | 161,756 | 161,756 | +0 |
+| mg22-zrs-boot (`sed,zrs-boot`, 236,288 B loader slot) | did not link at that path length (FLASH overflow by 484 B) | 234,611 B signed image | slot margin 2,957 B |
+
+Images that keep panic locations and `log` records save 1-4.5 KB. Images
+whose panics carry no location (`-Zlocation-detail=none`: NCPs, CC26x2,
+EFR32MG24, BL702; `immediate-abort`: PHY62x2; EFR32MG1 and TLSR8258, whose
+panic handlers discard the location) change by -16 to +56 B: the changed
+compiler flags give every crate new symbol hashes, which moves a few
+`core::fmt` helpers in or out of line. All layout, retention, stack and slot
+gates pass unchanged.
+
+Size snapshots recorded before this date include the measuring machine's
+absolute source paths.
+
 ## TLSR8258 tail merging (2026-10-04)
 
 The production and radio-harness Cargo configurations (and, until its removal,
