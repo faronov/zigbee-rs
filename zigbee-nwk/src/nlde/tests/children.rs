@@ -1,0 +1,1880 @@
+//! Rejoin, indirect delivery, child authentication, End Device Timeout
+//! requests and the child table.
+
+use super::*;
+
+#[test]
+#[cfg(feature = "router")]
+fn unsecured_rejoin_is_the_only_local_unsecured_command_exception() {
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: false,
+        security_capable: true,
+        allocate_address: true,
+    }
+    .to_byte();
+    let request = rejoin_request_on_air(OUR_ADDR, 1, false, ORIGIN_IEEE, ORIGIN_IEEE, capability);
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+
+    assert!(block_on(parent.process_incoming_nwk_frame_from(&request, 42, Some(ORIGIN))).is_none());
+    assert_eq!(
+        parent.take_command_outcome(),
+        Some(NwkCommandOutcome::ChildRejoinRequest {
+            src: ORIGIN,
+            ieee: ORIGIN_IEEE,
+            capability_info: capability,
+            secured: false,
+        })
+    );
+
+    let wrong_radius =
+        rejoin_request_on_air(OUR_ADDR, 2, false, ORIGIN_IEEE, ORIGIN_IEEE, capability);
+    assert!(
+        block_on(parent.process_incoming_nwk_frame_from(&wrong_radius, 42, Some(ORIGIN))).is_none()
+    );
+    assert_eq!(parent.take_command_outcome(), None);
+
+    let mut unsecured_leave = [0u8; 128];
+    let mut leave_header = frame(NwkFrameType::Command, ORIGIN, OUR_ADDR);
+    leave_header.radius = 1;
+    leave_header.src_ieee = Some(ORIGIN_IEEE);
+    leave_header.frame_control.src_ieee_present = true;
+    let leave_len = encode(
+        &leave_header,
+        &[NwkCommandId::Leave as u8, 0],
+        &mut unsecured_leave,
+    );
+    assert!(
+        block_on(parent.process_incoming_nwk_frame_from(
+            &unsecured_leave[..leave_len],
+            42,
+            Some(ORIGIN),
+        ))
+        .is_none()
+    );
+    assert_eq!(parent.take_command_outcome(), None);
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn secured_rejoin_requires_the_header_and_security_source_ieees_to_match() {
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: true,
+        security_capable: true,
+        allocate_address: true,
+    }
+    .to_byte();
+    let request = rejoin_request_on_air(OUR_ADDR, 1, true, ORIGIN_IEEE, RELAY_IEEE, capability);
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, DEST_IEEE);
+
+    assert!(block_on(parent.process_incoming_nwk_frame_from(&request, 42, Some(ORIGIN))).is_none());
+    assert_eq!(parent.rx_security_stats().decrypt_successes, 1);
+    assert_eq!(parent.take_command_outcome(), None);
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn a_rejoin_request_is_never_relayed() {
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: true,
+        security_capable: true,
+        allocate_address: true,
+    }
+    .to_byte();
+    let request = rejoin_request_on_air(FAR, 5, true, ORIGIN_IEEE, ORIGIN_IEEE, capability);
+    let mut relay = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    relay.routing.update_route(FAR, NEXT_HOP, 1).unwrap();
+
+    assert!(block_on(relay.process_incoming_nwk_frame_from(&request, 42, Some(ORIGIN))).is_none());
+    assert!(relay.mac.tx_history().is_empty());
+    assert_eq!(relay.take_command_outcome(), None);
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn indirect_rejoin_response_reports_its_delivery_kind() {
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    let assigned = ShortAddress(0x1235);
+
+    assert_eq!(
+        block_on(parent.send_rejoin_response(ORIGIN, ORIGIN_IEEE, assigned, 0, false, false,)),
+        Ok(RejoinResponseDelivery::Indirect)
+    );
+
+    assert_eq!(
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))).unwrap(),
+        crate::ChildPollOutcome::Delivered {
+            child: ORIGIN,
+            more_pending: false,
+            kind: crate::IndirectFrameKind::RejoinResponse,
+        }
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn pending_indirect_kind_check_distinguishes_queued_from_expired_rejoin_response() {
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+
+    assert!(!parent.has_pending_indirect_kind(ORIGIN, crate::IndirectFrameKind::RejoinResponse));
+    assert_eq!(
+        block_on(parent.send_rejoin_response(ORIGIN, ORIGIN_IEEE, ORIGIN, 0, false, false,)),
+        Ok(RejoinResponseDelivery::Indirect)
+    );
+    assert!(parent.has_pending_indirect_kind(ORIGIN, crate::IndirectFrameKind::RejoinResponse));
+    assert!(!parent.has_pending_indirect_kind(ORIGIN, crate::IndirectFrameKind::Data));
+
+    parent.tick_router_maintenance(7);
+    assert!(parent.has_pending_indirect_kind(ORIGIN, crate::IndirectFrameKind::RejoinResponse));
+    parent.tick_router_maintenance(1);
+    assert!(!parent.has_pending_indirect_kind(ORIGIN, crate::IndirectFrameKind::RejoinResponse));
+
+    assert_eq!(
+        block_on(parent.send_rejoin_response(ORIGIN, ORIGIN_IEEE, ORIGIN, 0, false, false,)),
+        Ok(RejoinResponseDelivery::Indirect)
+    );
+    assert!(parent.has_pending_indirect_kind(ORIGIN, crate::IndirectFrameKind::RejoinResponse));
+    assert_eq!(parent.indirect_queue().pending_count(ORIGIN), 1);
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn cancelling_rejoin_response_preserves_unrelated_indirect_data() {
+    let mut parent = parent_with_sleepy_child();
+    let mut data = [0u8; MAX_NWK_FRAME];
+    let data_len = encode(
+        &frame(NwkFrameType::Data, OUR_ADDR, ORIGIN),
+        &[0xAA, 0xBB],
+        &mut data,
+    );
+
+    assert_eq!(
+        block_on(parent.send_rejoin_response(ORIGIN, ORIGIN_IEEE, ORIGIN, 0, false, false,)),
+        Ok(RejoinResponseDelivery::Indirect)
+    );
+    parent
+        .enqueue_indirect_for_child(ORIGIN, &data[..data_len])
+        .unwrap();
+    let pending_updates = parent.mac.indirect_pending_history().len();
+
+    assert_eq!(parent.cancel_indirect_rejoin_response(ORIGIN), Ok(true));
+    assert_eq!(parent.indirect_queue().pending_count(ORIGIN), 1);
+    assert!(!parent.has_pending_indirect_kind(ORIGIN, crate::IndirectFrameKind::RejoinResponse));
+    assert!(parent.has_pending_indirect_kind(ORIGIN, crate::IndirectFrameKind::Data));
+    assert_eq!(
+        parent.mac.indirect_pending_history().len(),
+        pending_updates,
+        "unrelated queued data keeps Frame Pending armed"
+    );
+
+    assert_eq!(
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))).unwrap(),
+        crate::ChildPollOutcome::Delivered {
+            child: ORIGIN,
+            more_pending: false,
+            kind: crate::IndirectFrameKind::Data,
+        }
+    );
+    assert_eq!(
+        parent.mac.tx_history()[0].payload.as_slice(),
+        &data[..data_len]
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn cancelling_only_indirect_rejoin_response_disarms_frame_pending() {
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+
+    assert_eq!(
+        block_on(parent.send_rejoin_response(ORIGIN, ORIGIN_IEEE, ORIGIN, 0, false, false,)),
+        Ok(RejoinResponseDelivery::Indirect)
+    );
+    let pending_updates = parent.mac.indirect_pending_history().len();
+
+    assert_eq!(parent.cancel_indirect_rejoin_response(ORIGIN), Ok(true));
+    assert!(!parent.indirect_queue().has_pending(ORIGIN));
+    assert_eq!(
+        parent.mac.indirect_pending_history().len(),
+        pending_updates + 1
+    );
+    assert_eq!(
+        parent.mac.indirect_pending_history().last(),
+        Some(&(MacAddress::Short(PAN, ORIGIN), false))
+    );
+
+    assert_eq!(parent.cancel_indirect_rejoin_response(ORIGIN), Ok(false));
+    assert_eq!(
+        parent.mac.indirect_pending_history().len(),
+        pending_updates + 1,
+        "a no-op cancellation must not touch MAC state"
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn failed_frame_pending_disarm_does_not_restore_cancelled_rejoin_response() {
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+
+    assert_eq!(
+        block_on(parent.send_rejoin_response(ORIGIN, ORIGIN_IEEE, ORIGIN, 0, false, false,)),
+        Ok(RejoinResponseDelivery::Indirect)
+    );
+    let child = MacAddress::Short(PAN, ORIGIN);
+    let mut saturated = false;
+    for _ in 0..32 {
+        match parent.mac.set_indirect_data_pending(child, true) {
+            Ok(()) => {}
+            Err(zigbee_mac::MacError::TransactionOverflow) => {
+                saturated = true;
+                break;
+            }
+            Err(error) => panic!("unexpected mock failure: {error:?}"),
+        }
+    }
+    assert!(saturated, "the mock pending-state log must be bounded");
+
+    assert_eq!(
+        parent.cancel_indirect_rejoin_response(ORIGIN),
+        Err(zigbee_mac::MacError::TransactionOverflow)
+    );
+    assert!(!parent.has_pending_indirect_kind(ORIGIN, crate::IndirectFrameKind::RejoinResponse));
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn conflicting_sleepy_rejoin_response_is_sent_directly() {
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: false,
+        security_capable: true,
+        allocate_address: true,
+    };
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    parent.nib.permit_joining = true;
+    parent.update_neighbor_address(ORIGIN, [0xEE; 8]);
+    let assigned = parent
+        .handle_child_rejoin(ORIGIN, ORIGIN_IEEE, capability.to_byte(), false)
+        .expect("the child is admitted");
+    assert_ne!(assigned, ORIGIN, "the old address was already occupied");
+
+    assert_eq!(
+        block_on(parent.send_rejoin_response(ORIGIN, ORIGIN_IEEE, assigned, 0, false, false,)),
+        Ok(RejoinResponseDelivery::Direct)
+    );
+    assert!(!parent.indirect_queue().has_pending(ORIGIN));
+    let record = &parent.mac.tx_history()[0];
+    assert!(!record.indirect);
+    assert_eq!(tx_short_dst(record), Some(ORIGIN));
+    let bytes = record.payload.as_slice();
+    let (header, consumed) = NwkHeader::parse(bytes).expect("the response parses");
+    assert_eq!(header.dst_addr, ORIGIN);
+    assert_eq!(header.dst_ieee, Some(ORIGIN_IEEE));
+    // R22 §3.4.7.2: the parent's own IEEE address is in the header.
+    assert!(header.frame_control.src_ieee_present);
+    assert_eq!(header.src_addr, OUR_ADDR);
+    assert_eq!(header.src_ieee, Some(parent.nib.ieee_address));
+    assert_eq!(header.radius, 1);
+    assert!(!header.frame_control.security);
+    assert_eq!(
+        &bytes[consumed..],
+        &[
+            NwkCommandId::RejoinResponse as u8,
+            assigned.0 as u8,
+            (assigned.0 >> 8) as u8,
+            0,
+        ]
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn rejected_rejoin_type_change_preserves_the_existing_child() {
+    let end_device = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: false,
+        security_capable: true,
+        allocate_address: true,
+    };
+    let router = CapabilityInfo {
+        device_type_ffd: true,
+        mains_powered: true,
+        rx_on_when_idle: true,
+        security_capable: true,
+        allocate_address: true,
+    };
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    parent.nib.permit_joining = true;
+    let child = parent
+        .handle_child_association(ORIGIN_IEEE, end_device.to_byte())
+        .unwrap();
+    assert!(parent.authorize_child(child));
+    parent.nib.permit_joining = false;
+
+    assert_eq!(
+        parent.handle_child_rejoin(child, ORIGIN_IEEE, router.to_byte(), false),
+        Err(NwkStatus::NotPermitted)
+    );
+    let entry = parent.neighbors.find_by_ieee(&ORIGIN_IEEE).unwrap();
+    assert_eq!(entry.network_address, child);
+    assert_eq!(
+        entry.device_type,
+        crate::neighbor::NeighborDeviceType::EndDevice
+    );
+    assert_eq!(entry.relationship, crate::neighbor::Relationship::Child);
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn announced_sibling_association_reuses_one_neighbor_entry() {
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: false,
+        security_capable: true,
+        allocate_address: true,
+    };
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    parent.nib.permit_joining = true;
+    parent.update_neighbor_address(ORIGIN, ORIGIN_IEEE);
+    assert_eq!(parent.neighbors.len(), 1);
+
+    let child = parent
+        .handle_child_association(ORIGIN_IEEE, capability.to_byte())
+        .unwrap();
+    assert_eq!(child, ORIGIN);
+    assert_eq!(parent.neighbors.len(), 1);
+    let entry = parent.neighbors.find_by_ieee(&ORIGIN_IEEE).unwrap();
+    assert_eq!(
+        entry.relationship,
+        crate::neighbor::Relationship::UnauthenticatedChild
+    );
+    assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), Some(ORIGIN));
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn repeated_association_requires_fresh_network_key_proof() {
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: false,
+        security_capable: true,
+        allocate_address: true,
+    };
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    parent.nib.permit_joining = true;
+    let child = parent
+        .handle_child_association(ORIGIN_IEEE, capability.to_byte())
+        .unwrap();
+    assert!(parent.authorize_child(child));
+    assert!(parent.indirect.enqueue(child, &[0xAA]));
+    parent.routing.update_route(child, child, 1).unwrap();
+    parent
+        .security_mut()
+        .commit_frame_counter_for_key(&ORIGIN_IEEE, 0, 100);
+    assert!(
+        !parent
+            .security()
+            .check_frame_counter_for_key(&ORIGIN_IEEE, 0, 0)
+    );
+
+    assert_eq!(
+        parent.handle_child_association(ORIGIN_IEEE, capability.to_byte()),
+        Ok(child)
+    );
+    assert!(!parent.child_is_authorized(&ORIGIN_IEEE));
+    assert!(!parent.indirect.has_pending(child));
+    assert!(parent.routing.get_entry(child).is_none());
+    assert!(
+        parent
+            .security()
+            .check_frame_counter_for_key(&ORIGIN_IEEE, 0, 0)
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn announced_sibling_can_perform_a_secured_rejoin() {
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: false,
+        security_capable: true,
+        allocate_address: true,
+    };
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    parent.update_neighbor_address(ORIGIN, ORIGIN_IEEE);
+
+    assert_eq!(
+        parent.handle_child_rejoin(ORIGIN, ORIGIN_IEEE, capability.to_byte(), true),
+        Ok(ORIGIN)
+    );
+    assert_eq!(parent.neighbors.len(), 1);
+    let entry = parent.neighbors.find_by_ieee(&ORIGIN_IEEE).unwrap();
+    assert_eq!(entry.relationship, crate::neighbor::Relationship::Child);
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn unsecured_child_rejoin_clears_stale_replay_state() {
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: false,
+        security_capable: true,
+        allocate_address: true,
+    };
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    parent.nib.permit_joining = true;
+    let child = parent
+        .handle_child_association(ORIGIN_IEEE, capability.to_byte())
+        .unwrap();
+    parent
+        .security_mut()
+        .commit_frame_counter_for_key(&ORIGIN_IEEE, 0, 100);
+
+    assert_eq!(
+        parent.handle_child_rejoin(child, ORIGIN_IEEE, capability.to_byte(), false),
+        Ok(child)
+    );
+    assert!(
+        parent
+            .security()
+            .check_frame_counter_for_key(&ORIGIN_IEEE, 0, 0)
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn secured_child_rejoin_preserves_authenticated_replay_state() {
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: false,
+        security_capable: true,
+        allocate_address: true,
+    };
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    parent.update_neighbor_address(ORIGIN, ORIGIN_IEEE);
+    parent
+        .security_mut()
+        .commit_frame_counter_for_key(&ORIGIN_IEEE, 0, 100);
+
+    assert_eq!(
+        parent.handle_child_rejoin(ORIGIN, ORIGIN_IEEE, capability.to_byte(), true),
+        Ok(ORIGIN)
+    );
+    assert!(
+        !parent
+            .security()
+            .check_frame_counter_for_key(&ORIGIN_IEEE, 0, 1)
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn rejected_sleepy_rejoin_cannot_clear_another_childs_queue() {
+    const VICTIM_IEEE: [u8; 8] = [0xEE; 8];
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    parent.update_neighbor_address(ORIGIN, VICTIM_IEEE);
+    let victim = parent.neighbors.find_by_short_mut(ORIGIN).unwrap();
+    victim.relationship = crate::neighbor::Relationship::Child;
+    victim.rx_on_when_idle = false;
+    let mut queued = [0; MAX_NWK_FRAME];
+    let queued_len = encode(
+        &frame(NwkFrameType::Data, OUR_ADDR, ORIGIN),
+        &[0xAA, 0xBB],
+        &mut queued,
+    );
+    assert!(parent.indirect.enqueue(ORIGIN, &queued[..queued_len]));
+
+    assert_eq!(
+        block_on(parent.send_rejoin_response(
+            ORIGIN,
+            ORIGIN_IEEE,
+            ShortAddress(0xFFFF),
+            0x02,
+            false,
+            false,
+        )),
+        Ok(RejoinResponseDelivery::Direct)
+    );
+    assert_eq!(
+        parent.indirect.peek(ORIGIN).unwrap().as_slice(),
+        &queued[..queued_len]
+    );
+
+    let outcome = block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN)))
+        .expect("the victim's queued frame is still deliverable");
+    assert_eq!(
+        outcome,
+        crate::ChildPollOutcome::Delivered {
+            child: ORIGIN,
+            more_pending: false,
+            kind: crate::IndirectFrameKind::Data,
+        }
+    );
+    assert_eq!(
+        parent.mac.tx_history()[1].payload.as_slice(),
+        &queued[..queued_len]
+    );
+}
+
+/// `adaptive-indirect`: a child that long-polls every 30 s finds a frame
+/// queued right after its poll still waiting at the next one (the
+/// default 8 s lifetime would have dropped it), and an unretrieved frame
+/// is still released once the learned hold has passed.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn a_long_polling_child_keeps_its_frame_until_the_next_poll() {
+    use zigbee_mac::PlatformServices;
+
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    parent.update_neighbor_address(ORIGIN, ORIGIN_IEEE);
+    let child = parent.neighbors.find_by_short_mut(ORIGIN).unwrap();
+    child.relationship = crate::neighbor::Relationship::Child;
+    child.rx_on_when_idle = false;
+    let poll = |parent: &mut NwkLayer<MockMac>| {
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))).unwrap()
+    };
+    assert_eq!(
+        parent.sleepy_child_hold_secs(ORIGIN),
+        Some(crate::poll_estimate::DEFAULT_HOLD_SECS)
+    );
+    assert_eq!(parent.sleepy_child_hold_secs(OUR_ADDR), None);
+    assert_eq!(poll(&mut parent), crate::ChildPollOutcome::NoData);
+    block_on(parent.mac.delay_micros(30_000_000));
+    assert_eq!(poll(&mut parent), crate::ChildPollOutcome::NoData);
+    assert_eq!(parent.sleepy_child_hold_secs(ORIGIN), Some(38));
+
+    block_on(parent.nlde_data_request(ORIGIN, 1, &[0xAA], false, false)).unwrap();
+    for _ in 0..30 {
+        assert!(parent.indirect.age().is_empty());
+    }
+    assert_eq!(
+        poll(&mut parent),
+        crate::ChildPollOutcome::Delivered {
+            child: ORIGIN,
+            more_pending: false,
+            kind: crate::IndirectFrameKind::Data,
+        }
+    );
+
+    block_on(parent.nlde_data_request(ORIGIN, 1, &[0xBB], false, false)).unwrap();
+    for _ in 0..37 {
+        assert!(parent.indirect.age().is_empty());
+    }
+    assert_eq!(parent.indirect.age().as_slice(), &[ORIGIN]);
+    assert!(!parent.indirect.has_pending(ORIGIN));
+}
+
+/// `adaptive-indirect` after a parent reboot: nothing is known of a
+/// restored sleepy child's polling, so its frames are held up to its End
+/// Device Timeout (capped at 64 s) until it is heard to long-poll again.
+/// A frame queued right after the restore (an NCP host's Leave, say)
+/// waits for the child's 30 s poll instead of expiring after 8 s.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn a_restored_sleepy_child_keeps_its_frame_until_its_next_long_poll() {
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    assert!(parent.restore_child(ORIGIN_IEEE, ORIGIN, false, true, false, 14));
+    assert!(parent.restore_child(RESTORED_CHILD_IEEE, RESTORED_CHILD, true, true, true, 8));
+    assert_eq!(
+        parent.sleepy_child_hold_secs(ORIGIN),
+        Some(crate::poll_estimate::MAX_HOLD_SECS)
+    );
+    assert_eq!(parent.sleepy_child_hold_secs(RESTORED_CHILD), None, "rx-on");
+    // A short End Device Timeout bounds the seed (enum 0 = 10 s).
+    assert!(parent.restore_child([0x5A; 8], ShortAddress(0x0501), false, true, false, 0));
+    assert_eq!(
+        parent.sleepy_child_hold_secs(ShortAddress(0x0501)),
+        Some(10)
+    );
+
+    block_on(parent.nlde_data_request(ORIGIN, 1, &[0xAA], false, false)).unwrap();
+    for _ in 0..30 {
+        assert!(parent.indirect.age().is_empty());
+    }
+    assert_eq!(
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))).unwrap(),
+        crate::ChildPollOutcome::Delivered {
+            child: ORIGIN,
+            more_pending: false,
+            kind: crate::IndirectFrameKind::Data,
+        }
+    );
+}
+
+/// A frame queued after the parent's auto-ACK told the polling child "no
+/// data" (Frame Pending = 0) is not sent in reply to that poll — the
+/// child has turned its receiver off, its radio would acknowledge the
+/// frame and its stack drop it (an ESP32-C6 lost its first Confirm-Key
+/// and every End Device Timeout Response this way). It goes out at the
+/// next poll, whose ACK carries Frame Pending.
+#[test]
+#[cfg(feature = "router")]
+fn a_poll_acked_without_frame_pending_leaves_the_frame_for_the_next_poll() {
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    parent.update_neighbor_address(ORIGIN, ORIGIN_IEEE);
+    let child = parent.neighbors.find_by_short_mut(ORIGIN).unwrap();
+    child.relationship = crate::neighbor::Relationship::Child;
+    child.rx_on_when_idle = false;
+    block_on(parent.nlde_data_request(ORIGIN, 1, &[0xAA], false, false)).unwrap();
+
+    let stale_poll = crate::ChildPoll {
+        source: MacAddress::Short(PAN, ORIGIN),
+        acked_without_frame_pending: true,
+        ack_frame_pending: Some(false),
+    };
+    assert_eq!(
+        block_on(parent.service_child_data_request(stale_poll)).unwrap(),
+        crate::ChildPollOutcome::NoData
+    );
+    assert!(parent.mac.tx_history().is_empty());
+    assert!(parent.indirect.has_pending(ORIGIN));
+    assert_ne!(
+        parent.mac.indirect_pending_history().last(),
+        Some(&(MacAddress::Short(PAN, ORIGIN), false)),
+        "Frame Pending stays armed for the next poll"
+    );
+
+    assert_eq!(
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))).unwrap(),
+        crate::ChildPollOutcome::Delivered {
+            child: ORIGIN,
+            more_pending: false,
+            kind: crate::IndirectFrameKind::Data,
+        }
+    );
+    assert_eq!(tx_frame(&parent.mac.tx_history()[0]).1, 0xAA);
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn indirect_delivery_advertises_each_additional_queued_frame() {
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    parent.update_neighbor_address(ORIGIN, ORIGIN_IEEE);
+    let child = parent.neighbors.find_by_short_mut(ORIGIN).unwrap();
+    child.relationship = crate::neighbor::Relationship::Child;
+    child.rx_on_when_idle = false;
+    block_on(parent.nlde_data_request(ORIGIN, 1, &[0xAA], false, false)).unwrap();
+    block_on(parent.nlde_data_request(ORIGIN, 1, &[0xBB], false, false)).unwrap();
+
+    assert_eq!(
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))).unwrap(),
+        crate::ChildPollOutcome::Delivered {
+            child: ORIGIN,
+            more_pending: true,
+            kind: crate::IndirectFrameKind::Data,
+        }
+    );
+    assert_eq!(tx_frame(&parent.mac.tx_history()[0]).1, 0xAA);
+    assert!(parent.mac.tx_history()[0].frame_pending);
+
+    assert_eq!(
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))).unwrap(),
+        crate::ChildPollOutcome::Delivered {
+            child: ORIGIN,
+            more_pending: false,
+            kind: crate::IndirectFrameKind::Data,
+        }
+    );
+    assert_eq!(tx_frame(&parent.mac.tx_history()[1]).1, 0xBB);
+    assert!(!parent.mac.tx_history()[1].frame_pending);
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn secured_rejoin_response_matches_the_requests_security_state() {
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: true,
+        security_capable: true,
+        allocate_address: true,
+    };
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    let assigned = parent
+        .handle_child_rejoin(ORIGIN, ORIGIN_IEEE, capability.to_byte(), true)
+        .unwrap();
+
+    assert_eq!(
+        block_on(parent.send_rejoin_response(ORIGIN, ORIGIN_IEEE, assigned, 0, true, true,)),
+        Ok(RejoinResponseDelivery::Direct)
+    );
+    let recorded = recorded_frame(&parent, 0);
+    let (header, _, payload) = decrypt_recorded(&recorded);
+    assert!(header.frame_control.security);
+    assert_eq!(header.dst_addr, ORIGIN);
+    assert_eq!(header.dst_ieee, Some(ORIGIN_IEEE));
+    assert!(header.frame_control.src_ieee_present);
+    assert_eq!(header.src_ieee, Some(RELAY_IEEE));
+    assert_eq!(header.radius, 1);
+    assert_eq!(
+        payload.as_slice(),
+        &[
+            NwkCommandId::RejoinResponse as u8,
+            assigned.0 as u8,
+            (assigned.0 >> 8) as u8,
+            0,
+        ]
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn matching_nwk_security_proof_authorizes_a_provisional_child() {
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: true,
+        security_capable: true,
+        allocate_address: true,
+    };
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    parent.nib.permit_joining = true;
+    let child = parent
+        .handle_child_association(ORIGIN_IEEE, capability.to_byte())
+        .unwrap();
+    assert!(!parent.child_is_authorized(&ORIGIN_IEEE));
+
+    let mut unsecured = [0u8; 128];
+    let unsecured_len = encode(
+        &frame(NwkFrameType::Data, child, OUR_ADDR),
+        &[0x55],
+        &mut unsecured,
+    );
+    assert!(
+        block_on(parent.process_incoming_nwk_frame_from(
+            &unsecured[..unsecured_len],
+            42,
+            Some(child),
+        ))
+        .is_none()
+    );
+    assert!(!parent.child_is_authorized(&ORIGIN_IEEE));
+
+    let mut sender = secured_node(DeviceType::EndDevice, child, ORIGIN_IEEE);
+    let header = NwkHeader {
+        frame_control: NwkFrameControl {
+            frame_type: NwkFrameType::Data as u8,
+            protocol_version: 0x02,
+            discover_route: 0,
+            multicast: false,
+            security: true,
+            source_route: false,
+            dst_ieee_present: false,
+            src_ieee_present: false,
+            end_device_initiator: true,
+        },
+        dst_addr: OUR_ADDR,
+        src_addr: child,
+        radius: 1,
+        seq_number: 1,
+        dst_ieee: None,
+        src_ieee: None,
+        multicast_control: None,
+        source_route: None,
+    };
+    let mut frame = [0u8; 128];
+    let len = sender
+        .build_nwk_frame(&header, &[0xAA], &mut frame)
+        .unwrap();
+
+    assert!(matches!(
+        block_on(parent.process_incoming_nwk_frame_from(&frame[..len], 42, Some(child),)),
+        Some(NwkIndication::Owned(_))
+    ));
+    assert!(parent.child_is_authorized(&ORIGIN_IEEE));
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn unauthenticated_child_timeout_clears_routes_and_pending_data() {
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: false,
+        rx_on_when_idle: false,
+        security_capable: true,
+        allocate_address: true,
+    };
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    parent.nib.permit_joining = true;
+    let child = parent
+        .handle_child_association(ORIGIN_IEEE, capability.to_byte())
+        .unwrap();
+    parent.routing.update_route(child, child, 1).unwrap();
+    parent.enqueue_indirect_for_child(child, &[0xAA]).unwrap();
+
+    parent.tick_router_maintenance(10);
+
+    assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), None);
+    assert!(!parent.indirect_queue().has_pending(child));
+    assert!(parent.routing.get_entry(child).is_none());
+    assert_eq!(
+        parent.mac.indirect_pending_history().last(),
+        Some(&(MacAddress::Short(PAN, child), false))
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn an_unauthenticated_child_announced_elsewhere_is_dropped_at_once() {
+    // STM32WB55 field case: the joiner missed our late imm-ACKs, joined
+    // through another parent and announced itself there, while its MAC
+    // had still acknowledged our Association Response. The provisional
+    // child under our address must not linger for the timeout.
+    for rx_on_when_idle in [true, false] {
+        let capability = CapabilityInfo {
+            device_type_ffd: rx_on_when_idle,
+            mains_powered: rx_on_when_idle,
+            rx_on_when_idle,
+            security_capable: true,
+            allocate_address: true,
+        };
+        let mut parent = node(DeviceType::Router, OUR_ADDR);
+        parent.nib.permit_joining = true;
+        let stale = parent
+            .handle_child_association(ORIGIN_IEEE, capability.to_byte())
+            .unwrap();
+        parent.routing.update_route(stale, stale, 1).unwrap();
+        parent.routing.update_route(FAR, stale, 2).unwrap();
+        if !rx_on_when_idle {
+            parent.enqueue_indirect_for_child(stale, &[0xAA]).unwrap();
+        }
+        let elsewhere = ShortAddress(if stale.0 == 0x4321 { 0x4322 } else { 0x4321 });
+
+        parent.note_announced_address(elsewhere, ORIGIN_IEEE);
+
+        assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), None);
+        assert!(parent.neighbors.find_by_short(stale).is_none());
+        assert!(!parent.indirect_queue().has_pending(stale));
+        assert!(parent.routing.get_entry(stale).is_none());
+        assert_eq!(parent.routing.next_hop(FAR), None);
+        assert_eq!(parent.find_short_by_ieee(&ORIGIN_IEEE), Some(elsewhere));
+        assert_eq!(
+            parent.mac.indirect_pending_history().last(),
+            Some(&(MacAddress::Short(PAN, stale), false))
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn stochastic_child_addresses_are_always_allocated_unicast_values() {
+    let mut parent = node(DeviceType::Router, OUR_ADDR);
+    for seed in 0..=u16::MAX {
+        let ieee = [seed as u8, (seed >> 8) as u8, 1, 2, 3, 4, 5, 6];
+        let address = parent.assign_child_address(&ieee);
+        assert!(
+            (0x0001..=0xFFF7).contains(&address.0),
+            "assigned reserved address 0x{:04X}",
+            address.0
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn tagged_key_forwarding_waits_for_activation_commit_and_retries_with_fresh_counters() {
+    let mut parent = parent_with_sleepy_child();
+    block_on(parent.send_network_key_update_to_child(ORIGIN, &[0xCA, 0xFE], KEY_SEQ + 1)).unwrap();
+    let kind = crate::IndirectFrameKind::NetworkKeyUpdate(KEY_SEQ + 1);
+    assert!(parent.has_pending_indirect_kind(ORIGIN, kind));
+    assert!(parent.mac.tx_history().is_empty());
+    assert!(parent.security.stage_network_key([0x42; 16], KEY_SEQ + 1));
+    let incoming = frame_with_network_key(
+        &frame(NwkFrameType::Data, ORIGIN, OUR_ADDR),
+        &[0x01],
+        [0x42; 16],
+        KEY_SEQ + 1,
+        10,
+    );
+    parent.set_lifecycle_persistence_enabled(true);
+    assert!(block_on(parent.process_incoming_nwk_frame(&incoming, 42)).is_some());
+    assert_eq!(
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))),
+        Err(zigbee_mac::MacError::SecurityError)
+    );
+    assert!(parent.has_pending_indirect_kind(ORIGIN, kind));
+    assert!(parent.mac.tx_history().is_empty());
+    block_on(parent.complete_lifecycle_persistence());
+    parent.mac.set_tx_failures(1);
+    assert!(block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))).is_err());
+    assert!(parent.has_pending_indirect_kind(ORIGIN, kind));
+    let next_counter = parent.nib.outgoing_frame_counter;
+    assert_eq!(
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))),
+        Ok(crate::ChildPollOutcome::Delivered {
+            child: ORIGIN,
+            more_pending: false,
+            kind
+        })
+    );
+    let transmitted = recorded_frame(&parent, parent.mac.tx_history().len() - 1);
+    let (header, aux, payload) = decrypt_recorded_with_key(&transmitted, &[0x42; 16]);
+    assert_eq!(header.src_addr, OUR_ADDR);
+    assert_eq!(header.dst_addr, ORIGIN);
+    assert_eq!(aux.source_address, RELAY_IEEE);
+    assert_eq!(aux.key_seq_number, KEY_SEQ + 1);
+    assert_eq!(aux.frame_counter, next_counter);
+    assert_eq!(payload.as_slice(), &[0xCA, 0xFE]);
+    assert!(!parent.has_pending_indirect_kind(ORIGIN, kind));
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn tagged_key_forwarding_rejects_provisional_children_without_consuming_counters() {
+    let mut parent = parent_with_sleepy_child();
+    parent
+        .neighbors
+        .find_by_short_mut(ORIGIN)
+        .unwrap()
+        .relationship = crate::neighbor::Relationship::UnauthenticatedChild;
+    let counter = parent.nib.outgoing_frame_counter;
+    assert_eq!(
+        block_on(parent.send_network_key_update_to_child(ORIGIN, &[0xCA], KEY_SEQ + 1)).err(),
+        Some(NwkStatus::UnknownDevice)
+    );
+    assert_eq!(parent.nib.outgoing_frame_counter, counter);
+    assert!(!parent.indirect_queue().has_pending(ORIGIN));
+    assert!(parent.mac.tx_history().is_empty());
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn indirect_counter_exhaustion_never_sends_queued_ciphertext() {
+    let mut parent = parent_with_sleepy_child();
+    block_on(parent.nlde_data_request(ORIGIN, 1, &[0xCA], true, false)).unwrap();
+    let next = parent.nib.outgoing_frame_counter;
+    assert!(parent.nib.set_frame_counter_reservation(next, next));
+    assert_eq!(
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))),
+        Err(zigbee_mac::MacError::SecurityError)
+    );
+    assert!(parent.indirect_queue().has_pending(ORIGIN));
+    assert!(parent.mac.tx_history().is_empty());
+    assert!(parent.nib.set_frame_counter_reservation(next, next + 1));
+    block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))).unwrap();
+    assert_eq!(
+        decrypt_recorded(&recorded_frame(&parent, 0))
+            .1
+            .frame_counter,
+        next
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn indirect_dequeue_resecures_previous_key_with_current_reserved_counter() {
+    for (previous, current) in [(KEY_SEQ, KEY_SEQ + 1), (255, 0)] {
+        let mut parent = parent_with_sleepy_child();
+        parent.security.set_network_key(NETWORK_KEY, previous);
+        parent.nib.active_key_seq_number = previous;
+        block_on(parent.nlde_data_request(ORIGIN, 5, &[0xCA, 0xFE], true, false)).unwrap();
+        let queued = parent.indirect.peek(ORIGIN).unwrap();
+        let (_, header_len) = NwkHeader::parse(queued.as_slice()).unwrap();
+        let (_, old_aux, _) = decrypt_recorded(queued.as_slice());
+        assert_eq!(old_aux.key_seq_number, previous);
+        assert!(parent.mac.tx_history().is_empty());
+
+        // A failed attempt before rotation must not pin the next poll
+        // to old ciphertext or reuse that attempt's reserved counter.
+        parent
+            .security
+            .commit_frame_counter_for_key(&RELAY_IEEE, previous, u32::MAX - 1);
+        parent.mac.set_tx_failures(1);
+        assert_eq!(
+            block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))),
+            Err(zigbee_mac::MacError::NoAck)
+        );
+        assert_eq!(parent.nib.outgoing_frame_counter, old_aux.frame_counter + 2);
+        assert_eq!(
+            parent.indirect.peek(ORIGIN).unwrap().as_slice(),
+            queued.as_slice()
+        );
+        assert!(parent.mac.tx_history().is_empty());
+
+        assert!(parent.security.stage_network_key([0x42; 16], current));
+        assert!(parent.switch_active_network_key(current));
+        assert!(
+            parent
+                .nib
+                .set_frame_counter_reservation(RESERVED_FLOOR, RESERVED_FLOOR + 2)
+        );
+        assert_eq!(
+            block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))),
+            Ok(crate::ChildPollOutcome::Delivered {
+                child: ORIGIN,
+                more_pending: false,
+                kind: crate::IndirectFrameKind::Data,
+            })
+        );
+
+        let transmitted = recorded_frame(&parent, 0);
+        let (_, aux, payload) = decrypt_recorded_with_key(&transmitted, &[0x42; 16]);
+        assert_eq!(&transmitted[..header_len], &queued.as_slice()[..header_len]);
+        assert_eq!(aux.source_address, RELAY_IEEE);
+        assert_eq!(aux.key_seq_number, current);
+        assert_eq!(aux.frame_counter, RESERVED_FLOOR);
+        assert_eq!(payload.as_slice(), &[0xCA, 0xFE]);
+        assert_eq!(parent.nib.outgoing_frame_counter, RESERVED_FLOOR + 1);
+        assert!(!parent.indirect.has_pending(ORIGIN));
+        assert_eq!(
+            parent.security.secondary_key().unwrap().seq_number,
+            previous
+        );
+        assert_eq!(parent.rx_security_stats().secured_frames, 0);
+        assert!(
+            parent
+                .security
+                .check_frame_counter_for_key(&RELAY_IEEE, current, 0)
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn indirect_activation_abort_keeps_queue_and_replay_uncommitted_until_retry() {
+    let mut parent = parent_with_sleepy_child();
+    block_on(parent.nlde_data_request(ORIGIN, 1, &[0xCA], true, false)).unwrap();
+    let queued = parent.indirect.peek(ORIGIN).unwrap();
+    let outgoing = parent.nib.outgoing_frame_counter;
+    assert!(parent.security.stage_network_key([0x42; 16], KEY_SEQ + 1));
+    let incoming = frame_with_network_key(
+        &frame(NwkFrameType::Data, ORIGIN, OUR_ADDR),
+        &[0x01],
+        [0x42; 16],
+        KEY_SEQ + 1,
+        10,
+    );
+    parent.set_lifecycle_persistence_enabled(true);
+    assert!(block_on(parent.process_incoming_nwk_frame(&incoming, 42)).is_some());
+    assert_eq!(
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))),
+        Err(zigbee_mac::MacError::SecurityError)
+    );
+    parent.abort_lifecycle_persistence();
+    block_on(parent.complete_lifecycle_persistence());
+    // Neither an empty completion, a duplicate Switch-Key, nor toggling
+    // the NIB policy flag may expose previously encrypted queued traffic.
+    assert!(parent.switch_active_network_key(KEY_SEQ + 1));
+    parent.nib.security_enabled = false;
+    assert_eq!(
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))),
+        Err(zigbee_mac::MacError::SecurityError)
+    );
+    assert_eq!(
+        parent.indirect.peek(ORIGIN).unwrap().as_slice(),
+        queued.as_slice()
+    );
+    assert!(parent.mac.tx_history().is_empty());
+    assert_eq!(parent.nib.outgoing_frame_counter, outgoing);
+    assert!(
+        parent
+            .security
+            .check_frame_counter_for_key(&ORIGIN_IEEE, KEY_SEQ + 1, 10)
+    );
+
+    parent.nib.security_enabled = true;
+    parent.set_lifecycle_persistence_enabled(true);
+    assert!(block_on(parent.process_incoming_nwk_frame(&incoming, 42)).is_some());
+    block_on(parent.complete_lifecycle_persistence());
+    assert!(
+        !parent
+            .security
+            .check_frame_counter_for_key(&ORIGIN_IEEE, KEY_SEQ + 1, 10)
+    );
+    block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))).unwrap();
+    let (_, aux, payload) = decrypt_recorded_with_key(&recorded_frame(&parent, 0), &[0x42; 16]);
+    assert_eq!(aux.key_seq_number, KEY_SEQ + 1);
+    assert_eq!(aux.frame_counter, outgoing);
+    assert_eq!(payload.as_slice(), &[0xCA]);
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn indirect_refresh_failures_never_send_or_consume_queued_transaction() {
+    for fault in 0..5 {
+        let mut parent = parent_with_sleepy_child();
+        block_on(parent.nlde_data_request(ORIGIN, 1, &[0xCA], true, false)).unwrap();
+        let mut queued: heapless::Vec<u8, MAX_NWK_FRAME> =
+            heapless::Vec::from_slice(parent.indirect.peek(ORIGIN).unwrap().as_slice()).unwrap();
+        let outgoing = parent.nib.outgoing_frame_counter;
+        assert!(parent.security.stage_network_key([0x42; 16], KEY_SEQ + 1));
+        assert!(parent.switch_active_network_key(KEY_SEQ + 1));
+        match fault {
+            0 => *queued.last_mut().unwrap() ^= 0x80, // Corrupt MIC.
+            1 => {
+                // Next update evicts the retained old decrypting key.
+                assert!(parent.security.stage_network_key([0x63; 16], KEY_SEQ + 2));
+            }
+            2 => {
+                parent.security.clear_network_keys();
+                parent.nib.security_enabled = false;
+            }
+            3 => parent.nib.active_key_seq_number = KEY_SEQ, // Inconsistent key/NIB.
+            _ => queued.truncate(7),                         // Malformed NWK header.
+        }
+        parent.indirect.complete_one(ORIGIN).unwrap();
+        parent.enqueue_indirect_for_child(ORIGIN, &queued).unwrap();
+        assert_eq!(
+            block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))),
+            Err(zigbee_mac::MacError::SecurityError),
+            "fault {fault}"
+        );
+        assert_eq!(
+            parent.indirect.peek(ORIGIN).unwrap().as_slice(),
+            queued.as_slice()
+        );
+        assert_eq!(parent.nib.outgoing_frame_counter, outgoing);
+        assert!(parent.mac.tx_history().is_empty());
+        assert_eq!(parent.rx_security_stats().secured_frames, 0);
+        assert_eq!(
+            parent.mac.indirect_pending_history().last(),
+            Some(&(MacAddress::Short(PAN, ORIGIN), true))
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn indirect_refresh_preserves_extended_header_source_route_and_payload() {
+    let mut parent = parent_with_sleepy_child();
+    let mut header = frame(NwkFrameType::Data, FAR, ORIGIN);
+    header.frame_control.security = true;
+    header.frame_control.src_ieee_present = true;
+    header.frame_control.dst_ieee_present = true;
+    header.frame_control.source_route = true;
+    header.src_ieee = Some(DEST_IEEE);
+    header.dst_ieee = Some(ORIGIN_IEEE);
+    header.source_route = Some(crate::frames::SourceRoute {
+        relay_count: 16,
+        relay_index: 0,
+        relay_list: heapless::Vec::from_slice(&[OUR_ADDR; 16]).unwrap(),
+    });
+    let mut queued = [0; MAX_NWK_FRAME];
+    let len = parent
+        .build_nwk_frame(&header, &[0xCA; 32], &mut queued)
+        .unwrap();
+    let (_, header_len) = NwkHeader::parse(&queued[..len]).unwrap();
+    parent
+        .enqueue_indirect_for_child(ORIGIN, &queued[..len])
+        .unwrap();
+    assert!(parent.security.stage_network_key([0x42; 16], KEY_SEQ + 1));
+    assert!(parent.switch_active_network_key(KEY_SEQ + 1));
+    // An already-secured transaction stays secured even if the policy
+    // flag changes after it was enqueued.
+    parent.nib.security_enabled = false;
+    block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))).unwrap();
+    let transmitted = recorded_frame(&parent, 0);
+    assert_eq!(&transmitted[..header_len], &queued[..header_len]);
+    let (_, aux, payload) = decrypt_recorded_with_key(&transmitted, &[0x42; 16]);
+    assert_eq!(aux.key_seq_number, KEY_SEQ + 1);
+    assert_eq!(aux.source_address, RELAY_IEEE);
+    assert_eq!(payload.as_slice(), &[0xCA; 32]);
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn ed_timeout_request_from_an_authenticated_child_is_accepted_and_answered_indirectly() {
+    let mut parent = parent_with_sleepy_child();
+    let request = ed_timeout_request_on_air(OUR_ADDR, true, ORIGIN_IEEE, ORIGIN_IEEE, 14, 0);
+
+    assert!(block_on(parent.process_incoming_nwk_frame_from(&request, 42, Some(ORIGIN))).is_none());
+    assert_eq!(
+        parent.take_command_outcome(),
+        Some(NwkCommandOutcome::EndDeviceTimeoutRequest {
+            src: ORIGIN,
+            ieee: ORIGIN_IEEE,
+            requested_timeout: 14,
+        })
+    );
+
+    block_on(parent.respond_to_end_device_timeout_request(ORIGIN, ORIGIN_IEEE, 14))
+        .expect("the response is queued");
+
+    // The accepted timeout is recorded and the deadline re-armed to it.
+    let entry = parent.neighbor_table().find_by_short(ORIGIN).unwrap();
+    assert_eq!(entry.end_device_timeout, 14);
+    assert_eq!(
+        entry.keepalive_remaining_secs,
+        crate::frames::ed_timeout_enum_to_seconds(14).unwrap()
+    );
+
+    // A sleepy child receives the response indirectly on its next poll,
+    // through the parent queue with Frame Pending armed.
+    assert!(parent.indirect_queue().has_pending(ORIGIN));
+    assert_eq!(
+        parent.mac.indirect_pending_history().last(),
+        Some(&(MacAddress::Short(PAN, ORIGIN), true))
+    );
+    parent.mac.clear_tx_history();
+    let outcome = block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN)))
+        .expect("the poll delivers the response");
+    assert!(matches!(outcome, crate::ChildPollOutcome::Delivered { .. }));
+
+    let record = &parent.mac.tx_history()[0];
+    assert!(record.indirect, "a sleepy child response is indirect");
+    let (header, _) = NwkHeader::parse(record.payload.as_slice()).expect("the response parses");
+    assert_eq!(header.dst_addr, ORIGIN);
+    assert_eq!(header.dst_ieee, Some(ORIGIN_IEEE));
+    // R22 §3.4.12.2: the issuing parent's IEEE address is mandatory.
+    assert!(header.frame_control.src_ieee_present);
+    assert_eq!(header.src_ieee, Some(parent.nib.ieee_address));
+    assert_eq!(
+        decrypted_command_body(record.payload.as_slice()).as_slice(),
+        &[
+            NwkCommandId::EdTimeoutResponse as u8,
+            crate::frames::ED_TIMEOUT_STATUS_SUCCESS,
+            crate::frames::PARENT_INFO_MASK,
+        ]
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn ed_timeout_request_rejects_reserved_byte_and_undefined_enum() {
+    // A fresh parent per frame keeps each request at frame counter zero
+    // without tripping the replay filter.
+    let mut reserved = parent_with_sleepy_child();
+    assert_ed_request_refused(
+        &mut reserved,
+        &ed_timeout_request_on_air(OUR_ADDR, true, ORIGIN_IEEE, ORIGIN_IEEE, 8, 0x01),
+    );
+
+    let mut undefined = parent_with_sleepy_child();
+    assert_ed_request_refused(
+        &mut undefined,
+        &ed_timeout_request_on_air(OUR_ADDR, true, ORIGIN_IEEE, ORIGIN_IEEE, 15, 0x00),
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn ed_timeout_request_rejects_a_spoofed_source_identity() {
+    // The auxiliary-header (authenticated) IEEE is the child's, but the
+    // NWK header claims a different one.
+    let mut parent = parent_with_sleepy_child();
+    assert_ed_request_refused(
+        &mut parent,
+        &ed_timeout_request_on_air(OUR_ADDR, true, DEST_IEEE, ORIGIN_IEEE, 8, 0x00),
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn ed_timeout_request_from_an_unknown_device_is_ignored() {
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    assert_ed_request_refused(
+        &mut parent,
+        &ed_timeout_request_on_air(OUR_ADDR, true, ORIGIN_IEEE, ORIGIN_IEEE, 8, 0x00),
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn ed_timeout_request_from_a_non_child_network_member_is_ignored() {
+    // ORIGIN is a known, authenticated network member — but a sibling, not
+    // a child of this parent. It must not be able to rewrite child state.
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    parent.update_neighbor_address(ORIGIN, ORIGIN_IEEE);
+    assert_ed_request_refused(
+        &mut parent,
+        &ed_timeout_request_on_air(OUR_ADDR, true, ORIGIN_IEEE, ORIGIN_IEEE, 8, 0x00),
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn an_unsupported_enum_is_refused_and_an_rx_on_child_is_answered_directly() {
+    // rx-on end-device child at ORIGIN.
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    parent.nib.permit_joining = true;
+    let capability = CapabilityInfo {
+        device_type_ffd: false,
+        mains_powered: true,
+        rx_on_when_idle: true,
+        security_capable: true,
+        allocate_address: true,
+    };
+    let assigned = parent
+        .handle_child_rejoin(ORIGIN, ORIGIN_IEEE, capability.to_byte(), true)
+        .expect("the child is admitted");
+    assert_eq!(assigned, ORIGIN);
+
+    // A value outside 0..=14 exercises the deterministic INCORRECT_VALUE
+    // fallback to the default enumeration.
+    block_on(parent.respond_to_end_device_timeout_request(ORIGIN, ORIGIN_IEEE, 15))
+        .expect("the refusal is transmitted");
+
+    let entry = parent.neighbor_table().find_by_short(ORIGIN).unwrap();
+    assert_eq!(
+        entry.end_device_timeout,
+        crate::frames::ED_TIMEOUT_ENUM_DEFAULT
+    );
+
+    // rx-on child → a direct response, nothing queued indirectly.
+    assert!(!parent.indirect_queue().has_pending(ORIGIN));
+    let record = &parent.mac.tx_history()[0];
+    assert!(!record.indirect, "an rx-on child response is direct");
+    assert_eq!(
+        decrypted_command_body(record.payload.as_slice()).as_slice(),
+        &[
+            NwkCommandId::EdTimeoutResponse as u8,
+            crate::frames::ED_TIMEOUT_STATUS_INCORRECT_VALUE,
+            crate::frames::PARENT_INFO_MASK,
+        ]
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn respond_to_ed_timeout_request_rejects_an_evicted_child() {
+    // If the child is gone by the async response step, no frame is sent.
+    let mut parent = parent_with_sleepy_child();
+    parent.remove_neighbor(ORIGIN);
+    assert_eq!(
+        block_on(parent.respond_to_end_device_timeout_request(ORIGIN, ORIGIN_IEEE, 8)),
+        Err(NwkStatus::UnknownDevice)
+    );
+    assert!(parent.mac.tx_history().is_empty());
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn a_mac_poll_refreshes_an_end_device_child_deadline() {
+    let mut parent = parent_with_sleepy_child();
+    let window = crate::frames::ed_timeout_enum_to_seconds(crate::frames::ED_TIMEOUT_ENUM_DEFAULT)
+        .unwrap() as u16;
+    // Age almost to the deadline without evicting.
+    assert!(parent.age_end_device_children(window - 2).is_empty());
+    // A MAC Data Poll is an advertised keepalive and re-arms the deadline.
+    let _ = block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN)));
+    assert_eq!(
+        parent
+            .neighbor_table()
+            .find_by_short(ORIGIN)
+            .unwrap()
+            .keepalive_remaining_secs,
+        crate::frames::ed_timeout_enum_to_seconds(crate::frames::ED_TIMEOUT_ENUM_DEFAULT).unwrap(),
+        "a MAC Data Poll re-arms the deadline"
+    );
+    // Without the poll this much aging would have evicted the child; it
+    // survives because the poll refreshed it.
+    assert!(parent.age_end_device_children(window - 1).is_empty());
+    assert!(parent.neighbor_table().find_by_short(ORIGIN).is_some());
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn end_device_children_age_out_and_are_cleaned_up() {
+    let mut parent = parent_with_sleepy_child();
+    // Queue an indirect frame so eviction has coupled state to clean.
+    parent.enqueue_indirect_for_child(ORIGIN, &[0xAB]).unwrap();
+    assert!(parent.indirect_queue().has_pending(ORIGIN));
+
+    // Age just short of the default deadline: still present.
+    let window = crate::frames::ed_timeout_enum_to_seconds(crate::frames::ED_TIMEOUT_ENUM_DEFAULT)
+        .unwrap() as u16;
+    // (The default enumeration's window fits in u16.)
+    let evicted = parent.age_end_device_children(window - 1);
+    assert!(evicted.is_empty());
+    assert!(parent.neighbor_table().find_by_short(ORIGIN).is_some());
+
+    // One more second past the deadline evicts it and cleans coupled state.
+    let evicted = parent.age_end_device_children(1);
+    assert_eq!(evicted.as_slice(), &[ORIGIN]);
+    assert!(parent.neighbor_table().find_by_short(ORIGIN).is_none());
+    assert!(!parent.indirect_queue().has_pending(ORIGIN));
+    assert_eq!(
+        parent.mac.indirect_pending_history().last(),
+        Some(&(MacAddress::Short(PAN, ORIGIN), false)),
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn an_end_device_resume_never_ages_children() {
+    // Aging is a parent-only concern; an end device returns nothing.
+    let mut end_device = secured_node(DeviceType::EndDevice, OUR_ADDR, RELAY_IEEE);
+    assert!(end_device.age_end_device_children(u16::MAX).is_empty());
+}
+
+/// A parent vouches for a child outside the stack (backup, durable
+/// table) only while its End Device Timeout has not provably elapsed,
+/// even before an aging pass charged the elapsed time; the aging pass
+/// stays the only removal path.
+#[test]
+#[cfg(feature = "router")]
+fn a_child_past_its_deadline_is_not_live_before_the_aging_pass() {
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    parent.mac.set_time_micros(5_000_000);
+    // Restored with enumeration 0 (10 s), not heard yet.
+    assert!(parent.restore_child(ORIGIN_IEEE, ORIGIN, false, true, false, 0));
+    assert_eq!(live_children(&parent).as_slice(), &[ORIGIN]);
+
+    // 9 s later, no aging pass: within its window.
+    parent.mac.set_time_micros(14_000_000);
+    assert_eq!(live_children(&parent).as_slice(), &[ORIGIN]);
+    // A MAC Data Poll re-arms it; the time before it is not counted
+    // against the new window.
+    let _ = block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN)));
+    parent.mac.set_time_micros(23_000_000);
+    assert_eq!(live_children(&parent).as_slice(), &[ORIGIN]);
+
+    // Its window elapses without an aging pass: no longer vouched for,
+    // but still in the table until the pass evicts it.
+    parent.mac.set_time_micros(24_500_000);
+    assert!(live_children(&parent).is_empty());
+    assert!(parent.neighbor_table().find_by_short(ORIGIN).is_some());
+    assert_eq!(parent.age_end_device_children(11).as_slice(), &[ORIGIN]);
+    assert!(parent.neighbor_table().find_by_short(ORIGIN).is_none());
+}
+
+/// An aging pass charges every countdown up to now: the estimate starts
+/// again from zero, so nothing is charged twice.
+#[test]
+#[cfg(feature = "router")]
+fn an_aging_pass_resets_the_uncharged_time() {
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    assert!(parent.restore_child(ORIGIN_IEEE, ORIGIN, false, true, false, 1));
+    // 100 s pass and are charged by the pass: 20 s of the 2 min left.
+    parent.mac.set_time_micros(100_000_000);
+    assert!(parent.age_end_device_children(100).is_empty());
+    parent.mac.set_time_micros(119_000_000);
+    assert_eq!(live_children(&parent).as_slice(), &[ORIGIN]);
+    parent.mac.set_time_micros(120_000_000);
+    assert!(live_children(&parent).is_empty());
+}
+
+/// Only authenticated children are vouched for; a router child until it
+/// is stale and silent (the condition router-child aging evicts it on).
+#[test]
+#[cfg(feature = "router")]
+fn provisional_and_stale_router_children_are_not_live() {
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    assert!(parent.restore_child(ORIGIN_IEEE, ORIGIN, false, true, false, 8));
+    assert!(parent.restore_child(RESTORED_CHILD_IEEE, RESTORED_CHILD, true, true, true, 8));
+    assert_eq!(live_children(&parent).as_slice(), &[ORIGIN, RESTORED_CHILD]);
+
+    parent
+        .neighbors
+        .find_by_short_mut(ORIGIN)
+        .unwrap()
+        .relationship = crate::neighbor::Relationship::UnauthenticatedChild;
+    assert_eq!(live_children(&parent).as_slice(), &[RESTORED_CHILD]);
+
+    let router = parent.neighbors.find_by_short_mut(RESTORED_CHILD).unwrap();
+    router.awaiting_link_status = false;
+    router.link_status_age = crate::neighbor::ROUTER_AGE_LIMIT + 1;
+    router.age = crate::ROUTER_CHILD_SILENCE_SECS - 1;
+    assert_eq!(
+        live_children(&parent).as_slice(),
+        &[RESTORED_CHILD],
+        "stale but not silent long enough"
+    );
+    parent
+        .neighbors
+        .find_by_short_mut(RESTORED_CHILD)
+        .unwrap()
+        .age = crate::ROUTER_CHILD_SILENCE_SECS;
+    assert!(live_children(&parent).is_empty());
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn restore_child_reinstalls_authenticated_children_unconfirmed() {
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    // An end-device child and a router child.
+    assert!(parent.restore_child(ORIGIN_IEEE, ORIGIN, false, true, false, 8));
+    assert!(parent.restore_child(RESTORED_CHILD_IEEE, RESTORED_CHILD, true, true, true, 8));
+
+    let end_device = parent.neighbor_table().find_by_short(ORIGIN).unwrap();
+    assert_eq!(
+        end_device.relationship,
+        crate::neighbor::Relationship::Child
+    );
+    assert!(
+        !end_device.keepalive_confirmed,
+        "a restored child has not been heard from yet"
+    );
+    assert_eq!(
+        end_device.keepalive_remaining_secs,
+        crate::frames::ed_timeout_enum_to_seconds(8).unwrap(),
+        "an end-device child's deadline is re-armed to a full window"
+    );
+    let router_child = parent
+        .neighbor_table()
+        .find_by_short(RESTORED_CHILD)
+        .unwrap();
+    assert_eq!(
+        router_child.keepalive_remaining_secs, 0,
+        "a router child does not use the End Device Timeout deadline"
+    );
+
+    // R22 §2.4.3.1.12 announces only Device Type == ZigBee End Device
+    // (0x02); the restored router child is deliberately excluded.
+    let ieees: heapless::Vec<IeeeAddress, 8> = parent.authenticated_child_ieees();
+    assert_eq!(ieees.as_slice(), &[ORIGIN_IEEE]);
+    assert!(
+        !ieees.contains(&RESTORED_CHILD_IEEE),
+        "a router child is never named in a Parent Announce"
+    );
+
+    // An end device never restores children or announces them.
+    let mut end = secured_node(DeviceType::EndDevice, OUR_ADDR, RELAY_IEEE);
+    assert!(!end.restore_child(ORIGIN_IEEE, ORIGIN, false, true, false, 8));
+    assert!(end.authenticated_child_ieees::<8>().is_empty());
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn parent_annce_keeps_confirmed_children_and_yields_unconfirmed_ones() {
+    let mut parent = parent_with_sleepy_child(); // ORIGIN is confirmed (live rejoin)
+    assert!(parent.restore_child(RESTORED_CHILD_IEEE, RESTORED_CHILD, false, true, false, 14));
+
+    let outcome = parent.apply_parent_annce(&[ORIGIN_IEEE, RESTORED_CHILD_IEEE]);
+    assert_eq!(
+        outcome.kept.as_slice(),
+        &[ORIGIN_IEEE],
+        "a child we actively parent is defended and reported"
+    );
+    assert_eq!(
+        outcome.dropped.as_slice(),
+        &[RESTORED_CHILD],
+        "an unconfirmed restored child yields to the announcer"
+    );
+    assert!(parent.neighbor_table().find_by_short(ORIGIN).is_some());
+    assert!(
+        parent
+            .neighbor_table()
+            .find_by_short(RESTORED_CHILD)
+            .is_none()
+    );
+
+    // An unrelated IEEE that we do not parent is neither kept nor dropped.
+    let outcome = parent.apply_parent_annce(&[[0x99; 8]]);
+    assert!(outcome.kept.is_empty() && outcome.dropped.is_empty());
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn a_parent_annce_never_touches_a_router_child() {
+    // R22 §2.4.4.2.22 processes only Device Type == ZigBee End Device
+    // (0x02). A router child that is announced by someone else must be
+    // neither defended nor evicted.
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    assert!(parent.restore_child(RESTORED_CHILD_IEEE, RESTORED_CHILD, true, true, true, 8));
+
+    let outcome = parent.apply_parent_annce(&[RESTORED_CHILD_IEEE]);
+    assert!(
+        outcome.kept.is_empty() && outcome.dropped.is_empty(),
+        "a router child is outside Parent Announce reconciliation"
+    );
+    assert!(
+        parent
+            .neighbor_table()
+            .find_by_short(RESTORED_CHILD)
+            .is_some(),
+        "an unconfirmed router child survives a Parent Announce"
+    );
+
+    // The same rule applies to the response path.
+    assert!(
+        parent
+            .remove_children_by_ieee(&[RESTORED_CHILD_IEEE])
+            .is_empty()
+    );
+    assert!(
+        parent
+            .neighbor_table()
+            .find_by_short(RESTORED_CHILD)
+            .is_some()
+    );
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn parent_annce_construction_marks_every_end_device_child_and_chunks_them() {
+    let mut parent = parent_with_sleepy_child();
+    assert!(parent.restore_child(RESTORED_CHILD_IEEE, RESTORED_CHILD, false, true, false, 8));
+    // A router child is never part of the announcement.
+    assert!(parent.restore_child([0x5A; 8], ShortAddress(0x0501), true, true, true, 8));
+
+    assert!(!parent.has_parent_annce_pending());
+    assert_eq!(
+        parent.mark_parent_annce_pending(),
+        2,
+        "both end-device children are marked; the router child is not"
+    );
+    assert!(parent.has_parent_annce_pending());
+
+    // One child per chunk: two chunks, then nothing left.
+    let first = parent.take_parent_annce_chunk::<1>();
+    assert_eq!(first.len(), 1);
+    assert!(parent.has_parent_annce_pending());
+    let second = parent.take_parent_annce_chunk::<1>();
+    assert_eq!(second.len(), 1);
+    assert!(!parent.has_parent_annce_pending());
+    assert!(parent.take_parent_annce_chunk::<4>().is_empty());
+
+    let announced = [first[0], second[0]];
+    assert!(announced.contains(&ORIGIN_IEEE));
+    assert!(announced.contains(&RESTORED_CHILD_IEEE));
+    assert!(!announced.contains(&[0x5A; 8]));
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn a_keepalive_removes_a_child_from_a_not_yet_sent_parent_annce_message() {
+    // R22 §2.4.3.1.12: "If the device must send multiple Parent_annce
+    // messages but receives a keepalive from an end device before it has
+    // sent the Parent_Annce message, it shall not include that device in
+    // the message."
+    let mut parent = parent_with_sleepy_child();
+    assert!(parent.restore_child(RESTORED_CHILD_IEEE, RESTORED_CHILD, false, true, false, 8));
+    assert_eq!(parent.mark_parent_annce_pending(), 2);
+
+    // First message carries one child; the other is still outstanding.
+    let first = parent.take_parent_annce_chunk::<1>();
+    assert_eq!(first.len(), 1);
+    let remaining = if first[0] == ORIGIN_IEEE {
+        (RESTORED_CHILD, RESTORED_CHILD_IEEE)
+    } else {
+        (ORIGIN, ORIGIN_IEEE)
+    };
+
+    // A poll from the outstanding child arrives before the next message.
+    let _ = block_on(parent.service_child_data_request(MacAddress::Short(PAN, remaining.0)));
+
+    assert!(
+        !parent.has_parent_annce_pending(),
+        "a keepalive clears the outstanding announcement for that child"
+    );
+    let second = parent.take_parent_annce_chunk::<4>();
+    assert!(
+        !second.contains(&remaining.1),
+        "the child that kept alive is excluded from the additional message"
+    );
+    assert!(second.is_empty());
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn an_orphan_is_realigned_only_when_it_is_an_authenticated_child() {
+    let parent = parent_with_sleepy_child();
+    assert_eq!(parent.orphan_child_short(&ORIGIN_IEEE), Some(ORIGIN));
+
+    // A device we have never parented is not our child.
+    assert_eq!(parent.orphan_child_short(&[0x99; 8]), None);
+
+    // A provisionally admitted child has not proven network-key
+    // possession, so it must associate rather than be realigned.
+    let mut provisional = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    provisional
+        .handle_child_association(RESTORED_CHILD_IEEE, 0x80)
+        .ok();
+    provisional.nib_mut().permit_joining = true;
+    let assigned = provisional
+        .handle_child_association(RESTORED_CHILD_IEEE, 0x80)
+        .expect("provisional admission");
+    assert!(provisional.child_is_unauthenticated(assigned));
+    assert_eq!(provisional.orphan_child_short(&RESTORED_CHILD_IEEE), None);
+    assert!(provisional.authorize_child(assigned));
+    assert_eq!(
+        provisional.orphan_child_short(&RESTORED_CHILD_IEEE),
+        Some(assigned),
+        "an authorized child is realigned to the address we already hold"
+    );
+
+    // An end device has no children and never answers an orphan.
+    let end = secured_node(DeviceType::EndDevice, OUR_ADDR, RELAY_IEEE);
+    assert_eq!(end.orphan_child_short(&ORIGIN_IEEE), None);
+
+    // A router that is not joined cannot realign anyone onto its network.
+    let mut unjoined = parent_with_sleepy_child();
+    unjoined.set_joined(false);
+    assert_eq!(unjoined.orphan_child_short(&ORIGIN_IEEE), None);
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn the_child_table_fingerprint_tracks_every_persisted_field() {
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    let empty = parent.child_table_fingerprint();
+    assert_eq!(empty, 0, "no children hashes to the empty-table value");
+
+    assert!(parent.restore_child(ORIGIN_IEEE, ORIGIN, false, true, false, 8));
+    let one = parent.child_table_fingerprint();
+    assert_ne!(one, empty, "an admission changes the fingerprint");
+    assert_eq!(
+        parent.child_table_fingerprint(),
+        one,
+        "an unchanged table keeps its fingerprint"
+    );
+
+    // A negotiated End Device Timeout is persisted, so it must move the
+    // fingerprint.
+    block_on(parent.respond_to_end_device_timeout_request(ORIGIN, ORIGIN_IEEE, 14)).unwrap();
+    let renegotiated = parent.child_table_fingerprint();
+    assert_ne!(renegotiated, one);
+
+    // A keepalive is *not* persisted, so it must not move it.
+    let _ = block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN)));
+    assert_eq!(parent.child_table_fingerprint(), renegotiated);
+
+    // Eviction returns to the empty-table fingerprint.
+    assert_eq!(parent.remove_children_by_ieee(&[ORIGIN_IEEE]).len(), 1);
+    assert_eq!(parent.child_table_fingerprint(), empty);
+
+    // A non-routing device has no child table to persist.
+    let end = secured_node(DeviceType::EndDevice, OUR_ADDR, RELAY_IEEE);
+    assert_eq!(end.child_table_fingerprint(), 0);
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn parent_annce_confirms_a_child_after_a_keepalive() {
+    // A restored (unconfirmed) child that then polls becomes confirmed and
+    // is thereafter defended rather than yielded.
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    assert!(parent.restore_child(ORIGIN_IEEE, ORIGIN, false, true, false, 8));
+    let _ = block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN)));
+
+    let outcome = parent.apply_parent_annce(&[ORIGIN_IEEE]);
+    assert_eq!(outcome.kept.as_slice(), &[ORIGIN_IEEE]);
+    assert!(outcome.dropped.is_empty());
+    assert!(parent.neighbor_table().find_by_short(ORIGIN).is_some());
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn parent_annce_rsp_relinquishes_moved_children() {
+    let mut parent = parent_with_sleepy_child();
+    let dropped = parent.remove_children_by_ieee(&[ORIGIN_IEEE]);
+    assert_eq!(dropped.as_slice(), &[ORIGIN]);
+    assert!(parent.neighbor_table().find_by_short(ORIGIN).is_none());
+    // An IEEE we do not parent is ignored.
+    assert!(parent.remove_children_by_ieee(&[[0x99; 8]]).is_empty());
+}
+
+// ── Network co-processor departures (`host-passthrough`) ────────
+
+/// A child's Leave indication is recorded with its IEEE and rejoin bit,
+/// an aged-out child with its timeout cause; the queue is bounded and
+/// counts what it drops.
+#[test]
+#[cfg(all(feature = "router", feature = "host-passthrough"))]
+fn departures_are_recorded_for_the_host() {
+    use crate::host_events::{HOST_DEPARTURE_QUEUE_LEN, NwkDeparture, NwkDepartureCause};
+
+    let mut parent = parent_with_sleepy_child();
+    assert_eq!(parent.take_host_departure(), None);
+    let rejoin_leave = frame_with_network_key(
+        &frame(NwkFrameType::Command, ORIGIN, OUR_ADDR),
+        &[NwkCommandId::Leave as u8, 1 << 5],
+        NETWORK_KEY,
+        KEY_SEQ,
+        10,
+    );
+    let _ = block_on(parent.process_incoming_nwk_frame(&rejoin_leave, 42));
+    assert!(matches!(
+        parent.take_command_outcome(),
+        Some(NwkCommandOutcome::DeviceLeft { .. })
+    ));
+    assert_eq!(
+        parent.take_host_departure(),
+        Some(NwkDeparture {
+            short_address: ORIGIN,
+            ieee_address: Some(ORIGIN_IEEE),
+            child: true,
+            cause: NwkDepartureCause::Leave { rejoin: true },
+        })
+    );
+    assert_eq!(parent.take_host_departure(), None);
+
+    let mut parent = parent_with_sleepy_child();
+    parent.update_address_map(ORIGIN, ORIGIN_IEEE);
+    let window = crate::frames::ed_timeout_enum_to_seconds(crate::frames::ED_TIMEOUT_ENUM_DEFAULT)
+        .unwrap() as u16;
+    assert!(parent.age_end_device_children(window - 1).is_empty());
+    assert_eq!(parent.take_host_departure(), None);
+    assert_eq!(parent.age_end_device_children(1).as_slice(), &[ORIGIN]);
+    assert_eq!(
+        parent.take_host_departure(),
+        Some(NwkDeparture {
+            short_address: ORIGIN,
+            ieee_address: Some(ORIGIN_IEEE),
+            child: true,
+            cause: NwkDepartureCause::ChildTimedOut,
+        })
+    );
+
+    for _ in 0..HOST_DEPARTURE_QUEUE_LEN + 3 {
+        parent.host_note_aged(&[ORIGIN]);
+    }
+    assert_eq!(parent.take_host_departures_dropped(), 3);
+    assert_eq!(parent.take_host_departures_dropped(), 0);
+    parent.clear_host_departures();
+    assert_eq!(parent.take_host_departure(), None);
+}
+
+/// Every poll of a child is recorded with its ACK's Frame Pending as
+/// the MAC reported it; polls from non-children are not. The queue keeps
+/// the newest polls and counts the ones it dropped.
+#[test]
+#[cfg(all(feature = "router", feature = "host-passthrough"))]
+fn child_polls_are_recorded_for_the_host() {
+    use crate::host_events::{HOST_POLL_QUEUE_LEN, NwkChildPoll};
+
+    let mut parent = parent_with_sleepy_child();
+    let source = MacAddress::Short(PAN, ORIGIN);
+    let poll = |acked_without_frame_pending, ack_frame_pending| crate::ChildPoll {
+        source,
+        acked_without_frame_pending,
+        ack_frame_pending,
+    };
+    // The exact value is passed on as is, also for a mark the MAC does
+    // not vouch for (FP = 0 mark, value unknown).
+    for (acked_without, exact) in [(true, Some(false)), (false, Some(true)), (true, None)] {
+        let _ = block_on(parent.service_child_data_request(poll(acked_without, exact)));
+    }
+    let recorded: heapless::Vec<_, 4> = core::iter::from_fn(|| parent.take_host_poll()).collect();
+    assert_eq!(
+        recorded
+            .iter()
+            .map(|poll| (poll.short_address, poll.ack_frame_pending))
+            .collect::<heapless::Vec<_, 4>>(),
+        [(ORIGIN, Some(false)), (ORIGIN, Some(true)), (ORIGIN, None)]
+    );
+
+    // Not a child of this node.
+    let stranger = MacAddress::Short(PAN, ShortAddress(0x5A5A));
+    let _ = block_on(parent.service_child_data_request(stranger));
+    assert_eq!(parent.take_host_poll(), None);
+
+    for index in 0..HOST_POLL_QUEUE_LEN + 2 {
+        parent.host_note_poll(&source, Some(index % 2 == 0));
+    }
+    assert_eq!(parent.take_host_polls_dropped(), 2);
+    assert_eq!(parent.take_host_polls_dropped(), 0);
+    assert_eq!(
+        parent.take_host_poll(),
+        Some(NwkChildPoll {
+            short_address: ORIGIN,
+            ack_frame_pending: Some(true),
+        }),
+        "the two oldest were dropped"
+    );
+    parent.clear_host_departures();
+    assert_eq!(parent.take_host_poll(), None);
+}
