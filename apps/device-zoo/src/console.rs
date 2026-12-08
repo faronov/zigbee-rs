@@ -10,6 +10,8 @@ pub enum Command {
     Join,
     /// The demo timeline (alarms, remote presses, air quality) on or off.
     Auto(bool),
+    /// The stack's INFO logs too (frames, steering), or WARN and up only.
+    Verbose(bool),
     Remote(Press),
     Smoke(bool),
     CoAlarm(bool),
@@ -114,7 +116,7 @@ impl Gas {
     }
 }
 
-pub const HELP: &str = "zoo commands: status | join | auto on|off | remote on|off|toggle|up|down | \
+pub const HELP: &str = "zoo commands: status | join | auto on|off | verbose on|off | remote on|off|toggle|up|down | \
 smoke 0|1 | co 0|1 | lock | unlock | temp <C> | heat <C> | cool <C> | mode off|heat|cool|auto | \
 cover <lift%> [tilt%] | cover open|close|stop | fan off|low|medium|high | plug on|off | load <W> | \
 co2 <ppm> | pm25 <ug> | pm10 <ug> | tvoc <ppb> | hcho <ppb>";
@@ -162,6 +164,7 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
         "status" => Command::Status,
         "join" => Command::Join,
         "auto" => Command::Auto(on_off(arg)?),
+        "verbose" => Command::Verbose(on_off(arg)?),
         "remote" => Command::Remote(match arg {
             Some("on") => Press::On,
             Some("off") => Press::Off,
@@ -312,6 +315,7 @@ mod tests {
         assert_eq!(parse("load 60"), Ok(Command::Load(60.0)));
         assert_eq!(parse("tvoc 250"), Ok(Command::Air(Gas::Tvoc, 250.0)));
         assert_eq!(parse("auto off"), Ok(Command::Auto(false)));
+        assert_eq!(parse("verbose on"), Ok(Command::Verbose(true)));
         assert_eq!(parse("cover 101"), Err(ParseError::BadArgument));
         assert_eq!(parse("temp nan"), Err(ParseError::BadArgument));
         assert_eq!(parse("load 5000"), Err(ParseError::BadArgument));

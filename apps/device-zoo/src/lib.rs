@@ -543,10 +543,10 @@ impl Zoo {
     }
 
     /// Apply a console command; `false`: no device of that kind here (or
-    /// a command the firmware handles: help, status, join).
+    /// a command the firmware handles: help, status, join, verbose).
     pub fn apply(&mut self, cmd: Command) -> bool {
         match cmd {
-            Command::Help | Command::Status | Command::Join => false,
+            Command::Help | Command::Status | Command::Join | Command::Verbose(_) => false,
             Command::Auto(on) => {
                 self.auto = on;
                 true

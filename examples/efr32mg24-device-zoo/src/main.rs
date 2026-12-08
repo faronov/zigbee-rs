@@ -10,9 +10,10 @@
 //! its room, the plug draws power), a demo timeline raises the alarms and
 //! presses the remote now and then, and:
 //!
-//! - the board's VCOM (115 200 8N1) carries the logs and takes console
-//!   commands (`help`, `status`, `smoke 1`, `remote toggle`, `temp 23.5`,
-//!   `cover 40`, `join`…; `device_zoo::console`);
+//! - the board's VCOM (115 200 8N1) carries the logs (the zoo's, and the
+//!   stack's warnings; `verbose on` adds the stack's INFO lines) and takes
+//!   console commands (`help`, `status`, `smoke 1`, `remote toggle`,
+//!   `temp 23.5`, `cover 40`, `join`…; `device_zoo::console`);
 //! - BTN0 presses the remote's toggle (sensors) or switches the plug
 //!   (actuators); BTN1 raises/clears the smoke alarm (sensors) or locks and
 //!   unlocks the lock (actuators); LED0 shows the plug or an alarm, LED1 the
@@ -38,6 +39,7 @@ compile_error!("select one device set (a router has 8 endpoints)");
 
 use core::cell::RefCell;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cortex_m::interrupt::Mutex;
 use device_zoo::console::{self, Command, LineBuffer};
@@ -104,6 +106,8 @@ const VCOM_BAUD: u32 = 115_200;
 const DEBOUNCE_MS: u64 = 40;
 
 static HOST: Mutex<RefCell<Option<HostUart>>> = Mutex::new(RefCell::new(None));
+/// The stack's INFO logs too (a line per frame: the console would drown).
+static VERBOSE: AtomicBool = AtomicBool::new(false);
 
 /// Queue bytes for the VCOM (the interrupt-driven 2 KiB ring; dropped
 /// when full, never blocking the radio's loop).
@@ -145,10 +149,16 @@ fn host_flush() {
 struct HostLogger;
 
 impl log::Log for HostLogger {
-    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
-        true
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+            || VERBOSE.load(Ordering::Relaxed)
+            || metadata.target().starts_with("efr32mg24_device_zoo")
+            || metadata.target().starts_with("device_zoo")
     }
     fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
         let mut line = heapless::String::<192>::new();
         let _ = write!(
             line,
@@ -352,6 +362,10 @@ fn run_command(app: &mut App, line: &str) {
         Command::Status => {
             log_summary(app);
             app.node().profile().log_status();
+        }
+        Command::Verbose(on) => {
+            VERBOSE.store(on, Ordering::Relaxed);
+            log::info!("[ZOO] stack logs {}", if on { "on" } else { "off" });
         }
         Command::Join => {
             let armed = app.request_commissioning();

@@ -22,6 +22,7 @@ pub const ATTR_MAX_COOL_SETPOINT_LIMIT: AttributeId = AttributeId(0x0018);
 pub const ATTR_CONTROL_SEQUENCE_OF_OPERATION: AttributeId = AttributeId(0x001B);
 pub const ATTR_SYSTEM_MODE: AttributeId = AttributeId(0x001C);
 pub const ATTR_THERMOSTAT_RUNNING_MODE: AttributeId = AttributeId(0x001E);
+pub const ATTR_THERMOSTAT_RUNNING_STATE: AttributeId = AttributeId(0x0029);
 
 // System mode values
 pub const SYSTEM_MODE_OFF: u8 = 0x00;
@@ -30,6 +31,10 @@ pub const SYSTEM_MODE_COOL: u8 = 0x03;
 pub const SYSTEM_MODE_HEAT: u8 = 0x04;
 pub const SYSTEM_MODE_EMERGENCY_HEAT: u8 = 0x05;
 pub const SYSTEM_MODE_FAN_ONLY: u8 = 0x07;
+
+// ThermostatRunningState bits
+pub const RUNNING_STATE_HEAT: u16 = 0x0001;
+pub const RUNNING_STATE_COOL: u16 = 0x0002;
 
 // Command IDs (client to server)
 pub const CMD_SETPOINT_RAISE_LOWER: CommandId = CommandId(0x00);
@@ -215,6 +220,15 @@ impl ThermostatCluster {
             },
             ZclValue::Enum8(0x00), // Off
         );
+        let _ = store.register(
+            AttributeDefinition {
+                id: ATTR_THERMOSTAT_RUNNING_STATE,
+                data_type: ZclDataType::Bitmap16,
+                access: AttributeAccess::ReadOnly,
+                name: "ThermostatRunningState",
+            },
+            ZclValue::Bitmap16(0),
+        );
         Self {
             store,
             schedule: heapless::Vec::new(),
@@ -316,6 +330,17 @@ impl ThermostatCluster {
         let _ = self
             .store
             .set_raw(ATTR_THERMOSTAT_RUNNING_MODE, ZclValue::Enum8(running_mode));
+        // The heating or cooling stage this thermostat runs (no fan or
+        // second stages here).
+        let running_state = match running_mode {
+            SYSTEM_MODE_HEAT => RUNNING_STATE_HEAT,
+            SYSTEM_MODE_COOL => RUNNING_STATE_COOL,
+            _ => 0,
+        };
+        let _ = self.store.set_raw(
+            ATTR_THERMOSTAT_RUNNING_STATE,
+            ZclValue::Bitmap16(running_state),
+        );
     }
 }
 
@@ -490,8 +515,9 @@ impl Cluster for ThermostatCluster {
     /// fixed spec constants — all preserved. The weekly schedule table is
     /// owned entirely by this cluster (not a binding/group relationship),
     /// so it is cleared the same way `ClearWeeklySchedule` does.
-    /// `ThermostatRunningMode` is a derived read-only value recomputed by
-    /// `tick` from the writable attributes reset below.
+    /// `ThermostatRunningMode` and `ThermostatRunningState` are derived
+    /// read-only values recomputed by `tick` from the writable attributes
+    /// reset below.
     fn reset_to_factory_defaults(&mut self) {
         self.schedule.clear();
         let _ = self

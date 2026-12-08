@@ -2,6 +2,9 @@ use super::*;
 use zigbee_mac::mock::MockMac;
 use zigbee_zcl::CommandId;
 use zigbee_zcl::clusters::ias_zone::{ATTR_IAS_CIE_ADDRESS, CMD_ZONE_ENROLL_RESPONSE};
+use zigbee_zcl::clusters::thermostat::{
+    ATTR_THERMOSTAT_RUNNING_STATE, RUNNING_STATE_COOL, RUNNING_STATE_HEAT,
+};
 
 fn device(zoo: &Zoo) -> ZigbeeDevice<MockMac> {
     let mut b = ZigbeeDevice::builder(MockMac::new([1, 2, 3, 4, 5, 6, 7, 8]));
@@ -101,19 +104,33 @@ fn default_reporting_is_accepted_for_every_kind() {
 fn the_thermostat_heats_to_its_setpoint_then_drifts() {
     let mut zoo = Zoo::new(&[Kind::Thermostat]).unwrap();
     let t = |zoo: &Zoo| thermostat_state(&zoo.thermostat.as_ref().unwrap().c.cluster);
+    // ThermostatRunningState: what a coordinator shows as heating/cooling.
+    let rs = |zoo: &Zoo| {
+        zoo.thermostat
+            .as_ref()
+            .unwrap()
+            .c
+            .cluster
+            .attributes()
+            .get(ATTR_THERMOSTAT_RUNNING_STATE)
+            .cloned()
+    };
     assert_eq!(
         t(&zoo),
         (SYSTEM_MODE_HEAT, SYSTEM_MODE_HEAT, 1_900, 2_000, 2_600)
     );
+    assert_eq!(rs(&zoo), Some(ZclValue::Bitmap16(RUNNING_STATE_HEAT)));
     run(&mut zoo, 0, 100);
     assert_eq!(t(&zoo).2, 2_000);
     assert_eq!(t(&zoo).1, 0, "off at the setpoint");
+    assert_eq!(rs(&zoo), Some(ZclValue::Bitmap16(0)));
     assert!(zoo.apply(Command::Mode(0)));
     run(&mut zoo, 100, 120);
     assert_eq!(t(&zoo).2, 1_990, "drifts back to the room's");
     assert!(zoo.apply(Command::Mode(SYSTEM_MODE_COOL)));
     assert!(zoo.apply(Command::Temperature(2_700)));
     assert_eq!(t(&zoo).1, SYSTEM_MODE_COOL);
+    assert_eq!(rs(&zoo), Some(ZclValue::Bitmap16(RUNNING_STATE_COOL)));
     run(&mut zoo, 120, 150);
     assert_eq!(t(&zoo).2, 2_670);
 }
