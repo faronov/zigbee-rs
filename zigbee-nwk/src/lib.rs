@@ -862,11 +862,15 @@ impl<M: MacDriver> NwkLayer<M> {
     }
 
     /// Look up an IEEE address by short address: one-hop neighbors first, then
-    /// the network-wide address map.
+    /// the network-wide address map. A neighbor whose IEEE address is not
+    /// known yet (all zeros or all ones: a parent added at association when
+    /// the MAC did not report the coordinator's extended address) is no
+    /// answer.
     pub fn find_ieee_by_short(&self, short: ShortAddress) -> Option<IeeeAddress> {
         self.neighbors
             .find_by_short(short)
             .map(|e| e.ieee_address)
+            .filter(|ieee| *ieee != [0; 8] && *ieee != [0xFF; 8])
             .or_else(|| self.address_map.ieee_of(short))
     }
 

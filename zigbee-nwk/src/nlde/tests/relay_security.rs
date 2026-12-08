@@ -988,6 +988,35 @@ fn secured_selected_parent_traffic_clears_the_provisional_parent_gate() {
     assert!(!device.nib.parent_link_provisional);
 }
 
+/// The parent added at association with an unknown IEEE address (the MAC
+/// reported no coordinator extended address) is learned from its first
+/// secured frame: the gate clears and the IEEE is the frame's security
+/// source, not 00…00.
+#[test]
+#[cfg(feature = "router")]
+fn a_parent_of_unknown_ieee_proves_itself_and_is_learned() {
+    let on_air = secured_frame_on_air(OUR_ADDR, &[0x01, 0x02]);
+    let mut device = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    device.nib.parent_address = ORIGIN;
+    device.nib.parent_link_provisional = true;
+    device.update_neighbor_address(ORIGIN, [0; 8]);
+    assert_eq!(device.find_ieee_by_short(ORIGIN), None, "00…00 is unknown");
+
+    let _ = block_on(device.process_incoming_nwk_frame(&on_air, 42));
+    assert!(!device.nib.parent_link_provisional);
+    assert_eq!(device.find_ieee_by_short(ORIGIN), Some(ORIGIN_IEEE));
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn a_neighbour_of_unknown_ieee_defers_to_the_address_map() {
+    let mut nwk = node(DeviceType::Router, OUR_ADDR);
+    nwk.update_neighbor_address(PEER, [0xFF; 8]);
+    assert_eq!(nwk.find_ieee_by_short(PEER), None);
+    nwk.note_announced_address(PEER, [0x33; 8]);
+    assert_eq!(nwk.find_ieee_by_short(PEER), Some([0x33; 8]));
+}
+
 #[test]
 #[cfg(feature = "router")]
 fn unsecured_commands_are_not_relayed_on_a_secured_network() {
