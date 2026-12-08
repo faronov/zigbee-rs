@@ -108,12 +108,10 @@ pta-lab = ["pta", "dep:esp-println"]
 # Lab: boot markers, panic/stage/transport records across resets and a
 # boot watchdog on UART0 (src/lab.rs; never in shipped images).
 boot-trace = []
-# Lab: host-UART stall test (src/lab.rs; never in shipped images). The run
-# loop stops for `NCP_LAB_STALL_MS` (default 20) every
-# `NCP_LAB_STALL_EVERY_MS` (default 250) with interrupts masked, as during a
-# flash erase, and the receive ring is cut to 4 descriptors, so the DMA
-# runs out of room and RTS has to hold the host (with flow control on).
-uart-stall-lab = ["dep:critical-section", "esp-serial-stream/lab-small-rx-ring"]
+# Lab: host-UART stall test (src/lab.rs; never in shipped images): the run
+# loop stops with interrupts masked (as a flash erase does) and, separately,
+# the NCP holds its RTS "not ready" for a while, so the host must pause.
+uart-stall-lab = ["dep:critical-section"]
 
 [profile.release]
 opt-level = "s"

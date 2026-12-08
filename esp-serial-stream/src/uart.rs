@@ -28,12 +28,7 @@
 //!   FIFO to drain.
 //!
 //! With RTS/CTS the same paths apply; hardware flow control only pauses a
-//! frame, the ring never has to absorb a stall. Should the ring fill
-//! anyway (a reader stalled longer than the host's credits last), the DMA
-//! stops, the UART FIFO fills and RTS holds the host: the stream then
-//! restarts the transfer only once the reader has taken every byte the ring
-//! holds, so nothing is lost (without flow control the bytes the FIFO cannot
-//! take are lost anyway, and it restarts at once).
+//! frame, the ring never has to absorb a stall.
 
 use esp_hal::Blocking;
 use esp_hal::dma::DmaChannelFor;
@@ -47,11 +42,7 @@ pub const UART_RX_CHUNK: usize = 128;
 /// Receive descriptors: 16 KiB in total, at least `rx_window × 656` bytes
 /// for a 16-frame window, in chunks small enough that a burst of short
 /// frames does not exhaust them during a flash stall.
-#[cfg(not(feature = "lab-small-rx-ring"))]
 pub const UART_RX_DESCRIPTORS: usize = 128;
-/// Lab (`lab-small-rx-ring`): 512 bytes, so a stalled reader exhausts them.
-#[cfg(feature = "lab-small-rx-ring")]
-pub const UART_RX_DESCRIPTORS: usize = 4;
 /// Transmit buffer (one DMA transfer).
 pub const UART_TX_BUFFER: usize = 1024;
 /// RTS asserts (receiver full) at this RX FIFO level when flow control is on.
@@ -99,9 +90,6 @@ pub struct UartCounters {
     pub rx_line_errors: u32,
     /// UART FIFO overflows and DMA restarts (bytes lost).
     pub rx_overflow: u32,
-    /// Receive rings that filled with flow control on: the DMA stopped and
-    /// RTS held the peer until the reader caught up (nothing lost).
-    pub rx_ring_full: u32,
     pub tx_transfers: u32,
     /// Transfers the DMA refused to start (the bytes were not taken).
     pub tx_refused: u32,
@@ -143,8 +131,6 @@ pub struct UartDmaStream {
     pending_line_faults: u32,
     /// Of `pending_line_faults`, FIFO overflows and DMA restarts.
     pending_overruns: u32,
-    /// The ring filled with flow control on: restart once it is drained.
-    rx_full: bool,
 }
 
 impl UartDmaStream {
@@ -188,7 +174,6 @@ impl UartDmaStream {
             counters: UartCounters::default(),
             pending_line_faults: 0,
             pending_overruns: 0,
-            rx_full: false,
         })
     }
 
@@ -329,38 +314,18 @@ impl UartDmaStream {
             self.pending_overruns = self.pending_overruns.saturating_add(1);
         }
         // Only a stopped DMA (every descriptor full, or a descriptor error)
-        // needs a restart. A full ring with flow control on lost nothing:
-        // the FIFO and RTS hold the rest until the reader has emptied it.
+        // needs a restart; the bytes it could not take are lost.
         let stopped = take_rx_stopped(self.dma_channel);
-        if stopped == RxStop::Full && self.line.flow_control && !restart {
-            if !self.rx_full {
-                self.rx_full = true;
-                self.counters.rx_ring_full = self.counters.rx_ring_full.saturating_add(1);
-            }
-        } else if restart || stopped != RxStop::Running {
+        if restart || stopped {
             if !restart {
                 self.counters.rx_overflow = self.counters.rx_overflow.saturating_add(1);
                 self.pending_line_faults = self.pending_line_faults.saturating_add(1);
                 self.pending_overruns = self.pending_overruns.saturating_add(1);
             }
-            self.restart_rx();
-            return;
+            let transfer = self.rx.take().expect("checked above");
+            let (rx, buf) = transfer.cancel();
+            self.rx = rx.read(buf).ok();
         }
-        if self.rx_full
-            && self
-                .rx
-                .as_ref()
-                .is_some_and(|transfer| transfer.available_bytes() == 0)
-        {
-            self.restart_rx();
-        }
-    }
-
-    fn restart_rx(&mut self) {
-        self.rx_full = false;
-        let transfer = self.rx.take().expect("checked by the caller");
-        let (rx, buf) = transfer.cancel();
-        self.rx = rx.read(buf).ok();
     }
 }
 
@@ -380,29 +345,14 @@ fn uart_tx_idle(port: UartPort) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RxStop {
-    Running,
-    /// Every descriptor is full (`in_dscr_empty`).
-    Full,
-    /// A broken descriptor chain (`in_dscr_err`).
-    Error,
-}
-
 /// Read and clear the GDMA receive-stop flags of `channel`
 /// (`in_dscr_empty`, `in_dscr_err`). The successful-EOF flag, set by every
 /// UART idle EOF, is cleared too so it never accumulates meaning.
-fn take_rx_stopped(channel: usize) -> RxStop {
+fn take_rx_stopped(channel: usize) -> bool {
     let regs = esp_hal::peripherals::DMA::regs();
     let int = regs.in_int_ch(channel);
     let raw = int.raw().read();
-    let stopped = if raw.in_dscr_err().bit_is_set() {
-        RxStop::Error
-    } else if raw.in_dscr_empty().bit_is_set() {
-        RxStop::Full
-    } else {
-        RxStop::Running
-    };
+    let stopped = raw.in_dscr_empty().bit_is_set() || raw.in_dscr_err().bit_is_set();
     int.clr().write(|w| {
         w.in_dscr_empty().clear_bit_by_one();
         w.in_dscr_err().clear_bit_by_one();

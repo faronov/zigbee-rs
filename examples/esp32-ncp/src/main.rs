@@ -675,9 +675,8 @@ fn mac_counters() -> product::radio::MacCounters {
 }
 
 /// Host UART counters once a minute when the receive side saw faults
-/// (LOG endpoint): line errors (framing/parity/glitch), overflows (FIFO
-/// overflow or DMA restart: bytes lost) and full receive rings RTS covered
-/// (nothing lost). With RTS/CTS the first two stay 0.
+/// (LOG endpoint): line errors (framing/parity/glitch) and overflows (FIFO
+/// overflow or DMA restart: bytes lost). With RTS/CTS both stay 0.
 #[cfg(feature = "transport-uart")]
 #[inline(never)]
 fn uart_stats(now_us: u64, host: &product::host::Host) {
@@ -691,18 +690,14 @@ fn uart_stats(now_us: u64, host: &product::host::Host) {
     }
     NEXT_US.store(now_us + PERIOD_US, Relaxed);
     let c = host.counters();
-    let faults = c
-        .rx_line_errors
-        .wrapping_add(c.rx_overflow)
-        .wrapping_add(c.rx_ring_full);
+    let faults = c.rx_line_errors.wrapping_add(c.rx_overflow);
     if LAST_FAULTS.swap(faults, Relaxed) != faults {
         log::info!(
-            "[UART] rx {} tx {} line-errors {} overflow {} ring-full {}",
+            "[UART] rx {} tx {} line-errors {} overflow {}",
             c.rx_bytes,
             c.tx_bytes,
             c.rx_line_errors,
-            c.rx_overflow,
-            c.rx_ring_full
+            c.rx_overflow
         );
     }
 }
