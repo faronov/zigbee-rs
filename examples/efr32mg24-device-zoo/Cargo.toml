@@ -1,0 +1,65 @@
+[package]
+name = "efr32mg24-device-zoo"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+autobins = false
+
+# zigbee-rs device zoo (apps/device-zoo) on an EFR32MG24 router: rarer
+# device kinds, one per endpoint, with simulated behaviour, a line console
+# on the board's VCOM (115 200) and its two buttons.
+#   cargo build --release                                  # EK2703A, actuators
+#   cargo build --release --no-default-features --features ek2703a,sensors \
+#     --target-dir target/ek2703a-sensors
+#   cargo build --release --no-default-features --features wstk-brd4187,sensors \
+#     --target-dir target/brd4187-sensors                  # BRD4187 + WSTK
+# Same memory map as the router (above the resident Gecko bootloader);
+# `tools/efr32-gbl` turns the ELF into the raw image and a GBL.
+[[bin]]
+name = "efr32mg24-device-zoo"
+path = "src/main.rs"
+
+[features]
+default = ["ek2703a", "actuators"]
+# Board (exactly one): the lab kits with buttons, LEDs and a VCOM.
+wstk-brd4187 = ["efr32mg24-product/wstk-brd4187", "dep:efr32mg24-brd4187"]
+ek2703a = ["efr32mg24-product/ek2703a", "dep:efr32mg24-ek2703a"]
+# Devices (exactly one set; device_zoo::ACTUATORS or SENSORS).
+# Window covering, thermostat, door lock, fan, metering plug.
+actuators = []
+# Smoke alarm, CO alarm, air quality sensor, remote.
+sensors = []
+
+[dependencies]
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = { version = "0.7", features = ["device"] }
+# The chip and PA variant come from the board crate.
+efr32s2-hal = { path = "../../efr32s2-hal", features = ["rt", "time-driver", "isr-ack", "usart0-host"] }
+efr32mg24-brd4187 = { path = "../../boards/efr32mg24-brd4187", optional = true, features = ["host-uart"] }
+efr32mg24-ek2703a = { path = "../../boards/efr32mg24-ek2703a", optional = true, features = ["host-uart"] }
+efr32mg24-product = { path = "../../products/efr32mg24", default-features = false, features = ["router"] }
+device-zoo = { path = "../../apps/device-zoo" }
+router-app = { path = "../../apps/router", default-features = false, features = ["router", "green-power"] }
+zigbee-mac = { path = "../../zigbee-mac", features = ["efr32mg24"] }
+zigbee-runtime = { path = "../../zigbee-runtime", default-features = false, features = ["router"] }
+zigbee-types = { path = "../../zigbee-types" }
+zigbee-zcl = { path = "../../zigbee-zcl", default-features = false }
+
+embassy-executor = { version = "0.7", features = ["arch-cortex-m", "executor-thread", "nightly"] }
+embassy-time = "0.5"
+embassy-time-driver = { version = "0.2", features = ["tick-hz-32_768"] }
+heapless = "0.9"
+log = { version = "0.4", features = ["max_level_info", "release_max_level_info"] }
+static_cell = "2"
+
+[profile.dev]
+opt-level = "s"
+debug = true
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = true
+debug = true
+panic = "abort"

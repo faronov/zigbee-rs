@@ -1018,10 +1018,81 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
         command_id: u8,
         payload: &[u8],
     ) -> Result<u8, SendError> {
-        const HEADER: usize = 3;
         if !self.is_joined() {
             return Err(SendError::NotJoined);
         }
+        let destinations = self.report_destinations(endpoint, cluster_id);
+        self.send_cluster_command(
+            &destinations,
+            endpoint,
+            cluster_id,
+            server_to_client,
+            command_id,
+            payload,
+        )
+        .await
+    }
+
+    /// Send a cluster-specific command from `endpoint` unicast to the node
+    /// whose IEEE address is `dst_ieee`, at `dst_endpoint` (the Trust
+    /// Center's address is the coordinator's): for example an IAS Zone's
+    /// Zone Enroll Request and Zone Status Change Notification to its CIE,
+    /// the `IAS_CIE_Address` attribute (ZCL r8 §8.2.2.2.3), whatever the
+    /// zone's bindings. Fails with [`ApsStatus::NoShortAddress`] while the
+    /// node's network address is unknown; otherwise as
+    /// [`Self::send_bound_cluster_command`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_cluster_command_to(
+        &mut self,
+        dst_ieee: u64,
+        dst_endpoint: u8,
+        endpoint: u8,
+        cluster_id: u16,
+        server_to_client: bool,
+        command_id: u8,
+        payload: &[u8],
+    ) -> Result<u8, SendError> {
+        if !self.is_joined() {
+            return Err(SendError::NotJoined);
+        }
+        let ieee = dst_ieee.to_le_bytes();
+        let aps = self.bdb.zdo().aps();
+        let short = if ieee == aps.aib().aps_trust_center_address {
+            Some(ShortAddress::COORDINATOR)
+        } else {
+            aps.nwk().find_short_by_ieee(&ieee)
+        };
+        let Some(short) = short else {
+            return Err(SendError::Aps(ApsStatus::NoShortAddress));
+        };
+        let destination = [ReportDestination {
+            mode: ApsAddressMode::Short,
+            address: ApsAddress::Short(short),
+            endpoint: dst_endpoint,
+        }];
+        self.send_cluster_command(
+            &destination,
+            endpoint,
+            cluster_id,
+            server_to_client,
+            command_id,
+            payload,
+        )
+        .await
+    }
+
+    /// One cluster-specific command frame, default response disabled, to
+    /// each of `destinations`.
+    async fn send_cluster_command(
+        &mut self,
+        destinations: &[ReportDestination],
+        endpoint: u8,
+        cluster_id: u16,
+        server_to_client: bool,
+        command_id: u8,
+        payload: &[u8],
+    ) -> Result<u8, SendError> {
+        const HEADER: usize = 3;
         let mut frame = [0u8; REPORT_FRAME_CAP];
         let Some(body) = frame.get_mut(HEADER..HEADER + payload.len()) else {
             return Err(SendError::PayloadTooLong);
@@ -1034,7 +1105,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
         frame[2] = command_id;
         let mut last_error = ApsStatus::NoBoundDevice;
         let mut accepted = false;
-        for dst in self.report_destinations(endpoint, cluster_id).iter() {
+        for dst in destinations {
             let req = ApsdeDataRequest {
                 dst_addr_mode: dst.mode,
                 dst_address: dst.address,

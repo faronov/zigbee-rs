@@ -401,6 +401,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "device-zoo"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.2",
+ "log",
+ "zigbee-mac",
+ "zigbee-runtime",
+ "zigbee-zcl",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
