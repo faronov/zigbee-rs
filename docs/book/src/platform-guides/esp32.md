@@ -783,7 +783,7 @@ images do not change (see [image sizes](#esp32-c5-and-the-c6h2-images)).
 The C5's 802.15.4 driver is **not** upstream 0.18's rewrite: it is the
 C6/H2 driver with every local patch (TX preemption, interrupt-started
 triggered TX, Frame Pending hook, TxAck-abort fix, FCF offsets, retained
-suspend, …) ported to 0.18's internals; `tools/check-esp-radio-c5-sync.sh`
+suspend, …) ported to 0.18's internals; `tools/check-esp-radio-sync.sh`
 (CI) keeps the two in step. See `vendor/esp-radio-0.18/LOCAL-PATCHES.md`.
 
 ### Flash layout
@@ -894,24 +894,28 @@ PSRAM).
 | HAL release train | esp-hal 1.2.x with esp-radio 1.0.0-beta.1. This is the first train with S31 802.15.4 support, and esp-radio 1.0.0-beta.1 requires `esp-hal ~1.2.0`. |
 | Flash tooling | espflash ≥ 4.5.0 (4.7.0 builds the bundled bootloader for 64 KiB MMU pages); esptool ≥ 5.2.0 |
 
-Gate 2 (raw IEEE 802.15.4) passed on hardware with
-[`tools/esp32s31-radio-lab`](https://github.com/faronov/zigbee-rs/tree/master/tools/esp32s31-radio-lab):
+The 802.15.4 driver is the local C6/H2/C5 driver, ported to esp-radio 1.0
+in `vendor/esp-radio-1.0`. `tools/check-esp-radio-sync.sh` checks it
+against the C6/H2 driver, as for the C5. On the S31 it maps TX power with
+the PHY library's table (`bt_bb_get_tx_pwr_table`), as ESP-IDF v6.1 does.
+On this chip the table is −24..21 dBm in 3 dB steps.
 
-- TX with CCA on channels 11–26;
+Gate 2 (raw IEEE 802.15.4) passed on hardware with
+[`tools/esp32s31-radio-lab`](https://github.com/faronov/zigbee-rs/tree/master/tools/esp32s31-radio-lab)
+on that driver:
+
+- TX on channels 11–26;
 - RX with a valid FCS;
 - hardware auto-ACK behind the address filter;
 - ACK wait;
-- energy detection.
+- energy detection while the auto-ACK runs;
+- TX power steps.
 
 These checks ran against the nRF52840 radio lab. The lab's README lists the
-results and the limits of the upstream esp-radio driver that it found:
+results, and the problems of upstream esp-radio 1.0.0-beta.1's own driver
+that led to using the local one.
 
-- the PIB is not reloaded while receiving;
-- `RX_START` is written on every `raw_received` call;
-- there is no energy-detect call;
-- the TX power table is the ESP32-C6's (ESP-IDF v6.1 reads the S31's from the PHY library).
-
-The Zigbee images follow the C5 pattern: the local 802.15.4 driver, chip
+The Zigbee images follow the C5 pattern: chip
 register access through the S31 PAC, then the board, product and images.
 
 ## Hardware validation

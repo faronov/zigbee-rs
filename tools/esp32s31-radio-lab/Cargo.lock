@@ -711,8 +711,6 @@ dependencies = [
 [[package]]
 name = "esp-radio"
 version = "1.0.0-beta.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50247f4e91000fc87661e77254126c74acc4535f822ee247f7778807202dc938"
 dependencies = [
  "allocator-api2",
  "byte",
@@ -933,6 +931,7 @@ dependencies = [
  "esp-hal",
  "esp-println",
  "esp-radio",
+ "heapless 0.8.0",
  "radio-lab-protocol",
 ]
 

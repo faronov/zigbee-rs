@@ -1,37 +1,49 @@
-//! The esp-radio IEEE 802.15.4 driver behind the lab's commands.
+//! The local IEEE 802.15.4 driver (`vendor/esp-radio-1.0`) behind the lab's
+//! commands.
 //!
-//! esp-radio 1.0.0-beta.1's driver is used as published. It has no stop,
-//! reconfigure or energy-detect call; [`Radio::reload_pib`] and
-//! [`crate::ed`] work around that, each documented where it is done. Completion events come from the driver's callbacks (run in
-//! the `MODEM_ZB_MAC` interrupt) through atomics.
+//! The driver is the ESP32-C6/H2/C5 driver of zigbee-rs ported to esp-radio
+//! 1.0 (vendor/esp-radio-1.0/LOCAL-PATCHES.md). It is used the way
+//! `zigbee-mac`'s ESP backend uses it:
+//! - configuration reaches the MAC at once (`apply_config`);
+//! - the receiver is restarted only when the MAC is really idle;
+//! - energy detection is a driver operation that refuses while the radio
+//!   transmits, sends an automatic ACK or receives;
+//! - an Imm-Ack is received like any frame and matched in a software
+//!   window after the transmission;
+//! - the driver has no CCA-gated transmission, so `cca` is an energy-detect
+//!   sample taken just before the frame.
 
-use core::cell::Cell;
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use critical_section::Mutex;
 use esp_hal::peripherals::IEEE802154;
 use esp_hal::time::{Duration, Instant};
-use esp_radio::ieee802154::{CcaMode, Config, Ieee802154};
+use esp_radio::ieee802154::{Config, Error, Ieee802154};
 use radio_lab_protocol::TxStatus;
 
-use crate::ed;
+/// Energy above this level makes the lab's `cca` report a busy channel
+/// (ESP-IDF's default `CONFIG_IEEE802154_CCA_THRESHOLD`).
+pub const CCA_THRESHOLD_DBM: i8 = -60;
 
-/// Lowest and highest TX power the driver maps (esp-radio's ESP32-C6
-/// table, which it also uses for the S31: -15..20 dBm in 3 dB steps).
-pub const MIN_TX_POWER_DBM: i8 = -15;
-pub const MAX_TX_POWER_DBM: i8 = 20;
+/// Length of one energy-detect sample: 8 symbols (128 µs).
+pub const ED_SAMPLE_SYMBOLS: u32 = 8;
 
-/// Longest wait for one transmit sequence. The driver's own ACK timer is
-/// 200 ms (esp-radio `ACK_TIMEOUT_US`); a sequence that does not end within
-/// this window is reported as `error`.
-const TX_TIMEOUT: Duration = Duration::from_millis(300);
+/// Longest time the driver may refuse an operation as busy: a
+/// maximum-length PPDU (4256 µs) and the Imm-Ack after it, rounded up
+/// (zigbee-mac `BUSY_WAIT_US`).
+const BUSY_WAIT: Duration = Duration::from_micros(6_000);
 
-/// CCA threshold of a PIB reload ([`Radio::reload_pib`]): every channel is
-/// busy at this level.
-const PIB_RELOAD_CCA_THRESHOLD_DBM: i8 = -128;
-/// Frame of a PIB reload, refused by CCA: a broadcast MAC beacon request.
-const PIB_RELOAD_FRAME: [u8; 8] = [0x03, 0x08, 0x00, 0xff, 0xff, 0xff, 0xff, 0x07];
-static PIB_RELOAD_ESCAPES: AtomicU32 = AtomicU32::new(0);
+/// Safety bound for the TX-done interrupt (zigbee-mac `TX_DONE_TIMEOUT_US`).
+const TX_DONE_TIMEOUT: Duration = Duration::from_micros(10_000);
+
+/// Software ACK window after TX-done: aTurnaroundTime (192 µs) + the Imm-Ack
+/// (352 µs) + interrupt margin (zigbee-mac `ACK_WINDOW_US`).
+const ACK_WINDOW: Duration = Duration::from_micros(1_000);
+
+/// Guard for one energy-detect sample.
+const ED_TIMEOUT: Duration = Duration::from_millis(5);
+
+/// Interval of [`Radio::service`].
+const SERVICE_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Receive queue length handed to the driver.
 const RX_QUEUE: usize = 16;
@@ -39,7 +51,7 @@ const RX_QUEUE: usize = 16;
 /// Receiver state the lab asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// Receiver off (`sleep`).
+    /// Radio suspended (`sleep`).
     Sleep,
     /// Every frame with a valid FCS, no ACKs sent (`receive`).
     Promiscuous,
@@ -56,53 +68,20 @@ pub struct Filter {
     pub extended: u64,
 }
 
-const TX_IDLE: u8 = 0;
-const TX_PENDING: u8 = 1;
-const TX_DONE: u8 = 2;
-const TX_FAILED: u8 = 3;
-
-static TX_STATE: AtomicU8 = AtomicU8::new(TX_IDLE);
-/// `TX_STATUS.tx_abort_status` latched by the failure callback.
-static TX_ABORT: AtomicU32 = AtomicU32::new(0);
-/// Frames the driver queued (`rx_available` callbacks).
+static TX_DONE: AtomicBool = AtomicBool::new(false);
+/// Frames the driver has queued (`rx_available` callbacks).
 static RX_AVAILABLE: AtomicU32 = AtomicU32::new(0);
-/// When the last transmit sequence ended (µs since boot).
-static TX_END_US: Mutex<Cell<u64>> = Mutex::new(Cell::new(0));
-
-// `TxAbortReason` values of the MAC (esp-radio `hal.rs`, ESP-IDF
-// `ieee802154_ll_tx_abort_reason_t`).
-const ABORT_RX_ACK_FIRST: u32 = 1;
-const ABORT_RX_ACK_TIMEOUT: u32 = 16;
-const ABORT_CCA_FAILED: u32 = 24;
-const ABORT_CCA_BUSY: u32 = 25;
-
-fn now_us() -> u64 {
-    Instant::now().duration_since_epoch().as_micros()
-}
 
 fn on_tx_done() {
-    critical_section::with(|cs| TX_END_US.borrow(cs).set(now_us()));
-    TX_STATE.store(TX_DONE, Ordering::Release);
-}
-
-fn on_tx_failed() {
-    // The driver calls back from its TX-abort handler before the next
-    // operation starts, so the abort status is still the one of this
-    // sequence. The 200 ms ACK timer path leaves it at RxAckTimeout or 0.
-    let reason = u32::from(
-        IEEE802154::regs()
-            .tx_status()
-            .read()
-            .tx_abort_status()
-            .bits(),
-    );
-    TX_ABORT.store(reason, Ordering::Relaxed);
-    critical_section::with(|cs| TX_END_US.borrow(cs).set(now_us()));
-    TX_STATE.store(TX_FAILED, Ordering::Release);
+    TX_DONE.store(true, Ordering::Release);
 }
 
 fn on_rx_available() {
     RX_AVAILABLE.fetch_add(1, Ordering::AcqRel);
+}
+
+fn now_us() -> u64 {
+    Instant::now().duration_since_epoch().as_micros()
 }
 
 /// One frame taken from the driver's receive queue.
@@ -110,15 +89,20 @@ pub struct RxFrame {
     /// MPDU without FCS.
     pub mpdu: [u8; 127],
     pub len: usize,
-    /// Raw RSSI byte the radio wrote over the first FCS octet, in dBm,
-    /// without the board's RSSI compensation.
+    /// Raw RSSI byte the radio wrote over the first FCS octet, in dBm. The
+    /// ESP32-S31 needs no compensation (ESP-IDF v6.1.1 `ieee802154_ll.h`
+    /// `IEEE802154_RSSI_COMPENSATION_VALUE 0`).
     pub rssi_dbm: i8,
-    pub channel: u8,
+    pub time_us: u64,
 }
 
 impl RxFrame {
     pub fn mpdu(&self) -> &[u8] {
         &self.mpdu[..self.len]
+    }
+
+    fn is_ack_for(&self, sequence: u8) -> bool {
+        radio_lab_protocol::is_ack_for(self.mpdu(), sequence)
     }
 }
 
@@ -126,10 +110,10 @@ impl RxFrame {
 #[derive(Clone, Copy, Debug)]
 pub struct TxOutcome {
     pub status: TxStatus,
-    /// Driver callback time (µs since boot); `None` on a timeout.
+    /// TX-done time (µs since boot); `None` when the frame never left.
     pub end_us: Option<u64>,
-    /// MAC TX abort reason, when the sequence failed.
-    pub abort_reason: u32,
+    /// Energy measured by the `cca` sample, when one was taken.
+    pub cca_dbm: Option<i8>,
 }
 
 pub struct Radio {
@@ -137,27 +121,30 @@ pub struct Radio {
     mode: Mode,
     channel: u8,
     power_dbm: i8,
-    /// Whether the driver waits for an Imm-Ack after a frame with the AR
-    /// bit (`Config::auto_ack_rx`).
-    ack_wait: bool,
     tx_buffer: [u8; 127],
+    /// Frames taken from the driver inside an ACK window that were not the
+    /// ACK, for [`Self::take_frame`].
+    parked: heapless::Deque<RxFrame, 8>,
+    rx_dropped: u32,
+    last_service: Instant,
 }
 
 impl Radio {
     pub fn new(peripheral: IEEE802154<'static>, channel: u8, power_dbm: i8) -> Self {
         let mut driver = Ieee802154::new(peripheral);
         driver.set_tx_done_callback_fn(on_tx_done);
-        driver.set_tx_failed_callback_fn(on_tx_failed);
         driver.set_rx_available_callback_fn(on_rx_available);
         let mut radio = Self {
             driver,
-            mode: Mode::Sleep,
+            mode: Mode::Promiscuous,
             channel,
             power_dbm,
-            ack_wait: false,
             tx_buffer: [0; 127],
+            parked: heapless::Deque::new(),
+            rx_dropped: 0,
+            last_service: Instant::now(),
         };
-        radio.reload_pib();
+        radio.sleep();
         radio
     }
 
@@ -173,6 +160,11 @@ impl Radio {
         self.power_dbm
     }
 
+    /// Frames lost because the lab's parking queue was full.
+    pub fn rx_dropped(&self) -> u32 {
+        self.rx_dropped
+    }
+
     /// `MAC_DATE` register of the 802.15.4 MAC (hardware version stamp).
     pub fn mac_date(&self) -> u32 {
         IEEE802154::regs().mac_date().read().bits()
@@ -185,11 +177,12 @@ impl Radio {
         };
         Config {
             auto_ack_tx: filter.is_some(),
-            auto_ack_rx: self.ack_wait,
+            // Imm-Acks are received as frames and matched in software.
+            auto_ack_rx: false,
             enhance_ack_tx: false,
             promiscuous: filter.is_none(),
             coordinator: false,
-            rx_when_idle: self.mode != Mode::Sleep,
+            rx_when_idle: true,
             txpower: self.power_dbm,
             channel: self.channel,
             pan_id: filter.map(|f| f.pan_id),
@@ -200,119 +193,127 @@ impl Radio {
         }
     }
 
-    /// Hand the configuration to the driver. The PIB reaches the MAC at the
-    /// next operation the driver starts.
-    fn apply(&mut self) {
+    /// Retry `operation` while the driver answers `Busy`, up to
+    /// [`BUSY_WAIT`].
+    fn while_busy<T>(
+        &mut self,
+        mut operation: impl FnMut(&mut Ieee802154<'static>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let start = Instant::now();
+        loop {
+            match operation(&mut self.driver) {
+                Err(Error::Busy) if start.elapsed() < BUSY_WAIT => continue,
+                other => return other,
+            }
+        }
+    }
+
+    /// Hand the configuration to the driver and write it to the MAC now.
+    fn apply(&mut self) -> Result<(), Error> {
         let config = self.config();
         self.driver.set_config(config);
+        self.while_busy(|driver| driver.apply_config())
     }
 
-    pub fn set_channel(&mut self, channel: u8) {
+    pub fn set_channel(&mut self, channel: u8) -> Result<(), Error> {
         self.channel = channel;
-        self.reload_pib();
+        self.apply()
     }
 
-    pub fn set_power(&mut self, dbm: i8) {
+    pub fn set_power(&mut self, dbm: i8) -> Result<(), Error> {
         self.power_dbm = dbm;
-        self.apply();
+        self.apply()
     }
 
-    /// Start (or retune) the receiver in `mode`.
-    pub fn listen(&mut self, mode: Mode) {
+    /// Start (or reconfigure) the receiver in `mode`.
+    pub fn listen(&mut self, mode: Mode) -> Result<(), Error> {
         self.mode = mode;
-        self.reload_pib();
+        let config = self.config();
+        self.driver.set_config(config);
+        // From sleep, `start_receive` resumes the PHY, loads the PIB and
+        // starts the receiver; while receiving, `apply_config` reloads it.
+        self.driver.start_receive();
+        self.while_busy(|driver| driver.apply_config())
     }
 
-    /// Receiver off: the PIB is reloaded with `rx_when_idle` cleared, which
-    /// leaves the driver idle.
+    /// Suspend the radio, dropping frames it queued.
     pub fn sleep(&mut self) {
         self.mode = Mode::Sleep;
-        self.reload_pib();
+        let start = Instant::now();
+        while self.driver.try_suspend_discarding_received().is_err() && start.elapsed() < BUSY_WAIT
+        {
+        }
         RX_AVAILABLE.store(0, Ordering::Release);
     }
 
-    /// Load the configuration into the MAC now and restart the receiver
-    /// (or stop it in [`Mode::Sleep`]).
-    ///
-    /// esp-radio 1.0.0-beta.1 loads the PIB only when it starts an
-    /// operation from a state other than receive: `start_receive` returns
-    /// early while the driver receives, so a new channel or filter would
-    /// not reach the MAC, and the driver has no stop call. A transmission
-    /// does load it (`tx_init`: STOP, PIB update). So the PIB is loaded by a
-    /// transmission that cannot leave the radio: CCA in energy mode with a
-    /// threshold of -128 dBm, below any noise floor, aborts it as CCA busy.
-    /// The driver then runs its next operation from the new PIB: the
-    /// receiver, or idle. The real CCA threshold is back in the PIB for the
-    /// next transmission, which loads it again. A dummy that was not refused
-    /// is reported (it is a broadcast MAC beacon request).
-    ///
-    /// The dummy goes through the driver's own transmit path, so an
-    /// automatic ACK in progress is never cut: the driver defers the
-    /// transmission until the ACK is done. `true` when CCA refused it, i.e.
-    /// the driver's next operation started from the new PIB.
-    fn reload_pib(&mut self) -> bool {
-        let config = self.config();
-        self.driver.set_config(Config {
-            cca_mode: CcaMode::Ed,
-            cca_threshold: PIB_RELOAD_CCA_THRESHOLD_DBM,
-            ..config
-        });
-        let outcome = self.send(&PIB_RELOAD_FRAME, true, false);
-        self.driver.set_config(config);
-        let refused = outcome.status == TxStatus::CcaBusy;
-        if !refused {
-            PIB_RELOAD_ESCAPES.fetch_add(1, Ordering::Relaxed);
+    /// One energy-detect sample on the current channel. The driver refuses
+    /// (`Busy`) while it transmits, sends an automatic ACK or receives;
+    /// that is retried for [`BUSY_WAIT`]. A suspended radio is resumed for
+    /// the sample and suspended again.
+    pub fn energy_detect_sample(&mut self) -> Result<i8, Error> {
+        let sleeping = self.mode == Mode::Sleep;
+        if sleeping {
+            self.driver.resume();
         }
-        refused
+        let result = self.ed_sample();
+        if sleeping {
+            self.sleep();
+        }
+        result
     }
 
-    /// PIB reloads whose dummy frame was not refused by CCA (left the radio
-    /// or failed otherwise).
-    pub fn pib_reload_escapes(&self) -> u32 {
-        PIB_RELOAD_ESCAPES.load(Ordering::Relaxed)
+    fn ed_sample(&mut self) -> Result<i8, Error> {
+        self.while_busy(|driver| driver.start_energy_detect(ED_SAMPLE_SYMBOLS))?;
+        let start = Instant::now();
+        loop {
+            if let Some(dbm) = self.driver.take_energy_detect() {
+                return Ok(dbm);
+            }
+            if start.elapsed() > ED_TIMEOUT {
+                self.driver.cancel_energy_detect();
+                return Err(Error::Busy);
+            }
+        }
     }
 
-    /// Energy detection on `channel` ([`crate::ed`]), then back to the
-    /// previous channel and receiver state.
-    ///
-    /// The MAC is only driven directly while the driver is idle: first the
-    /// PIB is reloaded with the receiver off (as [`Self::sleep`]), which
-    /// waits for an automatic ACK in progress and leaves the driver idle on
-    /// `channel`. Stopping the MAC under a running auto-ACK instead would
-    /// leave esp-radio in its `TxAck` state for good (it only leaves it on
-    /// ACK_TX_DONE). If the driver cannot be confirmed idle, nothing is
-    /// measured.
-    pub fn energy_detect(
-        &mut self,
-        channel: u8,
-        samples: u16,
-    ) -> Result<ed::Summary, &'static str> {
-        let (mode, previous_channel) = (self.mode, self.channel);
-        self.mode = Mode::Sleep;
-        self.channel = channel;
-        let idle = self.reload_pib();
-        let summary = idle.then(|| ed::measure(samples));
-        self.mode = mode;
-        self.channel = previous_channel;
-        self.reload_pib();
-        summary.ok_or("the driver did not go idle; nothing measured")
+    /// Poll the driver at most every [`SERVICE_INTERVAL`], as zigbee-mac's
+    /// receive loop does: `raw_received` restarts a receiver that a
+    /// hardware receive abort left stopped (only when the MAC is really
+    /// idle), and a frame found is parked.
+    pub fn service(&mut self) {
+        if self.mode == Mode::Sleep || self.last_service.elapsed() < SERVICE_INTERVAL {
+            return;
+        }
+        self.last_service = Instant::now();
+        if let Some(frame) = self.poll_driver() {
+            // The main loop is the only consumer; the interrupt only counts up.
+            if RX_AVAILABLE.load(Ordering::Acquire) > 0 {
+                RX_AVAILABLE.fetch_sub(1, Ordering::AcqRel);
+            }
+            if self.parked.push_back(frame).is_err() {
+                self.rx_dropped = self.rx_dropped.wrapping_add(1);
+            }
+        }
     }
 
-    /// Frames the driver has queued and not yet taken.
-    pub fn rx_pending(&self) -> u32 {
-        RX_AVAILABLE.load(Ordering::Acquire)
+    /// Frames the driver or the ACK window has queued and not yet taken.
+    pub fn rx_pending(&self) -> bool {
+        !self.parked.is_empty() || RX_AVAILABLE.load(Ordering::Acquire) > 0
     }
 
-    /// Take one queued frame. Only called after an `rx_available`
-    /// callback: the driver's `raw_received` writes RX_START whenever it is
-    /// called in its receive state, which would restart a reception in
-    /// progress if it were polled in a loop.
+    /// Take one received frame: parked ones first, then the driver's queue.
     pub fn take_frame(&mut self) -> Option<RxFrame> {
-        // The main loop is the only consumer; the interrupt only increments.
+        if let Some(frame) = self.parked.pop_front() {
+            return Some(frame);
+        }
         if RX_AVAILABLE.load(Ordering::Acquire) == 0 {
             return None;
         }
         RX_AVAILABLE.fetch_sub(1, Ordering::AcqRel);
+        self.poll_driver()
+    }
+
+    fn poll_driver(&mut self) -> Option<RxFrame> {
         let raw = self.driver.raw_received()?;
         // data[0] is the PHR (PSDU length including the FCS); the radio
         // replaces the FCS with RSSI (data[phr - 1]) and a quality byte
@@ -328,110 +329,108 @@ impl Radio {
             mpdu,
             len,
             rssi_dbm: raw.data[phr - 1] as i8,
-            channel: raw.channel,
+            time_us: now_us(),
         })
     }
 
-    /// Send `psdu` (without FCS) once. With `cca` the MAC runs CCA first
-    /// (energy above the driver's -60 dBm threshold aborts). With
-    /// `ack_wait` the driver waits for the Imm-Ack; the frame must request
-    /// one (AR bit), or the driver would not wait.
+    /// Send `psdu` (without FCS) once.
+    ///
+    /// - With `cca`, an energy-detect sample is taken first; above
+    ///   [`CCA_THRESHOLD_DBM`] the frame is not sent (`cca_busy`). This is
+    ///   not the MAC's atomic CCA: the frame starts some 100 µs later.
+    /// - With `ack_wait`, frames received for [`ACK_WINDOW`] after TX-done
+    ///   are searched for the Imm-Ack; others are kept for
+    ///   [`Self::take_frame`].
     pub fn transmit(&mut self, psdu: &[u8], cca: bool, ack_wait: bool) -> TxOutcome {
-        if ack_wait != self.ack_wait {
-            self.ack_wait = ack_wait;
-            self.apply();
+        let mut cca_dbm = None;
+        if cca {
+            match self.energy_detect_sample() {
+                Ok(dbm) if dbm > CCA_THRESHOLD_DBM => {
+                    return TxOutcome {
+                        status: TxStatus::CcaBusy,
+                        end_us: None,
+                        cca_dbm: Some(dbm),
+                    };
+                }
+                Ok(dbm) => cca_dbm = Some(dbm),
+                Err(_) => {
+                    return TxOutcome {
+                        status: TxStatus::Error,
+                        end_us: None,
+                        cca_dbm: None,
+                    };
+                }
+            }
         }
-        self.send(psdu, cca, ack_wait)
-    }
-
-    fn send(&mut self, psdu: &[u8], cca: bool, ack_wait: bool) -> TxOutcome {
         let len = psdu.len();
         self.tx_buffer[..len].copy_from_slice(psdu);
-        // Two placeholder octets: the PHR the driver writes counts the FCS
-        // that the MAC appends.
+        // Two placeholder octets: the PHR counts the FCS the MAC appends.
         self.tx_buffer[len..len + 2].fill(0);
-        TX_ABORT.store(0, Ordering::Relaxed);
-        TX_STATE.store(TX_PENDING, Ordering::Release);
+        TX_DONE.store(false, Ordering::Release);
+        let frame = &self.tx_buffer[..len + 2];
         let start = Instant::now();
-        // `transmit_raw` only fails for frames it cannot frame; the lengths
-        // come from the protocol parser (1..=125 octets).
-        if self
-            .driver
-            .transmit_raw(&self.tx_buffer[..len + 2], cca)
-            .is_err()
-        {
-            TX_STATE.store(TX_IDLE, Ordering::Release);
+        let sent = loop {
+            match self.driver.transmit_raw(frame) {
+                Err(Error::Busy) if start.elapsed() < BUSY_WAIT => continue,
+                other => break other,
+            }
+        };
+        if sent.is_err() {
             return TxOutcome {
                 status: TxStatus::Error,
                 end_us: None,
-                abort_reason: 0,
+                cca_dbm,
             };
         }
-        let state = loop {
-            let state = TX_STATE.load(Ordering::Acquire);
-            if state != TX_PENDING {
-                break state;
+        let start = Instant::now();
+        while !TX_DONE.load(Ordering::Acquire) {
+            if start.elapsed() > TX_DONE_TIMEOUT {
+                self.driver.cancel_transmit();
+                return TxOutcome {
+                    status: TxStatus::Error,
+                    end_us: None,
+                    cca_dbm,
+                };
             }
-            if start.elapsed() > TX_TIMEOUT {
-                break TX_PENDING;
+        }
+        let end_us = Some(now_us());
+        if !ack_wait {
+            return TxOutcome {
+                status: TxStatus::Sent,
+                end_us,
+                cca_dbm,
+            };
+        }
+        let sequence = psdu[2];
+        let start = Instant::now();
+        while start.elapsed() < ACK_WINDOW {
+            if RX_AVAILABLE.load(Ordering::Acquire) == 0 {
+                continue;
             }
-        };
-        TX_STATE.store(TX_IDLE, Ordering::Release);
-        let end_us = critical_section::with(|cs| TX_END_US.borrow(cs).get());
-        let abort_reason = TX_ABORT.load(Ordering::Relaxed);
-        let status = match state {
-            TX_DONE if ack_wait => match self.driver.get_ack_frame() {
-                Some(ack) if is_ack_for(&ack.data, psdu.get(2).copied()) => TxStatus::Acked,
-                _ => TxStatus::Error,
-            },
-            TX_DONE => TxStatus::Sent,
-            TX_FAILED => classify_abort(abort_reason, ack_wait),
-            _ => TxStatus::Error,
-        };
+            RX_AVAILABLE.fetch_sub(1, Ordering::AcqRel);
+            let Some(frame) = self.poll_driver() else {
+                continue;
+            };
+            if frame.is_ack_for(sequence) {
+                return TxOutcome {
+                    status: TxStatus::Acked,
+                    end_us,
+                    cca_dbm,
+                };
+            }
+            if self.parked.push_back(frame).is_err() {
+                self.rx_dropped = self.rx_dropped.wrapping_add(1);
+            }
+        }
         TxOutcome {
-            status,
-            end_us: (state != TX_PENDING).then_some(end_us),
-            abort_reason,
+            status: TxStatus::NoAck,
+            end_us,
+            cca_dbm,
         }
     }
 }
 
-/// Map the MAC abort reason of a failed sequence to the protocol status.
-fn classify_abort(reason: u32, ack_wait: bool) -> TxStatus {
-    match reason {
-        ABORT_CCA_FAILED | ABORT_CCA_BUSY => TxStatus::CcaBusy,
-        // Every RX-ACK reason: the frame was on the air, no valid ACK.
-        ABORT_RX_ACK_FIRST..=ABORT_RX_ACK_TIMEOUT if ack_wait => TxStatus::NoAck,
-        // The driver's own 200 ms ACK timer leaves no abort reason.
-        0 if ack_wait => TxStatus::NoAck,
-        _ => TxStatus::Error,
-    }
-}
-
-/// Whether the driver's ACK buffer (PHR first) holds an Imm-Ack for
-/// `sequence`.
-fn is_ack_for(raw: &[u8], sequence: Option<u8>) -> bool {
-    let Some(sequence) = sequence else {
-        return false;
-    };
-    let phr = usize::from(raw[0] & 0x7f);
-    phr == 5 && radio_lab_protocol::is_ack_for(&raw[1..4], sequence)
-}
-
-const COMMAND_STOP: u8 = 0x45;
-pub const COMMAND_ED_START: u8 = 0x44;
-
-/// Write the MAC command register (`COMMAND.opcode`), as the driver's
-/// `set_cmd`. Callers hold a critical section so the driver's interrupt
-/// cannot interleave.
-pub fn set_command(opcode: u8) {
-    IEEE802154::regs()
-        .command()
-        .modify(|_, w| unsafe { w.opcode().bits(opcode) });
-}
-
-/// Stop whatever the MAC is doing (STOP), as the driver's
-/// `stop_current_operation` does before it starts something else.
-pub fn stop() {
-    set_command(COMMAND_STOP);
+/// The ESP32-S31 TX power table of the PHY library (dBm per index).
+pub fn tx_power_table() -> &'static [i8] {
+    esp_radio::ieee802154::tx_power_table()
 }

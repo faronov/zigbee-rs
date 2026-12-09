@@ -1416,7 +1416,9 @@ jobs:
           if-no-files-found: error
 
   # ESP32-S31 radio lab: esp-hal 1.2 / esp-radio 1.0.0-beta.1 (the first
-  # train with S31 802.15.4), riscv32imafc, pinned by its own Cargo.lock.
+  # train with S31 802.15.4), riscv32imafc, pinned by its own Cargo.lock; the
+  # 802.15.4 driver is the C6/H2 one (vendor/esp-radio-1.0/LOCAL-PATCHES.md,
+  # checked below).
   build-esp32s31-radio-lab:
     name: Build ESP32-S31 radio lab
     runs-on: ubuntu-latest
@@ -1434,11 +1436,20 @@ jobs:
       - uses: taiki-e/install-action@b6ff580856c41316412a0b9b60540fbc6f8c82cc # v2.86.7
         with:
           tool: espflash@${{ env.ESPFLASH_VERSION }}
+      - name: Check the S31 802.15.4 driver against the C6/H2 driver
+        run: |
+          ./tools/check-esp-radio-sync.sh
+          rustc --edition 2024 --test vendor/esp-radio-1.0/src/ieee802154/txpower.rs \
+            -o "$RUNNER_TEMP/esp-radio-s31-txpower-tests"
+          "$RUNNER_TEMP/esp-radio-s31-txpower-tests"
       - name: Build, lint and create the application image
         working-directory: tools/esp32s31-radio-lab
         run: |
           cargo build --release --locked
           cargo clippy --release --locked -- -D warnings
+          # Every local driver patch builds for the S31 (separate target dir).
+          cargo build --release --locked --target-dir target/all-patches \
+            --features esp-radio/ieee802154-tx-when-rx-full,esp-radio/ieee802154-triggered-tx,esp-radio/ieee802154-extcoex,esp-radio/ieee802154-tx-ack-watchdog
           ELF=target/riscv32imafc-unknown-none-elf/release/esp32s31-radio-lab
           espflash save-image --skip-update-check --chip esp32s31 "$ELF" "$ELF.app.bin"
       - name: Upload radio lab firmware
@@ -2103,8 +2114,8 @@ jobs:
       - uses: taiki-e/install-action@b6ff580856c41316412a0b9b60540fbc6f8c82cc # v2.86.7
         with:
           tool: espflash@${{ env.ESPFLASH_VERSION }}
-      - name: Check the C5 802.15.4 driver against the C6/H2 driver
-        run: ./tools/check-esp-radio-c5-sync.sh
+      - name: Check the C5 and S31 802.15.4 drivers against the C6/H2 driver
+        run: ./tools/check-esp-radio-sync.sh
       - name: Build and check ESP32-C5 images
         working-directory: examples/esp32c5-sensor
         run: |

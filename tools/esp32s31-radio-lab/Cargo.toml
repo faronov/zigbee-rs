@@ -22,13 +22,14 @@ bench = false
 radio-lab-protocol = { path = "../radio-lab-protocol" }
 
 esp-hal = { version = "=1.2.3", features = ["esp32s31", "unstable"] }
-esp-radio = { version = "=1.0.0-beta.1", default-features = false, features = ["esp32s31", "ieee802154", "unstable"] }
+esp-radio = { version = "=1.0.0-beta.1", default-features = false, features = ["esp32s31", "ieee802154", "ieee802154-energy-detect", "ieee802154-ack-pending", "unstable"] }
 esp-bootloader-esp-idf = { version = "0.6", default-features = false, features = ["esp32s31"] }
 # esp-radio's 802.15.4 driver allocates (received frames, the ACK frame).
 esp-alloc = { version = "0.11", features = ["esp32s31"] }
 esp-backtrace = { version = "0.20", features = ["esp32s31", "panic-handler", "println"] }
 esp-println = { version = "0.18", features = ["esp32s31"] }
 critical-section = "1"
+heapless = "0.8"
 
 [profile.release]
 # esp-hal's ESP32-S31 flash and sleep paths need opt-level 2 or 3 (esp-hal
@@ -38,3 +39,8 @@ opt-level = "s"
 lto = true
 debug = 2
 codegen-units = 1
+
+[patch.crates-io]
+# esp-radio 1.0.0-beta.1 with the local IEEE 802.15.4 driver (the C6/H2/C5
+# driver ported to 1.0; vendor/esp-radio-1.0/LOCAL-PATCHES.md).
+esp-radio = { path = "../../vendor/esp-radio-1.0" }
