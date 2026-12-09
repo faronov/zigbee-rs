@@ -10,6 +10,11 @@ for this. The dongle runs one of two firmwares:
 | Nordic *nRF Sniffer for 802.15.4* v0.8.0 | yes | no | NordicSemiconductor/nRF-Sniffer-for-802.15.4 |
 | zigbee-rs radio lab | yes | yes | `tools/nrf52840-radio-lab` |
 
+The ESP32-S31 bring-up lab (`tools/esp32s31-radio-lab`) speaks the same
+protocol over the S31's USB-Serial/JTAG port, with a few S31 extensions
+(`filter`, `ed`, `selftest`). It is a device under test, not a sniffer for
+hwlab.
+
 The radio lab firmware is a test instrument. It does not run the Zigbee
 stack and is not part of any product image. It keeps Nordic's USB identity
 (`1915:154B`, "nRF 802154 Sniffer") and its text protocol, so Wireshark's
@@ -136,7 +141,8 @@ Hardware: one PCA10059 on 2026-11-14.
 | Sniffing on the lab ZHA network's channel: its frames with RSSI, LQI and µs time | hardware |
 | Transmit on that channel | hardware: a beacon request drew beacons from twelve independent routers within 3–130 ms |
 | Transmit on channel 26 | firmware report only (no second receiver on that channel) |
-| `cca`, `ack`, power ≠ 0 dBm, long bursts, abort | host-tested only |
+| `ack` | hardware (2026-12-09): 30/30 `acked` from the ESP32-S31 radio lab's hardware auto-ACK, 10/10 `no_ack` for frames to another address |
+| `cca`, power ≠ 0 dBm, long bursts, abort | host-tested only |
 | hwlab `dfu_program` | simulator-tested; the real dongle was flashed with the same DFU code in a standalone tool after the plugin call stalled |
 
 Known gap: the interval between repeated frames comes from the dongle's
