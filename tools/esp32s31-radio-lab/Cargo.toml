@@ -1,0 +1,40 @@
+[package]
+name = "esp32s31-radio-lab"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/faronov/zigbee-rs"
+description = "ESP32-S31 IEEE 802.15.4 radio lab: sniffer, raw transmitter and radio self-test (lab tool, not a shipped image)"
+publish = false
+
+[[bin]]
+name = "esp32s31-radio-lab"
+path = "src/main.rs"
+test = false
+bench = false
+
+# ESP32-S31 bring-up gate 2 (raw IEEE 802.15.4) on the first release train
+# with S31 802.15.4 support: esp-hal 1.2.x with esp-radio 1.0.0-beta.1 (it
+# requires `esp-hal ~1.2.0`). The 802.15.4 driver is esp-radio's own, used
+# unmodified: this lab measures the upstream driver before the local driver
+# port (README.md, "Upstream driver behaviour").
+[dependencies]
+radio-lab-protocol = { path = "../radio-lab-protocol" }
+
+esp-hal = { version = "=1.2.3", features = ["esp32s31", "unstable"] }
+esp-radio = { version = "=1.0.0-beta.1", default-features = false, features = ["esp32s31", "ieee802154", "unstable"] }
+esp-bootloader-esp-idf = { version = "0.6", default-features = false, features = ["esp32s31"] }
+# esp-radio's 802.15.4 driver allocates (received frames, the ACK frame).
+esp-alloc = { version = "0.11", features = ["esp32s31"] }
+esp-backtrace = { version = "0.20", features = ["esp32s31", "panic-handler", "println"] }
+esp-println = { version = "0.18", features = ["esp32s31"] }
+critical-section = "1"
+
+[profile.release]
+# esp-hal's ESP32-S31 flash and sleep paths need opt-level 2 or 3 (esp-hal
+# 1.3.0 release notes). The lab writes no flash and never sleeps; "s" keeps
+# it comparable with the other ESP images (README.md, "Optimisation level").
+opt-level = "s"
+lto = true
+debug = 2
+codegen-units = 1

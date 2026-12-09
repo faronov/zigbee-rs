@@ -61,6 +61,7 @@ exclude = [
     "tools/efr32mg1-lab",
     "tools/efr32s2-lab",
     "tools/nrf52840-radio-lab",
+    "tools/esp32s31-radio-lab",
     "examples/telink-tlsr8258-radio",
     "tlsr8258-hal",
     "tlsr8258-rt",

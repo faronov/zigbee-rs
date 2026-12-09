@@ -853,6 +853,7 @@ jobs:
           cargo fmt --manifest-path tools/stm32wb-fus-shim/Cargo.toml -- --check
           cargo fmt --manifest-path tools/efr32s2-lab/Cargo.toml -- --check
           cargo fmt --manifest-path tools/nrf52840-radio-lab/Cargo.toml -- --check
+          cargo fmt --manifest-path tools/esp32s31-radio-lab/Cargo.toml -- --check
           cargo fmt --manifest-path phy6222-hal/Cargo.toml -- --check
           cargo fmt --manifest-path boards/efr32mg1-tradfri/Cargo.toml -- --check
           cargo fmt --manifest-path products/efr32mg1-tradfri/Cargo.toml -- --check
@@ -1412,6 +1413,41 @@ jobs:
           path: |
             tools/nrf52840-radio-lab/target/thumbv7em-none-eabihf/release/nrf52840-radio-lab.hex
             tools/nrf52840-radio-lab/target/thumbv7em-none-eabihf/release/nrf52840-radio-lab.bin
+          if-no-files-found: error
+
+  # ESP32-S31 radio lab: esp-hal 1.2 / esp-radio 1.0.0-beta.1 (the first
+  # train with S31 802.15.4), riscv32imafc, pinned by its own Cargo.lock.
+  build-esp32s31-radio-lab:
+    name: Build ESP32-S31 radio lab
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb
+        with:
+          toolchain: ${{ env.ESP_PHY_RUST_TOOLCHAIN }}
+          targets: riscv32imafc-unknown-none-elf
+          components: rust-src, llvm-tools, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: tools/esp32s31-radio-lab
+          key: riscv32imafc-esp32s31-radio-lab-${{ env.ESP_PHY_RUST_TOOLCHAIN }}-${{ hashFiles('tools/esp32s31-radio-lab/Cargo.lock') }}
+      - uses: taiki-e/install-action@b6ff580856c41316412a0b9b60540fbc6f8c82cc # v2.86.7
+        with:
+          tool: espflash@${{ env.ESPFLASH_VERSION }}
+      - name: Build, lint and create the application image
+        working-directory: tools/esp32s31-radio-lab
+        run: |
+          cargo build --release --locked
+          cargo clippy --release --locked -- -D warnings
+          ELF=target/riscv32imafc-unknown-none-elf/release/esp32s31-radio-lab
+          espflash save-image --skip-update-check --chip esp32s31 "$ELF" "$ELF.app.bin"
+      - name: Upload radio lab firmware
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: esp32s31-radio-lab
+          path: |
+            tools/esp32s31-radio-lab/target/riscv32imafc-unknown-none-elf/release/esp32s31-radio-lab
+            tools/esp32s31-radio-lab/target/riscv32imafc-unknown-none-elf/release/esp32s31-radio-lab.app.bin
           if-no-files-found: error
 
   build-nrf52840-uf2:

@@ -1,4 +1,4 @@
-# ESP32-C6 / ESP32-H2 / ESP32-C5
+# ESP32-C6 / ESP32-H2 / ESP32-C5 / ESP32-S31
 
 The ESP32-C5 joins later and differs in its HAL release train, board pins and
 missing sleep/temperature paths; see [ESP32-C5](#esp32-c5). Everything else
@@ -866,6 +866,38 @@ node, GP TempMaster timing, the status LED colours, OTA and any power
 measurement. Observation: repeated copies of one GPDF-tunnel broadcast
 from a GPD alias are logged as `[NWK] Frame counter replay` and dropped
 (not yet compared with the C6/H2 routers).
+
+## ESP32-S31 (bring-up)
+
+There is no Zigbee image for the ESP32-S31 yet. Board: ESP32-S31 Function
+CoreBoard 1 (ESP32-S31NRV16, revision v0.0, 16 MB flash, 16 MB embedded
+PSRAM).
+
+| Item | Status |
+|---|---|
+| Target | `riscv32imafc-unknown-none-elf` (RV32IMAFC HP cores) |
+| HAL release train | esp-hal 1.2.x with esp-radio 1.0.0-beta.1. This is the first train with S31 802.15.4 support, and esp-radio 1.0.0-beta.1 requires `esp-hal ~1.2.0`. |
+| Flash tooling | espflash ≥ 4.5.0 (4.7.0 builds the bundled bootloader for 64 KiB MMU pages); esptool ≥ 5.2.0 |
+
+Gate 2 (raw IEEE 802.15.4) passed on hardware with
+[`tools/esp32s31-radio-lab`](https://github.com/faronov/zigbee-rs/tree/master/tools/esp32s31-radio-lab):
+
+- TX with CCA on channels 11–26;
+- RX with a valid FCS;
+- hardware auto-ACK behind the address filter;
+- ACK wait;
+- energy detection.
+
+These checks ran against the nRF52840 radio lab. The lab's README lists the
+results and the limits of the upstream esp-radio driver that it found:
+
+- the PIB is not reloaded while receiving;
+- `RX_START` is written on every `raw_received` call;
+- there is no energy-detect call;
+- the TX power table is the ESP32-C6's (ESP-IDF v6.1 reads the S31's from the PHY library).
+
+The Zigbee images follow the C5 pattern: the local 802.15.4 driver, chip
+register access through the S31 PAC, then the board, product and images.
 
 ## Hardware validation
 
