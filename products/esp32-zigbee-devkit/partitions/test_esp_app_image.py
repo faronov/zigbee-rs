@@ -1,7 +1,8 @@
 """Run with python3 -m unittest discover -s <this directory>.
 
 Set ESP_OTA_C6_IMAGE / ESP_OTA_H2_IMAGE / ESP_OTA_C5_IMAGE to real espflash application files to
-include artifact compatibility. --write-corpus DIR writes these same vectors
+include artifact compatibility. The ESP32-S31 map is checked with synthetic
+vectors only: it has no OTA image, Rust validator or corpus yet. --write-corpus DIR writes these same vectors
 for the opt-in Rust `python_preflight_corpus` differential regression. Add
 --chip esp32c6, esp32h2 or esp32c5 to require/generate only that chip's real-image
 corpus. Without --chip, every real image is required and every corpus is written.
@@ -23,7 +24,7 @@ import unittest
 from unittest import mock
 
 from esp_app_image import (
-    APP_DESC_MAGIC, CHIP_IDS, ImageValidationError, shared_mmu_pages, validate_application,
+    APP_DESC_MAGIC, CHIP_IDS, CHIPS, ImageValidationError, shared_mmu_pages, validate_application,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +43,9 @@ def load_script(name: str, path: Path):
 
 SIZE = load_script("esp_size_check", HERE / "check-app-image-size.py")
 OTA = load_script("esp_ota_packager", ROOT / "tools/create-esp32-ota.py")
+LAYOUT = load_script("esp_layout_check", ROOT / "tools/check-esp-image-layout.py")
+# Chips with a Zigbee OTA image, the Rust validator and the shared corpus.
+CORPUS_CHIPS = tuple(OTA.CHIPS)
 
 
 def rehash(image: bytes) -> bytes:
@@ -62,10 +66,12 @@ def finish(image: bytes) -> bytes:
 
 
 def application(chip: str, code_length: int = 16) -> bytes:
-    # Same complete descriptor + mapped RISC-V JAL/NOP fixture as Rust tests.
+    # Same complete descriptor + mapped RISC-V JAL/NOP fixture as Rust tests
+    # (at the chip's flash window; 0x42000000 on the C6/H2/C5).
+    flash = CHIPS[chip].flash_vaddr
     header = bytearray(24)
     header[0:2] = bytes([0xE9, 2])
-    struct.pack_into("<I", header, 4, 0x42000128)
+    struct.pack_into("<I", header, 4, flash + 0x128)
     struct.pack_into("<H", header, 12, CHIP_IDS[chip])
     struct.pack_into("<H", header, 17, 0xFFFF)
     header[23] = 1
@@ -75,8 +81,8 @@ def application(chip: str, code_length: int = 16) -> bytes:
     descriptor[180] = 16
     code = struct.pack("<I", 0x6F) + struct.pack("<I", 0x13) * (code_length // 4 - 1)
     return finish(
-        header + struct.pack("<II", 0x42000020, 256) + descriptor
-        + struct.pack("<II", 0x42000128, len(code)) + code
+        header + struct.pack("<II", flash + 0x20, 256) + descriptor
+        + struct.pack("<II", flash + 0x128, len(code)) + code
     )
 
 
@@ -96,13 +102,16 @@ def changed(image: bytes, offset: int, value: bytes) -> bytes:
 
 
 def vectors(chip: str):
+    # Addresses come from the chip's map; for the C6/H2/C5 they are the
+    # constants the Rust corpus was written with.
+    ram, rtc, flash = CHIPS[chip].ram[0], CHIPS[chip].rtc_ram[0], CHIPS[chip].flash_vaddr
     image = application(chip)
     yield "complete", image, None
     for length in (4, 8, 12, 4096):
         yield f"code-{length}", application(chip, length), None
     padded = append_segment(image, 0, b"\xfe\0\0\0")
-    loaded = append_segment(padded, 0x40800000, b"\x13\0\0\0")
-    loaded = append_segment(loaded, 0x50000000, b"\x13\0\0\0")
+    loaded = append_segment(padded, ram, b"\x13\0\0\0")
+    loaded = append_segment(loaded, rtc, b"\x13\0\0\0")
     while loaded[1] < 16:
         loaded = append_segment(loaded, 0, b"")
     yield "sixteen-padding-loaded-empty", loaded, None
@@ -125,13 +134,13 @@ def vectors(chip: str):
     yield "bad-descriptor", changed(image, 32, b"\0"), "AppDescriptor"
     yield "bad-page-size", changed(image, 212, b"\x20"), "UnsupportedMmuPageSize"
     yield "secure-version", changed(image, 36, b"\x01"), "UnsupportedSecureVersion"
-    for address in (0x60000000, 0xFFFFFFFC, 0x4087FFFC):
+    for address in (0x60000000, 0xFFFFFFFC, ram + 0x7FFFC):
         yield f"bad-load-{address}", changed(image, 288, struct.pack("<I", address)), "LoadAddress"
     yield "bad-entry", changed(image, 4, struct.pack("<I", 0x40000000)), "EntryAddress"
-    yield "odd-entry", changed(image, 4, struct.pack("<I", 0x42000129)), "EntryAddress"
-    yield "bad-mapping", changed(image, 24, struct.pack("<I", 0x42000024)), "MappingAlignment"
-    overlap = append_segment(image, 0x40800000, b"\x13\0\0\0")
-    overlap = append_segment(overlap, 0x40800000, b"\x13\0\0\0")
+    yield "odd-entry", changed(image, 4, struct.pack("<I", flash + 0x129)), "EntryAddress"
+    yield "bad-mapping", changed(image, 24, struct.pack("<I", flash + 0x24)), "MappingAlignment"
+    overlap = append_segment(image, ram, b"\x13\0\0\0")
+    overlap = append_segment(overlap, ram, b"\x13\0\0\0")
     yield "overlap", overlap, "OverlappingSegments"
     yield "bad-checksum-rehashed", changed(image, len(image) - 33, bytes([image[-33] ^ 1])), "Checksum"
     yield "bad-hash", image[:-1] + bytes([image[-1] ^ 1]), "Hash"
@@ -159,7 +168,7 @@ class PreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "app.bin"
             for chip in CHIP_IDS:
-                config = OTA.CHIPS[chip]
+                config = OTA.CHIPS.get(chip)
                 for name, image, expected in vectors(chip):
                     with self.subTest(chip=chip, vector=name):
                         path.write_bytes(image)
@@ -175,6 +184,8 @@ class PreflightTests(unittest.TestCase):
                                 self.assertEqual(error.exception.code, expected)
                                 with self.assertRaisesRegex(SystemExit, expected):
                                     SIZE.check_application_image(path, chip, slot)
+                        if config is None:
+                            continue
                         if expected is None:
                             OTA.check_esp_image(image, config)
                             blob = OTA.build_container(image, 1, config)
@@ -226,6 +237,63 @@ class PreflightTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 1)
         self.assertIn("segments 0 and 1 share the MMU page at 0x42000000", result.stderr)
+
+    def test_esp32s31_map(self):
+        # ESP-IDF v6.1.1: flash window 0x40000000 + 64 KiB x 1024 entries,
+        # SRAM 0x2F000000..0x2F080000, LP RAM 0x2E000000..0x2E008000; the
+        # ROM loads the bootloader from 0x2000.
+        chip = CHIPS["esp32s31"]
+        self.assertEqual((chip.chip_id, chip.bootloader_offset), (0x0020, 0x2000))
+        image = application("esp32s31")
+        info = validate_application(image, chip.chip_id, SLOTS[0], SLOT_SIZE)
+        self.assertEqual(info.mmu_page_size, 0x10000)
+        self.assertEqual(shared_mmu_pages(image, 0x10000), [(0, 1, 0x40000000)])
+        for address in (0x2F000000, 0x2F07FFFC, 0x2E000000, 0x2E007FFC):
+            with self.subTest(load=hex(address)):
+                validate_application(append_segment(image, address, b"\x13\0\0\0"),
+                                     chip.chip_id, SLOTS[0], SLOT_SIZE)
+        # Past the S31 SRAM and LP RAM, between them and the flash window,
+        # and the PSRAM window. (0x40800000, C6/H2/C5 RAM, is inside the
+        # S31 flash window: it is checked as a mapped segment.)
+        for address in (0x2F080000, 0x2E008000, 0x30000000, 0x50000000):
+            with self.subTest(load=hex(address)), \
+                    self.assertRaisesRegex(ImageValidationError, "LoadAddress"):
+                validate_application(append_segment(image, address, b"\x13\0\0\0"),
+                                     chip.chip_id, SLOTS[0], SLOT_SIZE)
+        # Mapped up to the end of the 64 MiB window, not past it.
+        last = changed(image, 288, struct.pack("<I", 0x43FF0128))
+        validate_application(changed(last, 4, struct.pack("<I", 0x43FF0128)),
+                             chip.chip_id, SLOTS[0], SLOT_SIZE)
+        beyond = changed(image, 288, struct.pack("<I", 0x44000128))
+        with self.assertRaisesRegex(ImageValidationError, "LoadAddress"):
+            validate_application(changed(beyond, 4, struct.pack("<I", 0x44000128)),
+                                 chip.chip_id, SLOTS[0], SLOT_SIZE)
+
+    def test_layout_check_targets(self):
+        self.assertEqual(LAYOUT.TARGETS.get("esp32s31"), "riscv32imafc-unknown-none-elf")
+        for chip in ("esp32c5", "esp32c6", "esp32h2"):
+            self.assertEqual(LAYOUT.TARGETS.get(chip, LAYOUT.DEFAULT_TARGET),
+                             "riscv32imac-unknown-none-elf")
+        image = application("esp32s31")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app.bin"
+            path.write_bytes(image)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/check-esp-image-layout.py"),
+                 "--chip", "esp32s31", str(path)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("segments 0 and 1 share the MMU page at 0x40000000", result.stderr)
+            path.write_bytes(changed(image, 288, struct.pack("<I", 0x40010128)))
+            path.write_bytes(changed(path.read_bytes(), 4, struct.pack("<I", 0x40010128)))
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/check-esp-image-layout.py"),
+                 "--chip", "esp32s31", str(path)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("mapped 0x40000020+0x100 0x40010128+0x10", result.stdout)
 
     def test_physical_slot_size_and_mapping_boundaries(self):
         for chip in CHIP_IDS:
@@ -301,7 +369,7 @@ class PreflightTests(unittest.TestCase):
                 self.assertEqual(len(manifest), (len(list(vectors(chip))) + 1) * len(SLOTS))
 
     def test_default_corpus_still_requires_and_generates_both_chips(self):
-        images = {chip: real_image(chip) for chip in CHIP_IDS}
+        images = {chip: real_image(chip) for chip in CORPUS_CHIPS}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fixtures = {}
@@ -312,7 +380,7 @@ class PreflightTests(unittest.TestCase):
             destination = root / "both"
             result = self.run_corpus(destination, fixtures)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual({path.name for path in destination.iterdir()}, set(CHIP_IDS))
+            self.assertEqual({path.name for path in destination.iterdir()}, set(CORPUS_CHIPS))
             for key, path in fixtures.items():
                 result = self.run_corpus(root / "missing-other", {key: path})
                 self.assertNotEqual(result.returncode, 0)
@@ -342,7 +410,7 @@ class PreflightTests(unittest.TestCase):
 
 class OtaBuildTests(unittest.TestCase):
     def test_build_preserves_version_toolchain_and_features(self):
-        for chip in CHIP_IDS:
+        for chip in OTA.CHIPS:
             for features in ("", "light-sleep"):
                 with self.subTest(chip=chip, features=features), tempfile.TemporaryDirectory() as directory:
                     example = Path(directory) / f"{chip}-sensor"
@@ -366,7 +434,7 @@ class OtaBuildTests(unittest.TestCase):
                     self.assertEqual(run.call_args.kwargs["env"]["ESP32_OTA_VERSION"], "7")
 
     def test_packager_forwards_feature_selection(self):
-        for chip in CHIP_IDS:
+        for chip in OTA.CHIPS:
             for features in ("", "light-sleep"):
                 with self.subTest(chip=chip, features=features), tempfile.TemporaryDirectory() as directory:
                     args = ["create-ota.py", "7", directory, "--chip", chip,
@@ -481,7 +549,7 @@ class OtaBuildTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_wrappers_reject_features_with_prebuilt_elf(self):
-        for chip in CHIP_IDS:
+        for chip in OTA.CHIPS:
             with self.subTest(chip=chip):
                 script = ROOT / "examples" / f"{chip}-sensor" / "tools/create-ota.py"
                 result = subprocess.run(
@@ -508,9 +576,9 @@ def signed_envelope(image: bytes, version: tuple[int, int, int], *, header: int 
 
 
 def write_corpus(destination: Path, chip: str | None = None) -> None:
-    if chip is not None and chip not in CHIP_IDS:
+    if chip is not None and chip not in CORPUS_CHIPS:
         raise ValueError(f"unsupported chip: {chip}")
-    chips = (chip,) if chip is not None else tuple(CHIP_IDS)
+    chips = (chip,) if chip is not None else CORPUS_CHIPS
     images = {selected: real_image(selected, required=True) for selected in chips}
     for chip in chips:
         directory = destination / chip
@@ -540,7 +608,7 @@ if __name__ == "__main__":
     if any(arg == "--write-corpus" or arg.startswith("--write-corpus=") for arg in sys.argv[1:]):
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--write-corpus", type=Path, required=True, metavar="DIR")
-        parser.add_argument("--chip", choices=sorted(CHIP_IDS),
+        parser.add_argument("--chip", choices=sorted(CORPUS_CHIPS),
                             help="generate only this chip; default: both chips")
         args = parser.parse_args()
         write_corpus(args.write_corpus, args.chip)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the flash MMU layout of ESP32-C5/C6/H2 application images.
+"""Check the flash MMU layout of ESP32-C5/C6/H2/S31 application images.
 
 Every application is validated for every app slot of its partition table
 (products/esp32-zigbee-devkit/partitions/esp_app_image.py, the validator OTA
@@ -30,6 +30,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "products/esp32-zigbee-devkit/partitions"))
 from esp_app_image import (  # noqa: E402
     CHIP_IDS,
+    CHIPS,
     HEADER_SIZE,
     IMAGE_MAGIC,
     SEGMENT_HEADER_SIZE,
@@ -39,7 +40,10 @@ from esp_app_image import (  # noqa: E402
 )
 
 DEFAULT_TABLE = ROOT / "products/esp32-zigbee-devkit/partitions/esp32-4mb-ota.csv"
-TARGET = "riscv32imac-unknown-none-elf"
+# Rust target of each chip's images (esp-metadata `target`): the ESP32-S31
+# HP cores have the F extension, the others do not.
+TARGETS = {"esp32s31": "riscv32imafc-unknown-none-elf"}
+DEFAULT_TARGET = "riscv32imac-unknown-none-elf"
 ELF_MAGIC = b"\x7fELF"
 ET_EXEC = 2
 
@@ -64,9 +68,9 @@ def is_elf_executable(path: pathlib.Path) -> bool:
     return header[:4] == ELF_MAGIC and struct.unpack_from("<H", header, 16)[0] == ET_EXEC
 
 
-def find_elves(directory: pathlib.Path) -> list[pathlib.Path]:
+def find_elves(directory: pathlib.Path, target: str) -> list[pathlib.Path]:
     found = []
-    for release in sorted(directory.rglob(f"{TARGET}/release")):
+    for release in sorted(directory.rglob(f"{target}/release")):
         found += [
             path for path in sorted(release.iterdir())
             if path.is_file() and not path.suffix and is_elf_executable(path)
@@ -117,7 +121,7 @@ def check(path: pathlib.Path, args: argparse.Namespace, slots: list[tuple[str, i
         )
     mapped = [
         f"0x{load:08X}+0x{length:X}" for load, length in segments(image)
-        if length and 0x42000000 <= load < 0x42000000 + page * 256
+        if length and CHIPS[args.chip].mapped(load, page)
     ]
     status = "FAIL" if errors else "ok"
     print(f"{status} {source}: {len(image)} B, {info.segment_count} segments, "
@@ -137,7 +141,8 @@ def main() -> None:
     slots = app_slots(args.partition_table)
     inputs = []
     for path in args.paths:
-        inputs += find_elves(path) if path.is_dir() else [path]
+        target = TARGETS.get(args.chip, DEFAULT_TARGET)
+        inputs += find_elves(path, target) if path.is_dir() else [path]
     if len(inputs) < args.min_images:
         raise SystemExit(f"found {len(inputs)} images, expected at least {args.min_images}")
     errors = [error for path in inputs for error in check(path, args, slots)]
