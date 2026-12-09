@@ -50,7 +50,8 @@ zigbee-gp = { path = "../../zigbee-gp", features = ["sink"] }
 
 [features]
 # Compact NCP for parts with less RAM (CC2652P7, 144 KiB): an 8-frame link
-# window each way (the spec minimum is 4; negotiated), 1 KiB endpoint
+# window each way (the spec minimum is 4; negotiated) with a 2.5 KiB
+# transmit payload arena (4 KiB without it), 1 KiB endpoint
 # queues, and the compact stack tables (zigbee-runtime
 # `ncp-capacity-compact`: 128 Trust Center devices). Off by default: images
 # without it are unchanged.

@@ -13,17 +13,24 @@
 //!
 //! The same code runs on both sides; [`LinkConfig::role`] selects host or
 //! NCP behaviour (cookie roles in the epoch and `ResetBody.role`). Memory is
-//! fixed by two const generics: `TXW` transmit slots (frames stored for
-//! byte-identical retransmission) and `RXW` receive slots (reorder buffer,
-//! ≥ the advertised `rx_window`). Each slot holds one 640-byte payload.
+//! fixed by const generics: `TXW` transmit slots (frames stored for
+//! byte-identical retransmission), `RXW` receive slots (reorder buffer,
+//! ≥ the advertised `rx_window`) and the payload store of each direction:
+//! [`Slots`] (default: one 640-byte region per slot) or an [`Arena`] of `B`
+//! bytes shared by the slots. A frame deliverable on arrival is lent
+//! straight from the COBS accumulator, so receive storage only holds frames
+//! waiting for an earlier one (see [`Arena`] for what a full arena does).
 //!
-//! | Profile | `TXW` | `RXW` | `size_of::<Link>()` (x86-64) |
-//! |---|---:|---:|---:|
-//! | ESP32-H2 NCP | 16 | 16 | 22 440 B |
-//! | ESP32-S3 embedded host | 8 (or 4) | 8 (or 4) | 11 848 B (6 552 B) |
-//! | Desktop host | 32 | 32 | 43 624 B |
+//! | Profile | `TXW` | `RXW` | Stores (TX / RX) | `size_of::<Link>()` (x86-64) |
+//! |---|---:|---:|---|---:|
+//! | ZRHP NCP | 16 | 16 | `Arena<4096>` / `Arena<1280>` | 7 408 B |
+//! | ZRHP NCP `compact` | 8 | 8 | `Arena<2560>` / `Arena<1280>` | 5 488 B |
+//! | 16 × 640 B each way | 16 | 16 | `Slots` | 22 512 B |
+//! | Embedded host | 8 (or 4) | 8 (or 4) | `Slots` | 11 888 B (6 576 B) |
+//! | Desktop host | 32 | 32 | `Slots` | 43 760 B |
 //!
-//! (`tests/size.rs` keeps these within `slots × (640 + 48) + 656 + 1024`.)
+//! (`tests/size.rs` keeps these within `store bytes + slots × 48 + 656 +
+//! 1024`.)
 //!
 //! ```
 //! use zigbee_zrhp::link::{Link, LinkConfig, LinkEvent};
@@ -50,8 +57,10 @@
 //! ```
 
 mod engine;
+mod store;
 
 pub use engine::Link;
+pub use store::{Arena, FrameStore, Slots};
 
 use crate::frame::{CRC_LEN, HEADER_LEN, Role, TX_BUFFER_LEN};
 use crate::types::Endpoint;

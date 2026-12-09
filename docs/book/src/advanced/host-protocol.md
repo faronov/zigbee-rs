@@ -252,7 +252,9 @@ is not part of ZRHP and is not specified here.
 
 - **Receive.** One COBS accumulation buffer of 656 B, plus `rx_window` ×
   652 B decoded frames. The minimum `rx_window` is **4**, giving ≈ 3.3 KB.
-  Hosts may decode in place.
+  Hosts may decode in place, deliver a frame that is deliverable on arrival
+  straight from that buffer, and keep fewer bytes for out-of-order frames
+  (5.7).
 - **MTU.** `rx_mtu` is fixed at **640** in v1. Every message fits one frame,
   so no host needs reassembly.
 - **Transmit.** Up to `min(peer rx_window, local TX buffers)` stored frames
@@ -752,7 +754,12 @@ Receiver state:
 
 - `ack`: the next expected seq.
 - A received-bitmap for `ack+1 .. ack+32`.
-- A reorder buffer of `rx_window` frames.
+- A reorder buffer of `rx_window` frames. A frame deliverable on arrival
+  (R1, or the next `expected_ep_seq` of its endpoint) needs no buffer, and
+  a receiver may give the buffer fewer bytes than `rx_window` full frames:
+  a frame it cannot store is discarded without being recorded (no `ack`
+  advance, no SACK bit), exactly as if it had been lost, and the sender
+  retransmits it. The zigbee-rs NCP keeps 1 280 B (two full frames).
 - Per-endpoint `expected_ep_seq` and `credit_edge`.
 - `nbad`.
 - The delayed-ack timer.
@@ -2698,7 +2705,7 @@ share it.
 | Item | Bytes | Basis |
 |---|---:|---|
 | Today's H2 combo-light router (`.bss` 70 684 + `.data` ≈ 3 300) | ≈ 74 000 | [Green Power §3.7](green-power.md) size table; includes the 32 KiB `esp-alloc` heap that the H2 example declares |
-| ZRHP link: RX 16 × 652 + COBS 656 + TX 16 × 652 | 21 520 | 5.8 |
+| ZRHP link: 16 + 16 slots, 4 096 B TX and 1 280 B RX payload arenas, COBS 656 | 7 392 | 5.7, 5.8; measured `size_of` on 32-bit (16 × 652 each way would be 21 520; the H2 image's `.bss` fell by 15 032 B) |
 | TC-device / link-key cache: 256 × 48 B (IEEE 8, NWK 2, key 16, rx floor 4, rev 4, attrs/origin/seq/flags 4, LRU and index 8, padding 2) | 12 288 | decision 9 |
 | Address-map cache: 512 × 12 B | 6 144 | decision 9 |
 | Source-route cache: 128 × 20 B | 2 560 | 8 relays |
@@ -2707,8 +2714,8 @@ share it.
 | APS ACK table: 20 entries (16 for the host + 4 for the stack; compact 12 = 8 + 4), each ≈ 165 B (128-byte frame copy for retries, security context, timers) plus its completion handle | ≈ 3 400 | was 8 entries against 16 accepted requests; MG24 NCP measured `.bss` +2 048 B for the 12 added entries |
 | Host-absent queue 32 × 80 B + miss queue 8 × 128 B + retry cache 64 × 24 B | 5 120 | — |
 | GP Sink Table 8 → 16 entries (+8 × ~80 B) | 640 | Measured 2026-11-19 for the whole NCP GP combo (H2 Thread-BR image): device +4 928 B (Proxy 2 264 + Sink 2 480 + reply buffers), NCP report queue 916 B, `.data` +776 B; the 32 KiB `esp-alloc` heap moved to the reclaimed 2nd-stage bootloader RAM (`dram2_seg`), so the main stack grew by 25 860 B |
-| **Total static** | **≈ 130 000** | about 50 % of the region |
-| Remaining for stacks and margin | ≈ 128 000 | Must be confirmed by the product's post-link check and stack painting |
+| **Total static** | **≈ 116 000** | about 45 % of the region |
+| Remaining for stacks and margin | ≈ 142 000 | Must be confirmed by the product's post-link check and stack painting |
 
 **`max_children = 64`.**
 

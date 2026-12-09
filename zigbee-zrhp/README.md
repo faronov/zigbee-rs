@@ -22,7 +22,7 @@ hardware gate has been run.
 | `crc` | 5.2 | CRC-32C (`Crc32c`, `crc32c`) |
 | `cobs` | 5.1 | minimal COBS `encode`/`Encoder`, `decode`/`decode_in_place`, bounded byte-at-a-time `Accumulator<N>` |
 | `frame` | 5.2–5.5 | `Header`, `FrameType`, `parse`, `encode_wire` (COBS + CRC straight into the TX buffer), `AckBody`, `ResetBody`, `RejectBody`, `session_epoch` |
-| `link` | 5.5–5.13 | `Link<TXW, RXW>` state machine: handshake/cookies/epoch, SR-ARQ (window, SACK, FIFO loss inference, `nbad`, RTO + Karn), per-endpoint ordering and credits, priority scheduler with anti-starvation, keepalive, link timeout, counters |
+| `link` | 5.5–5.13 | `Link<TXW, RXW, TS, RS>` state machine (payload stores `Slots` or `Arena<B>`): handshake/cookies/epoch, SR-ARQ (window, SACK, FIFO loss inference, `nbad`, RTO + Karn), per-endpoint ordering and credits, priority scheduler with anti-starvation, keepalive, link timeout, counters |
 | `queue` | 5.10 | `TxSource` trait, `TxQueue<N>`, `EndpointQueues<N>` |
 | `msg` | 6–7 | `MsgHeader`, `Batch` (atomic tiling check), `BatchWriter`, `Response<T>`, `ids`, `home_endpoint`, `TidAllocator`, typed bodies for every v1 command and event in `msg::{system, network, data, security, tables, backup, diag, firmware, log, gp}` |
 | `records` | 9.3–9.4 | `Record` TLVs (NODE … GP_SINK, END), `StreamCrc`, `verify_stream`, `RestoreCounters` |
@@ -32,13 +32,16 @@ hardware gate has been run.
 
 ```rust
 use zigbee_zrhp::frame::{ResetReason, TX_BUFFER_LEN};
-use zigbee_zrhp::link::{Link, LinkConfig, LinkEvent};
+use zigbee_zrhp::link::{Arena, Link, LinkConfig, LinkEvent};
 use zigbee_zrhp::msg::Batch;
 use zigbee_zrhp::queue::EndpointQueues;
 
-// ESP32-H2 NCP: 16 TX + 16 RX slots (22.5 KB). `new` is const, so the
+// 16 TX + 16 RX slots with a fixed 640-byte region each (22.5 KB):
+// `Link::<16, 16>`. The ZRHP NCP shares 4 KiB among its TX slots and
+// 1.25 KiB among its RX slots instead (7.4 KB). `new` is const, so the
 // link can also live in a `static` (e.g. a StaticCell).
-let mut link = Link::<16, 16>::new(LinkConfig::ncp(), rng_nonzero_u32());
+let mut link =
+    Link::<16, 16, Arena<4096>, Arena<1280>>::new(LinkConfig::ncp(), rng_nonzero_u32());
 let mut queues = EndpointQueues::<2048>::new();
 let mut tx = [0u8; TX_BUFFER_LEN];
 
@@ -75,10 +78,20 @@ loop {
 (window 16 / 32 / 8, credits of 5.10, ack delay 1 ms, keepalive 500 ms,
 timeout 3 s, RTO 100 ms initial, 1 s max, 10 retransmissions).
 
-Delivered `Data` payloads borrow the link's receive slot until the next call
-on the link. With `auto_credit = true` (default) the slot's credit is
-returned then; set it to `false` and call `release_credit` when a consumer
-holds frames longer.
+Delivered `Data` payloads borrow the link until the next call on the link:
+a frame deliverable on arrival straight from the COBS accumulator (no
+copy), a frame that waited for an earlier one from its receive slot. With
+`auto_credit = true` (default) the frame's credit is returned then; set it
+to `false` and call `release_credit` when a consumer holds frames longer.
+
+Payload stores: `Slots<N>` (default) keeps one 640-byte region per slot,
+so storage never limits the window. `Arena<B>` shares `B` bytes among the
+slots of a direction, allocated by frame length (first fit, compacted when
+fragmented). A transmit arena needs at least one full frame (640 B); when
+it is full the sender waits for acknowledgements (counted as blocked by the
+window). A receive arena only holds out-of-order frames and may be small or
+empty: a frame that does not fit is dropped unrecorded (`rx_overflow`) and
+retransmitted by the peer.
 
 ## Message API
 

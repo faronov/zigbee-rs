@@ -8,7 +8,7 @@ use common::harness::{OnePerFrame, Rig, payload_tag, tagged_payload, wire};
 use common::{Json, load};
 use zigbee_zrhp::Endpoint;
 use zigbee_zrhp::frame::{FrameType, Role};
-use zigbee_zrhp::link::LinkConfig;
+use zigbee_zrhp::link::{Arena, FrameStore, LinkConfig, Slots};
 use zigbee_zrhp::queue::NoSource;
 
 fn config(a: &Json, role: Role) -> LinkConfig {
@@ -28,7 +28,7 @@ fn config(a: &Json, role: Role) -> LinkConfig {
     }
 }
 
-fn run_receiver(sc: &Json, a: &Json) {
+fn run_receiver<TS: FrameStore, RS: FrameStore>(sc: &Json, a: &Json) {
     let name = sc.at("name").str();
     let mut cfg = config(a, Role::Ncp);
     if let Some(edges) = sc.get("initial_credit_edge") {
@@ -37,7 +37,8 @@ fn run_receiver(sc: &Json, a: &Json) {
         }
     }
     assert_eq!((cfg.rx_window / 2) as u64, a.at("ack_every_frames").u64());
-    let mut rig: Rig<8, 8> = Rig::established(cfg, 8, &[(1, 4), (2, 8), (3, 4), (4, 4), (5, 2)]);
+    let mut rig: Rig<8, 8, TS, RS> =
+        Rig::established(cfg, 8, &[(1, 4), (2, 8), (3, 4), (4, 4), (5, 2)]);
     let mut end = 0;
     for input in sc.at("inputs").arr() {
         let t = input.at("t").u64();
@@ -136,10 +137,10 @@ fn run_receiver(sc: &Json, a: &Json) {
     }
 }
 
-fn run_sender(sc: &Json, a: &Json) {
+fn run_sender<TS: FrameStore, RS: FrameStore>(sc: &Json, a: &Json) {
     let name = sc.at("name").str();
     let cfg = config(a, Role::Host);
-    let mut rig: Rig<8, 8> = Rig::established(
+    let mut rig: Rig<8, 8, TS, RS> = Rig::established(
         cfg,
         a.at("rx_window").u64() as u8,
         &[(1, 4), (2, 8), (3, 4), (4, 2), (5, 0)],
@@ -226,18 +227,28 @@ fn run_sender(sc: &Json, a: &Json) {
     }
 }
 
-#[test]
-fn arq_scenarios() {
+fn arq_scenarios_with<TS: FrameStore, RS: FrameStore>() {
     let v = load("arq_scenarios.json");
     let a = v.at("assumptions");
     let mut n = 0;
     for sc in v.at("scenarios").arr() {
         match sc.at("role").str() {
-            "receiver" => run_receiver(sc, a),
-            "sender" => run_sender(sc, a),
+            "receiver" => run_receiver::<TS, RS>(sc, a),
+            "sender" => run_sender::<TS, RS>(sc, a),
             other => panic!("role {other}"),
         }
         n += 1;
     }
     assert_eq!(n, 8);
+}
+
+#[test]
+fn arq_scenarios() {
+    arq_scenarios_with::<Slots<8>, Slots<8>>();
+}
+
+/// The traces hold for the ZRHP NCP's payload arenas too.
+#[test]
+fn arq_scenarios_with_arenas() {
+    arq_scenarios_with::<Arena<4096>, Arena<1280>>();
 }

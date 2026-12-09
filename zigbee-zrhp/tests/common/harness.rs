@@ -9,7 +9,7 @@ use zigbee_zrhp::frame::{
     self, AckBody, CreditEntry, FrameType, Header, MAX_ENCODED_FRAME, RejectBody, ResetBody, Role,
     TX_BUFFER_LEN,
 };
-use zigbee_zrhp::link::{Link, LinkConfig, LinkEvent};
+use zigbee_zrhp::link::{FrameStore, Link, LinkConfig, LinkEvent, Slots};
 use zigbee_zrhp::msg::{BatchWriter, Kind};
 use zigbee_zrhp::queue::{NoSource, TxSource};
 
@@ -102,8 +102,9 @@ pub fn payload_tag(p: &[u8]) -> u16 {
 }
 
 /// Drives one `Link` against a scripted peer.
-pub struct Rig<const T: usize, const R: usize> {
-    pub link: Link<T, R>,
+pub struct Rig<const T: usize, const R: usize, TS: FrameStore = Slots<T>, RS: FrameStore = Slots<R>>
+{
+    pub link: Link<T, R, TS, RS>,
     pub now: u64,
     pub sent: Vec<Sent>,
     pub delivered: Vec<(Endpoint, Vec<u8>)>,
@@ -112,7 +113,7 @@ pub struct Rig<const T: usize, const R: usize> {
     pub peer_role: Role,
 }
 
-impl<const T: usize, const R: usize> Rig<T, R> {
+impl<const T: usize, const R: usize, TS: FrameStore, RS: FrameStore> Rig<T, R, TS, RS> {
     /// Establish a session with a fake peer at t = 0. The link under test
     /// uses `cfg`; the fake peer advertises `peer_window` and `peer_credits`.
     pub fn established(cfg: LinkConfig, peer_window: u8, peer_credits: &[(u8, u8)]) -> Self {

@@ -1,13 +1,14 @@
 //! The link state machine. See the module docs of [`crate::link`].
 
+use super::store::{self, Extent, FrameStore, Slots};
 use super::{
     ACK_FIRST_BACKLOG, BITS_PER_BYTE, Instant, LinkConfig, LinkCounters, LinkEvent, LinkState,
     PeerChange, SessionInfo, TxFailure, inc, rto_floor_us, wire_time_us,
 };
 use crate::cobs::{Accumulator, Feed};
 use crate::frame::{
-    self, AckBody, CreditEntry, FrameError, FrameType, Header, MAX_ENCODED_FRAME, MAX_PAYLOAD,
-    RejectBody, RejectReason, ResetBody, ResetReason, Role, TX_BUFFER_LEN,
+    self, AckBody, CreditEntry, FrameError, FrameType, HEADER_LEN, Header, MAX_ENCODED_FRAME,
+    MAX_PAYLOAD, RejectBody, RejectReason, ResetBody, ResetReason, Role, TX_BUFFER_LEN,
 };
 use crate::queue::TxSource;
 use crate::types::Endpoint;
@@ -51,7 +52,8 @@ struct TxSlot {
     /// was produced while the line rate is unknown); its RTO runs from here.
     wire_done: Instant,
     last_tx_order: u64,
-    payload: [u8; MAX_PAYLOAD],
+    /// Offset of the payload in the transmit store.
+    off: u32,
 }
 
 impl TxSlot {
@@ -67,8 +69,18 @@ impl TxSlot {
         retx_count: 0,
         wire_done: 0,
         last_tx_order: 0,
-        payload: [0; MAX_PAYLOAD],
+        off: 0,
     };
+}
+
+impl Extent for TxSlot {
+    fn extent(&self) -> Option<(usize, usize)> {
+        (self.state != TxState::Free && self.len > 0)
+            .then_some((self.off as usize, self.len as usize))
+    }
+    fn set_off(&mut self, off: usize) {
+        self.off = off as u32;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +100,8 @@ struct RxSlot {
     endpoint: u8,
     ep_seq: u8,
     len: u16,
-    payload: [u8; MAX_PAYLOAD],
+    /// Offset of the payload in the receive store.
+    off: u32,
 }
 
 impl RxSlot {
@@ -97,8 +110,26 @@ impl RxSlot {
         endpoint: 0,
         ep_seq: 0,
         len: 0,
-        payload: [0; MAX_PAYLOAD],
+        off: 0,
     };
+}
+
+impl Extent for RxSlot {
+    fn extent(&self) -> Option<(usize, usize)> {
+        (matches!(self.state, RxState::Buffered | RxState::Ready(_)) && self.len > 0)
+            .then_some((self.off as usize, self.len as usize))
+    }
+    fn set_off(&mut self, off: usize) {
+        self.off = off as u32;
+    }
+}
+
+/// A frame deliverable on arrival, still in the COBS accumulator: its
+/// payload is `HEADER_LEN..HEADER_LEN + len` of the decoded frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InPlace {
+    endpoint: u8,
+    len: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +157,8 @@ enum Lent {
     None,
     Rx(usize),
     Tx(usize),
+    /// The in-place frame of the given endpoint.
+    InPlace(u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,13 +184,23 @@ impl Peer {
 
 /// The ZRHP link state machine with `TXW` transmit and `RXW` receive slots.
 ///
-/// See the [module documentation](crate::link) for the call pattern.
-pub struct Link<const TXW: usize, const RXW: usize> {
+/// `TS` and `RS` store the transmit and receive payloads: one 640-byte
+/// region per slot by default ([`Slots`]), or a shared byte
+/// [`Arena`](super::Arena). See the [module documentation](crate::link)
+/// for the call pattern.
+pub struct Link<
+    const TXW: usize,
+    const RXW: usize,
+    TS: FrameStore = Slots<TXW>,
+    RS: FrameStore = Slots<RXW>,
+> {
     dec: Accumulator<MAX_ENCODED_FRAME>,
-    core: Core<TXW, RXW>,
+    core: Core<TXW, RXW, TS, RS>,
 }
 
-impl<const TXW: usize, const RXW: usize> core::fmt::Debug for Link<TXW, RXW> {
+impl<const TXW: usize, const RXW: usize, TS: FrameStore, RS: FrameStore> core::fmt::Debug
+    for Link<TXW, RXW, TS, RS>
+{
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Link")
             .field("state", &self.core.state)
@@ -169,7 +212,7 @@ impl<const TXW: usize, const RXW: usize> core::fmt::Debug for Link<TXW, RXW> {
     }
 }
 
-struct Core<const TXW: usize, const RXW: usize> {
+struct Core<const TXW: usize, const RXW: usize, TS, RS> {
     cfg: LinkConfig,
     cookie: u32,
     state: LinkState,
@@ -192,6 +235,7 @@ struct Core<const TXW: usize, const RXW: usize> {
     last_rx_valid: Instant,
     // Transmit ARQ.
     tx: [TxSlot; TXW],
+    tx_store: TS,
     next_seq: u8,
     base: u8,
     tx_order: u64,
@@ -219,6 +263,9 @@ struct Core<const TXW: usize, const RXW: usize> {
     served_counter: u64,
     // Receive ARQ.
     rx: [RxSlot; RXW],
+    rx_store: RS,
+    /// A frame delivered straight from the accumulator, not yet polled.
+    in_place: Option<InPlace>,
     rx_ack: u8,
     rx_bitmap: u32,
     expected_ep_seq: [u8; NEP],
@@ -244,7 +291,7 @@ struct Core<const TXW: usize, const RXW: usize> {
     counters: LinkCounters,
 }
 
-impl<const TXW: usize, const RXW: usize> Link<TXW, RXW> {
+impl<const TXW: usize, const RXW: usize, TS: FrameStore, RS: FrameStore> Link<TXW, RXW, TS, RS> {
     /// A link in [`LinkState::Unsynced`]. `cookie` must be a fresh random
     /// non-zero value per boot (NCP) or per port open (host).
     ///
@@ -252,6 +299,14 @@ impl<const TXW: usize, const RXW: usize> Link<TXW, RXW> {
     pub const fn new(cfg: LinkConfig, cookie: u32) -> Self {
         assert!(TXW >= 1 && TXW <= 128, "TXW must be 1..=128");
         assert!(RXW >= 4 && RXW <= 32, "RXW must be 4..=32");
+        assert!(
+            TS::LEN >= MAX_PAYLOAD && (!TS::FIXED || TS::LEN >= TXW * MAX_PAYLOAD),
+            "the transmit store must hold a full frame (Slots: one per TXW slot)"
+        );
+        assert!(
+            !RS::FIXED || RS::LEN >= RXW * MAX_PAYLOAD,
+            "Slots receive store needs one region per RXW slot"
+        );
         Self {
             dec: Accumulator::new(),
             core: Core::new(cfg, cookie),
@@ -373,7 +428,9 @@ impl<const TXW: usize, const RXW: usize> Link<TXW, RXW> {
     }
 
     /// `true` if a new DATA frame on `endpoint` would be admitted now
-    /// (window, credit and BULK/LOG quota, rule S0).
+    /// (window, credit and BULK/LOG quota, rule S0). With an
+    /// [`Arena`](super::Arena) transmit store the frame may still wait for
+    /// room.
     pub fn can_send(&self, endpoint: Endpoint) -> bool {
         self.core.state == LinkState::Established
             && self.core.admissible(endpoint)
@@ -425,7 +482,7 @@ impl<const TXW: usize, const RXW: usize> Link<TXW, RXW> {
     /// Next upper-layer event. A borrowed payload stays valid until the next
     /// call on the link.
     pub fn poll_event(&mut self) -> Option<LinkEvent<'_>> {
-        self.core.poll_event()
+        self.core.poll_event(&self.dec)
     }
 
     /// Return `frames` receive credits on `endpoint` after the consumer
@@ -487,7 +544,7 @@ fn min_opt(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     }
 }
 
-impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
+impl<const TXW: usize, const RXW: usize, TS: FrameStore, RS: FrameStore> Core<TXW, RXW, TS, RS> {
     const fn new(cfg: LinkConfig, cookie: u32) -> Self {
         Self {
             cfg,
@@ -511,6 +568,7 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
             last_tx: 0,
             last_rx_valid: 0,
             tx: [TxSlot::EMPTY; TXW],
+            tx_store: TS::EMPTY,
             next_seq: 0,
             base: 0,
             tx_order: 0,
@@ -536,6 +594,8 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
             last_served: [0; NEP],
             served_counter: 0,
             rx: [RxSlot::EMPTY; RXW],
+            rx_store: RS::EMPTY,
+            in_place: None,
             rx_ack: 0,
             rx_bitmap: 0,
             expected_ep_seq: [0; NEP],
@@ -819,7 +879,7 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
     // ── Receive ─────────────────────────────────────────────────────────
 
     fn has_ready(&self) -> bool {
-        self.rx.iter().any(|s| matches!(s.state, RxState::Ready(_)))
+        self.in_place.is_some() || self.rx.iter().any(|s| matches!(s.state, RxState::Ready(_)))
     }
 
     fn on_bad_frame(&mut self, now: Instant) {
@@ -953,6 +1013,33 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
         self.rx.iter().position(|s| s.state == RxState::Free)
     }
 
+    /// Where the payload of `need` bytes goes for free slot `i`.
+    fn rx_room(&mut self, i: usize, need: usize) -> Option<usize> {
+        if RS::FIXED {
+            return Some(i * MAX_PAYLOAD);
+        }
+        if let Some(off) = store::first_fit(&self.rx, RS::LEN, need) {
+            return Some(off);
+        }
+        if RS::LEN - store::used(&self.rx) < need {
+            return None;
+        }
+        Some(store::compact(&mut self.rx, self.rx_store.bytes_mut()))
+    }
+
+    /// Where the next frame goes for free slot `i`, and how many bytes it
+    /// may take (up to `mtu`).
+    fn tx_room(&mut self, i: usize, mtu: usize) -> (usize, usize) {
+        if TS::FIXED {
+            return (i * MAX_PAYLOAD, mtu);
+        }
+        if let Some(off) = store::first_fit(&self.tx, TS::LEN, mtu) {
+            return (off, mtu);
+        }
+        let end = store::compact(&mut self.tx, self.tx_store.bytes_mut());
+        (end, (TS::LEN - end).min(mtu))
+    }
+
     fn on_data(&mut self, h: &Header, payload: &[u8], now: Instant) {
         let d = h.seq.wrapping_sub(self.rx_ack);
         let rx_window = self.rx_window();
@@ -986,14 +1073,26 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
                 }
             }
         };
-        // A frame needs a slot unless it is rejected for an unknown endpoint.
+        // The next `ep_seq` of its endpoint is delivered on arrival, lent
+        // straight from the accumulator: nothing is ready now (`push_rx`
+        // stops while anything is), so it is the next event in order.
+        let in_place =
+            reject.is_none() && ep.is_some_and(|e| h.ep_seq == self.expected_ep_seq[e as usize]);
+        debug_assert!(self.in_place.is_none());
+        // Any other frame needs a slot unless it is rejected for an unknown
+        // endpoint; a buffered one also needs room for its payload.
         let slot = match (ep, reject) {
             (None, _) => None,
-            _ => match self.free_rx_slot() {
-                Some(i) => Some(i),
+            _ if in_place => None,
+            _ => match self.free_rx_slot().and_then(|i| {
+                let need = if reject.is_some() { 0 } else { payload.len() };
+                self.rx_room(i, need).map(|off| (i, off))
+            }) {
+                Some(found) => Some(found),
                 None => {
-                    // Cannot happen while RXW >= rx_window and events are
-                    // drained; drop unrecorded so the peer retransmits.
+                    // No slot cannot happen while RXW >= rx_window and
+                    // events are drained; no room only with an Arena. Drop
+                    // unrecorded so the peer retransmits.
                     inc(&mut self.counters.rx_overflow);
                     return;
                 }
@@ -1014,7 +1113,16 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
         } else {
             self.rx_bitmap |= 1 << (d - 1);
         }
-        if let (Some(e), Some(i)) = (ep, slot) {
+        if let Some(e) = ep.filter(|_| in_place) {
+            let e = e as usize;
+            self.in_place = Some(InPlace {
+                endpoint: e as u8,
+                len: payload.len() as u16,
+            });
+            self.expected_ep_seq[e] = h.ep_seq.wrapping_add(1);
+            self.last_rx_ep_seq[e] = Some(h.ep_seq);
+            self.deliver_ready(e);
+        } else if let (Some(e), Some((i, off))) = (ep, slot) {
             let s = &mut self.rx[i];
             s.endpoint = e as u8;
             s.ep_seq = h.ep_seq;
@@ -1024,7 +1132,8 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
             } else {
                 s.state = RxState::Buffered;
                 s.len = payload.len() as u16;
-                s.payload[..payload.len()].copy_from_slice(payload);
+                s.off = off as u32;
+                self.rx_store.bytes_mut()[off..off + payload.len()].copy_from_slice(payload);
                 self.last_rx_ep_seq[e as usize] = Some(h.ep_seq);
             }
             self.deliver_ready(e as usize);
@@ -1616,7 +1725,9 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
         h.ep_seq = s.ep_seq;
         h.retx = true;
         h.poll = core::mem::take(&mut s.retx_poll);
-        let n = frame::encode_wire(&h, &[&s.payload[..s.len as usize]], lead, out).ok()?;
+        let (off, len) = (s.off as usize, s.len as usize);
+        let payload = &self.tx_store.bytes()[off..off + len];
+        let n = frame::encode_wire(&h, &[payload], lead, out).ok()?;
         inc(&mut self.counters.tx_retransmissions);
         self.tx[i].wire_done = self.sent(now, n);
         Some(n)
@@ -1704,8 +1815,15 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
         let i = slot?;
         let e = chosen as usize;
         let mtu = (self.peer.rx_mtu as usize).min(MAX_PAYLOAD);
-        let n = src.fill(chosen, &mut self.tx[i].payload[..mtu]);
-        if n == 0 || n > mtu {
+        let (off, room) = self.tx_room(i, mtu);
+        let n = src.fill(chosen, &mut self.tx_store.bytes_mut()[off..off + room]);
+        if n == 0 || n > room {
+            if room < mtu && self.blocked_since.is_none() {
+                // The arena is short of room until acknowledgements free
+                // some: blocked like a closed window.
+                self.blocked_since = Some(now);
+                self.blocked_by_window = true;
+            }
             return None;
         }
         self.blocked_since = None;
@@ -1730,13 +1848,14 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
         s.retx_count = 0;
         s.wire_done = now;
         s.last_tx_order = order;
+        s.off = off as u32;
         let mut h = Header::new(FrameType::Data);
         h.epoch = self.epoch;
         h.endpoint = e as u8;
         h.seq = seq;
         h.ack = self.rx_ack;
         h.ep_seq = ep_seq;
-        let w = frame::encode_wire(&h, &[&self.tx[i].payload[..n]], lead, out).ok()?;
+        let w = frame::encode_wire(&h, &[&self.tx_store.bytes()[off..off + n]], lead, out).ok()?;
         self.tx[i].wire_done = self.sent(now, w);
         Some(w)
     }
@@ -1754,10 +1873,18 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
                 }
             }
             Lent::Tx(i) => self.tx[i].state = TxState::Free,
+            Lent::InPlace(e) => {
+                if self.cfg.auto_credit {
+                    self.release_credit(e as usize, 1);
+                }
+            }
         }
     }
 
-    fn poll_event(&mut self) -> Option<LinkEvent<'_>> {
+    fn poll_event<'a>(
+        &'a mut self,
+        dec: &'a Accumulator<MAX_ENCODED_FRAME>,
+    ) -> Option<LinkEvent<'a>> {
         self.release_lent();
         if let Some(c) = self.ctl[0].take() {
             self.ctl.rotate_left(1);
@@ -1780,9 +1907,10 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
             let TxState::Failed(reason) = s.state else {
                 return None;
             };
+            let (off, len) = (s.off as usize, s.len as usize);
             return Some(LinkEvent::TxFailed {
                 endpoint: Endpoint::from_u8(s.endpoint).unwrap_or(Endpoint::Link),
-                payload: &s.payload[..s.len as usize],
+                payload: &self.tx_store.bytes()[off..off + len],
                 reason,
             });
         }
@@ -1791,6 +1919,16 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
             if self.state == LinkState::Established {
                 return Some(LinkEvent::Established(self.session_info()));
             }
+        }
+        // The in-place frame is the oldest ready one: it arrived while no
+        // frame was ready, and frames it unblocked come after it.
+        if let Some(p) = self.in_place.take() {
+            self.lent = Lent::InPlace(p.endpoint);
+            let len = p.len as usize;
+            return Some(LinkEvent::Data {
+                endpoint: Endpoint::from_u8(p.endpoint).unwrap_or(Endpoint::Link),
+                payload: &dec.frame(HEADER_LEN + len)[HEADER_LEN..],
+            });
         }
         let i = self
             .rx
@@ -1807,9 +1945,10 @@ impl<const TXW: usize, const RXW: usize> Core<TXW, RXW> {
             .map(|(i, _)| i)?;
         self.lent = Lent::Rx(i);
         let s = &self.rx[i];
+        let (off, len) = (s.off as usize, s.len as usize);
         Some(LinkEvent::Data {
             endpoint: Endpoint::from_u8(s.endpoint).unwrap_or(Endpoint::Link),
-            payload: &s.payload[..s.len as usize],
+            payload: &self.rx_store.bytes()[off..off + len],
         })
     }
 }
