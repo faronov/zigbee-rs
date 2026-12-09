@@ -46,7 +46,8 @@ installed on each board.
     paths requests, a 12-request burst and an energy scan, on the same
     hub image as with 0.1.7. Nothing failed, and the link showed no
     retransmissions, NAKs or overflows. Every request took as long as
-    on 0.1.7 except `network/diagnostics` (see
+    on 0.1.7 except `network/diagnostics`, which carries the counters
+    added in 0.1.8 (see
     [Upgrade notes](#upgrade-notes)).
   - **Join.** A zigbee-rs EFR32MG24 router built from the release source
     joined and was interviewed.
@@ -172,7 +173,39 @@ resynchronisation.
 
 ## Images
 
-<!-- sizes: from the release pull request's CI build against ncp-v0.1.8 -->
+CI builds of this release's source (the release pull request, #84)
+against the 0.1.8 column of the `ncp-v0.1.8` notes. The release
+workflow's own builds of the same source can differ by a few bytes (the
+ESP32 apps by +16 B).
+
+| Image | 0.1.8 | 0.1.9 | Change |
+|---|---|---|---|
+| ESP32-C6 USJ (app) | 783,344 B | 786,528 B | +3,184 B |
+| ESP32-H2 USJ (app) | 766,416 B | 770,016 B | +3,600 B |
+| ESP32-H2 Thread BR (app) | 774,752 B | 778,656 B | +3,904 B |
+| ESP32-H2 Thread BR, no flow control (app) | 773,584 B | 777,184 B | +3,600 B |
+| ESP32-H2 Thread BR, PTA (app) | 784,672 B | 788,560 B | +3,888 B |
+| ESP32-H2 Thread BR, 2 MB (app, of 917,504 B) | 774,752 B (84.4 %) | 778,656 B (84.9 %) | +3,904 B |
+| ESP32-H2 ZBBridge-PR2 (app, of 917,504 B) | — | 778,656 B (84.9 %) | new image |
+| EFR32MG24 Dongle-M | 476,824 B | 480,416 B | +3,592 B |
+| EFR32MG24 BRD4187 | 476,848 B | 480,448 B | +3,600 B |
+| EFR32MG24 RF-BM-MG24B1 | 476,656 B | 480,264 B | +3,608 B |
+| CC2652P7 dongle, flash | 469,440 B | 470,816 B | +1,376 B |
+| CC2652P7 RF-BM-2652P4I, flash | 469,456 B | 470,824 B | +1,368 B |
+| CC2652P7, static RAM | 120,396 B | 114,036 B | −6,360 B |
+| nRF52840 DK (VCOM), flash | 472,868 B | 474,056 B | +1,188 B |
+| nRF52840 DK (VCOM), static RAM | 183,864 B | 168,832 B | −15,032 B |
+| nRF52840 USB images, flash | 483,132–483,204 B | 484,544–484,616 B | +1,412 B |
+| nRF52840 USB images, static RAM | 173,308 B | 158,276 B | −15,032 B |
+
+- **What grows.** The byte-pool link code, the boot counter and entropy
+  of the session cookie and, on the ESP32 images, the line-rate and flow
+  control code.
+- **What shrinks.** The link's byte pools replace the fixed-size frame
+  slots: static RAM drops by 15,032 B on the ESP32-H2 and nRF52840,
+  14,848 B on the EFR32MG24 and 6,360 B on the CC2652P7.
+- **Stack gates.** All layout and stack gates pass. The CC2652P7 NCP's
+  resolved stack gap grows to 9,560 B (0.1.8: 3,200 B; minimum 2,048 B).
 
 ## Upgrade notes
 
@@ -181,14 +214,15 @@ resynchronisation.
     sees a restart and resumes in full. Hosts that trusted an unchanged
     cookie after a reset (zigbee-rs-hub up to its NCP-reset fix) now
     resume correctly.
-  - **Diagnostics.** `DIAG_GET_COUNTERS` reports more counters: the
+  - **Diagnostics.** A host moving from 0.1.7 gets more counters from
+    `DIAG_GET_COUNTERS`. The counters came with 0.1.8: the
     concentrator's (`0x0307`–`0x030C`), Route Record events
     (`0x070B`–`0x070D`) and install-code admission (`0x0506`). On the
     Dongle-M that is 77 counters instead of 67. A host that turns each
     counter into JSON spends a little more time on the larger answer: on
-    a classic ESP32 hub, `network/diagnostics` took about 9 ms more. Each
-    counter group alone costs the same as on 0.1.8, and the link is
-    unchanged.
+    a classic ESP32 hub, `network/diagnostics` took about 9 ms more than
+    with 0.1.7. Each counter group alone costs the same on both
+    versions, and the link is unchanged.
 - **EFR32MG24.** Every boot writes one record to the identity window:
   64 bytes in a 2 × 8 KiB journal.
 - **Signed `FW_*` files.** This release's `FW_*` update files are signed
