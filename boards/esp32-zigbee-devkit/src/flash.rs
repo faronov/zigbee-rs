@@ -34,8 +34,113 @@ type Storage = FlashStorage;
 #[cfg(any(feature = "esp32c5", feature = "esp32s31"))]
 type Storage = FlashStorage<'static>;
 
+#[cfg(not(feature = "esp32s31"))]
 pub struct RawFlash {
     flash: Storage,
+}
+
+/// ESP32-S31: every view shares one esp-storage instance ([`shared`]).
+///
+/// The S31 is dual-core. esp-hal parks and gates the second core at start-up
+/// and these images never start it, so esp-storage's default multi-core
+/// strategy (`Error`: refuse a write or erase while the other core runs) is
+/// kept.
+#[cfg(feature = "esp32s31")]
+pub struct RawFlash {
+    _shared: (),
+}
+
+/// The one esp-storage 0.10 instance of the ESP32-S31 images.
+///
+/// esp-storage 0.10 sizes each `FlashStorage` with a hardware RDID command
+/// on SPI1 when it is constructed, and documents that `new` may be called
+/// only once. On the S31 that RDID is only valid before the application's
+/// first ROM flash operation: on hardware it read `0x184046` (16 MiB) at
+/// start-up, but after the persistence migration's reads it returned
+/// unrelated bytes, the capacity became 0 and every access failed with
+/// `OutOfBounds`.
+///
+/// So the instance is built once, at the first [`RawFlash::new`] (before
+/// any flash access through this crate), its capacity is checked against
+/// [`FLASH_SIZE`], and all views use it in turn. A view that finds it in
+/// use (a nested call, or an interrupt during a flash operation) gets
+/// [`BUSY`] instead of a second, racing instance. The other images keep
+/// their per-view instances.
+///
+/// The NOR methods are called by name (`read_nor`, `write_nor`, `erase`):
+/// esp-storage 0.10 also has inherent `read`/`write` methods, and its
+/// `write` erases and rewrites each whole 4 KiB sector. Method resolution
+/// prefers those over the `embedded-storage` trait methods, and a sector
+/// rewrite under a journal append would break its power-loss guarantee.
+#[cfg(feature = "esp32s31")]
+mod shared {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    use esp_storage::{FlashStorage, FlashStorageError};
+
+    /// The shared instance is in use by another view.
+    pub const BUSY: FlashStorageError = FlashStorageError::Other(-0x5331_0001);
+    /// The detected flash size is not the fitted [`super::FLASH_SIZE`]; no
+    /// access is made.
+    pub const WRONG_CAPACITY: FlashStorageError = FlashStorageError::Other(-0x5331_0002);
+
+    const UNINIT: u8 = 0;
+    const IDLE: u8 = 1;
+    const IN_USE: u8 = 2;
+    const FAILED: u8 = 3;
+
+    static STATE: AtomicU8 = AtomicU8::new(UNINIT);
+
+    struct Slot(UnsafeCell<Option<FlashStorage<'static>>>);
+
+    // SAFETY: the slot is written once (UNINIT -> IN_USE) and then accessed
+    // only by the holder of `IN_USE`, which `STATE` hands out to one caller
+    // at a time.
+    unsafe impl Sync for Slot {}
+
+    static SLOT: Slot = Slot(UnsafeCell::new(None));
+
+    /// Build the instance if nobody has yet.
+    pub fn init() {
+        if STATE
+            .compare_exchange(UNINIT, IN_USE, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        // SAFETY: nothing else in these images owns FLASH; this is the only
+        // place that constructs the S31 esp-storage instance.
+        let token = unsafe { esp_hal::peripherals::FLASH::steal() };
+        let storage = FlashStorage::new(token);
+        if storage.capacity() != super::FLASH_SIZE as usize {
+            STATE.store(FAILED, Ordering::Release);
+            return;
+        }
+        // SAFETY: this caller holds IN_USE.
+        unsafe { *SLOT.0.get() = Some(storage) };
+        STATE.store(IDLE, Ordering::Release);
+    }
+
+    /// Run `operation` on the shared instance.
+    pub fn with<R>(
+        operation: impl FnOnce(&mut FlashStorage<'static>) -> Result<R, FlashStorageError>,
+    ) -> Result<R, FlashStorageError> {
+        init();
+        match STATE.compare_exchange(IDLE, IN_USE, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {}
+            Err(FAILED) => return Err(WRONG_CAPACITY),
+            Err(_) => return Err(BUSY),
+        }
+        // SAFETY: this caller holds IN_USE; `init` stored the instance
+        // before publishing IDLE.
+        let result = match unsafe { (*SLOT.0.get()).as_mut() } {
+            Some(storage) => operation(storage),
+            None => Err(WRONG_CAPACITY),
+        };
+        STATE.store(IDLE, Ordering::Release);
+        result
+    }
 }
 
 impl RawFlash {
@@ -53,13 +158,7 @@ impl RawFlash {
     /// ROM SPI-flash call inside esp-storage's critical section, and the
     /// views are never used concurrently (single-core, no flash access from
     /// interrupts).
-    ///
-    /// esp-storage 0.10 (ESP32-S31) takes the token the same way. The S31 is
-    /// dual-core; these images never start the second core, and esp-storage
-    /// keeps its default multi-core strategy (`Error`): a write or erase
-    /// while the other core runs fails with `OtherCoreRunning` instead of
-    /// racing its instruction fetches from flash.
-    #[cfg(any(feature = "esp32c5", feature = "esp32s31"))]
+    #[cfg(feature = "esp32c5")]
     pub fn new() -> Self {
         // SAFETY: see above; the token carries no state, and nothing else
         // in these images owns FLASH.
@@ -67,6 +166,13 @@ impl RawFlash {
         Self {
             flash: FlashStorage::new(token),
         }
+    }
+
+    /// Builds the shared esp-storage instance on the first call ([`shared`]).
+    #[cfg(feature = "esp32s31")]
+    pub fn new() -> Self {
+        shared::init();
+        Self { _shared: () }
     }
 }
 
@@ -88,6 +194,9 @@ impl ReadNorFlash for RawFlash {
     const READ_SIZE: usize = Storage::READ_SIZE;
 
     fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        #[cfg(feature = "esp32s31")]
+        return shared::with(|flash| flash.read_nor(offset, bytes));
+        #[cfg(not(feature = "esp32s31"))]
         self.flash.read(offset, bytes)
     }
 
@@ -101,10 +210,16 @@ impl NorFlash for RawFlash {
     const ERASE_SIZE: usize = Storage::ERASE_SIZE;
 
     fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+        #[cfg(feature = "esp32s31")]
+        return shared::with(|flash| flash.erase(from, to));
+        #[cfg(not(feature = "esp32s31"))]
         self.flash.erase(from, to)
     }
 
     fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+        #[cfg(feature = "esp32s31")]
+        return shared::with(|flash| flash.write_nor(offset, bytes));
+        #[cfg(not(feature = "esp32s31"))]
         self.flash.write(offset, bytes)
     }
 }

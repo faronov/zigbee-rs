@@ -918,21 +918,34 @@ as version ranges (esp-hal `<1.3`, esp-storage `<0.11`), and the S31 image
 enables their `esp32s31` features itself. The C6/H2/C5 lockfiles are
 unchanged and still build with `--locked`.
 
-esp-storage 0.10 differs from 0.9 in two ways that matter here:
+esp-storage 0.10 differs from 0.9 in ways that matter here:
 
-- its `embedded-storage` trait impls (which the board's `RawFlash` uses)
-  are behind an opt-in `embedded-storage` feature that 0.7/0.9 do not have;
-  the S31 image enables it next to `esp32s31`. The impls forward to the
-  inherent `read_nor`/`write_nor`/`erase`, with the same sizes and errors;
-- it reads the flash size with the RDID command instead of from the
-  bootloader header, so `capacity()` is the chip's 16 MiB. The board's
-  `FLASH_SIZE` for the S31 is 16 MiB too.
+- **Trait impls:** its `embedded-storage` trait impls are behind an opt-in
+  `embedded-storage` feature that 0.7 and 0.9 lack. The S31 image enables it
+  next to `esp32s31`.
+- **Inherent `read`/`write`:** it adds inherent `read` and `write` methods,
+  and its `write` erases and rewrites each whole 4 KiB sector. Method
+  resolution prefers inherent methods, so the board calls the NOR methods
+  by name (`read_nor`, `write_nor`, `erase`). A sector rewrite under a
+  security-journal append would break its power-loss guarantee.
+- **Flash size:** it sizes every `FlashStorage` with a hardware RDID
+  command when it is constructed, and documents that `new` may be called
+  only once. On the S31 that RDID is valid only before the application's
+  first ROM flash operation. On hardware it read `0x184046` (16 MiB) at
+  start-up, but after the persistence migration's reads it returned other
+  bytes, the capacity became 0, and every access failed with `OutOfBounds`
+  (the journal reported `Hardware`). The board therefore builds one
+  instance at the first `RawFlash::new`, checks its capacity against the
+  fitted 16 MiB (`FLASH_SIZE`), and shares it between all views. A view that
+  finds it in use gets an error, never a second instance. The C6, H2 and C5
+  keep one instance per view.
 
-Like 0.9 it takes the `FLASH` token (stolen per view, as on the C5). On a
-dual-core chip its default multi-core strategy is `Error`: a write or erase
-while core 1 runs fails with `OtherCoreRunning` rather than racing core 1's
-instruction fetches. These images never start core 1 (esp-hal issue #6573:
-the second core faults during flash operations); everything runs on core 0.
+Like 0.9, it takes the `FLASH` token. On a dual-core chip its default
+multi-core strategy is `Error`: a write or erase while core 1 runs fails
+with `OtherCoreRunning` rather than racing core 1's instruction fetches.
+esp-hal parks and gates core 1 at start-up. These images never start it,
+because of esp-hal issue #6573 (the second core faults during flash
+operations), so everything runs on core 0.
 
 esp-hal's S31 flash and sleep paths need `opt-level` 2 or 3 (esp-hal 1.3.0
 release notes; 1.2.3 does not check it). The S31 image writes flash, so
