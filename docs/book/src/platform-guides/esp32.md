@@ -1,8 +1,10 @@
 # ESP32-C6 / ESP32-H2 / ESP32-C5 / ESP32-S31
 
 The ESP32-C5 joins later and differs in its HAL release train, board pins and
-missing sleep/temperature paths; see [ESP32-C5](#esp32-c5). Everything else
-on this page applies to all three chips unless it names one.
+missing sleep/temperature paths; see [ESP32-C5](#esp32-c5). The ESP32-S31
+follows the C5 pattern on a newer train and is build- and host-tested only;
+see [ESP32-S31](#esp32-s31-build-level). Everything else on this page applies
+to all chips unless it names one.
 
 The ESP products share a board flash resource, product profile/storage/OTA
 implementation, and the platform-independent sleepy-sensor lifecycle.
@@ -800,6 +802,8 @@ then needs two flash pages and the image validator rejects it
   `.text_gap` (esp-hal #4847, #4865; LOCAL-PATCHES.md).
 - C5 (esp-hal 1.1.2, which keeps the old gap for the C5):
   `examples/esp32c5-sensor/text-page.x`.
+- S31 (esp-hal 1.2.3, which keeps the old gap for the S31):
+  `examples/esp32s31-sensor/text-page.x`.
 
 espflash fills the file gap with RAM segments and up to one page of zero
 padding. An image grows by up to 64 KiB minus its RAM data, and only when
@@ -807,8 +811,9 @@ padding. An image grows by up to 64 KiB minus its RAM data, and only when
 `tools/check-esp-image-layout.py` over every image (all app slots
 valid, no shared page); `esp_release.py assemble` checks the NCP images.
 
-The image tools (`esp_app_image.py`, the layout and size checks) also know
-the ESP32-S31's map. Its values come from ESP-IDF v6.1.1:
+The image tools (`esp_app_image.py`, the layout and size checks) and the
+product's Rust validator (`esp_image::ChipMap`) also know the ESP32-S31's
+map. Its values come from ESP-IDF v6.1.1:
 
 | Property | ESP32-S31 value |
 |---|---|
@@ -819,8 +824,9 @@ the ESP32-S31's map. Its values come from ESP-IDF v6.1.1:
 | LP RAM | `0x2E000000..0x2E008000` |
 | Rust target | `riscv32imafc` |
 
-The S31 esp-hal 1.2.3 link also lets `.rodata` and `.text` share the first
-MMU page. The S31 images will need the C5's `text-page.x` treatment.
+Without `text-page.x`, the S31 sensor image (esp-hal 1.2.3) fails the layout
+check: `.rodata` (0x40000020+0x103D8) and `.text` share the MMU page at
+0x40010000.
 
 ### Board
 
@@ -882,17 +888,59 @@ measurement. Observation: repeated copies of one GPDF-tunnel broadcast
 from a GPD alias are logged as `[NWK] Frame counter replay` and dropped
 (not yet compared with the C6/H2 routers).
 
-## ESP32-S31 (bring-up)
+## ESP32-S31 (build level)
 
-There is no Zigbee image for the ESP32-S31 yet. Board: ESP32-S31 Function
-CoreBoard 1 (ESP32-S31NRV16, revision v0.0, 16 MB flash, 16 MB embedded
-PSRAM).
+**Status: builds and host tests only.** No S31 Zigbee image has run on
+hardware yet: join, interview, persistence across reset, OTA, the status LED
+colours and power are all open (see [open gates](#what-is-open-on-the-s31)).
+Only the raw radio and the `zigbee-mac` backend primitives below are
+hardware-proven, with the lab tool.
 
-| Item | Status |
+Board: ESP32-S31-Function-CoreBoard-1 (ESP32-S31-WROOM-3 module; the lab
+board is an ESP32-S31NRV16, revision v0.0, 16 MB flash, 16 MB embedded
+PSRAM). Target `riscv32imafc-unknown-none-elf`. Example crate:
+`examples/esp32s31-sensor` with the C5's bins and role features
+(`esp32s31-sensor` / `esp32s31-ed` / `esp32s31-router`, models
+`ESP32-S31-{Sensor,ED,Router}`, OTA image type `0x0004`, image chip ID
+`0x0020`).
+
+### Release train
+
+| Item | ESP32-S31 |
 |---|---|
-| Target | `riscv32imafc-unknown-none-elf` (RV32IMAFC HP cores) |
-| HAL release train | esp-hal 1.2.x with esp-radio 1.0.0-beta.1. This is the first train with S31 802.15.4 support, and esp-radio 1.0.0-beta.1 requires `esp-hal ~1.2.0`. |
+| HAL release train | esp-hal 1.2.3 with esp-radio 1.0.0-beta.1 (`vendor/esp-radio-1.0`). This is the first train with S31 802.15.4 support, and esp-radio 1.0.0-beta.1 requires `esp-hal ~1.2.0`. |
+| esp-storage / esp-alloc / esp-sync | 0.10 / 0.11 / 0.3 |
+| esp-bootloader-esp-idf / esp-println / esp-backtrace | 0.6 / 0.18 / 0.20 |
 | Flash tooling | espflash ≥ 4.5.0 (4.7.0 builds the bundled bootloader for 64 KiB MMU pages); esptool ≥ 5.2.0 |
+
+As for the C5, `zigbee-mac`, the board and the product take the esp-* crates
+as version ranges (esp-hal `<1.3`, esp-storage `<0.11`), and the S31 image
+enables their `esp32s31` features itself. The C6/H2/C5 lockfiles are
+unchanged and still build with `--locked`.
+
+esp-storage 0.10 differs from 0.9 in two ways that matter here:
+
+- its `embedded-storage` trait impls (which the board's `RawFlash` uses)
+  are behind an opt-in `embedded-storage` feature that 0.7/0.9 do not have;
+  the S31 image enables it next to `esp32s31`. The impls forward to the
+  inherent `read_nor`/`write_nor`/`erase`, with the same sizes and errors;
+- it reads the flash size with the RDID command instead of from the
+  bootloader header, so `capacity()` is the chip's 16 MiB. The board's
+  `FLASH_SIZE` for the S31 is 16 MiB too.
+
+Like 0.9 it takes the `FLASH` token (stolen per view, as on the C5). On a
+dual-core chip its default multi-core strategy is `Error`: a write or erase
+while core 1 runs fails with `OtherCoreRunning` rather than racing core 1's
+instruction fetches. These images never start core 1 (esp-hal issue #6573:
+the second core faults during flash operations); everything runs on core 0.
+
+esp-hal's S31 flash and sleep paths need `opt-level` 2 or 3 (esp-hal 1.3.0
+release notes; 1.2.3 does not check it). The S31 image writes flash, so
+`examples/esp32s31-sensor` builds esp-hal at `opt-level = 2` and every
+other crate at `s`. Cost, measured on these images: sensor `.text`
++1,842 B, `.rodata` +240 B, `.rwtext` +120 B (application image +1,840 B);
+router `.text` +1,684 B, `.rodata` +232 B, `.rwtext` −812 B (image
++1,680 B).
 
 The 802.15.4 driver is the local C6/H2/C5 driver, ported to esp-radio 1.0
 in `vendor/esp-radio-1.0`. `tools/check-esp-radio-sync.sh` checks it
@@ -900,9 +948,73 @@ against the C6/H2 driver, as for the C5. On the S31 it maps TX power with
 the PHY library's table (`bt_bb_get_tx_pwr_table`), as ESP-IDF v6.1 does.
 On this chip the table is −24..21 dBm in 3 dB steps.
 
+### Flash layout and OTA
+
+The product uses the C5's 4 MiB partition table unchanged (bootloader at
+`0x2000`, the ROM's offset on both chips; `otadata`, `ota_0`, `ota_1`,
+`zbnv` with the security journal in its last 8 KiB at `0x3FE000`). The
+module's other 12 MiB stay unused: nothing S31-specific needs them, and one
+table keeps the size, OTA and layout checks common. The merged image is
+made with `--flash-size 4mb`, as on the other chips.
+
+- Running image: `running_image::detect` reads the flash MMU entry of its
+  own code from SPI0 (`SPI_MEM_C`) — page size from
+  `MMU_POWER_CTRL.MMU_PAGE_SIZE` (code 0/1/2/3 = 256/128/64/32 KiB), 1024
+  entries from `0x4000_0000`, page number in bits 0..10 (mask `0x7ff`),
+  `FLASH_VALID` bit 12, `FLASH_SENSITIVE` bit 13 (encrypted flash is
+  refused), bit 11 and bits 14.. reserved (refused). PSRAM has its own MMU
+  (`SPI_MEM_S`), so a flash entry has no PSRAM bit. The decoder is
+  host-tested, including the entry the lab's `esp32s31-mac-check` read on
+  hardware (page code 2, raw `0x1001` for an image at `0x10000`).
+- Flash encryption: `esp_hal::efuse::flash_encryption()` (esp-hal 1.2.3,
+  `SPI_BOOT_CRYPT_CNT`); raw-flash OTA refuses encrypted flash.
+- Image compatibility: `efuse::chip_revision().combined()` and
+  `efuse::block_version()`, as on the C5.
+- The Rust image validator and the Python preflight share the S31
+  `ChipMap`. CI writes the shared corpus with the real S31 sensor image and
+  runs the Rust differential test and the OTA writer's real-image test
+  (stage and activate in both slots) on the host.
+
+### Board
+
+| resource | S31-Function-CoreBoard-1 | source |
+|---|---|---|
+| status LED | addressable RGB LED on GPIO60 (RMT channel 0; GRB assumed, **unverified**) | Espressif user guide: "Addressable RGB LED, driven by GPIO60" |
+| BOOT button | GPIO61 (active low, pull-up) | user guide, header J2: "BOOT, GPIO61" |
+| console | USB Serial/JTAG (esp-println) | |
+| flash | 16 MiB on the ESP32-S31-WROOM-3; the product uses the 4 MiB layout | user guide ordering information |
+| second-stage bootloader | flash `0x2000` | ESP-IDF v6.1.1 `ESP_ROM_BOOTLOADER_OFFSET_FLASH` |
+
+The RMT default clock on the S31 is the 80 MHz PLL, so the 16 MHz LED tick
+of the other boards is exact. The user guide does not name the LED part:
+its colour byte order is the board crate's GRB default until
+`status-led-selftest` has been checked on a board.
+
+### What the S31 does not have yet
+
+- **Retained light sleep:** none; `light-sleep` is rejected at compile
+  time and the sleepy image idles in WFI between polls (a functional SED,
+  not a low-power one). esp-hal 1.2 also replaced the GPIO wake API
+  (`wakeup_enable` → `WakeupConfig`); the product's wake path skips the
+  button wake arming on the S31, which no sleep can reach.
+- **Die temperature:** esp-hal 1.2.3 has no S31 TSENS driver, so
+  `esp32s31-sensor` reports every sample as failed
+  (`NoTemperatureSource`), as the C5 does.
+- **Second core:** never started.
+
+### What is open on the S31
+
+Hardware gates still open: Zigbee join and interview, secured traffic,
+persistence and resume after reset, frame-counter durability, the router's
+children and Frame Pending, a real OTA upgrade with reboot into the new
+image and retained network state, the LED colour order, and any power
+measurement.
+
+### Already proven on hardware (lab tool)
+
 Gate 2 (raw IEEE 802.15.4) passed on hardware with
 [`tools/esp32s31-radio-lab`](https://github.com/faronov/zigbee-rs/tree/master/tools/esp32s31-radio-lab)
-on that driver:
+on the local driver:
 
 - TX on channels 11–26;
 - RX with a valid FCS;
@@ -931,17 +1043,8 @@ access goes through the S31 PAC:
   `rng_ll_enable()` sequence before that test. esp-hal 1.3 has its own S31
   TRNG driver.
 
-The flash MMU of the S31 differs from the C6/H2/C5:
-
-- 1024 entries;
-- page size code 0/1/2/3 = 256/128/64/32 KiB;
-- page number in bits 0..10, `FLASH_VALID` bit 12, `FLASH_SENSITIVE` bit 13;
-- PSRAM on its own MMU (`SPI_MEM_S`).
-
-The lab's `esp32s31-mac-check` binary checked all of this on hardware. The
-product's running-image check gets an S31 decoder with the S31 product.
-
-Next: the board, product and images, following the C5 pattern.
+The lab's `esp32s31-mac-check` binary checked these and the flash MMU entry
+of the running code on hardware.
 
 ## Hardware validation
 
