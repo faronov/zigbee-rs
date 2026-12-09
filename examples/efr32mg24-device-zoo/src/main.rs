@@ -497,6 +497,7 @@ fn compose(
         children,
         green_power,
         aps_tables,
+        identity: _,
     } = stores;
     let security = SECURITY.init(security);
     match device.reset_security_state_if_identity_changed(security, ieee) {

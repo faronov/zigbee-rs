@@ -35,6 +35,7 @@ macro_rules! await_out_of_line {
 }
 
 pub mod backup;
+pub mod boot;
 pub mod child_poll;
 pub mod concentrator;
 pub mod diag;

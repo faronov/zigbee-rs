@@ -59,7 +59,9 @@ pub type ChildStore = ChildTableJournal<ChildFlash, { CHILDREN.sector }>;
 /// GP combo journal (Proxy Table 8 + Sink Table 16).
 pub type GreenPowerStore = GpProxyJournal<GreenPowerFlash, { GREEN_POWER.sector }>;
 pub type ApsTableStore = ApsTableJournal<ApsTableFlash, { APS_TABLES.sector }>;
-/// IEEE override and persisted settings (reserved; not used yet).
+/// The identity record: the NCP's boot counter (its session cookie,
+/// `ncp_coordinator_app::boot`); IEEE override and persisted settings
+/// reserved.
 pub type IdentityStore = SettingsJournal<IdentityFlash, { IDENTITY.sector }>;
 
 #[cfg(feature = "ncp")]
@@ -103,6 +105,8 @@ pub struct Stores {
     pub children: ChildStore,
     pub green_power: GreenPowerStore,
     pub aps_tables: ApsTableStore,
+    /// Opened after the policy above, which may erase it with the rest.
+    pub identity: IdentityStore,
 }
 
 /// Open every journal of this role from the exclusive raw flash handle.
@@ -146,6 +150,7 @@ pub fn open(flash: Flash, role_tag: u16) -> Result<(Stores, Opened), SecuritySto
                 0,
                 APS_TABLES.sector as u32,
             ),
+            identity: IdentityStore::new(IdentityFlash::new_unchecked(), 0, IDENTITY.sector as u32),
         }
     };
     Ok((stores, opened))
@@ -162,7 +167,9 @@ pub fn open(flash: Flash, role_tag: u16) -> Result<(Stores, Opened), SecuritySto
 /// pre-stock network with frame-counter reservations behind what the
 /// network saw in between. Otherwise nothing is interpreted unless the
 /// security journal holds a valid record: blank or foreign bytes fail its
-/// magic/commit/CRC checks.
+/// magic/commit/CRC checks. Then all but the identity window is erased:
+/// its boot counter (the session cookie's, spec 5.5) must outlive the
+/// boots before a network is formed.
 fn prepare<Sec, Nv>(
     security: &mut SecurityStateJournal<Sec, { SECURITY.sector }>,
     mut nv: impl FnMut() -> Nv,
@@ -174,8 +181,18 @@ where
 {
     let mut opened = Opened::Existing;
     let foreign = foreign_page(&mut nv())?;
-    if foreign.is_some() || security.load()?.is_none() {
-        nv().erase(0, NV_SIZE as u32)
+    // Foreign data: the whole region. A blank security journal (no network
+    // yet, every boot until one is formed): all but the identity window,
+    // whose boot counter makes the session cookie change at every boot
+    // (spec 5.5; its journal writes only erased slots and erases a full
+    // sector first, whatever else the window holds).
+    let erase_from = match (foreign, security.load()?) {
+        (Some(_), _) => Some(0),
+        (None, None) => Some(APS_TABLES.start - NV_START),
+        (None, Some(_)) => None,
+    };
+    if let Some(from) = erase_from {
+        nv().erase(from, NV_SIZE as u32)
             .map_err(|_| SecurityStoreError::Hardware)?;
         // Re-read the erased journal.
         let _ = security.storage_mut();
@@ -583,7 +600,14 @@ mod tests {
             page += PAGE as u32;
         }
         assert_eq!(region.open(crate::ROLE_TAG).1, Opened::Fresh);
-        assert_erased(&region);
+        // All but the identity window, whose journal reads no record from
+        // those bytes and erases a sector before it writes one.
+        assert!(
+            region
+                .bytes(APS_TABLES.start, FLASH_SIZE)
+                .iter()
+                .all(|b| *b == 0xFF)
+        );
         // All-zero flash (e.g. a factory "fill 0") is foreign too.
         let region = Region::filled(0);
         assert_eq!(
@@ -645,6 +669,59 @@ mod tests {
             region.bytes(IDENTITY.start, IDENTITY.start + 16),
             marked(b"ZBST", 0x5A)
         );
+    }
+
+    /// An NCP with no network yet (the security journal blank at every
+    /// boot) keeps its identity window: its boot counter, so its session
+    /// cookie changes at every boot (spec 5.5). The rest is erased.
+    #[test]
+    fn a_blank_security_journal_keeps_the_identity_window() {
+        let region = Region::filled(0xFF);
+        region.fill(IDENTITY.start, &marked(b"ZBST", 0x5A));
+        region.fill(APS_TABLES.start, &marked(b"ZBAT", 0xA5));
+        assert_eq!(region.open(crate::ROLE_TAG).1, Opened::Fresh);
+        assert_eq!(
+            region.bytes(IDENTITY.start, IDENTITY.start + 16),
+            marked(b"ZBST", 0x5A)
+        );
+        assert!(
+            region
+                .bytes(APS_TABLES.start, FLASH_SIZE)
+                .iter()
+                .all(|b| *b == 0xFF)
+        );
+        // Foreign data still erases the identity window too.
+        region.fill(TRUST_CENTER.start, &nvm3_like_page(0));
+        assert!(matches!(region.open(crate::ROLE_TAG).1, Opened::Foreign(_)));
+        assert_erased(&region);
+    }
+
+    /// Boots of an NCP that never formed a network: the same start-up
+    /// entropy every time, the region opened as blank every time, and yet
+    /// a new cookie at every boot.
+    #[cfg(feature = "ncp")]
+    #[test]
+    fn a_blank_region_gives_a_new_cookie_at_every_boot() {
+        let region = Region::filled(0xFF);
+        let identity = || {
+            SettingsJournal::<View, { IDENTITY.sector }>::new(
+                View {
+                    nv: region.0.clone(),
+                    base: (IDENTITY.start - NV_START) as usize,
+                    size: IDENTITY.size,
+                },
+                0,
+                IDENTITY.sector as u32,
+            )
+        };
+        let mut seen = Vec::new();
+        for boot in 1..=4 {
+            assert_eq!(region.open(crate::ROLE_TAG).1, Opened::Fresh);
+            let drawn = ncp_coordinator_app::boot::draw(&mut identity(), 0x1234_5678);
+            assert_eq!((drawn.boots, drawn.unrecorded), (boot, false));
+            assert!(drawn.cookie != 0 && !seen.contains(&drawn.cookie));
+            seen.push(drawn.cookie);
+        }
     }
 
     /// The captured stock NVM3: our model of the header is the real one,

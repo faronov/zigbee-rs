@@ -61,7 +61,8 @@ pub const CHILDREN: Window = below(TRUST_CENTER.start, FLASH_PAGE_SIZE);
 pub const GREEN_POWER: Window = below(CHILDREN.start, FLASH_PAGE_SIZE);
 /// APS bindings, groups and application keys: 2 x 8 KiB.
 pub const APS_TABLES: Window = below(GREEN_POWER.start, FLASH_PAGE_SIZE);
-/// Identity and settings (IEEE override, UART default; reserved): 2 x 8 KiB.
+/// Identity and settings: the boot counter of the NCP's session cookie
+/// (IEEE override, UART default reserved): 2 x 8 KiB.
 pub const IDENTITY: Window = below(APS_TABLES.start, FLASH_PAGE_SIZE);
 
 /// Start of the NV journals = end of the application window.
