@@ -1,0 +1,27 @@
+[build]
+# ESP32-S31 HP cores: RV32IMAFC (+ Zc*/Zb*, Xesp); esp-hal builds for the
+# riscv32imafc target (esp-metadata `target`).
+target = "riscv32imafc-unknown-none-elf"
+
+# espflash >= 4.5.0 knows the ESP32-S31 (chip ID 32); its second-stage
+# bootloader goes to 0x2000, as on the C5.
+[target.riscv32imafc-unknown-none-elf]
+runner = "espflash flash --chip esp32s31 --partition-table ../../products/esp32-zigbee-devkit/partitions/esp32-4mb-ota.csv --target-app-partition ota_0 --erase-parts otadata --monitor"
+rustflags = [
+    "-C", "link-arg=-Tlinkall.x",
+]
+
+[unstable]
+# Enables `trim-paths` in `[profile.release]` below.
+trim-paths = true
+build-std = ["core", "alloc"]
+
+[env]
+ESP_LOG = "info"
+
+# Panic and `log` locations name sources relative to their package
+# (`zigbee-runtime-0.1.0/src/lib.rs`, `src/main.rs`, `/rustc/<hash>/...`)
+# instead of the build machine's absolute paths: shorter strings that do not
+# depend on the checkout location. Debug info keeps absolute paths (BUILD.md).
+[profile.release]
+trim-paths = "macro"

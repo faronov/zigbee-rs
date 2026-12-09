@@ -1,0 +1,132 @@
+[package]
+name = "esp32s31-sensor"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+
+# ESP32-S31-Function-CoreBoard-1 (ESP32-S31-WROOM-3). One bin per Zigbee
+# role, as examples/esp32c5-sensor:
+#   cargo build --release                                       # sed (default)
+#   cargo build --release --no-default-features --features ed
+#   cargo build --release --no-default-features --features router       # with Green Power
+#   cargo build --release --no-default-features --features router-core  # without it
+#
+# The ESP32-S31 needs the esp-hal 1.2 / esp-radio 1.0.0-beta.1 release train
+# (the first with S31 802.15.4 support; esp-radio 1.0.0-beta.1 requires
+# esp-hal ~1.2.0); this lockfile pins it, as tools/esp32s31-radio-lab does.
+# The C6/H2 examples keep esp-hal 1.0.0 / esp-radio 0.17.0, the C5 esp-hal
+# 1.1 / esp-radio 0.18. Every train runs the same locally patched IEEE
+# 802.15.4 driver (vendor/esp-radio-1.0/LOCAL-PATCHES.md).
+#
+# Build-tested only: no S31 Zigbee image has run on hardware yet.
+[[bin]]
+name = "esp32s31-sensor"
+path = "src/main.rs"
+required-features = ["sed"]
+
+[[bin]]
+name = "esp32s31-ed"
+path = "src/ed.rs"
+required-features = ["ed"]
+
+[[bin]]
+name = "esp32s31-router"
+path = "src/router.rs"
+required-features = ["router-core"]
+
+[dependencies]
+zigbee-types = { path = "../../zigbee-types" }
+zigbee-mac = { path = "../../zigbee-mac", features = ["esp32s31"] }
+zigbee-zcl = { path = "../../zigbee-zcl" }
+zigbee-runtime = { path = "../../zigbee-runtime", features = ["ota"] }
+sensor-sed-app = { path = "../../apps/sensor-sed", features = ["ota"], optional = true }
+router-app = { path = "../../apps/router", default-features = false, optional = true }
+zigbee-nwk = { path = "../../zigbee-nwk", optional = true }
+esp32-zigbee-devkit-product = { path = "../../products/esp32-zigbee-devkit", features = ["esp32s31"] }
+
+# ESP32-S31 HAL and runtime (esp-hal 1.2 release train; the same set as
+# tools/esp32s31-radio-lab).
+esp-bootloader-esp-idf = { version = "0.6", default-features = false, features = ["esp32s31"] }
+esp-hal = { version = "=1.2.3", features = ["esp32s31", "unstable"] }
+esp-radio = { version = "=1.0.0-beta.1", default-features = false, features = ["esp32s31", "ieee802154", "unstable"] }
+esp-backtrace = { version = "0.20", features = ["esp32s31", "panic-handler", "println"] }
+esp-println = { version = "0.18", features = ["esp32s31"] }
+esp-alloc = { version = "0.11", features = ["esp32s31"] }
+# Not used directly: selects the S31 chip of the crates that zigbee-mac and
+# the board/product take as version ranges (their own manifests cannot name
+# `esp32s31`, which the older releases lack). esp-storage 0.10 implements
+# the `embedded-storage` traits the board's `RawFlash` uses only with its
+# opt-in `embedded-storage` feature (0.7/0.9 have no such feature).
+esp-sync = { version = "0.3", features = ["esp32s31"] }
+esp-storage = { version = "0.10", default-features = false, features = ["esp32s31", "embedded-storage", "bytewise-read", "critical-section"] }
+static_cell = "2"
+log = "0.4"
+
+# The product supplies the interrupt-driven clock and CPU-idle executor.
+embassy-time = { version = "0.4" }
+
+# No `portable-atomic` single-core shim (the C5 example has one): the S31
+# cores have the A extension (riscv32imafc), and the shim refuses targets
+# with native atomic CAS.
+
+[profile.release]
+opt-level = "s"
+lto = true
+
+# esp-hal's ESP32-S31 flash and sleep paths need opt-level 2 or 3 (esp-hal
+# 1.3.0 release notes; tools/esp32s31-radio-lab/README.md, "Optimisation
+# level"). These images write flash (security journal, OTA, otadata);
+# everything else stays at "s".
+[profile.release.package.esp-hal]
+opt-level = 2
+
+[features]
+default = ["sed", "identify-led"]
+# Sleepy environmental sensor. No retained light sleep on the S31 (the
+# product rejects `light-sleep` for this chip): the CPU idles in WFI.
+sed = ["dep:sensor-sed-app", "esp32-zigbee-devkit-product/sed"]
+# Always-on End Device: router-app AlwaysOnEndDeviceApp, end-device MAC.
+ed = ["dep:router-app", "dep:zigbee-nwk", "esp32-zigbee-devkit-product/roles"]
+# Router: `router-core` plus the Green Power proxy.
+router = ["router-core", "green-power"]
+# Router without Green Power: parent MAC (hardware auto-ACK with Frame
+# Pending from the PHY's source table), ParentRouterApp, durable child and
+# APS tables.
+router-core = [
+    "dep:router-app",
+    "router-app/router",
+    "zigbee-runtime/router",
+    "zigbee-mac/esp-parent",
+    "esp32-zigbee-devkit-product/roles",
+    "status-led",
+]
+# Addressable RGB status LED on GPIO60 (RMT; colour order GRB assumed, not
+# yet checked on a board) for the mains roles: always on in the
+# router, opt-in for the ED (`--features ed,status-led`).
+status-led = ["esp32-zigbee-devkit-product/status-led"]
+# Default for the sensor: Identify (ZCL Identify time / Trigger Effect)
+# blinks the board's RGB LED (GPIO60); dark otherwise. Links the RMT driver.
+identify-led = ["sed", "esp32-zigbee-devkit-product/identify-led"]
+# Lab only, never in shipped images: red, green, blue for 3 s each when the
+# LED starts, to check the colour byte order of the board.
+status-led-selftest = ["status-led", "esp32-zigbee-devkit-product/status-led-selftest"]
+# Green Power Proxy Basic on the router (part of `router`).
+green-power = [
+    "router-core",
+    "router-app/green-power",
+    "esp32-zigbee-devkit-product/green-power",
+]
+# Opt-in bidirectional GP proxy (TempMaster): timed TX from the radio
+# interrupts into a GPD's rxAfterTx window, as on the C6/H2/C5.
+green-power-bidirectional = [
+    "green-power",
+    "esp32-zigbee-devkit-product/green-power-bidirectional",
+]
+# Accept only signed MCUboot envelopes over OTA.
+signed-ota = ["esp32-zigbee-devkit-product/signed-ota"]
+
+[patch.crates-io]
+# esp-radio 1.0.0-beta.1 with the local IEEE 802.15.4 driver (the C6/H2/C5
+# driver ported to 1.0; vendor/esp-radio-1.0/LOCAL-PATCHES.md). esp-hal
+# 1.2.3 is used unmodified from crates.io.
+esp-radio = { path = "../../vendor/esp-radio-1.0" }
