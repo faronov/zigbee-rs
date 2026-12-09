@@ -1438,7 +1438,7 @@ ESP32):
 | application | `ApplicationProperties_t` v1.2 at `0x0803_C148`, type ZIGBEE, signature NONE, version 1, product ID zero | v1.2, type ZIGBEE, signature NONE, version `0x0001_0000`, zigbee-rs product ID |
 | PHY | GSDK 4.5.0 38.4 MHz 802.15.4 configuration, byte for byte | the same (`hfxo-38m4hz`) with RAIL's per-channel words |
 | PA | `2P4GIG_HIGHEST`, 3300 mV, 10 µs ramp; power set by the EZSP host | 20 dBm PA table of the BRD4187A; +8 dBm default, `NWK_SET_TX_POWER` −24…+20 dBm ([Transmit power](#transmit-power-nwk_set_tx_power)) |
-| NV | NVM3 at `0x0817_6000..0x0817_E000` | journals at `0x0815_8000..0x0818_0000`: the first boot finds NVM3 page headers (or no valid security record) and erases the whole window |
+| NV | NVM3 at `0x0817_6000..0x0817_E000` | journals at `0x0815_8000..0x0818_0000`: the first boot finds NVM3 page headers and erases the whole window; with no valid security record (no network yet) it erases all but the identity window, whose boot counter changes the session cookie at every boot |
 | IEEE | EZSP EUI-64 of the probed unit (from DEVINFO) | `MFG_CUSTOM_EUI_64` if programmed, else DEVINFO: the same IEEE as stock either way |
 | CTUNE | `MODXOCAL` → `MFG_CTUNE` → 100 | the same order; value and source logged at boot |
 | host UART | EUSART1 PC01/PC02, 115 200, no flow control | USART0 on PC01/PC02 at 115 200; the LDMA receiver uses the USART0 request, independent of the pins |
@@ -1459,7 +1459,9 @@ Checks behind the table:
   start, which the security journal then rejects), and all-zero flash are
   all foreign (whole window erased, then a first record commits and
   survives the next open); a valid journal and the other
-  windows are preserved; another role's journal keeps its counters.
+  windows are preserved; another role's journal keeps its counters; a
+  blank security journal keeps the identity window, so boots before a
+  network is formed still draw a new session cookie each.
 - The return path "ours → 32 KiB `nvm3_clear` → stock EmberZNet → ours"
   leaves valid records of ours in the top page `0x0817_E000`. Resuming them
   would bring back the pre-stock network with frame-counter reservations

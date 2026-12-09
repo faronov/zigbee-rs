@@ -216,7 +216,7 @@ async fn main(_spawner: Spawner) {
     let cookie = boot.cookie;
     match opened {
         Opened::Existing => log::info!("NV journals preserved"),
-        Opened::Fresh => log::warn!("blank NV (no valid journal): erased"),
+        Opened::Fresh => log::warn!("blank NV (no valid journal): erased, identity kept"),
         Opened::Foreign(page) => log::warn!(
             "{} at {:#010X} (first word {:#010X}): NV window erased",
             if page.nvm3 {
