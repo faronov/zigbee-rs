@@ -96,7 +96,12 @@ impl TsensCalibration {
 // ESP32-C5: esp-hal 1.1 has no TSENS driver for the C5 and this module's
 // regi2c/eFuse access has not been ported to it, so C5 images get no die
 // temperature source (the C5 sensor reports the measurement as unavailable).
-#[cfg(all(target_os = "none", not(feature = "esp32c5")))]
+// ESP32-S31: likewise; esp-hal 1.2.3 has no S31 TSENS driver either
+// (`soc_has_tsens` is not set for the S31 in esp-metadata-generated 0.5.3).
+#[cfg(all(
+    target_os = "none",
+    not(any(feature = "esp32c5", feature = "esp32s31"))
+))]
 mod hw {
     use esp_hal::efuse::{Efuse, TEMP_CALIB};
     use esp_hal::peripherals::{I2C_ANA_MST, MODEM_LPCON, PMU};
@@ -206,7 +211,10 @@ mod hw {
     }
 }
 
-#[cfg(all(target_os = "none", not(feature = "esp32c5")))]
+#[cfg(all(
+    target_os = "none",
+    not(any(feature = "esp32c5", feature = "esp32s31"))
+))]
 pub use hw::{Error, configure};
 
 #[cfg(test)]

@@ -2,7 +2,9 @@
 //!
 //! Format and compatibility rules follow ESP-IDF v5.5.1
 //! `components/bootloader_support/src/{esp_image_format,bootloader_common_loader}.c`
-//! and the C6/H2 `soc.h` memory ranges. This checks structure, segment bounds,
+//! and the C6/H2/C5 `soc.h` memory ranges; ESP-IDF v6.1.1 for the ESP32-S31
+//! (`soc.h`, `ext_mem_defs.h`). Each chip's address map is a [`ChipMap`], the
+//! same table as `partitions/esp_app_image.py`. This checks structure, segment bounds,
 //! mapping alignment, application descriptor, revisions, XOR checksum and the
 //! appended SHA-256. It is NOT signature verification, anti-rollback enforcement,
 //! or proof that the program will run correctly. Signed/encrypted OTA payloads
@@ -15,6 +17,8 @@ pub const CHIP_ID_ESP32C6: u16 = 0x000D;
 pub const CHIP_ID_ESP32H2: u16 = 0x0010;
 /// ESP-IDF v5.5.1 `esp_app_format.h` `ESP_CHIP_ID_ESP32C5`.
 pub const CHIP_ID_ESP32C5: u16 = 0x0017;
+/// ESP-IDF v6.1.1 `esp_app_format.h` `ESP_CHIP_ID_ESP32S31`.
+pub const CHIP_ID_ESP32S31: u16 = 0x0020;
 pub const MAX_SEGMENTS: usize = 16;
 pub const SEGMENT_HEADER_SIZE: usize = 8;
 pub const APP_DESC_SIZE: usize = 256;
@@ -26,6 +30,93 @@ pub const EXPECTED_CHIP_ID: u16 = CHIP_ID_ESP32C6;
 pub const EXPECTED_CHIP_ID: u16 = CHIP_ID_ESP32H2;
 #[cfg(feature = "esp32c5")]
 pub const EXPECTED_CHIP_ID: u16 = CHIP_ID_ESP32C5;
+#[cfg(feature = "esp32s31")]
+pub const EXPECTED_CHIP_ID: u16 = CHIP_ID_ESP32S31;
+
+/// Address map of one chip, as the second-stage bootloader checks it: the
+/// Rust mirror of `ChipMap` in `partitions/esp_app_image.py` (without the
+/// bootloader offset, which only the flashing tools need).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChipMap {
+    pub chip_id: u16,
+    /// Virtual base of flash-mapped segments (SOC_MMU_FLASH_VADDR_BASE /
+    /// SOC_MMU_IBUS_VADDR_BASE; instruction and data share it).
+    pub flash_vaddr: u32,
+    /// MMU entries (SOC_MMU_ENTRY_NUM): the mapped window is page size x this.
+    pub mmu_entries: u32,
+    /// Mappable flash pages (SOC_MMU_(FLASH_)MAX_PADDR_PAGE_NUM).
+    pub flash_pages: u32,
+    /// Loadable RAM, `[start, end)`: SOC_DRAM_LOW..SOC_DRAM_HIGH.
+    pub ram: (u32, u32),
+    /// Loadable RTC/LP RAM, `[start, end)`: SOC_RTC_DRAM_LOW..SOC_RTC_DRAM_HIGH.
+    pub rtc_ram: (u32, u32),
+}
+
+impl ChipMap {
+    /// Whether `load` is in the flash-mapped window for `page_size` pages.
+    pub const fn mapped(&self, load: u32, page_size: u32) -> bool {
+        load >= self.flash_vaddr && load - self.flash_vaddr < page_size * self.mmu_entries
+    }
+}
+
+/// ESP-IDF v5.5.1 `soc.h` / `ext_mem_defs.h`.
+pub const ESP32C6_MAP: ChipMap = ChipMap {
+    chip_id: CHIP_ID_ESP32C6,
+    flash_vaddr: 0x4200_0000,
+    mmu_entries: 256,
+    flash_pages: 256,
+    ram: (0x4080_0000, 0x4088_0000),
+    rtc_ram: (0x5000_0000, 0x5000_4000),
+};
+/// ESP-IDF v5.5.1 `soc.h` / `ext_mem_defs.h`.
+pub const ESP32H2_MAP: ChipMap = ChipMap {
+    chip_id: CHIP_ID_ESP32H2,
+    flash_vaddr: 0x4200_0000,
+    mmu_entries: 256,
+    flash_pages: 256,
+    ram: (0x4080_0000, 0x4085_0000),
+    rtc_ram: (0x5000_0000, 0x5000_1000),
+};
+/// ESP-IDF v5.5.1 `soc/esp32c5/include/soc/soc.h`: SOC_DRAM_HIGH,
+/// SOC_RTC_DRAM_HIGH. The C5 flash-mapped window (SOC_IROM_HIGH 0x4400_0000,
+/// 512 entries) is wider than the 256-entry rule kept here as a
+/// conservative bound (it covers the whole 4 MiB layout), as in the Python
+/// map.
+pub const ESP32C5_MAP: ChipMap = ChipMap {
+    chip_id: CHIP_ID_ESP32C5,
+    flash_vaddr: 0x4200_0000,
+    mmu_entries: 256,
+    flash_pages: 256,
+    ram: (0x4080_0000, 0x4086_0000),
+    rtc_ram: (0x5000_0000, 0x5000_4000),
+};
+/// ESP-IDF v6.1.1 `soc/esp32s31/include/soc/soc.h` (SOC_DRAM_*,
+/// SOC_RTC_DRAM_*) and `ext_mem_defs.h` (SOC_MMU_FLASH_VADDR_BASE,
+/// SOC_MMU_ENTRY_NUM, SOC_MMU_FLASH_MAX_PADDR_PAGE_NUM). The PSRAM window
+/// (0x5000_0000) is not a load address: these images keep no segment in
+/// PSRAM.
+pub const ESP32S31_MAP: ChipMap = ChipMap {
+    chip_id: CHIP_ID_ESP32S31,
+    flash_vaddr: 0x4000_0000,
+    mmu_entries: 1024,
+    flash_pages: 32768,
+    ram: (0x2F00_0000, 0x2F08_0000),
+    rtc_ram: (0x2E00_0000, 0x2E00_8000),
+};
+
+/// The address map of `chip_id`. The C5 and S31 maps are compiled into their
+/// own images (and host tests) only, so the C6/H2 code is unchanged.
+pub const fn chip_map(chip_id: u16) -> Option<ChipMap> {
+    match chip_id {
+        CHIP_ID_ESP32C6 => Some(ESP32C6_MAP),
+        CHIP_ID_ESP32H2 => Some(ESP32H2_MAP),
+        #[cfg(any(test, feature = "esp32c5"))]
+        CHIP_ID_ESP32C5 => Some(ESP32C5_MAP),
+        #[cfg(any(test, feature = "esp32s31"))]
+        CHIP_ID_ESP32S31 => Some(ESP32S31_MAP),
+        _ => None,
+    }
+}
 
 /// Actual hardware revision information, not the update's claimed revisions.
 /// Revision encoding is `major * 100 + minor`, as in ESP-IDF.
@@ -168,17 +259,11 @@ pub fn verify_image<E>(
     let mut raw_header = [0; HEADER_SIZE];
     read(0, &mut raw_header).map_err(ImageReadError::Read)?;
     let header = EspImageHeader::parse(&raw_header, compatibility.chip_id)?;
-    let (ram_end, rtc_end) = match header.chip_id {
-        CHIP_ID_ESP32C6 => (0x4088_0000, 0x5000_4000),
-        CHIP_ID_ESP32H2 => (0x4085_0000, 0x5000_1000),
-        // ESP-IDF v5.5.1 `soc/esp32c5/include/soc/soc.h`: SOC_DRAM_HIGH,
-        // SOC_RTC_DRAM_HIGH. Only in C5 builds, so the C6/H2 code is
-        // unchanged. The C5 flash-mapped window (SOC_IROM_HIGH 0x4400_0000)
-        // is wider than the 256-page rule below, which stays as a
-        // conservative bound (it covers the whole 4 MiB layout).
-        #[cfg(any(test, feature = "esp32c5"))]
-        CHIP_ID_ESP32C5 => (0x4086_0000, 0x5000_4000),
-        found => return Err(ImageError::ChipMismatch { found }.into()),
+    let Some(chip) = chip_map(header.chip_id) else {
+        return Err(ImageError::ChipMismatch {
+            found: header.chip_id,
+        }
+        .into());
     };
     if !revision_allowed(
         compatibility.chip_revision,
@@ -250,24 +335,24 @@ pub fn verify_image<E>(
                 _ => return Err(ImageError::UnsupportedMmuPageSize.into()),
             };
         }
-        let mapped = (0x4200_0000..0x4200_0000 + page_size * 256).contains(&load);
+        let mapped = chip.mapped(load, page_size);
         if index == 0 && !mapped {
             return Err(ImageError::AppDescriptor.into());
         }
         // Padding (address 0) is included in both checksum and hash, not loaded.
         if load != 0 && len != 0 {
             let valid = if mapped {
-                load_end <= 0x4200_0000 + page_size * 256
+                load_end <= chip.flash_vaddr + page_size * chip.mmu_entries
             } else {
-                (load >= 0x4080_0000 && load_end <= ram_end)
-                    || (load >= 0x5000_0000 && load_end <= rtc_end)
+                (load >= chip.ram.0 && load_end <= chip.ram.1)
+                    || (load >= chip.rtc_ram.0 && load_end <= chip.rtc_ram.1)
             };
             if !valid || !load.is_multiple_of(4) {
                 return Err(ImageError::LoadAddress.into());
             }
             if mapped
                 && (load % page_size != (partition_offset + data_offset) % page_size
-                    || partition_offset + end > page_size * 256)
+                    || partition_offset + end > page_size * chip.flash_pages)
             {
                 return Err(ImageError::MappingAlignment.into());
             }

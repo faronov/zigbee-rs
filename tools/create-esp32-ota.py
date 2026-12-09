@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, wrap and verify a Zigbee OTA image for an ESP32-C6/H2 sensor.
+"""Build, wrap and verify a Zigbee OTA image for an ESP32-C6/H2/C5/S31 sensor.
 
     tools/create-esp32-ota.py <firmware-version> [output-directory] --chip <chip>
         [--variant thermometer] [--sign-key KEY.pem]
@@ -72,6 +72,10 @@ OTA_SLOT_SIZE = 0x001F_0000
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_TARGET = "riscv32imac-unknown-none-elf"
+# Rust target of an example's images where it is not DEFAULT_TARGET
+# (esp-metadata `target`): the ESP32-S31 HP cores have the F extension
+# (tools/check-esp-image-layout.py TARGETS).
+EXAMPLE_TARGETS = {"esp32s31-sensor": "riscv32imafc-unknown-none-elf"}
 
 sys.path.insert(0, str(REPO_ROOT / "products/esp32-zigbee-devkit/partitions"))
 sys.path.insert(0, str(REPO_ROOT / "tools"))
@@ -157,6 +161,13 @@ CHIPS = {
         header_string="zigbee-rs ESP32-C5 sensor",
         example_name="esp32c5-sensor",
     ),
+    "esp32s31": ChipConfig(
+        chip_id=CHIP_IDS["esp32s31"],
+        image_type=0x0004,
+        model_name="ESP32-S31-Sensor",
+        header_string="zigbee-rs ESP32-S31 sensor",
+        example_name="esp32s31-sensor",
+    ),
 }
 VARIANTS = {"sensor": None, "thermometer": ("esp32h2", thermometer_config)}
 
@@ -208,7 +219,8 @@ def build_elf(
     if features:
         command += ["--features", features]
     run(command, cwd=example_dir, env=env)
-    elf = example_dir / "target" / DEFAULT_TARGET / "release" / (bin_name or example_dir.name)
+    target = EXAMPLE_TARGETS.get(example_dir.name, DEFAULT_TARGET)
+    elf = example_dir / "target" / target / "release" / (bin_name or example_dir.name)
     if not elf.is_file():
         raise SystemExit(f"expected ELF at {elf}")
     return elf

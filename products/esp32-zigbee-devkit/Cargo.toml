@@ -3,7 +3,7 @@ name = "esp32-zigbee-devkit-product"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Product configuration (persistence, OTA, profile) for the ESP32-C6/H2/C5 Zigbee sensor firmware"
+description = "Product configuration (persistence, OTA, profile) for the ESP32-C6/H2/C5/S31 Zigbee sensor firmware"
 repository = "https://github.com/faronov/zigbee-rs"
 publish = false
 
@@ -39,10 +39,11 @@ embassy-time = "0.4"
 embassy-futures = "0.1"
 embassy-time-driver = { version = "0.2", features = ["tick-hz-1_000_000"] }
 # Version ranges: C6/H2 images lock esp-hal 1.0.0 / esp-storage 0.7, the
-# ESP32-C5 image esp-hal 1.1.x / esp-storage 0.9 and enables their `esp32c5`
-# features itself (the releases the other lockfiles pin have none).
-esp-hal = { version = ">=1.0.0, <1.2", features = ["unstable"] }
-esp-storage = { version = ">=0.7, <0.10", default-features = false, features = [
+# ESP32-C5 image esp-hal 1.1.x / esp-storage 0.9 and the ESP32-S31 image
+# esp-hal 1.2.x / esp-storage 0.10; the C5 and S31 images enable their chip
+# features themselves (the releases the other lockfiles pin have none).
+esp-hal = { version = ">=1.0.0, <1.3", features = ["unstable"] }
+esp-storage = { version = ">=0.7, <0.11", default-features = false, features = [
     "bytewise-read",
     "critical-section",
 ] }
@@ -133,6 +134,11 @@ signed-ota = ["dep:mcuboot-image", "dep:zrs-boot-layout"]
 # sleep (`light-sleep` is rejected): the C6/H2 sleep paths are chip-specific
 # ports that have not been done for the C5.
 esp32c5 = ["esp32-zigbee-devkit/esp32c5", "zigbee-runtime/ota"]
+# ESP32-S31-Function-CoreBoard-1 (esp-hal 1.2 / esp-radio 1.0.0-beta.1
+# train; examples/esp32s31-sensor). As for the C5: no retained light sleep
+# (`light-sleep` is rejected) and no die temperature. Same 4 MiB partition
+# table on the 16 MiB flash. Single core: core 1 is never started.
+esp32s31 = ["esp32-zigbee-devkit/esp32s31", "zigbee-runtime/ota"]
 # ESP32-H2 only, experimental: compile in the TOP/CPU/modem power-down
 # light sleep (`SleepMode::TopPowerDown`); the image selects it at runtime.
 h2-top-pd = ["esp32h2", "light-sleep", "esp32h2-sleep/top-pd"]

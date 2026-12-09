@@ -1,4 +1,15 @@
-//! Actual running-image evidence for C6/H2/C5; never interpret otadata as evidence.
+//! Actual running-image evidence for C6/H2/C5/S31; never interpret otadata as
+//! evidence.
+//!
+//! ESP32-S31 (`esp32s31`; ESP-IDF v6.1.1 `hal/esp32s31/include/hal/mmu_ll.h`
+//! and `soc/esp32s31/include/soc/ext_mem_defs.h`): the flash MMU is in SPI0
+//! (SPI_MEM_C); MMU_POWER_CTRL.MMU_PAGE_SIZE code 0/1/2/3 = 256/128/64/32 KiB
+//! pages; SOC_MMU_ENTRY_NUM=1024 over the flash window at 0x4000_0000;
+//! entry value: physical page in bits 0..10 (SOC_MMU_FLASH_VALID_VAL_MASK
+//! 0x7ff), SOC_MMU_FLASH_VALID=BIT(12), SOC_MMU_FLASH_SENSITIVE=BIT(13); bit 11
+//! and bits 14.. are reserved. PSRAM has its own MMU (SPI_MEM_S), so a flash
+//! entry has no PSRAM bit. On hardware (esp32s31-mac-check) an image at
+//! 0x10000 read page code 2 and raw entry 0x1001.
 //!
 //! ESP32-C5 (same sources, `esp32c5`): fixed 64 KiB pages (mmu_ll_get_page_size
 //! has no register), SOC_MMU_ENTRY_NUM=512, SOC_MMU_ACCESS_SPIRAM=BIT(9),
@@ -45,7 +56,13 @@ pub enum RunningImageError {
     Changed,
 }
 
-#[cfg(any(test, all(target_os = "none", not(feature = "esp32c5"))))]
+#[cfg(any(
+    test,
+    all(
+        target_os = "none",
+        not(any(feature = "esp32c5", feature = "esp32s31"))
+    )
+))]
 fn page_shift(page_code: u8) -> Result<u32, RunningImageError> {
     match page_code {
         0..=3 => Ok(16 - page_code as u32),
@@ -53,7 +70,13 @@ fn page_shift(page_code: u8) -> Result<u32, RunningImageError> {
     }
 }
 
-#[cfg(any(test, all(target_os = "none", not(feature = "esp32c5"))))]
+#[cfg(any(
+    test,
+    all(
+        target_os = "none",
+        not(any(feature = "esp32c5", feature = "esp32s31"))
+    )
+))]
 fn entry_index(vaddr: u32, page_code: u8) -> Result<u32, RunningImageError> {
     let shift = page_shift(page_code)?;
     let linear = vaddr
@@ -63,7 +86,13 @@ fn entry_index(vaddr: u32, page_code: u8) -> Result<u32, RunningImageError> {
     Ok(linear >> shift)
 }
 
-#[cfg(any(test, all(target_os = "none", not(feature = "esp32c5"))))]
+#[cfg(any(
+    test,
+    all(
+        target_os = "none",
+        not(any(feature = "esp32c5", feature = "esp32s31"))
+    )
+))]
 fn mapped_slot(vaddr: u32, page_code: u8, raw_entry: u32) -> Result<u8, RunningImageError> {
     entry_index(vaddr, page_code)?;
     let shift = page_shift(page_code)?;
@@ -133,10 +162,63 @@ fn c5_mapped_slot(vaddr: u32, raw_entry: u32) -> Result<u8, RunningImageError> {
     Err(RunningImageError::OutsideOtaSlots)
 }
 
+/// ESP32-S31 page shift for MMU_PAGE_SIZE `page_code` (256 KiB >> code).
+#[cfg(any(test, all(target_os = "none", feature = "esp32s31")))]
+fn s31_page_shift(page_code: u8) -> Result<u32, RunningImageError> {
+    match page_code {
+        0..=3 => Ok(18 - page_code as u32),
+        _ => Err(RunningImageError::InvalidMapping),
+    }
+}
+
+/// ESP32-S31 MMU entry of a flash-window vaddr: 1024 entries from 0x4000_0000.
+#[cfg(any(test, all(target_os = "none", feature = "esp32s31")))]
+fn s31_entry_index(vaddr: u32, page_code: u8) -> Result<u32, RunningImageError> {
+    let shift = s31_page_shift(page_code)?;
+    let linear = vaddr
+        .checked_sub(0x4000_0000)
+        .filter(|offset| *offset < (1024 << shift))
+        .ok_or(RunningImageError::NotFlashMapped)?;
+    Ok(linear >> shift)
+}
+
+#[cfg(any(test, all(target_os = "none", feature = "esp32s31")))]
+fn s31_mapped_slot(vaddr: u32, page_code: u8, raw_entry: u32) -> Result<u8, RunningImageError> {
+    s31_entry_index(vaddr, page_code)?;
+    let shift = s31_page_shift(page_code)?;
+    // FLASH_VALID = BIT(12); bit 11 and everything above FLASH_SENSITIVE =
+    // BIT(13) are reserved.
+    if raw_entry & (1 << 12) == 0 || raw_entry & !0x37ff != 0 {
+        return Err(RunningImageError::InvalidMapping);
+    }
+    if raw_entry & (1 << 13) != 0 {
+        return Err(RunningImageError::EncryptedFlash);
+    }
+    let physical_page = raw_entry & 0x7ff;
+    // A page outside the partition table's 4 MiB (the 16 MiB chip has
+    // more) is not application evidence. Computed in 64 bits: page 2047 at
+    // 256 KiB pages lies past the 32-bit address range.
+    let physical = (u64::from(physical_page) << shift) | u64::from(vaddr & ((1 << shift) - 1));
+    if physical >= u64::from(FLASH_SIZE) {
+        return Err(RunningImageError::InvalidMapping);
+    }
+    let physical = physical as u32;
+    for slot in 0..OTA_SLOT_COUNT {
+        let base = ota_slot_offset(slot);
+        if (base..base + OTA_SLOT_SIZE).contains(&physical) {
+            return Ok(slot);
+        }
+    }
+    Err(RunningImageError::OutsideOtaSlots)
+}
+
 /// Uses the normal `.text` placement of this function as the current-image
 /// anchor. RAM-only builds fail closed. Reading the table never changes a
 /// mapping; it temporarily changes and restores only the index selector.
-#[cfg(all(target_os = "none", not(feature = "esp32c5")))]
+#[cfg(all(
+    target_os = "none",
+    not(any(feature = "esp32c5", feature = "esp32s31"))
+))]
 #[inline(never)]
 pub(super) fn detect() -> Result<u8, RunningImageError> {
     if esp_hal::efuse::Efuse::flash_encryption() {
@@ -198,9 +280,119 @@ pub(super) fn detect() -> Result<u8, RunningImageError> {
     })
 }
 
+/// ESP32-S31 variant of [`detect`]: MMU page size from SPI0 (SPI_MEM_C)
+/// MMU_POWER_CTRL, 1024 entries at 0x4000_0000 and the S31 flash entry
+/// format; esp-hal 1.2 `efuse::flash_encryption()` (SPI_BOOT_CRYPT_CNT).
+///
+/// The S31 is dual-core. zigbee-rs never starts the second core (esp-hal
+/// issue #6573: the second core faults during flash operations), so the
+/// critical section is enough to keep the index selector consistent; no
+/// other core reads the table through it.
+#[cfg(all(target_os = "none", feature = "esp32s31"))]
+#[inline(never)]
+pub(super) fn detect() -> Result<u8, RunningImageError> {
+    if esp_hal::efuse::flash_encryption() {
+        return Err(RunningImageError::EncryptedFlash);
+    }
+    let vaddr = detect as *const () as usize as u32;
+    critical_section::with(|_| {
+        // SPI0 (SPI_MEM_C) MMU registers of the esp32s31 PAC:
+        // MMU_POWER_CTRL.MMU_PAGE_SIZE, MMU_ITEM_INDEX and MMU_ITEM_CONTENT.
+        // The index selector is restored. No cache disable, remap or flash
+        // operation.
+        let spi0 = esp_hal::peripherals::SPI0::regs();
+        let page_code = spi0.mmu_power_ctrl().read().mmu_page_size().bits();
+        let selector = spi0.mmu_item_index().as_ptr();
+        // SAFETY: word registers of the PAC's SPI0 block, read and written
+        // volatile. `s31_entry_index` bounds the index to the 1024-entry
+        // table and the previous selector is restored before leaving.
+        unsafe {
+            let index = s31_entry_index(vaddr, page_code)?;
+            let saved = selector.read_volatile();
+            selector.write_volatile(index);
+            let raw = spi0.mmu_item_content().as_ptr().read_volatile();
+            selector.write_volatile(saved);
+            s31_mapped_slot(vaddr, page_code, raw)
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s31_translates_every_page_size_and_refuses_encrypted_and_reserved() {
+        for code in 0..=3 {
+            let shift = s31_page_shift(code).unwrap();
+            for slot in 0..OTA_SLOT_COUNT {
+                // Not entry zero: code may live many pages after the descriptor.
+                let offset = 0x3_0122;
+                let vaddr = 0x4000_0000 + offset;
+                let physical = ota_slot_offset(slot) + offset;
+                let raw = (1 << 12) | (physical >> shift);
+                assert_eq!(s31_entry_index(vaddr, code), Ok(offset >> shift));
+                assert_eq!(s31_mapped_slot(vaddr, code, raw), Ok(slot));
+                assert_eq!(
+                    s31_mapped_slot(vaddr, code, raw | (1 << 13)),
+                    Err(RunningImageError::EncryptedFlash)
+                );
+                // Reserved bit 11 and bits 14.. are not a valid flash entry.
+                for reserved in [1 << 11, 1 << 14, 1 << 31] {
+                    assert_eq!(
+                        s31_mapped_slot(vaddr, code, raw | reserved),
+                        Err(RunningImageError::InvalidMapping)
+                    );
+                }
+                // The C5 valid bit (10) or the C6/H2 one (9) alone is not
+                // valid on the S31.
+                for other_valid in [1 << 10, 1 << 9] {
+                    assert_eq!(
+                        s31_mapped_slot(vaddr, code, other_valid | (physical >> shift)),
+                        Err(RunningImageError::InvalidMapping)
+                    );
+                }
+            }
+            // 1024 entries: the window ends at 0x4000_0000 + 1024 pages.
+            let end = 0x4000_0000 + (1024 << shift);
+            assert_eq!(s31_entry_index(end - 1, code), Ok(1023));
+            assert_eq!(
+                s31_entry_index(end, code),
+                Err(RunningImageError::NotFlashMapped)
+            );
+        }
+        assert_eq!(s31_page_shift(4), Err(RunningImageError::InvalidMapping));
+        // Measured on an ESP32-S31-Function-CoreBoard-1: an image at 0x10000
+        // read page code 2 (64 KiB) and raw entry 0x1001.
+        assert_eq!(s31_mapped_slot(0x4000_0122, 2, 0x1001), Ok(0));
+        // SRAM, below the window and the C6/H2/C5 flash base: the C5/C6
+        // window base 0x4200_0000 is inside the S31 window (entry 512 at
+        // 64 KiB), not outside it.
+        assert_eq!(
+            s31_mapped_slot(0x2F00_0000, 2, 0x1001),
+            Err(RunningImageError::NotFlashMapped)
+        );
+        assert_eq!(s31_entry_index(0x4200_0000, 2), Ok(512));
+        // Page 0 is the bootloader / partition table, not an OTA slot.
+        assert_eq!(
+            s31_mapped_slot(0x4000_0000, 2, 0x1000),
+            Err(RunningImageError::OutsideOtaSlots)
+        );
+        // Beyond the 4 MiB partition table (the chip has 16 MiB) and the
+        // largest page number at 256 KiB pages (past 32-bit addresses).
+        assert_eq!(
+            s31_mapped_slot(0x4000_0000, 2, 0x1000 | 0x40),
+            Err(RunningImageError::InvalidMapping)
+        );
+        assert_eq!(
+            s31_mapped_slot(0x4000_0000, 0, 0x1000 | 0x7ff),
+            Err(RunningImageError::InvalidMapping)
+        );
+        assert_eq!(
+            s31_mapped_slot(0x4000_0122, 2, 0),
+            Err(RunningImageError::InvalidMapping)
+        );
+    }
 
     #[test]
     fn c5_translates_flash_pages_and_refuses_psram_encrypted_and_invalid() {

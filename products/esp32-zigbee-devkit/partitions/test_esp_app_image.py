@@ -1,10 +1,9 @@
 """Run with python3 -m unittest discover -s <this directory>.
 
-Set ESP_OTA_C6_IMAGE / ESP_OTA_H2_IMAGE / ESP_OTA_C5_IMAGE to real espflash application files to
-include artifact compatibility. The ESP32-S31 map is checked with synthetic
-vectors only: it has no OTA image, Rust validator or corpus yet. --write-corpus DIR writes these same vectors
+Set ESP_OTA_C6_IMAGE / ESP_OTA_H2_IMAGE / ESP_OTA_C5_IMAGE / ESP_OTA_S31_IMAGE to real espflash
+application files to include artifact compatibility. --write-corpus DIR writes these same vectors
 for the opt-in Rust `python_preflight_corpus` differential regression. Add
---chip esp32c6, esp32h2 or esp32c5 to require/generate only that chip's real-image
+--chip esp32c6, esp32h2, esp32c5 or esp32s31 to require/generate only that chip's real-image
 corpus. Without --chip, every real image is required and every corpus is written.
 """
 
@@ -153,6 +152,7 @@ def real_image(chip: str, *, required: bool = False) -> bytes:
         "esp32c6": "ESP_OTA_C6_IMAGE",
         "esp32h2": "ESP_OTA_H2_IMAGE",
         "esp32c5": "ESP_OTA_C5_IMAGE",
+        "esp32s31": "ESP_OTA_S31_IMAGE",
     }[chip]
     path = os.environ.get(key)
     if not path:
@@ -271,6 +271,11 @@ class PreflightTests(unittest.TestCase):
 
     def test_layout_check_targets(self):
         self.assertEqual(LAYOUT.TARGETS.get("esp32s31"), "riscv32imafc-unknown-none-elf")
+        # The OTA packager finds the S31 ELF under the same target.
+        self.assertEqual(OTA.EXAMPLE_TARGETS.get(OTA.CHIPS["esp32s31"].example_name),
+                         LAYOUT.TARGETS["esp32s31"])
+        for chip in ("esp32c5", "esp32c6", "esp32h2"):
+            self.assertNotIn(OTA.CHIPS[chip].example_name, OTA.EXAMPLE_TARGETS)
         for chip in ("esp32c5", "esp32c6", "esp32h2"):
             self.assertEqual(LAYOUT.TARGETS.get(chip, LAYOUT.DEFAULT_TARGET),
                              "riscv32imac-unknown-none-elf")
@@ -414,7 +419,8 @@ class OtaBuildTests(unittest.TestCase):
             for features in ("", "light-sleep"):
                 with self.subTest(chip=chip, features=features), tempfile.TemporaryDirectory() as directory:
                     example = Path(directory) / f"{chip}-sensor"
-                    elf = example / "target" / OTA.DEFAULT_TARGET / "release" / example.name
+                    target = OTA.EXAMPLE_TARGETS.get(example.name, OTA.DEFAULT_TARGET)
+                    elf = example / "target" / target / "release" / example.name
                     elf.parent.mkdir(parents=True)
                     elf.touch()
                     with mock.patch.object(OTA, "run") as run:
