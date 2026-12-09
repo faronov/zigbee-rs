@@ -64,6 +64,9 @@ HOST_INSTALLS = ("zigbee-rs-hub",)
 ESP_IMAGE_MAGIC = 0xE9
 APP_DESC_MAGIC = 0xABCD5432
 
+sys.path.insert(0, str(ROOT / "products/esp32-zigbee-devkit/partitions"))
+from esp_app_image import CHIP_IDS, ImageValidationError, shared_mmu_pages, validate_application  # noqa: E402
+
 
 class ReleaseError(Exception):
     pass
@@ -132,6 +135,20 @@ def esp_image_len(buf: bytes, off: int = 0) -> int:
     if buf[off + 23] == 1:
         p += 32
     return p - off
+
+
+def check_app_layout(app: bytes, chip: str, parts: dict[str, tuple[int, int]]) -> None:
+    """The application must be valid in both OTA slots of its table and keep
+    `.text` on an MMU page of its own (tools/check-esp-image-layout.py)."""
+    info = None
+    for slot in ("ota_0", "ota_1"):
+        offset, size = parts[slot]
+        try:
+            info = validate_application(app, CHIP_IDS[chip], offset, size)
+        except ImageValidationError as error:
+            raise ReleaseError(f"app in {slot} @ 0x{offset:x}: {error}") from None
+    for first, second, page in shared_mmu_pages(app, info.mmu_page_size):
+        raise ReleaseError(f"app segments {first} and {second} share the MMU page at 0x{page:08x}")
 
 
 def app_version(image: bytes) -> str:
@@ -504,6 +521,7 @@ def cmd_assemble(args: argparse.Namespace) -> None:
         raise ReleaseError(f"the app at 0x{app_off:x} differs from the merged image")
     if len(app_bytes) > app_slot:
         raise ReleaseError(f"app {len(app_bytes)} B exceeds the {app_slot} B slot")
+    check_app_layout(app_bytes, chip, parts)
     table_bytes = table.read_bytes()
     if image[PARTITION_TABLE_OFFSET:PARTITION_TABLE_OFFSET + len(table_bytes)] != table_bytes:
         raise ReleaseError("the partition table differs from the merged image")

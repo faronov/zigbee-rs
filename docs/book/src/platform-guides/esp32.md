@@ -788,16 +788,24 @@ suspend, …) ported to 0.18's internals; `tools/check-esp-radio-c5-sync.sh`
 
 ### Flash layout
 
-esp-hal 1.1.2 page-aligns `.text` on the C6/H2 but not on the C5, where a
-0x24-byte gap leaves `.rodata` and `.text` on one 64 KiB MMU page. When
-`.rodata` ends less than 0x24 bytes past a page boundary, espflash pads it
-(an ESP-IDF bootloader workaround), the gap is gone and `.text` is pushed
-to a different flash page: one virtual page then needs two flash pages and
-the image validator rejects it (`MappingAlignment: segment N conflicts on a
-shared MMU page`). `examples/esp32c5-sensor/text-page.x` starts `.text` at
-a page + 0x20, as esp-hal does on the C6/H2 and ESP-IDF does for its flash
-segments. espflash fills the file gap with RAM segments and up to one page
-of zero padding, so the images grow by up to ~47 KB.
+Every C5/C6/H2 image starts `.text` 0x20 bytes into its own 64 KiB MMU
+page, so `.rodata` and `.text` never share a page. With esp-hal's former
+0x24-byte gap they did. When `.rodata` ends less than 0x24 bytes past a
+page boundary, espflash pads it (an ESP-IDF bootloader workaround), the gap
+is gone and `.text` is pushed to a different flash page: one virtual page
+then needs two flash pages and the image validator rejects it
+(`MappingAlignment: segment N conflicts on a shared MMU page`).
+
+- C6/H2 (esp-hal 1.0.0, `vendor/esp-hal`): the 1.1.2 linker scripts'
+  `.text_gap` (esp-hal #4847, #4865; LOCAL-PATCHES.md).
+- C5 (esp-hal 1.1.2, which keeps the old gap for the C5):
+  `examples/esp32c5-sensor/text-page.x`.
+
+espflash fills the file gap with RAM segments and up to one page of zero
+padding. An image grows by up to 64 KiB minus its RAM data, and only when
+`.rodata` does not end within that much of a page boundary. CI runs
+`tools/check-esp-image-layout.py` over every image (all app slots
+valid, no shared page); `esp_release.py assemble` checks the NCP images.
 
 ### Board
 

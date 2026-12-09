@@ -201,3 +201,29 @@ def validate_application(
     if digest != image[digest_offset:]:
         raise ImageValidationError("Hash", "appended SHA-256 does not match")
     return ImageInfo(count, page_size, chip_range, block_range, digest)
+
+
+def shared_mmu_pages(image: bytes, page_size: int) -> list[tuple[int, int, int]]:
+    """Pairs of flash-mapped segments that share an MMU page.
+
+    Returns (first segment, second segment, page address) per pair. Call it
+    on an image validate_application() accepted, with its mmu_page_size.
+    Sharing is legal when both segments keep the same virtual-to-flash
+    offset, which validate_application() checks; this reports it at all, for
+    builds that keep `.rodata` and `.text` on pages of their own. Shared,
+    a padding change by the image tool at the boundary can move one of them
+    to a different flash page (MappingAlignment).
+    """
+    mapped: list[tuple[int, int, int]] = []
+    cursor = HEADER_SIZE
+    for index in range(image[1]):
+        load, length = struct.unpack_from("<II", image, cursor)
+        cursor += SEGMENT_HEADER_SIZE + length
+        if length and 0x42000000 <= load < 0x42000000 + page_size * 256:
+            mapped.append((index, load // page_size, (load + length - 1) // page_size))
+    return [
+        (first, second, max(first_lo, second_lo) * page_size)
+        for n, (first, first_lo, first_hi) in enumerate(mapped)
+        for second, second_lo, second_hi in mapped[n + 1:]
+        if first_lo <= second_hi and second_lo <= first_hi
+    ]
