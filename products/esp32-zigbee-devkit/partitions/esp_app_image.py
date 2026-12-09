@@ -1,8 +1,11 @@
-"""Shared preflight for unsigned, plaintext ESP32-C6/H2/C5 application images.
+"""Shared preflight for unsigned, plaintext ESP32-C6/H2/C5/S31 application images.
 
 Mirrors products/esp32-zigbee-devkit/src/esp_image.rs, based on ESP-IDF
-v5.5.1 esp_image_format.c, bootloader_common_loader.c and C6/H2/C5 soc.h.
-Both artifact sizing and Zigbee OTA packaging must use this validator.
+v5.5.1 esp_image_format.c, bootloader_common_loader.c and C6/H2/C5 soc.h,
+and ESP-IDF v6.1.1 for the ESP32-S31 (soc.h, ext_mem_defs.h, esp_rom_caps.h).
+Both artifact sizing and Zigbee OTA packaging must use this validator. The
+Rust mirror has no ESP32-S31 map yet: it gains one with the first S31 image
+that takes OTA, together with the shared corpus (CORPUS_CHIPS in the tests).
 
 This is structural/integrity validation, NOT signature verification,
 anti-rollback enforcement or proof of bootability. Offline tools do not know
@@ -19,16 +22,48 @@ from dataclasses import dataclass
 from functools import reduce
 from operator import xor
 
-CHIP_IDS = {"esp32c6": 0x000D, "esp32h2": 0x0010, "esp32c5": 0x0017}
-# (SOC_DRAM_HIGH, SOC_RTC_DRAM_HIGH) per chip ID, ESP-IDF v5.5.1 soc.h.
-RAM_ENDS = {
-    0x000D: (0x40880000, 0x50004000),
-    0x0010: (0x40850000, 0x50001000),
-    0x0017: (0x40860000, 0x50004000),
+@dataclass(frozen=True)
+class ChipMap:
+    """Address map of one chip, as the second-stage bootloader checks it."""
+
+    chip_id: int
+    # Flash offset of the second-stage bootloader (ESP-IDF
+    # CONFIG_BOOTLOADER_OFFSET_IN_FLASH = ESP_ROM_BOOTLOADER_OFFSET_FLASH).
+    bootloader_offset: int
+    # Virtual base of flash-mapped segments (SOC_MMU_FLASH_VADDR_BASE /
+    # SOC_MMU_IBUS_VADDR_BASE; instruction and data share it).
+    flash_vaddr: int
+    # MMU entries (SOC_MMU_ENTRY_NUM): the mapped window is page size x this.
+    mmu_entries: int
+    # Mappable flash pages (SOC_MMU_(FLASH_)MAX_PADDR_PAGE_NUM).
+    flash_pages: int
+    # Loadable RAM: SOC_DRAM_LOW..SOC_DRAM_HIGH and SOC_RTC_DRAM_LOW..HIGH.
+    ram: tuple[int, int]
+    rtc_ram: tuple[int, int]
+
+    def mapped(self, load: int, page_size: int) -> bool:
+        return self.flash_vaddr <= load < self.flash_vaddr + page_size * self.mmu_entries
+
+
+CHIPS = {
+    # ESP-IDF v5.5.1 soc.h / ext_mem_defs.h.
+    "esp32c6": ChipMap(0x000D, 0x0000, 0x42000000, 256, 256,
+                       (0x40800000, 0x40880000), (0x50000000, 0x50004000)),
+    "esp32h2": ChipMap(0x0010, 0x0000, 0x42000000, 256, 256,
+                       (0x40800000, 0x40850000), (0x50000000, 0x50001000)),
+    "esp32c5": ChipMap(0x0017, 0x2000, 0x42000000, 256, 256,
+                       (0x40800000, 0x40860000), (0x50000000, 0x50004000)),
+    # ESP-IDF v6.1.1: soc.h (SOC_DRAM_*, SOC_RTC_DRAM_*), ext_mem_defs.h
+    # (SOC_MMU_FLASH_VADDR_BASE, SOC_MMU_ENTRY_NUM,
+    # SOC_MMU_FLASH_MAX_PADDR_PAGE_NUM), esp_rom_caps.h
+    # (ESP_ROM_BOOTLOADER_OFFSET_FLASH). The PSRAM window (0x50000000) is not
+    # a load address here: these images keep no segment in PSRAM.
+    "esp32s31": ChipMap(0x0020, 0x2000, 0x40000000, 1024, 32768,
+                        (0x2F000000, 0x2F080000), (0x2E000000, 0x2E008000)),
 }
-# Flash offset of the second-stage bootloader (ESP-IDF
-# CONFIG_BOOTLOADER_OFFSET_IN_FLASH; the C5 ROM loads it from 0x2000).
-BOOTLOADER_OFFSETS = {"esp32c6": 0x0000, "esp32h2": 0x0000, "esp32c5": 0x2000}
+CHIP_IDS = {name: chip.chip_id for name, chip in CHIPS.items()}
+BOOTLOADER_OFFSETS = {name: chip.bootloader_offset for name, chip in CHIPS.items()}
+_BY_ID = {chip.chip_id: chip for chip in CHIPS.values()}
 HEADER_SIZE = 24
 DIGEST_SIZE = 32
 IMAGE_MAGIC = 0xE9
@@ -108,7 +143,7 @@ def validate_application(
         )
     if image[23] != 1:
         raise ImageValidationError("NoAppendedHash", "appended SHA-256 is required")
-    ram_end, rtc_end = RAM_ENDS[chip_id]
+    chip = _BY_ID[chip_id]
     entry = struct.unpack_from("<I", image, 4)[0]
     chip_range = struct.unpack_from("<HH", image, 15)
     _revision_range(*chip_range, chip_revision, "ChipRevision")
@@ -154,20 +189,20 @@ def validate_application(
                 )
             page_size = 1 << (page_log2 or 16)
 
-        mapped = 0x42000000 <= load < 0x42000000 + page_size * 256
+        mapped = chip.mapped(load, page_size)
         if index == 0 and not mapped:
             raise ImageValidationError("AppDescriptor", "first segment must be flash-mapped")
         if load != 0 and length != 0:
             valid = (
-                load_end <= 0x42000000 + page_size * 256 if mapped else
-                (0x40800000 <= load and load_end <= ram_end)
-                or (0x50000000 <= load and load_end <= rtc_end)
+                load_end <= chip.flash_vaddr + page_size * chip.mmu_entries if mapped else
+                (chip.ram[0] <= load and load_end <= chip.ram[1])
+                or (chip.rtc_ram[0] <= load and load_end <= chip.rtc_ram[1])
             )
             if not valid or load % 4:
                 raise ImageValidationError("LoadAddress", f"invalid segment {index} load range")
             if mapped and (
                 load % page_size != (partition_offset + data_offset) % page_size
-                or partition_offset + end > page_size * 256
+                or partition_offset + end > page_size * chip.flash_pages
             ):
                 raise ImageValidationError("MappingAlignment", f"invalid segment {index} mapping")
             for previous, previous_end, previous_offset, previous_mapped in segments:
@@ -214,12 +249,13 @@ def shared_mmu_pages(image: bytes, page_size: int) -> list[tuple[int, int, int]]
     a padding change by the image tool at the boundary can move one of them
     to a different flash page (MappingAlignment).
     """
+    chip = _BY_ID[struct.unpack_from("<H", image, 12)[0]]
     mapped: list[tuple[int, int, int]] = []
     cursor = HEADER_SIZE
     for index in range(image[1]):
         load, length = struct.unpack_from("<II", image, cursor)
         cursor += SEGMENT_HEADER_SIZE + length
-        if length and 0x42000000 <= load < 0x42000000 + page_size * 256:
+        if length and chip.mapped(load, page_size):
             mapped.append((index, load // page_size, (load + length - 1) // page_size))
     return [
         (first, second, max(first_lo, second_lo) * page_size)

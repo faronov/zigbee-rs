@@ -807,6 +807,21 @@ padding. An image grows by up to 64 KiB minus its RAM data, and only when
 `tools/check-esp-image-layout.py` over every image (all app slots
 valid, no shared page); `esp_release.py assemble` checks the NCP images.
 
+The image tools (`esp_app_image.py`, the layout and size checks) also know
+the ESP32-S31's map. Its values come from ESP-IDF v6.1.1:
+
+| Property | ESP32-S31 value |
+|---|---|
+| Chip ID | `0x0020` |
+| Bootloader offset | `0x2000` |
+| Flash window | `0x40000000` + 1024 MMU entries |
+| SRAM | `0x2F000000..0x2F080000` |
+| LP RAM | `0x2E000000..0x2E008000` |
+| Rust target | `riscv32imafc` |
+
+The S31 esp-hal 1.2.3 link also lets `.rodata` and `.text` share the first
+MMU page. The S31 images will need the C5's `text-page.x` treatment.
+
 ### Board
 
 | resource | C5 DevKitC-1 | source |
