@@ -252,6 +252,30 @@ fn tid_allocator_skips_zero() {
     assert_eq!(last, (70_000u32 % 65_535) as u16);
 }
 
+/// Whole messages per endpoint, batched in order while they fit (a short
+/// transmit arena gets fewer, or none).
+#[derive(Default)]
+struct Msgs(std::collections::VecDeque<(zigbee_zrhp::Endpoint, Vec<u8>)>);
+
+impl zigbee_zrhp::queue::TxSource for Msgs {
+    fn ready(&self, endpoint: zigbee_zrhp::Endpoint) -> bool {
+        self.0.iter().any(|(e, _)| *e == endpoint)
+    }
+    fn fill(&mut self, endpoint: zigbee_zrhp::Endpoint, buf: &mut [u8]) -> usize {
+        let mut n = 0;
+        while let Some(i) = self.0.iter().position(|(e, _)| *e == endpoint) {
+            let m = &self.0[i].1;
+            if n + m.len() > buf.len() {
+                break;
+            }
+            buf[n..n + m.len()].copy_from_slice(m);
+            n += m.len();
+            self.0.remove(i);
+        }
+        n
+    }
+}
+
 /// One structured step of the link fuzz below.
 enum Step {
     /// A new DATA frame (its seq and `ep_seq` are the sender model's next),
@@ -273,7 +297,8 @@ enum Step {
         behind: u8,
         sack: u32,
     },
-    Send(Vec<(zigbee_zrhp::Endpoint, u16)>),
+    /// Messages for the link to send: endpoint and bytes.
+    Send(Vec<(zigbee_zrhp::Endpoint, Vec<u8>)>),
     Advance(u64),
 }
 
@@ -303,7 +328,7 @@ fn link_steps(rng: &mut Rng, n: usize) -> Vec<Step> {
                 duplicate: rng.chance(200_000),
             },
             7 => Step::Ack {
-                behind: rng.below(3) as u8,
+                behind: rng.below(5) as u8,
                 sack: rng.next() as u32 & 0xF,
             },
             8 => Step::Send(
@@ -311,18 +336,21 @@ fn link_steps(rng: &mut Rng, n: usize) -> Vec<Step> {
                     .map(|_| {
                         let ep = [Endpoint::Zigbee, Endpoint::System, Endpoint::Bulk]
                             [rng.below(3) as usize];
-                        (ep, rng.next() as u16)
+                        let len = [7, 7, 100, 300, 600][rng.below(5) as usize];
+                        (ep, (0..len).map(|_| rng.next() as u8).collect())
                     })
                     .collect(),
             ),
+            // Now and then a pause past the RTO: the link retransmits.
+            _ if rng.chance(100_000) => Step::Advance(150_000),
             _ => Step::Advance(rng.below(3_000)),
         })
         .collect()
 }
 
-/// What a link delivered (endpoint, payload), what it sent (time, frame)
-/// and its `rx_overflow`.
-type Outcome = (Vec<(u8, Vec<u8>)>, Vec<(u64, Vec<u8>)>, u32);
+/// What a link delivered (endpoint, payload), what it sent (time, frame),
+/// its `rx_overflow` and how many DATA frames it retransmitted.
+type Outcome = (Vec<(u8, Vec<u8>)>, Vec<(u64, Vec<u8>)>, u32, usize);
 
 /// Run `steps` on a link; returns what it delivered (endpoint, payload),
 /// what it sent and its `rx_overflow`.
@@ -334,10 +362,10 @@ fn run_link_steps<
 >(
     steps: &[Step],
 ) -> Outcome {
-    use common::harness::{OnePerFrame, Rig, wire};
-    let credits = [(1, 200), (2, 200), (3, 200)];
+    use common::harness::{Rig, wire};
+    let credits = [(1, 100), (2, 100), (3, 100)];
     let mut rig: Rig<T, R, TS, RS> = Rig::established(LinkConfig::ncp(), 8, &credits);
-    let mut src = OnePerFrame::default();
+    let mut src = Msgs::default();
     // The sender model: every frame it produced, by seq.
     let mut history: Vec<(u8, u8, Vec<u8>)> = Vec::new();
     let mut ep_seq = [0u8; 16];
@@ -382,13 +410,27 @@ fn run_link_steps<
             }
             Step::Ack { behind, sack } => {
                 let ack = rig.link.tx_next_seq().wrapping_sub(*behind);
+                // Credit edges 100 frames past what the link has sent on
+                // each endpoint (an edge is absolute: 1..=128 ahead).
+                let credits: Vec<(u8, u8)> = (1..=3u8)
+                    .map(|ep| {
+                        let sent = rig
+                            .sent
+                            .iter()
+                            .filter(|f| {
+                                f.header.ftype == frame::FrameType::Data
+                                    && f.header.endpoint == ep
+                                    && !f.header.retx
+                            })
+                            .count();
+                        (ep, (sent as u8).wrapping_add(100))
+                    })
+                    .collect();
                 let f = rig.ack_frame(frame::FrameType::Ack, ack, *sack, 0, &credits);
                 rig.feed(&f);
             }
             Step::Send(msgs) => {
-                for &(ep, tag) in msgs {
-                    src.push(ep, tag);
-                }
+                src.0.extend(msgs.iter().cloned());
                 rig.drain_tx(&mut src);
             }
             Step::Advance(dt) => {
@@ -407,7 +449,31 @@ fn run_link_steps<
         .iter()
         .map(|s| (s.t, format!("{:?}{:?}", s.header, s.payload).into_bytes()))
         .collect();
-    (delivered, sent, rig.link.counters().rx_overflow)
+    // Every retransmission carries the bytes of the frame's first copy
+    // (same session, seq, endpoint and ep_seq), wherever the store moved
+    // them in between.
+    let mut first: std::collections::HashMap<(u8, u8), (u8, u8, Vec<u8>)> = Default::default();
+    let mut retx = 0;
+    for f in rig
+        .sent
+        .iter()
+        .filter(|f| f.header.ftype == frame::FrameType::Data)
+    {
+        let h = &f.header;
+        let copy = (h.endpoint, h.ep_seq, f.payload.clone());
+        if h.retx {
+            assert_eq!(
+                first.get(&(h.epoch, h.seq)),
+                Some(&copy),
+                "retransmission of seq {}",
+                h.seq
+            );
+            retx += 1;
+        } else {
+            first.insert((h.epoch, h.seq), copy);
+        }
+    }
+    (delivered, sent, rig.link.counters().rx_overflow, retx)
 }
 
 #[test]
@@ -417,6 +483,7 @@ fn arena_links_match_slot_links_on_random_traffic() {
     // ZRHP_FUZZ_SEEDS=100000 for a long run.
     let seeds: u64 = std::env::var("ZRHP_FUZZ_SEEDS").map_or(200, |v| v.parse().unwrap());
     let mut overflow = 0;
+    let mut retransmitted = 0;
     for seed in 1..=seeds {
         let mut rng = Rng(seed * 0x9E37_79B9);
         let steps = link_steps(&mut rng, 400);
@@ -440,6 +507,7 @@ fn arena_links_match_slot_links_on_random_traffic() {
         // but every delivered payload is intact and in endpoint order.
         let small = run_link_steps::<8, 8, Arena<700>, Arena<300>>(&steps);
         overflow += small.2;
+        retransmitted += small.3;
         let mut last: BTreeMap<u8, u32> = BTreeMap::new();
         for (e, p) in &small.0 {
             let id = u32::from_le_bytes(p[..4].try_into().unwrap());
@@ -449,4 +517,8 @@ fn arena_links_match_slot_links_on_random_traffic() {
         }
     }
     assert!(overflow > 0, "the small receive arena never filled");
+    assert!(
+        retransmitted > 0,
+        "the small transmit arena never retransmitted"
+    );
 }

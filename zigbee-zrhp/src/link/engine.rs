@@ -1798,20 +1798,22 @@ impl<const TXW: usize, const RXW: usize, TS: FrameStore, RS: FrameStore> Core<TX
         }
         let cands = &cands[..nc];
         let mut chosen = cands[0];
-        if nc > 1 {
+        // Applied only once a frame goes out: a fill that sends nothing (an
+        // arena short of room) serves no endpoint.
+        let consecutive_high = if nc > 1 {
             if self.consecutive_high >= STARVATION_FRAMES {
                 // Anti-starvation: the longest-waiting lower-priority endpoint.
                 chosen = *cands[1..]
                     .iter()
                     .min_by_key(|e| self.last_served[**e as usize])
                     .unwrap_or(&chosen);
-                self.consecutive_high = 0;
+                0
             } else {
-                self.consecutive_high += 1;
+                self.consecutive_high + 1
             }
         } else {
-            self.consecutive_high = 0;
-        }
+            0
+        };
         let i = slot?;
         let e = chosen as usize;
         let mtu = (self.peer.rx_mtu as usize).min(MAX_PAYLOAD);
@@ -1827,6 +1829,7 @@ impl<const TXW: usize, const RXW: usize, TS: FrameStore, RS: FrameStore> Core<TX
             return None;
         }
         self.blocked_since = None;
+        self.consecutive_high = consecutive_high;
         self.served_counter += 1;
         self.last_served[e] = self.served_counter;
         self.tx_order += 1;

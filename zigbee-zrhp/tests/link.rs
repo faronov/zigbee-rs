@@ -1051,6 +1051,54 @@ fn anti_starvation_serves_low_priority_after_eight_frames() {
     assert_eq!(log_pos, 8, "{eps:?}");
 }
 
+/// Messages of any size per endpoint; a message is sent whole or not at all.
+#[derive(Default)]
+struct Sized(VecDeque<(Endpoint, Vec<u8>)>);
+
+impl TxSource for Sized {
+    fn ready(&self, endpoint: Endpoint) -> bool {
+        self.0.iter().any(|(e, _)| *e == endpoint)
+    }
+    fn fill(&mut self, endpoint: Endpoint, buf: &mut [u8]) -> usize {
+        let Some(i) = self.0.iter().position(|(e, _)| *e == endpoint) else {
+            return 0;
+        };
+        let n = self.0[i].1.len();
+        if n > buf.len() {
+            return 0;
+        }
+        buf[..n].copy_from_slice(&self.0.remove(i).unwrap().1);
+        n
+    }
+}
+
+#[test]
+fn fills_short_of_arena_room_do_not_count_towards_anti_starvation() {
+    let mut rig: Rig<32, 32, Arena<640>, Slots<32>> =
+        Rig::established(LinkConfig::desktop_host(), 32, &[(1, 100), (5, 100)]);
+    let mut src = Sized::default();
+    src.0.push_back((Endpoint::System, vec![1; 600]));
+    rig.drain_tx(&mut src);
+    // 40 bytes left: SYSTEM's 100-byte message waits for room, LOG's
+    // 7-byte one waits behind it (priority), however often the link polls.
+    src.0.push_back((Endpoint::System, vec![2; 100]));
+    src.0.push_back((Endpoint::Log, tagged_payload(7)));
+    for _ in 0..12 {
+        rig.now += 100;
+        rig.drain_tx(&mut src);
+    }
+    let ack = rig.ack_frame(FrameType::Ack, 1, 0, 0, &[]);
+    rig.feed(&ack);
+    rig.drain_tx(&mut src);
+    let eps: Vec<u8> = rig
+        .sent
+        .iter()
+        .filter(|s| s.header.ftype == FrameType::Data && !s.header.retx)
+        .map(|s| s.header.endpoint)
+        .collect();
+    assert_eq!(eps, [1, 1, 5], "SYSTEM, SYSTEM, then LOG");
+}
+
 #[test]
 fn scheduler_priority_order() {
     let mut rig: Rig<16, 16> = Rig::established(
