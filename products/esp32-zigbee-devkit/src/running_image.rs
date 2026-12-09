@@ -4,7 +4,10 @@
 //! has no register), SOC_MMU_ENTRY_NUM=512, SOC_MMU_ACCESS_SPIRAM=BIT(9),
 //! SOC_MMU_VALID=BIT(10), SOC_MMU_SENSITIVE=BIT(11), value mask 0x1ff,
 //! SOC_MMU_MAX_PADDR_PAGE_NUM=512; the SPI0 MMU_ITEM_CONTENT/INDEX registers
-//! are at the same 0x6000_237c/0x6000_2380.
+//! are at the same SPI0 offsets (+0x37c/+0x380).
+//!
+//! The registers are reached through the chip PAC's SPI0 register block
+//! (`esp_hal::peripherals::SPI0::regs()`), not fixed addresses.
 //!
 //! Sources: ESP-IDF v5.5.1, for BOTH esp32c6 and esp32h2:
 //! - components/hal/<chip>/include/hal/mmu_ll.h:
@@ -141,19 +144,24 @@ pub(super) fn detect() -> Result<u8, RunningImageError> {
     }
     let vaddr = detect as *const () as usize as u32;
     critical_section::with(|_| {
-        // SAFETY: these are C6/H2 SPI0's documented MMU register addresses.
-        // The index/content access is serialized against interrupts on these
-        // single-core chips. No cache disable, remap or flash operation occurs.
-        // SPI0 base 0x60002000 is also used by esp-bootloader-esp-idf 0.4.0
-        // partitions.rs and the C6/H2 PACs. All reads/writes are volatile.
+        // SPI0 (SPI_MEM) MMU registers of the selected chip's PAC: C6/H2
+        // MMU_POWER_CTRL (+0x384, PAGE_SIZE bits 4:3), MMU_ITEM_INDEX
+        // (+0x380) and MMU_ITEM_CONTENT (+0x37c). The index/content access is
+        // serialized against interrupts on these single-core chips. No cache
+        // disable, remap or flash operation occurs; esp-bootloader-esp-idf
+        // 0.4.0 partitions.rs reads the same SPI0 block.
+        let spi0 = esp_hal::peripherals::SPI0::regs();
+        let selector = spi0.mmu_item_index().as_ptr();
+        // SAFETY: word registers of the PAC's SPI0 block, read and written
+        // volatile. `entry_index` bounds the index to the 256-entry table and
+        // the previous selector is restored before leaving.
         unsafe {
-            let power = (0x6000_2384 as *const u32).read_volatile();
+            let power = spi0.mmu_power_ctrl().as_ptr().read_volatile();
             let page_code = ((power >> 3) & 3) as u8;
             let index = entry_index(vaddr, page_code)?;
-            let selector = 0x6000_2380 as *mut u32;
             let saved = selector.read_volatile();
             selector.write_volatile(index);
-            let raw = (0x6000_237c as *const u32).read_volatile();
+            let raw = spi0.mmu_item_content().as_ptr().read_volatile();
             selector.write_volatile(saved);
             mapped_slot(vaddr, page_code, raw)
         }
@@ -170,15 +178,20 @@ pub(super) fn detect() -> Result<u8, RunningImageError> {
     }
     let vaddr = detect as *const () as usize as u32;
     critical_section::with(|_| {
-        // SAFETY: ESP-IDF v5.5.1 esp32c5 `spi_mem_reg.h`: SPI0 (0x6000_2000)
-        // MMU_ITEM_CONTENT +0x37c, MMU_ITEM_INDEX +0x380. Single core; the
-        // index selector is restored. No cache disable, remap or flash op.
+        // SPI0 (SPI_MEM) MMU registers of the esp32c5 PAC, as ESP-IDF v5.5.1
+        // esp32c5 `spi_mem_reg.h`: MMU_ITEM_INDEX (+0x380) and
+        // MMU_ITEM_CONTENT (+0x37c). Single core; the index selector is
+        // restored. No cache disable, remap or flash operation.
+        let spi0 = esp_hal::peripherals::SPI0::regs();
+        let selector = spi0.mmu_item_index().as_ptr();
+        // SAFETY: word registers of the PAC's SPI0 block, read and written
+        // volatile. `c5_entry_index` bounds the index to the 512-entry table
+        // and the previous selector is restored before leaving.
         unsafe {
             let index = c5_entry_index(vaddr)?;
-            let selector = 0x6000_2380 as *mut u32;
             let saved = selector.read_volatile();
             selector.write_volatile(index);
-            let raw = (0x6000_237c as *const u32).read_volatile();
+            let raw = spi0.mmu_item_content().as_ptr().read_volatile();
             selector.write_volatile(saved);
             c5_mapped_slot(vaddr, raw)
         }

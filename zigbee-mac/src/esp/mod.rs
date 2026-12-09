@@ -55,16 +55,18 @@ pub use radio_phy::{
     EspRouterMac, parent_stats,
 };
 
-const AES_BASE: usize = 0x6008_8000;
-const AES_KEY_OFFSET: usize = 0x00;
-const AES_TEXT_IN_OFFSET: usize = 0x20;
-const AES_TEXT_OUT_OFFSET: usize = 0x30;
-const AES_MODE_OFFSET: usize = 0x40;
-const AES_ENDIAN_OFFSET: usize = 0x44;
-const AES_TRIGGER_OFFSET: usize = 0x48;
-const AES_STATE_OFFSET: usize = 0x4c;
 const AES_WAIT_LIMIT: u32 = 100_000;
 
+/// [`AesRegisters`] over the AES register block of the selected chip's PAC
+/// (`esp_hal::peripherals::AES::regs()`), not a fixed base address.
+///
+/// The C6, H2 and C5 PACs share the typical-mode layout used here: `KEY_n`
+/// (+0x00), `TEXT_IN_n` (+0x20), `TEXT_OUT_n` (+0x30), `MODE` (+0x40),
+/// `ENDIAN` (+0x44), `TRIGGER` (+0x48) and `STATE` (+0x4c). Every access is
+/// a full 32-bit volatile word, in the same order as ESP-IDF's typical-mode
+/// `aes_ll_*` sequence. The PAC supplies each register's address and the
+/// access itself stays a plain volatile word, so the generated code matches
+/// the former fixed-address implementation.
 struct EspAesRegisters;
 
 fn release_aes_coupled_reset() {
@@ -81,62 +83,72 @@ fn release_aes_coupled_reset() {
 
 impl EspAesRegisters {
     #[inline(always)]
-    fn read(offset: usize) -> u32 {
-        // SAFETY: `EspAesEngine` retains the unique AES peripheral token.
-        unsafe { core::ptr::read_volatile((AES_BASE + offset) as *const u32) }
+    fn read(register: *const u32) -> u32 {
+        // SAFETY: `register` is a word of the PAC's AES register block, and
+        // `EspAesEngine` retains the unique AES peripheral token (and with it
+        // the AES clock and reset) while these registers are used.
+        unsafe { register.read_volatile() }
     }
 
     #[inline(always)]
-    fn write(offset: usize, value: u32) {
-        // SAFETY: all offsets are fixed AES registers shared by C6, H2 and
-        // C5 (AES at 0x6008_8000 on all three).
-        unsafe { core::ptr::write_volatile((AES_BASE + offset) as *mut u32, value) }
+    fn write(register: *mut u32, value: u32) {
+        // SAFETY: as in `read`. The values written are valid for each
+        // register on C6, H2 and C5: KEY/TEXT_IN words take any value,
+        // ENDIAN and MODE get 0 and TRIGGER gets 1.
+        unsafe { register.write_volatile(value) }
     }
 
-    fn write_words(offset: usize, bytes: &[u8; 16]) {
-        for index in 0..4 {
-            let start = index * 4;
-            Self::write(
-                offset + start,
-                u32::from_le_bytes([
-                    bytes[start],
-                    bytes[start + 1],
-                    bytes[start + 2],
-                    bytes[start + 3],
-                ]),
-            );
-        }
+    /// Little-endian word `index` (0..4) of a 16-byte block.
+    #[inline(always)]
+    fn le_word(bytes: &[u8; 16], index: usize) -> u32 {
+        let start = index * 4;
+        u32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ])
     }
 }
 
 impl AesRegisters for EspAesRegisters {
     fn state(&mut self) -> u32 {
-        Self::read(AES_STATE_OFFSET) & 0x03
+        Self::read(esp_hal::peripherals::AES::regs().state().as_ptr()) & 0x03
     }
 
     fn configure_aes128_encrypt(&mut self) {
-        Self::write(AES_ENDIAN_OFFSET, 0);
-        Self::write(AES_MODE_OFFSET, 0);
+        let aes = esp_hal::peripherals::AES::regs();
+        // ENDIAN 0 (little-endian words, the reset value), then MODE 0
+        // (AES-128 encryption).
+        Self::write(aes.endian().as_ptr(), 0);
+        Self::write(aes.mode().as_ptr(), 0);
     }
 
     fn write_key(&mut self, key: &[u8; 16]) {
-        Self::write_words(AES_KEY_OFFSET, key);
+        let aes = esp_hal::peripherals::AES::regs();
+        for index in 0..4 {
+            Self::write(aes.key(index).as_ptr(), Self::le_word(key, index));
+        }
     }
 
     fn write_input(&mut self, input: &[u8; 16]) {
-        Self::write_words(AES_TEXT_IN_OFFSET, input);
+        let aes = esp_hal::peripherals::AES::regs();
+        for index in 0..4 {
+            Self::write(aes.text_in(index).as_ptr(), Self::le_word(input, index));
+        }
     }
 
     fn trigger(&mut self) {
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        Self::write(AES_TRIGGER_OFFSET, 1);
+        Self::write(esp_hal::peripherals::AES::regs().trigger().as_ptr(), 1);
     }
 
     fn read_output(&mut self, output: &mut [u8; 16]) {
+        let aes = esp_hal::peripherals::AES::regs();
         for index in 0..4 {
             let start = index * 4;
             output[start..start + 4]
-                .copy_from_slice(&Self::read(AES_TEXT_OUT_OFFSET + start).to_le_bytes());
+                .copy_from_slice(&Self::read(aes.text_out(index).as_ptr()).to_le_bytes());
         }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }

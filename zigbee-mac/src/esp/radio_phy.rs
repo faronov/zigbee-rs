@@ -1324,21 +1324,26 @@ fn apply_radio_policy(cfg: &mut Config) {
 /// Same value as ESP-IDF `esp_read_mac(ESP_MAC_IEEE802154)`: base-MAC OUI,
 /// the `MAC_EXT` bytes, then the base-MAC NIC (see `crate::esp_identity`).
 fn read_efuse_ieee() -> IeeeAddress {
-    // EFUSE base + RD_MAC_SYS_0/1 (offsets 0x44/0x48 on every chip here).
-    // C6/H2: EFUSE at 0x600B_0800; C5: 0x600B_4800 (esp32c5 PAC, ESP-IDF
-    // `soc/esp32c5/register/soc/reg_base.h`). MAC_EXT is RD_MAC_SYS_1[31:16]
-    // on all three.
-    #[cfg(not(feature = "esp32c5"))]
-    const EFUSE_BASE: usize = 0x600B_0800;
+    // BLOCK1 words RD_MAC_SYS_0/1 of the selected chip's PAC EFUSE register
+    // block (+0x44/+0x48 on C6, H2 and C5). Only the accessor names differ
+    // between the PACs. MAC_EXT is RD_MAC_SYS_1[31:16] on all three; the bit
+    // extraction lives in `esp_identity` (host-tested).
+    let efuse = esp_hal::peripherals::EFUSE::regs();
+    #[cfg(feature = "esp32c6")]
+    let (lo, hi) = (
+        efuse.rd_mac_spi_sys_0().read().bits(),
+        efuse.rd_mac_spi_sys_1().read().bits(),
+    );
+    #[cfg(feature = "esp32h2")]
+    let (lo, hi) = (
+        efuse.rd_mac_sys_0().read().bits(),
+        efuse.rd_mac_sys_1().read().bits(),
+    );
     #[cfg(feature = "esp32c5")]
-    const EFUSE_BASE: usize = 0x600B_4800;
-    const EFUSE_RD_MAC_SYS_0: *const u32 = (EFUSE_BASE + 0x44) as *const u32;
-    const EFUSE_RD_MAC_SYS_1: *const u32 = (EFUSE_BASE + 0x48) as *const u32;
-
-    // SAFETY: read-only eFuse shadow registers of the selected chip.
-    let lo = unsafe { core::ptr::read_volatile(EFUSE_RD_MAC_SYS_0) };
-    // SAFETY: as above.
-    let hi = unsafe { core::ptr::read_volatile(EFUSE_RD_MAC_SYS_1) };
+    let (lo, hi) = (
+        efuse.rd_mac_sys0().read().bits(),
+        efuse.rd_mac_sys1().read().bits(),
+    );
 
     let ieee = crate::esp_identity::ieee_from_efuse_mac_words(lo, hi);
     // Display order (OUI first), as Zigbee coordinators show it.
