@@ -1726,6 +1726,12 @@ jobs:
             --no-default-features --features esp32c6 -- --include-ignored
           ./tools/firmware-size-report.sh \
             esp32c6-sensor "${ELF}.app.bin" "${ELF}.size.json"
+      - name: Check the MMU page layout of every ESP32-C6 image
+        # Every slot valid and `.text` on an MMU page of its own, for every
+        # image this job linked (vendor/esp-hal LOCAL-PATCHES.md).
+        run: |
+          python3 tools/check-esp-image-layout.py --chip esp32c6 --min-images 4 \
+            examples/esp32c6-sensor/target
       - name: Upload ESP32-C6 firmware
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -1919,6 +1925,12 @@ jobs:
             --no-default-features --features esp32h2 -- --include-ignored
           ./tools/firmware-size-report.sh \
             esp32h2-sensor "${ELF}.app.bin" "${ELF}.size.json"
+      - name: Check the MMU page layout of every ESP32-H2 image
+        # Sensor/ED/router, status-LED ED, H2-Zero, bidirectional-GP and
+        # combo-light routers, three thermometers and the floor lab.
+        run: |
+          python3 tools/check-esp-image-layout.py --chip esp32h2 --min-images 11 \
+            examples/esp32h2-sensor/target
       - name: Upload ESP32-H2 firmware
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -2004,6 +2016,9 @@ jobs:
           espflash save-image --skip-update-check --chip "$CHIP" \
             --partition-table "$CSV" --target-app-partition ota_0 \
             "$ELF" "$ELF-$NAME.app.bin"
+          # Both OTA slots valid, `.text` on an MMU page of its own.
+          python3 ../../tools/check-esp-image-layout.py --chip "$CHIP" \
+            --partition-table "$CSV" "$ELF-$NAME.app.bin"
           # The host link owns the serial port: no console printing may link.
           NM="$(find "$(rustc --print sysroot)" -name llvm-nm -type f | head -n1)"
           if "$NM" -C "$ELF" | grep -q 'esp_println'; then
@@ -2117,6 +2132,10 @@ jobs:
             ./tools/firmware-size-report.sh \
               "$image" "$DIR/$image.app.bin" "$DIR/$image.size.json"
           done
+      - name: Check the MMU page layout of every ESP32-C5 image
+        run: |
+          python3 tools/check-esp-image-layout.py --chip esp32c5 --min-images 3 \
+            examples/esp32c5-sensor/target
       - name: Upload ESP32-C5 firmware
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -2198,6 +2217,7 @@ jobs:
               --no-default-features --features "esp32h2,h2-top-pd" -- --include-ignored
           fi
           ./tools/firmware-size-report.sh "$CHIP-light-sleep" "${ELF}.app.bin" "${ELF}.size.json"
+          python3 tools/check-esp-image-layout.py --chip "$CHIP" "examples/$CHIP-sensor/target"
 
   build-bl702:
     name: Build BL702 sensor

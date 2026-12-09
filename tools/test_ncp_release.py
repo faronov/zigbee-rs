@@ -479,6 +479,15 @@ class LayoutTest(unittest.TestCase):
         with self.assertRaises(REL.ReleaseError):
             REL.board_layout({**br, "layout": "esp32h2-ncp-8mb"})
 
+    def test_the_app_must_keep_text_on_its_own_mmu_page(self):
+        fixtures = load("esp_app_image_tests", "products/esp32-zigbee-devkit/partitions/test_esp_app_image.py")
+        parts = REL.read_partitions(REL.board_layout(REL.board("h2-br"))[1])
+        # The fixture's descriptor and code segments share one 64 KiB page.
+        with self.assertRaisesRegex(REL.ReleaseError, "share the MMU page at 0x42000000"):
+            REL.check_app_layout(fixtures.application("esp32h2"), "esp32h2", parts)
+        with self.assertRaisesRegex(REL.ReleaseError, "ChipMismatch"):
+            REL.check_app_layout(fixtures.application("esp32c6"), "esp32h2", parts)
+
     def test_boards_the_hub_installs_say_so(self):
         # zigbee-rs-hub downloads these from the flasher's site (which then keeps a copy of the app); the PR2's H2
         # has no USB port, so the web flasher lists it with its steps only.

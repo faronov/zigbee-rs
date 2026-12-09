@@ -23,7 +23,7 @@ import unittest
 from unittest import mock
 
 from esp_app_image import (
-    APP_DESC_MAGIC, CHIP_IDS, ImageValidationError, validate_application,
+    APP_DESC_MAGIC, CHIP_IDS, ImageValidationError, shared_mmu_pages, validate_application,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -207,6 +207,25 @@ class PreflightTests(unittest.TestCase):
             validate_application(image, CHIP_IDS[chip], SLOTS[0], SLOT_SIZE, chip_revision=99)
             with self.assertRaisesRegex(ImageValidationError, "ChipRevision"):
                 validate_application(image, CHIP_IDS[chip], SLOTS[0], SLOT_SIZE, chip_revision=100)
+
+    def test_shared_mmu_pages_and_layout_check(self):
+        # The fixture's descriptor and code segments share the first page.
+        image = application("esp32h2")
+        self.assertEqual(shared_mmu_pages(image, 0x10000), [(0, 1, 0x42000000)])
+        own_page = changed(image, 288, struct.pack("<I", 0x42010128))
+        self.assertEqual(shared_mmu_pages(own_page, 0x10000), [])
+        loaded = append_segment(own_page, 0x40800000, b"\x13\0\0\0")
+        self.assertEqual(shared_mmu_pages(loaded, 0x10000), [])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app.bin"
+            path.write_bytes(image)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/check-esp-image-layout.py"),
+                 "--chip", "esp32h2", str(path)],
+                capture_output=True, text=True,
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("segments 0 and 1 share the MMU page at 0x42000000", result.stderr)
 
     def test_physical_slot_size_and_mapping_boundaries(self):
         for chip in CHIP_IDS:

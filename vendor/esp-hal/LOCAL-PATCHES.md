@@ -214,6 +214,26 @@ words: a start-up test of 16 distinct words and a repetition count test on
 every word `EspRadioPhy::fill_random` hands out; formation, key switches and
 link keys then fail instead of using them.
 
+## `.text` on its own flash MMU page (`text-own-page`, esp-hal #4847/#4865)
+
+`ld/esp32c6/esp32c6.x` and `ld/esp32h2/esp32h2.x`: `.text_gap` is
+`. = . + 8; . = ALIGN(0x10000) + 0x20;` instead of `. = . + 4;
+. = ALIGN(4) + 0x20;`, byte-identical to esp-hal 1.1.2 (upstream
+esp-rs/esp-hal#4847 and #4865). With the 0x24-byte gap of 1.0.0, `.rodata`
+and `.text` shared a 64 KiB MMU page. When `.rodata` ends less than 0x24
+bytes past a page boundary, espflash pads it there (an ESP-IDF bootloader
+workaround), its segment padding wraps, and `.text` lands one flash page
+later: one virtual page then needs two flash pages. The image validator
+rejects that (`MappingAlignment: segment N conflicts on a shared MMU page`;
+the C5 sensor hit it on master, #79). If an image like that reached a
+device, the bootloader would read the end of `.rodata` from the wrong page.
+`.text` now starts 0x20 bytes into a page of its own. espflash fills the
+file gap with RAM segments and zero padding, up to one page minus the RAM
+data. CI checks every C5/C6/H2 image for it
+(`tools/check-esp-image-layout.py`); `tools/ncp-release/esp_release.py
+assemble` refuses an NCP image without it. **Removal**: with the move to
+esp-hal 1.1.2 or later (it ships the same scripts).
+
 ## H2 sleep entry superseded (pending removal)
 
 The product no longer calls the H2 light/deep sleep entry points of this
