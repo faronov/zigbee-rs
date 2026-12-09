@@ -1,7 +1,7 @@
 //! ZRHP v1 network co-processor application (spec
 //! `docs/book/src/advanced/host-protocol.md`).
 //!
-//! * [`ncp::Ncp`] — link pump (zigbee-zrhp `Link<16, 16>`) and command
+//! * [`ncp::Ncp`] — link pump (zigbee-zrhp [`ncp::NcpLink`]) and command
 //!   dispatch; never blocks, queues stack work as [`port::Op`]s.
 //! * [`port::CoordinatorPort`] — what the dispatcher needs from the stack;
 //!   [`tc::TcPort`] implements it over `router_app::TrustCenterCoordinatorApp`

@@ -24,7 +24,7 @@ use heapless::{Deque, Vec};
 use zigbee_zrhp::codec::Wire as _;
 use zigbee_zrhp::codec::{Bytes8, Bytes16, List, Rest};
 use zigbee_zrhp::frame::{ResetReason, TX_BUFFER_LEN};
-use zigbee_zrhp::link::{Link, LinkConfig, LinkEvent, LinkState, PeerChange};
+use zigbee_zrhp::link::{Arena, Link, LinkConfig, LinkEvent, LinkState, PeerChange};
 use zigbee_zrhp::msg::data::{ApsDataRequest, ApsDst, EvtApsDataConfirm, EvtApsDataIndication};
 use zigbee_zrhp::msg::diag::{Counter, DiagGetCounters, DiagResetCounters};
 use zigbee_zrhp::msg::log::{EvtLogDropped, EvtLogRecord, LogConfig};
@@ -60,8 +60,18 @@ use crate::route_record::RouteRecordLimiter;
 use crate::transport::{HostTransport, UartChangeError};
 use zigbee_zrhp::msg::tables::EvtTblEpochChanged;
 
-/// Link slots (spec 8.9: 16 × 652 B each direction; 8 with `compact`).
+/// Link slots each direction (16; 8 with `compact`).
 pub const WINDOW: usize = [16, 8][cfg!(feature = "compact") as usize];
+/// Bytes of frames to the host kept until acknowledged: six full frames
+/// (four with `compact`). Frames are mostly far shorter; when the arena is
+/// full the link waits for acknowledgements as for a closed window.
+pub const TX_STORE: usize = [4096, 2560][cfg!(feature = "compact") as usize];
+/// Bytes of host frames held while an earlier frame is missing (two full
+/// frames). Frames in order are lent straight from the COBS buffer; an
+/// out-of-order frame that does not fit is dropped and resent by the host.
+pub const RX_STORE: usize = 1280;
+/// The NCP's link (spec 8.9).
+pub type NcpLink = Link<WINDOW, WINDOW, Arena<TX_STORE>, Arena<RX_STORE>>;
 /// Counters one `DIAG_GET_COUNTERS` response carries: 6 B each, so that
 /// the response fits a frame (spec 7.8). Every group of this NCP fits (all
 /// groups with PTA: 82).
@@ -278,7 +288,7 @@ impl QueueCounters {
 
 /// The NCP.
 pub struct Ncp<const LOG_N: usize> {
-    link: Link<WINDOW, WINDOW>,
+    link: NcpLink,
     queues: EndpointQueues<QUEUE_BYTES>,
     tx: [u8; TX_BUFFER_LEN],
     tx_len: usize,
@@ -386,7 +396,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         }
     }
 
-    pub fn link(&self) -> &Link<WINDOW, WINDOW> {
+    pub fn link(&self) -> &NcpLink {
         &self.link
     }
 
@@ -2994,7 +3004,7 @@ fn remember_response(cache: &mut crate::retry::RetryCache, queued: &[u8], msg_id
 /// (spec 7.8).
 fn visit_counters<C: CoordinatorPort, P: NcpPlatform>(
     group_mask: u8,
-    link: &Link<WINDOW, WINDOW>,
+    link: &NcpLink,
     counters: &QueueCounters,
     port: &C,
     platform: &P,

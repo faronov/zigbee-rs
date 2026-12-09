@@ -12,7 +12,9 @@ use common::harness::{
 };
 use zigbee_zrhp::Endpoint;
 use zigbee_zrhp::frame::{self, FrameType, Header, RejectReason, ResetReason, Role, TX_BUFFER_LEN};
-use zigbee_zrhp::link::{Link, LinkConfig, LinkEvent, LinkState, PeerChange, TxFailure};
+use zigbee_zrhp::link::{
+    Arena, FrameStore, Link, LinkConfig, LinkEvent, LinkState, PeerChange, Slots, TxFailure,
+};
 use zigbee_zrhp::msg::Batch;
 use zigbee_zrhp::queue::{NoSource, TxSource};
 
@@ -32,15 +34,15 @@ struct Faults {
 
 /// One side of the simulation: a link, its outgoing source and what it
 /// received / was told.
-struct Side<const T: usize, const R: usize> {
-    link: Link<T, R>,
+struct Side<const T: usize, const R: usize, TS: FrameStore = Slots<T>, RS: FrameStore = Slots<R>> {
+    link: Link<T, R, TS, RS>,
     src: OnePerFrame,
     delivered: BTreeMap<u8, Vec<u16>>,
     failed: Vec<(u16, TxFailure)>,
     events: Vec<String>,
 }
 
-impl<const T: usize, const R: usize> Side<T, R> {
+impl<const T: usize, const R: usize, TS: FrameStore, RS: FrameStore> Side<T, R, TS, RS> {
     fn new(cfg: LinkConfig, cookie: u32) -> Self {
         Self {
             link: Link::new(cfg, cookie),
@@ -179,16 +181,35 @@ impl Channel {
     }
 }
 
-struct Sim<const HT: usize, const HR: usize, const NT: usize, const NR: usize> {
-    host: Side<HT, HR>,
-    ncp: Side<NT, NR>,
+struct Sim<
+    const HT: usize,
+    const HR: usize,
+    const NT: usize,
+    const NR: usize,
+    HTS: FrameStore = Slots<HT>,
+    HRS: FrameStore = Slots<HR>,
+    NTS: FrameStore = Slots<NT>,
+    NRS: FrameStore = Slots<NR>,
+> {
+    host: Side<HT, HR, HTS, HRS>,
+    ncp: Side<NT, NR, NTS, NRS>,
     h2n: Channel,
     n2h: Channel,
     now: u64,
     rng: Rng,
 }
 
-impl<const HT: usize, const HR: usize, const NT: usize, const NR: usize> Sim<HT, HR, NT, NR> {
+impl<
+    const HT: usize,
+    const HR: usize,
+    const NT: usize,
+    const NR: usize,
+    HTS: FrameStore,
+    HRS: FrameStore,
+    NTS: FrameStore,
+    NRS: FrameStore,
+> Sim<HT, HR, NT, NR, HTS, HRS, NTS, NRS>
+{
     fn new(hcfg: LinkConfig, ncfg: LinkConfig, faults: Faults, seed: u64) -> Self {
         let mut s = Self {
             host: Side::new(hcfg, HOST_COOKIE),
@@ -267,6 +288,9 @@ impl<const HT: usize, const HR: usize, const NT: usize, const NR: usize> Sim<HT,
 type Desktop = Sim<32, 32, 16, 16>;
 type Embedded = Sim<8, 8, 16, 16>;
 type Minimal = Sim<4, 4, 16, 16>;
+/// Arena stores on both sides: a host that buffers no out-of-order frame
+/// at all and an NCP with room for a few.
+type Arenas = Sim<8, 8, 16, 16, Arena<1280>, Arena<0>, Arena<2048>, Arena<1280>>;
 
 fn quiet() -> Faults {
     Faults::default()
@@ -274,9 +298,18 @@ fn quiet() -> Faults {
 
 /// Every message is delivered exactly once in per-endpoint order, or
 /// reported as failed. Returns (delivered, failed) counts.
-fn check_accounting<const T: usize, const R: usize, const T2: usize, const R2: usize>(
-    sender: &Side<T, R>,
-    receiver: &Side<T2, R2>,
+fn check_accounting<
+    const T: usize,
+    const R: usize,
+    const T2: usize,
+    const R2: usize,
+    A: FrameStore,
+    B: FrameStore,
+    C: FrameStore,
+    D: FrameStore,
+>(
+    sender: &Side<T, R, A, B>,
+    receiver: &Side<T2, R2, C, D>,
     sent: &BTreeMap<u8, Vec<u16>>,
 ) -> (usize, usize) {
     let mut delivered = 0;
@@ -599,72 +632,89 @@ fn tail_loss_rto_then_retry_exhausted_resets() {
     assert_eq!(req.reset().reason, ResetReason::RetryExhausted as u8);
 }
 
+/// Random faults in both directions: every message is delivered exactly
+/// once in order or reported failed. Returns the host's `rx_overflow`.
+macro_rules! random_faults {
+    ($sim:ty) => {{
+        let faults = Faults {
+            flip_per_byte: 300,
+            drop_per_byte: 100,
+            insert_zero_per_byte: 50,
+            drop_frame: 5_000,
+            dup_frame: 5_000,
+            swap_frame: 2_000,
+        };
+        let mut total_retx = 0;
+        let mut host_overflow = 0;
+        for seed in 1..=12u64 {
+            let mut s = <$sim>::new(
+                LinkConfig::embedded_host(),
+                LinkConfig::ncp(),
+                faults,
+                seed * 7919,
+            );
+            let mut sent_h: BTreeMap<u8, Vec<u16>> = BTreeMap::new();
+            let mut sent_n: BTreeMap<u8, Vec<u16>> = BTreeMap::new();
+            let mut tag = 1u16;
+            let mut rng = Rng(seed);
+            // Traffic arrives over 2 s while faults happen.
+            while s.now < 2_000_000 {
+                if rng.chance(300_000) {
+                    let ep = Endpoint::DATA[rng.below(4) as usize];
+                    s.host.src.push(ep, tag);
+                    sent_h.entry(ep as u8).or_default().push(tag);
+                    tag += 1;
+                }
+                if rng.chance(400_000) {
+                    let ep = Endpoint::DATA[rng.below(4) as usize];
+                    s.ncp.src.push(ep, tag);
+                    sent_n.entry(ep as u8).or_default().push(tag);
+                    tag += 1;
+                }
+                s.step(200);
+            }
+            // Stop the noise and let everything drain.
+            s.h2n.faults = Faults::default();
+            s.n2h.faults = Faults::default();
+            s.settle(30_000_000);
+            let (d1, f1) = check_accounting(&s.host, &s.ncp, &sent_h);
+            let (d2, f2) = check_accounting(&s.ncp, &s.host, &sent_n);
+            let total = sent_h.values().map(Vec::len).sum::<usize>()
+                + sent_n.values().map(Vec::len).sum::<usize>();
+            assert!(d1 + d2 + f1 + f2 >= total, "seed {seed}");
+            assert!(
+                d1 + d2 >= total * 9 / 10,
+                "seed {seed}: only {} of {total} delivered",
+                d1 + d2
+            );
+            // With no resets nothing may fail.
+            if s.host.link.counters().sessions_established == 1
+                && s.ncp.link.counters().sessions_established == 1
+            {
+                assert_eq!((f1, f2), (0, 0), "seed {seed}");
+            }
+            assert!(
+                s.ncp.link.counters().rx_bad_frame > 0,
+                "seed {seed}: noise must have hit"
+            );
+            host_overflow += s.host.link.counters().rx_overflow;
+            total_retx += s.host.link.counters().tx_retransmissions
+                + s.ncp.link.counters().tx_retransmissions;
+        }
+        assert!(total_retx > 0);
+        host_overflow
+    }};
+}
+
 #[test]
 fn property_random_faults_exactly_once_in_order() {
-    let faults = Faults {
-        flip_per_byte: 300,
-        drop_per_byte: 100,
-        insert_zero_per_byte: 50,
-        drop_frame: 5_000,
-        dup_frame: 5_000,
-        swap_frame: 2_000,
-    };
-    let mut total_retx = 0;
-    for seed in 1..=12u64 {
-        let mut s = Embedded::new(
-            LinkConfig::embedded_host(),
-            LinkConfig::ncp(),
-            faults,
-            seed * 7919,
-        );
-        let mut sent_h: BTreeMap<u8, Vec<u16>> = BTreeMap::new();
-        let mut sent_n: BTreeMap<u8, Vec<u16>> = BTreeMap::new();
-        let mut tag = 1u16;
-        let mut rng = Rng(seed);
-        // Traffic arrives over 2 s while faults happen.
-        while s.now < 2_000_000 {
-            if rng.chance(300_000) {
-                let ep = Endpoint::DATA[rng.below(4) as usize];
-                s.host.src.push(ep, tag);
-                sent_h.entry(ep as u8).or_default().push(tag);
-                tag += 1;
-            }
-            if rng.chance(400_000) {
-                let ep = Endpoint::DATA[rng.below(4) as usize];
-                s.ncp.src.push(ep, tag);
-                sent_n.entry(ep as u8).or_default().push(tag);
-                tag += 1;
-            }
-            s.step(200);
-        }
-        // Stop the noise and let everything drain.
-        s.h2n.faults = Faults::default();
-        s.n2h.faults = Faults::default();
-        s.settle(30_000_000);
-        let (d1, f1) = check_accounting(&s.host, &s.ncp, &sent_h);
-        let (d2, f2) = check_accounting(&s.ncp, &s.host, &sent_n);
-        let total = sent_h.values().map(Vec::len).sum::<usize>()
-            + sent_n.values().map(Vec::len).sum::<usize>();
-        assert!(d1 + d2 + f1 + f2 >= total, "seed {seed}");
-        assert!(
-            d1 + d2 >= total * 9 / 10,
-            "seed {seed}: only {} of {total} delivered",
-            d1 + d2
-        );
-        // With no resets nothing may fail.
-        if s.host.link.counters().sessions_established == 1
-            && s.ncp.link.counters().sessions_established == 1
-        {
-            assert_eq!((f1, f2), (0, 0), "seed {seed}");
-        }
-        assert!(
-            s.ncp.link.counters().rx_bad_frame > 0,
-            "seed {seed}: noise must have hit"
-        );
-        total_retx +=
-            s.host.link.counters().tx_retransmissions + s.ncp.link.counters().tx_retransmissions;
-    }
-    assert!(total_retx > 0);
+    random_faults!(Embedded);
+}
+
+#[test]
+fn property_random_faults_with_arenas() {
+    // The host stores no out-of-order frame: they are dropped and resent.
+    assert!(random_faults!(Arenas) > 0);
 }
 
 // ── Window, credits, HOL, scheduler ────────────────────────────────────
@@ -883,6 +933,101 @@ fn per_endpoint_order_waits_for_missing_ep_seq() {
     rig.feed(&wire(&rig.data_header(0, 2, 0), &tagged_payload(10)));
     let tags: Vec<u16> = rig.delivered.iter().map(|(_, p)| payload_tag(p)).collect();
     assert_eq!(tags, [10, 11]);
+}
+
+/// A tagged message with a `body`-byte body.
+fn tagged_with_body(tag: u16, body: usize) -> Vec<u8> {
+    let mut buf = [0u8; 64];
+    let mut w = zigbee_zrhp::msg::BatchWriter::new(&mut buf);
+    let fill: Vec<u8> = (0..body as u8).map(|b| b ^ tag as u8).collect();
+    w.push_raw(zigbee_zrhp::msg::Kind::Request, false, 0x0201, tag, &fill)
+        .unwrap();
+    w.written().to_vec()
+}
+
+#[test]
+fn arena_reorder_buffer_compacts_and_drops_when_full() {
+    // Room for exactly three 7-byte payloads of out-of-order frames.
+    let mut rig: Rig<8, 8, Slots<8>, Arena<21>> = Rig::established(LinkConfig::ncp(), 8, &[]);
+    let (zb, sys) = (Endpoint::Zigbee as u8, Endpoint::System as u8);
+    let mut sent = BTreeMap::new();
+    let mut feed = |rig: &mut Rig<8, 8, Slots<8>, Arena<21>>, seq, ep, ep_seq, p: Vec<u8>| {
+        sent.insert(payload_tag(&p), p.clone());
+        rig.feed(&wire(&rig.data_header(seq, ep, ep_seq), &p));
+    };
+    feed(&mut rig, 1, zb, 1, tagged_payload(11));
+    feed(&mut rig, 2, sys, 1, tagged_payload(21));
+    feed(&mut rig, 3, zb, 2, tagged_payload(12));
+    assert!(rig.delivered.is_empty());
+    // In order: delivered from the accumulator, then 11 and 12, leaving
+    // two 7-byte holes around SYSTEM's frame.
+    feed(&mut rig, 0, zb, 0, tagged_payload(10));
+    // 10 bytes fit only after compaction.
+    feed(&mut rig, 4, zb, 4, tagged_with_body(14, 3));
+    // 4 bytes left: dropped unrecorded.
+    feed(&mut rig, 6, zb, 5, tagged_payload(15));
+    assert_eq!(rig.link.counters().rx_overflow, 1);
+    feed(&mut rig, 5, zb, 3, tagged_payload(13));
+    // The peer resends the dropped frame.
+    feed(&mut rig, 6, zb, 5, tagged_payload(15));
+    feed(&mut rig, 7, sys, 0, tagged_payload(20));
+    let tags: Vec<u16> = rig.delivered.iter().map(|(_, p)| payload_tag(p)).collect();
+    assert_eq!(tags, [10, 11, 12, 13, 14, 15, 20, 21]);
+    for (_, p) in &rig.delivered {
+        assert_eq!(p, &sent[&payload_tag(p)], "payload bytes");
+    }
+    assert_eq!(rig.link.rx_ack(), 8);
+    assert_eq!(rig.link.counters().rx_overflow, 1);
+}
+
+#[test]
+fn in_order_traffic_needs_no_receive_store() {
+    let mut s = Arenas::new(LinkConfig::embedded_host(), LinkConfig::ncp(), quiet(), 5);
+    s.run_until(5_000, 100);
+    let mut sent_n: BTreeMap<u8, Vec<u16>> = BTreeMap::new();
+    for tag in 1..=500u16 {
+        let ep = [Endpoint::Zigbee, Endpoint::System][tag as usize % 2];
+        s.ncp.src.push(ep, tag);
+        sent_n.entry(ep as u8).or_default().push(tag);
+    }
+    s.settle(20_000_000);
+    assert_eq!(check_accounting(&s.ncp, &s.host, &sent_n), (500, 0));
+    // The host's receive arena is empty (`Arena<0>`).
+    assert_eq!(s.host.link.counters().rx_overflow, 0);
+    assert_eq!(s.ncp.link.counters().tx_retransmissions, 0);
+}
+
+#[test]
+fn transmit_arena_offers_the_room_left() {
+    type Small = Sim<8, 8, 16, 16, Slots<8>, Slots<8>, Arena<1000>, Slots<16>>;
+    let mut s = Small::new(LinkConfig::embedded_host(), LinkConfig::ncp(), quiet(), 9);
+    s.run_until(5_000, 100);
+    let mut src = Batching::default();
+    for t in 1..=300u16 {
+        src.queue.push_back((Endpoint::Zigbee, t));
+    }
+    let mut out = [0u8; TX_BUFFER_LEN];
+    let now = s.now;
+    let mut sizes = Vec::new();
+    while let Some(n) = s.ncp.link.poll_transmit(now, &mut src, &mut out) {
+        sizes.extend(decode_wire(&out[..n]).iter().map(|(_, p)| p.len()));
+        s.n2h.send(now, &out[..n], &mut s.rng);
+    }
+    // 91 messages (637 B) fill a full frame; the 363 B left take 51; then
+    // the sender waits for the acknowledgement.
+    assert_eq!(sizes, [637, 357]);
+    assert!(!src.queue.is_empty());
+    let end = s.now + 5_000_000;
+    while s.now < end && !src.queue.is_empty() {
+        s.step(100);
+        let now = s.now;
+        while let Some(n) = s.ncp.link.poll_transmit(now, &mut src, &mut out) {
+            s.n2h.send(now, &out[..n], &mut s.rng);
+        }
+    }
+    s.settle(1_000_000);
+    assert_eq!(s.host.all_delivered(), (1..=300).collect::<Vec<_>>());
+    assert_eq!(s.ncp.link.counters().tx_retransmissions, 0);
 }
 
 #[test]

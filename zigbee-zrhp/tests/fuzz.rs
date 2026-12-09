@@ -251,3 +251,202 @@ fn tid_allocator_skips_zero() {
     }
     assert_eq!(last, (70_000u32 % 65_535) as u16);
 }
+
+/// One structured step of the link fuzz below.
+enum Step {
+    /// A new DATA frame (its seq and `ep_seq` are the sender model's next),
+    /// lost on the way when `lost`.
+    New {
+        endpoint: u8,
+        payload: Vec<u8>,
+        lost: bool,
+    },
+    /// Resend a frame the link has not acknowledged yet (`pick` chooses
+    /// which; even: the oldest), or a duplicate of an older one.
+    Resend {
+        pick: u32,
+        duplicate: bool,
+    },
+    /// Acknowledge the link's DATA up to `behind` frames before its next
+    /// seq, with a random SACK.
+    Ack {
+        behind: u8,
+        sack: u32,
+    },
+    Send(Vec<(zigbee_zrhp::Endpoint, u16)>),
+    Advance(u64),
+}
+
+/// Random traffic for a link established with the harness peer: new DATA
+/// frames for known and unknown endpoints with any payload length, some
+/// lost, retransmissions and duplicates, ACK/SACK frames, messages for the
+/// link to send and timer advances.
+fn link_steps(rng: &mut Rng, n: usize) -> Vec<Step> {
+    use zigbee_zrhp::Endpoint;
+    let mut id = 0u32;
+    (0..n)
+        .map(|_| match rng.below(10) {
+            0..=4 => {
+                id += 1;
+                let len = [4, 7, 40, 200, 640][rng.below(5) as usize];
+                let mut payload: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                // A unique id first, so a delivered payload can be traced.
+                payload[..4].copy_from_slice(&id.to_le_bytes());
+                Step::New {
+                    endpoint: [1u8, 2, 2, 3, 4, 0, 9][rng.below(7) as usize],
+                    payload,
+                    lost: rng.chance(150_000),
+                }
+            }
+            5 | 6 => Step::Resend {
+                pick: rng.next() as u32,
+                duplicate: rng.chance(200_000),
+            },
+            7 => Step::Ack {
+                behind: rng.below(3) as u8,
+                sack: rng.next() as u32 & 0xF,
+            },
+            8 => Step::Send(
+                (0..rng.below(4) + 1)
+                    .map(|_| {
+                        let ep = [Endpoint::Zigbee, Endpoint::System, Endpoint::Bulk]
+                            [rng.below(3) as usize];
+                        (ep, rng.next() as u16)
+                    })
+                    .collect(),
+            ),
+            _ => Step::Advance(rng.below(3_000)),
+        })
+        .collect()
+}
+
+/// What a link delivered (endpoint, payload), what it sent (time, frame)
+/// and its `rx_overflow`.
+type Outcome = (Vec<(u8, Vec<u8>)>, Vec<(u64, Vec<u8>)>, u32);
+
+/// Run `steps` on a link; returns what it delivered (endpoint, payload),
+/// what it sent and its `rx_overflow`.
+fn run_link_steps<
+    const T: usize,
+    const R: usize,
+    TS: zigbee_zrhp::link::FrameStore,
+    RS: zigbee_zrhp::link::FrameStore,
+>(
+    steps: &[Step],
+) -> Outcome {
+    use common::harness::{OnePerFrame, Rig, wire};
+    let credits = [(1, 200), (2, 200), (3, 200)];
+    let mut rig: Rig<T, R, TS, RS> = Rig::established(LinkConfig::ncp(), 8, &credits);
+    let mut src = OnePerFrame::default();
+    // The sender model: every frame it produced, by seq.
+    let mut history: Vec<(u8, u8, Vec<u8>)> = Vec::new();
+    let mut ep_seq = [0u8; 16];
+    let resend = |rig: &mut Rig<T, R, TS, RS>, i: usize, f: &(u8, u8, Vec<u8>)| {
+        let h = rig.data_header(i as u8, f.0, f.1);
+        rig.feed(&wire(&h, &f.2));
+    };
+    for step in steps {
+        // Frames from the link's `ack` on are unacknowledged.
+        let base = history.len() - (history.len() as u8).wrapping_sub(rig.link.rx_ack()) as usize;
+        match step {
+            Step::New {
+                endpoint,
+                payload,
+                lost,
+            } if history.len() - base < 8 => {
+                let e = *endpoint as usize;
+                let f = (*endpoint, ep_seq[e], payload.clone());
+                ep_seq[e] = ep_seq[e].wrapping_add(1);
+                if !lost {
+                    resend(&mut rig, history.len(), &f);
+                }
+                history.push(f);
+            }
+            // A full window: the sender can only retransmit.
+            Step::New { .. } => resend(&mut rig, base, &history[base].clone()),
+            Step::Resend { pick, duplicate } => {
+                let span = if *duplicate {
+                    history.len()
+                } else {
+                    history.len() - base
+                };
+                if span > 0 {
+                    let k = if pick % 2 == 0 {
+                        0
+                    } else {
+                        *pick as usize % span
+                    };
+                    let i = if *duplicate { k } else { base + k };
+                    resend(&mut rig, i, &history[i].clone());
+                }
+            }
+            Step::Ack { behind, sack } => {
+                let ack = rig.link.tx_next_seq().wrapping_sub(*behind);
+                let f = rig.ack_frame(frame::FrameType::Ack, ack, *sack, 0, &credits);
+                rig.feed(&f);
+            }
+            Step::Send(msgs) => {
+                for &(ep, tag) in msgs {
+                    src.push(ep, tag);
+                }
+                rig.drain_tx(&mut src);
+            }
+            Step::Advance(dt) => {
+                let to = rig.now + dt;
+                rig.advance(to, &mut src);
+            }
+        }
+    }
+    let delivered = rig
+        .delivered
+        .iter()
+        .map(|(e, p)| (*e as u8, p.clone()))
+        .collect();
+    let sent = rig
+        .sent
+        .iter()
+        .map(|s| (s.t, format!("{:?}{:?}", s.header, s.payload).into_bytes()))
+        .collect();
+    (delivered, sent, rig.link.counters().rx_overflow)
+}
+
+#[test]
+fn arena_links_match_slot_links_on_random_traffic() {
+    use std::collections::BTreeMap;
+    use zigbee_zrhp::link::{Arena, Slots};
+    // ZRHP_FUZZ_SEEDS=100000 for a long run.
+    let seeds: u64 = std::env::var("ZRHP_FUZZ_SEEDS").map_or(200, |v| v.parse().unwrap());
+    let mut overflow = 0;
+    for seed in 1..=seeds {
+        let mut rng = Rng(seed * 0x9E37_79B9);
+        let steps = link_steps(&mut rng, 400);
+        let sent: BTreeMap<u32, Vec<u8>> = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::New { payload, .. } => Some((
+                    u32::from_le_bytes(payload[..4].try_into().unwrap()),
+                    payload.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let slots = run_link_steps::<8, 8, Slots<8>, Slots<8>>(&steps);
+        // Arenas as large as the slots never run out of room: the same
+        // events and the same bytes on the wire.
+        let full = run_link_steps::<8, 8, Arena<5120>, Arena<5120>>(&steps);
+        assert_eq!(slots, full, "seed {seed}");
+        assert!(!slots.0.is_empty(), "seed {seed}: nothing delivered");
+        // Small arenas drop out-of-order frames and transmit less at once,
+        // but every delivered payload is intact and in endpoint order.
+        let small = run_link_steps::<8, 8, Arena<700>, Arena<300>>(&steps);
+        overflow += small.2;
+        let mut last: BTreeMap<u8, u32> = BTreeMap::new();
+        for (e, p) in &small.0 {
+            let id = u32::from_le_bytes(p[..4].try_into().unwrap());
+            assert_eq!(p, &sent[&id], "seed {seed}: payload {id}");
+            let prev = last.insert(*e, id);
+            assert!(prev.is_none_or(|q| q < id), "seed {seed}: order on ep {e}");
+        }
+    }
+    assert!(overflow > 0, "the small receive arena never filled");
+}
