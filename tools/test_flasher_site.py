@@ -298,6 +298,20 @@ class FlasherSiteTests(unittest.TestCase):
         page = (ROOT / "docs/flasher/index.html").read_text()
         self.assertIn("board.files.filter((f) => f.site && board.guided)", page)
 
+    def test_the_matter_edition_is_its_own_labelled_entry(self):
+        # zigbee-rs-hub's zrh-pr2-matter: another firmware than zrh-pr2, so never in its group; the page says
+        # what its test certificates mean for the controllers.
+        boards = [{"id": "sonoff-zbbridge-pr2", "product": "zigbee-rs-hub", "firmware": "zrh-pr2",
+                   "chip_family": "ESP32-S3", "flash_size": "16MB"},
+                  {"id": "sonoff-zbbridge-pr2-matter", "product": "zigbee-rs-hub", "firmware": "zrh-pr2-matter",
+                   "edition": "matter", "chip_family": "ESP32-S3", "flash_size": "16MB"}]
+        SITE.mark_size_groups(boards, "zigbee-rs hub")
+        self.assertFalse(any("size_group" in b for b in boards))
+        page = (ROOT / "docs/flasher/index.html").read_text()
+        self.assertIn("board.edition === 'matter'", page)
+        for text in ("test certificates", "test-net DCL", "Google Home Developer", "Its own update channel"):
+            self.assertIn(text, page)
+
     def test_the_dongle_max_flow_never_erases(self):
         page = (ROOT / "docs/flasher/index.html").read_text()
         # Its own flow (./dmax.js decides), never ESP Web Tools; esptool-js writes without an erase-all, the image

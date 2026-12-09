@@ -641,6 +641,11 @@
     $('board-info').innerHTML = `
       ${board.edition === 'devtools' ? `<dt>Edition</dt><dd><span class="badge pre" style="margin-left:0">Developer edition</span>
         developer tools always on, for developers; everyone else takes the standard entry</dd>` : ''}
+      ${board.edition === 'matter' ? `<dt>Edition</dt><dd><span class="badge pre" style="margin-left:0">Matter bridge, experimental</span>
+        Matter with test certificates: not certified. Home Assistant needs its Matter Server's test-net DCL option;
+        Apple Home warns about an uncertified accessory; Google Home needs the test vendor in a Google Home Developer
+        Console project. Its own update channel: the standard image and this one are never offered each other; switching
+        is an upload of the other image's app file in the hub's web UI</dd>` : ''}
       ${board.experimental || board.hardware_status ? `<dt>Status</dt><dd>${board.experimental ? '<span class="badge pre" style="margin-left:0">experimental</span> ' : ''}${esc(board.hardware_status)}</dd>` : ''}
       <dt>Chip</dt><dd>${esc(board.chip_family)}, ${esc(board.flash_size)} flash${entry.group ? ' (selected image)' : ''}</dd>
       <dt>Layout</dt><dd><code>${esc(board.layout)}</code>${board.psram ? `, ${esc(board.psram)} PSRAM build` : ''}${esc(featureText(board))}${board.note ? ` · ${esc(board.note)}` : ''}</dd>

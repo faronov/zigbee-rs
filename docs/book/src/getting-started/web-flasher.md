@@ -17,6 +17,8 @@ Every image comes from a tagged GitHub release, never from a CI artifact:
 | SONOFF Zigbee Bridge Pro Gen2 (ZBBridge-PR2), H2 | ZRHP NCP for its 2 MB H2 (`h2-pr2`: the Thread BR board's UART pins, 921 600 with RTS/CTS on the PR2's spare lines, features `zbbridge-pr2,flash-2mb`) | `ncp-v*` | listed only (`web_install: false`): the H2 has no USB port; zigbee-rs-hub on the PR2's S3 writes it (Settings › Zigbee radio firmware), downloading the app from this site (`host_install`) |
 | Espressif Thread Border Router board, S3 (4 MB or 8 MB, detected) | `tbr-hub`: A/B production layout on 8 MB, dev layout without OTA on 4 MB | `hub-v*` (zigbee-rs-hub) | one entry; the image follows the chip's flash size |
 | Espressif Thread Border Router board, S3 (8 MB, detected): **Developer edition** | `tbr-hub` with feature `dev` (the web UI's developer tools always on), 8 MB layout | `hub-v*` (once built) | its own entry, labelled; same layout as the 8 MB image, so switching keeps the data |
+| SONOFF Zigbee Bridge Pro Gen2 (ZBBridge-PR2), S3 | `zrh-pr2`: zigbee-rs-hub for its ESP32-S3 (16 MB safeboot layout, octal PSRAM) | `hub-v*` (zigbee-rs-hub) | the full image with an erase, after the backup its page asks for |
+| SONOFF Zigbee Bridge Pro Gen2 (ZBBridge-PR2), S3, **with the Matter bridge** (experimental: Matter, test certificates; HA needs test-net DCL) | `zrh-pr2-matter`: `zrh-pr2` with the hub's Matter bridge, test attestation | `hub-v*` | its own entry, labelled (`edition: "matter"`); the same layout as `zrh-pr2`; its own update channel (board id `sonoff-zbbridge-pr2-matter`) |
 | SONOFF Dongle Max (experimental) | `zrh-donglem`: the hub on SONOFF's EmberZNet NCP, in `ota_1` of SONOFF's partition table | `hub-v*` (since 0.3.0) | **the page's own USB flow**, never ESP Web Tools: backup first, no erase (below) |
 
 There is no ESP32-C5 NCP image (the C5 port has router and sensor examples
@@ -536,7 +538,10 @@ Thread BR board's H2 and the ZBBridge-PR2's) the site keeps a copy of the
 board's `app` (`site` in its file entry, `releases/<tag>/<name>`) whether
 or not the page installs the board. `edition: "devtools"` marks a developer edition: it names its own
 `size_group`, so it is a separate, labelled entry and never joins (or
-replaces) the standard images' group.
+replaces) the standard images' group. `edition: "matter"` marks the
+hub's experimental Matter image (`zrh-pr2-matter`): its own firmware name
+keeps it out of the standard image's group, and the page labels it with
+its test certificates and what the controllers need.
 
 ## How the site gets the images
 
