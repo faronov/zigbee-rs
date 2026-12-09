@@ -786,6 +786,19 @@ triggered TX, Frame Pending hook, TxAck-abort fix, FCF offsets, retained
 suspend, …) ported to 0.18's internals; `tools/check-esp-radio-c5-sync.sh`
 (CI) keeps the two in step. See `vendor/esp-radio-0.18/LOCAL-PATCHES.md`.
 
+### Flash layout
+
+esp-hal 1.1.2 page-aligns `.text` on the C6/H2 but not on the C5, where a
+0x24-byte gap leaves `.rodata` and `.text` on one 64 KiB MMU page. When
+`.rodata` ends less than 0x24 bytes past a page boundary, espflash pads it
+(an ESP-IDF bootloader workaround), the gap is gone and `.text` is pushed
+to a different flash page: one virtual page then needs two flash pages and
+the image validator rejects it (`MappingAlignment: segment N conflicts on a
+shared MMU page`). `examples/esp32c5-sensor/text-page.x` starts `.text` at
+a page + 0x20, as esp-hal does on the C6/H2 and ESP-IDF does for its flash
+segments. espflash fills the file gap with RAM segments and up to one page
+of zero padding, so the images grow by up to ~47 KB.
+
 ### Board
 
 | resource | C5 DevKitC-1 | source |
