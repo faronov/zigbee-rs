@@ -172,9 +172,13 @@ fn zones_enrol_with_their_cie_and_notify_alarms() {
     zoo.set_auto(false);
     zoo.set_alarm(Kind::Smoke, true);
     run(&mut zoo, 0, 1);
-    assert!(
-        drain(&mut zoo).is_empty(),
-        "nothing before the CIE is known"
+    let out = drain(&mut zoo);
+    assert_eq!(
+        out.iter()
+            .map(|o| (o.command, o.to))
+            .collect::<std::vec::Vec<_>>(),
+        [(0x00, To::Coordinator), (0x00, To::Coordinator)],
+        "before a CIE is known: no enrolment, each zone's status to the coordinator"
     );
 
     let cie = 0x0011_2233_4455_6677;
@@ -197,6 +201,10 @@ fn zones_enrol_with_their_cie_and_notify_alarms() {
     assert_eq!(out[0].payload.as_slice(), &[0x28, 0x00, 0x00, 0x00]);
     assert_eq!(out[1].command, 0x00);
     assert_eq!(&out[1].payload[..2], &[0x01, 0x00], "alarm 1");
+    assert!(
+        out.iter().all(|o| o.to == To::Cie(cie)),
+        "the CIE, told the alarm again, whatever the bindings"
+    );
 
     run(&mut zoo, 2, 13);
     assert_eq!(drain(&mut zoo).len(), 1, "the request again after 10 s");
@@ -220,8 +228,12 @@ fn zones_enrol_with_their_cie_and_notify_alarms() {
 #[test]
 fn the_demo_presses_the_remote_and_raises_the_alarms() {
     let mut zoo = Zoo::new(&SENSORS).unwrap();
-    run(&mut zoo, 0, 300);
-    let out = drain(&mut zoo);
+    // As the firmware does: what the zoo sends is taken every few seconds.
+    let mut out = std::vec::Vec::new();
+    for t in (0..300).step_by(5) {
+        run(&mut zoo, t, t + 5);
+        out.extend(drain(&mut zoo));
+    }
     let presses: std::vec::Vec<_> = out
         .iter()
         .filter(|o| o.endpoint == 4)
@@ -274,4 +286,28 @@ fn network_commands_move_the_cover_and_the_lock() {
     assert!(zoo.apply(Command::Fan(3)));
     assert_eq!(zoo.fan.as_ref().unwrap().c.fan_mode(), 3);
     assert!(!zoo.apply(Command::Smoke(true)), "no smoke alarm here");
+}
+
+#[test]
+fn console_concentrations_stay_within_the_advertised_range() {
+    let mut zoo = Zoo::new(&[Kind::AirQuality]).unwrap();
+    zoo.set_auto(false);
+    let mut set = |gas: Gas, v: f32| {
+        assert!(zoo.apply(Command::Air(gas, v)));
+        Gas::from_zcl(gas, zoo.air.as_ref().unwrap().c.gases[gas as usize].value())
+    };
+    assert!(
+        (set(Gas::Co2, 50_000.0) - 10_000.0).abs() < 1.0,
+        "CO2 max 10 000 ppm"
+    );
+    assert_eq!(set(Gas::Pm25, 5_000.0), 1_000.0);
+    assert_eq!(set(Gas::Pm10, 100_000.0), 1_000.0);
+    assert!(
+        (set(Gas::Formaldehyde, 50_000.0) - 10_000.0).abs() < 1.0,
+        "HCHO max 10 000 ppb"
+    );
+    assert!(
+        (set(Gas::Co2, 800.0) - 800.0).abs() < 0.1,
+        "in range: as given"
+    );
 }

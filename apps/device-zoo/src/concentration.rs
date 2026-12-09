@@ -63,14 +63,27 @@ impl Concentration {
         Self { id, store }
     }
 
+    /// The reading, held to `MinMeasuredValue..=MaxMeasuredValue` (what
+    /// the cluster advertises); not a number is ignored.
     pub fn set(&mut self, value: f32) {
+        if value.is_nan() {
+            return;
+        }
+        let v = value.clamp(
+            self.float(ATTR_MIN_MEASURED_VALUE),
+            self.float(ATTR_MAX_MEASURED_VALUE),
+        );
         let _ = self
             .store
-            .set_raw(ATTR_MEASURED_VALUE, ZclValue::Float32(value));
+            .set_raw(ATTR_MEASURED_VALUE, ZclValue::Float32(v));
     }
 
     pub fn value(&self) -> f32 {
-        match self.store.get(ATTR_MEASURED_VALUE) {
+        self.float(ATTR_MEASURED_VALUE)
+    }
+
+    fn float(&self, attr: AttributeId) -> f32 {
+        match self.store.get(attr) {
             Some(ZclValue::Float32(v)) => *v,
             _ => 0.0,
         }

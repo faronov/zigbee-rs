@@ -176,7 +176,8 @@ has at hand to test a coordinator, a hub or a bridge against: a window
 covering (lift and tilt, a motor that travels), a thermostat (heating and
 cooling a simulated room), a door lock, a fan, a metering plug (voltage,
 current, power, energy), smoke and CO alarms (IAS zones that enrol with
-their CIE), an air quality sensor (CO2, PM2.5, PM10, TVOC, formaldehyde)
+their CIE and send it their alarms unicast,
+`ZigbeeDevice::send_cluster_command_to`), an air quality sensor (CO2, PM2.5, PM10, TVOC, formaldehyde)
 and a remote (On/Off and Level Control commands), one per endpoint of a
 router, with standard ZCL clusters and default reporting. A demo timeline
 raises the alarms and presses the remote now and then.

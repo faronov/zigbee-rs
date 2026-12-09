@@ -43,7 +43,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use cortex_m::interrupt::Mutex;
 use device_zoo::console::{self, Command, LineBuffer};
-use device_zoo::{Kind, Zoo};
+use device_zoo::{CIE_ENDPOINT, Kind, To, Zoo};
 use efr32mg24_product as product;
 use efr32s2_hal::gpio::{Input, Pin, PushPull};
 use efr32s2_hal::usart::host::HostUart;
@@ -384,25 +384,48 @@ fn run_command(app: &mut App, line: &str) {
     }
 }
 
-/// The zoo's commands (remote presses, IAS enrolment and notifications)
-/// to their bindings, the coordinator without any; kept while not joined.
+/// The zoo's commands: remote presses to their bindings (the coordinator
+/// without any), the IAS zones' enrolment and notifications unicast to
+/// their CIE (the coordinator while no CIE is known); kept while not
+/// joined.
 async fn send_outgoing(app: &mut App) {
     let node = app.node_mut();
     while node.device().is_joined() {
         let Some(out) = node.profile_mut().pop_outgoing() else {
             break;
         };
-        if let Err(error) = node
-            .device_mut()
-            .send_bound_cluster_command(
-                out.endpoint,
-                out.cluster,
-                out.server_to_client,
-                out.command,
-                &out.payload,
-            )
-            .await
-        {
+        let device = node.device_mut();
+        let sent = match out.to {
+            To::Bound => {
+                device
+                    .send_bound_cluster_command(
+                        out.endpoint,
+                        out.cluster,
+                        out.server_to_client,
+                        out.command,
+                        &out.payload,
+                    )
+                    .await
+            }
+            To::Cie(_) | To::Coordinator => {
+                let ieee = match out.to {
+                    To::Cie(ieee) => ieee,
+                    _ => u64::from_le_bytes(device.aps().aib().aps_trust_center_address),
+                };
+                device
+                    .send_cluster_command_to(
+                        ieee,
+                        CIE_ENDPOINT,
+                        out.endpoint,
+                        out.cluster,
+                        out.server_to_client,
+                        out.command,
+                        &out.payload,
+                    )
+                    .await
+            }
+        };
+        if let Err(error) = sent {
             log::warn!(
                 "[ZOO] ep{} cluster {:#06x} command {:#04x}: {error:?}",
                 out.endpoint,

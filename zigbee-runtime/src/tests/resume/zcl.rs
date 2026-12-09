@@ -98,6 +98,75 @@ fn reports_go_to_every_bound_destination() {
     );
 }
 
+/// A command addressed to a node's IEEE address goes unicast to that node
+/// alone, whatever the bindings of its cluster: the Trust Center's address
+/// to the coordinator, another node's to its network address, and an
+/// address the node does not know nowhere.
+#[test]
+fn cluster_commands_go_to_the_ieee_address_given() {
+    use zigbee_aps::binding::BindingEntry;
+
+    let mut device = resumed_device(DeviceType::EndDevice);
+    let tc = device.bdb().zdo().aps().aib().aps_trust_center_address;
+    let peer = [0x42; 8];
+    let zdo = device.bdb_mut().zdo_mut();
+    zdo.nwk_mut().update_address_map(ShortAddress(0x1234), peer);
+    zdo.aps_mut()
+        .binding_table_mut()
+        .add(BindingEntry::unicast(IEEE_ADDRESS, 1, 0x0500, peer, 3))
+        .unwrap();
+    let dsts = |device: &ZigbeeDevice<MockMac>| -> heapless::Vec<u16, 4> {
+        device
+            .mac()
+            .tx_history()
+            .iter()
+            .map(|tx| {
+                let (h, _) = zigbee_nwk::frames::NwkHeader::parse(tx.payload.as_slice()).unwrap();
+                h.dst_addr.0
+            })
+            .collect()
+    };
+
+    let send = |device: &mut ZigbeeDevice<MockMac>, ieee: [u8; 8]| {
+        block_on(device.send_cluster_command_to(
+            u64::from_le_bytes(ieee),
+            1,
+            1,
+            0x0500,
+            true,
+            0x00,
+            &[0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ))
+    };
+    assert!(send(&mut device, tc).is_ok());
+    assert_eq!(
+        dsts(&device).as_slice(),
+        &[0x0000],
+        "the CIE, not the binding"
+    );
+    device
+        .bdb_mut()
+        .zdo_mut()
+        .nwk_mut()
+        .mac_mut()
+        .clear_tx_history();
+    assert!(send(&mut device, peer).is_ok());
+    assert_eq!(dsts(&device).as_slice(), &[0x1234]);
+    device
+        .bdb_mut()
+        .zdo_mut()
+        .nwk_mut()
+        .mac_mut()
+        .clear_tx_history();
+    assert!(matches!(
+        send(&mut device, [0x99; 8]),
+        Err(crate::event_loop::SendError::Aps(
+            zigbee_aps::ApsStatus::NoShortAddress
+        ))
+    ));
+    assert!(device.mac().tx_history().is_empty());
+}
+
 /// Not being joined must not consume due reports.
 #[test]
 fn reports_are_not_consumed_while_not_joined() {

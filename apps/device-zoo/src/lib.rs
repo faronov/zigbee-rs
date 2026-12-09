@@ -19,7 +19,8 @@
 //! The crate is board-independent and allocation-free: [`Zoo`] is the
 //! node's [`ApplicationProfile`], ticked with the monotonic time; commands
 //! the node sends come out of [`Zoo::pop_outgoing`] for the firmware to
-//! hand to `ZigbeeDevice::send_bound_cluster_command`.
+//! hand to `ZigbeeDevice::send_bound_cluster_command` or, for an IAS zone's
+//! CIE, `ZigbeeDevice::send_cluster_command_to` ([`To`]).
 
 #![no_std]
 
@@ -183,8 +184,7 @@ pub enum ZooError {
     TooManyClusters,
 }
 
-/// A cluster command for the node to send from `endpoint` to the
-/// bindings of `cluster` (the coordinator without any).
+/// A cluster command for the node to send from `endpoint`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outgoing {
     pub endpoint: u8,
@@ -192,7 +192,27 @@ pub struct Outgoing {
     pub server_to_client: bool,
     pub command: u8,
     pub payload: Vec<u8, 8>,
+    pub to: To,
 }
+
+/// Where an [`Outgoing`] command goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum To {
+    /// The bindings of its cluster; the coordinator without any (a
+    /// remote's presses).
+    Bound,
+    /// Unicast to the node with this IEEE address at [`CIE_ENDPOINT`]: an
+    /// IAS zone's Enroll Request and Status Change Notifications go to its
+    /// CIE (`IAS_CIE_Address`), whatever its bindings.
+    Cie(u64),
+    /// The coordinator at [`CIE_ENDPOINT`]: a zone's notifications while no
+    /// CIE has written `IAS_CIE_Address`.
+    Coordinator,
+}
+
+/// The CIE's endpoint for the zones' frames: `IAS_CIE_Address` has no
+/// endpoint, and CIEs (zigbee-rs-hub, Zigbee2MQTT, ZHA) take them on 1.
+pub const CIE_ENDPOINT: u8 = 1;
 
 struct Slot<T> {
     ep: u8,
@@ -216,7 +236,9 @@ struct Plug {
 struct Zone {
     cluster: IasZoneCluster,
     alarm: bool,
-    notified: Option<u16>,
+    /// The status last notified, and to whom (a CIE that becomes known is
+    /// told the current status).
+    notified: Option<(u16, To)>,
     enroll_in_ms: u32,
 }
 
@@ -479,6 +501,7 @@ impl Zoo {
             server_to_client: false,
             command,
             payload: Vec::from_slice(payload).unwrap_or_default(),
+            to: To::Bound,
         });
         true
     }
@@ -694,7 +717,9 @@ impl Zoo {
         let _ = self.outgoing.push_back(out);
     }
 
-    /// Enrolment (a request until the CIE answers) and alarm notifications.
+    /// Enrolment (a request until the CIE answers) and alarm
+    /// notifications, to the CIE; the notifications to the coordinator
+    /// while no CIE is known.
     fn zones(&mut self, dt: u32) {
         let mut out: Vec<Outgoing, 4> = Vec::new();
         for z in [&mut self.smoke, &mut self.co].into_iter().flatten() {
@@ -702,10 +727,12 @@ impl Zoo {
             let status = u16::from(zone.alarm);
             zone.cluster.set_zone_status(status);
             let cie = zone.cluster.get_cie_address();
-            if cie == 0 || cie == u64::MAX {
-                continue;
-            }
-            if !zone.cluster.is_enrolled() {
+            let to = if cie == 0 || cie == u64::MAX {
+                To::Coordinator
+            } else {
+                To::Cie(cie)
+            };
+            if to != To::Coordinator && !zone.cluster.is_enrolled() {
                 zone.enroll_in_ms = zone.enroll_in_ms.saturating_sub(dt);
                 if zone.enroll_in_ms == 0 {
                     zone.enroll_in_ms = ENROLL_RETRY_MS;
@@ -718,11 +745,12 @@ impl Zoo {
                             &zone.cluster.build_zone_enroll_request(MANUFACTURER_CODE),
                         )
                         .unwrap_or_default(),
+                        to,
                     });
                 }
             }
-            if zone.notified != Some(status) {
-                zone.notified = Some(status);
+            if zone.notified != Some((status, to)) {
+                zone.notified = Some((status, to));
                 let _ = out.push(Outgoing {
                     endpoint: z.ep,
                     cluster: ClusterId::IAS_ZONE.0,
@@ -730,6 +758,7 @@ impl Zoo {
                     command: 0x00,
                     payload: Vec::from_slice(&zone.cluster.build_zone_status_change_notification())
                         .unwrap_or_default(),
+                    to,
                 });
             }
         }
