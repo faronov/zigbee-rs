@@ -43,24 +43,55 @@ pub mod soft_mac;
     feature = "esp32c6",
     feature = "esp32h2",
     feature = "esp32c5",
+    feature = "esp32s31",
     feature = "nrf52840",
     any(feature = "nrf52833", feature = "cc26x2")
 ))]
 mod aes_kat;
 
-#[cfg(any(test, feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+#[cfg(any(
+    test,
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 mod esp_aes;
 
-#[cfg(any(test, feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+#[cfg(any(
+    test,
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 mod esp_identity;
 
-#[cfg(any(test, feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+#[cfg(any(
+    test,
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 mod esp_entropy;
 
-#[cfg(any(test, feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+#[cfg(any(
+    test,
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 mod esp_rssi;
 
-#[cfg(any(test, feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+#[cfg(any(
+    test,
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 mod esp_phy_track;
 
 #[cfg(any(test, feature = "nrf52840", feature = "nrf52833"))]
@@ -72,7 +103,12 @@ pub mod nrf_ack;
 #[cfg(any(test, feature = "nrf-fem"))]
 pub mod nrf_fem;
 
-#[cfg(any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+#[cfg(any(
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 pub mod esp;
 
 #[cfg(any(feature = "nrf52840", feature = "nrf52833"))]
