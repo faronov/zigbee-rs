@@ -73,7 +73,7 @@ directories can collapse into this one; until then a change to the driver
 in `vendor/esp-radio/src/ieee802154/` must be copied here as well
 (`diff -r vendor/esp-radio/src/ieee802154 vendor/esp-radio-0.18/src/ieee802154`
 shows only the adaptations listed above and the upstream `pib.rs`).
-`tools/check-esp-radio-c5-sync.sh` (CI) enforces it: the shared files must be
+`tools/check-esp-radio-sync.sh` (CI) enforces it: the shared files must be
 identical and `mod.rs`/`raw.rs` may differ only by the recorded
 `ieee802154-port.diff`; regenerate the record with `--update` after porting
 a change.

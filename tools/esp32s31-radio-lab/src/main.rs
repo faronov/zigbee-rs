@@ -1,9 +1,10 @@
 //! ESP32-S31 IEEE 802.15.4 radio lab (sniffer, raw transmitter, self-test).
 //!
 //! Bring-up gate 2 of the ESP32-S31 port: raw 802.15.4 TX/RX with a valid
-//! FCS, the MAC's CCA, ACK wait, hardware auto-ACK and energy detection, on
-//! esp-hal 1.2 with the unmodified esp-radio 1.0.0-beta.1 driver. Not a
-//! shipped image and not a Zigbee stack.
+//! FCS, ACK wait, hardware auto-ACK, energy detection and the TX power
+//! table, on esp-hal 1.2 with the local 802.15.4 driver of zigbee-rs ported
+//! to esp-radio 1.0 (vendor/esp-radio-1.0). Not a shipped image and not a
+//! Zigbee stack.
 //!
 //! The console is the chip's USB-Serial/JTAG port and speaks the text
 //! protocol of `tools/nrf52840-radio-lab` (`radio-lab-protocol`), so the
@@ -15,15 +16,15 @@
 
 extern crate alloc;
 
-mod ed;
+#[macro_use]
+mod console;
 mod radio;
 mod selftest;
 
 use esp_backtrace as _;
 use esp_hal::main;
 use esp_hal::time::{Duration, Instant};
-use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
-use esp_println::println;
+use esp_hal::usb::usb_serial_jtag::{UsbSerialJtag, UsbSerialJtagRx};
 use radio_lab_protocol::{
     self as proto, Command, CommandError, Hex, LineAssembler, Push, Received, Stats, Transmitted,
     TxRequest, TxResult, TxStatus, TxSummary, Version,
@@ -40,12 +41,12 @@ const HEAP_BYTES: usize = 24 * 1024;
 
 const LAB_HELP: &[&str] = &[
     "ESP32-S31 extensions:",
-    "  power [-15..20]        query or set the TX power (dBm, 3 dB steps)",
+    "  power [dBm]            query or set the TX power (range: the PHY table)",
     "  filter <pan> <short>   address filter + hardware auto-ACK (hex), receiver on",
     "  filter off             back to promiscuous receive",
     "  ed [11..26|all] [n]    energy detect: n samples of 128 us (default 16)",
-    "  info                   chip, MAC, radio state",
-    "  selftest               ED sweep, CCA+TX on 11..26, ACK-wait timeout",
+    "  info                   chip, MAC, radio state, TX power table",
+    "  selftest               TX power table, ED sweep, CCA+TX on 11..26, ACK-wait timeout",
 ];
 
 /// Lab-only commands, checked before the shared protocol parser.
@@ -65,10 +66,8 @@ fn parse_lab(line: &str) -> Option<Result<LabCommand, &'static str>> {
         // The shared parser only knows the nRF52840 power levels.
         ("power", [None, ..]) => Ok(LabCommand::Power(None)),
         ("power", [Some(value), None, _]) => match value.parse::<i8>() {
-            Ok(dbm) if (radio::MIN_TX_POWER_DBM..=radio::MAX_TX_POWER_DBM).contains(&dbm) => {
-                Ok(LabCommand::Power(Some(dbm)))
-            }
-            _ => Err("power must be -15..20 dBm"),
+            Ok(dbm) if power_supported(dbm) => Ok(LabCommand::Power(Some(dbm))),
+            _ => Err("power must be within the PHY's TX power table (see info)"),
         },
         ("filter", [Some("off"), None, _]) => Ok(LabCommand::Filter(None)),
         ("filter", [Some(pan), Some(short), None]) => {
@@ -121,6 +120,22 @@ fn lab_extended_address() -> u64 {
     u64::from_be_bytes([m[0], m[1], m[2], 0xff, 0xfe, m[3], m[4], m[5]])
 }
 
+/// Whether `dbm` is within the PHY library's TX power table.
+fn power_supported(dbm: i8) -> bool {
+    let table = radio::tx_power_table();
+    match (table.first(), table.last()) {
+        (Some(&min), Some(&max)) => (min..=max).contains(&dbm),
+        _ => false,
+    }
+}
+
+/// Print a radio error unless the operation succeeded.
+fn report(result: Result<(), esp_radio::ieee802154::Error>) {
+    if let Err(error) = result {
+        outln!("error: radio: {error}");
+    }
+}
+
 fn now_us() -> u64 {
     Instant::now().duration_since_epoch().as_micros()
 }
@@ -134,7 +149,8 @@ struct Lab {
 
 impl Lab {
     fn print_frames(&mut self) {
-        while self.radio.rx_pending() > 0 {
+        self.radio.service();
+        while self.radio.rx_pending() {
             let Some(frame) = self.radio.take_frame() else {
                 break;
             };
@@ -145,23 +161,22 @@ impl Lab {
             let len = frame.len + proto::FCS_LEN;
             psdu[..frame.len].copy_from_slice(frame.mpdu());
             proto::append_fcs(&mut psdu[..len]);
-            println!(
+            outln!(
                 "{}",
                 Received {
                     psdu: &psdu[..len],
                     rssi_dbm: frame.rssi_dbm,
                     lqi: esp_radio::ieee802154::rssi_to_lqi(frame.rssi_dbm),
-                    time_us: now_us(),
+                    time_us: frame.time_us,
                 }
             );
-            let _ = frame.channel;
         }
     }
 
     fn transmit(&mut self, request: &TxRequest, input: &mut Input) {
         let psdu = request.psdu();
         if request.ack_wait && psdu[0] & 0x20 == 0 {
-            println!("error: ack needs a frame with the AR bit (FCF octet 0, 0x20)");
+            outln!("error: ack needs a frame with the AR bit (FCF octet 0, 0x20)");
             return;
         }
         let mut summary = TxSummary::default();
@@ -188,7 +203,7 @@ impl Lab {
                 let len = psdu.len() + proto::FCS_LEN;
                 sent[..psdu.len()].copy_from_slice(psdu);
                 proto::append_fcs(&mut sent[..len]);
-                println!(
+                outln!(
                     "{}",
                     Transmitted {
                         psdu: &sent[..len],
@@ -198,11 +213,11 @@ impl Lab {
                     }
                 );
             }
-            if outcome.status == TxStatus::Error && outcome.abort_reason != 0 {
-                println!("tx_abort_reason: {}", outcome.abort_reason);
+            if let (TxStatus::CcaBusy, Some(dbm)) = (outcome.status, outcome.cca_dbm) {
+                outln!("cca_energy: {dbm}");
             }
             summary.record(outcome.status);
-            println!(
+            outln!(
                 "{}",
                 TxResult {
                     attempt,
@@ -213,28 +228,33 @@ impl Lab {
             );
             self.print_frames();
         }
-        println!("{summary}");
+        outln!("{summary}");
     }
 
     fn energy_detect(&mut self, channel: Option<u8>, samples: u16) {
+        let restore = self.radio.channel();
         let channels = match channel {
             Some(ch) => ch..=ch,
             None => proto::MIN_CHANNEL..=proto::MAX_CHANNEL,
         };
         for ch in channels {
-            match self.radio.energy_detect(ch, samples) {
-                Ok(summary) => println!(
-                    "ed: channel: {} samples: {} timeouts: {} min: {} mean: {} max: {}",
-                    ch,
-                    summary.samples,
-                    summary.timeouts,
-                    summary.min_dbm,
-                    summary.mean_dbm,
-                    summary.max_dbm
-                ),
-                Err(message) => println!("error: ed: channel: {ch}: {message}"),
+            if let Err(error) = self.radio.set_channel(ch) {
+                outln!("error: ed: channel: {ch}: {error}");
+                continue;
             }
+            let summary = selftest::EdSummary::measure(&mut self.radio, samples);
+            outln!(
+                "ed: channel: {} samples: {} timeouts: {} min: {} mean: {} max: {}",
+                ch,
+                summary.samples,
+                summary.failures,
+                summary.min_dbm,
+                summary.mean_dbm,
+                summary.max_dbm
+            );
+            self.print_frames();
         }
+        report(self.radio.set_channel(restore));
     }
 
     fn info(&self) {
@@ -245,8 +265,8 @@ impl Lab {
             Mode::Promiscuous => "receive",
             Mode::Filter(_) => "filter",
         };
-        println!(
-            "info: chip: esp32s31 revision: v{}.{} mac: {} lab_eui64: {:016x} mac_date: {:#010x} channel: {} power: {} mode: {} pib_reload_escapes: {}",
+        outln!(
+            "info: chip: esp32s31 revision: v{}.{} mac: {} lab_eui64: {:016x} mac_date: {:#010x} channel: {} power: {} mode: {} rx_dropped: {}",
             revision.major,
             revision.minor,
             Hex(mac.as_bytes()),
@@ -255,12 +275,16 @@ impl Lab {
             self.radio.channel(),
             self.radio.power_dbm(),
             mode,
-            self.radio.pib_reload_escapes()
+            self.radio.rx_dropped()
         );
+        outln!("console_dropped_lines: {}", console::dropped_lines());
+        outln!("txpower_table: {:?}", radio::tx_power_table());
         if let Mode::Filter(filter) = self.radio.mode() {
-            println!(
+            outln!(
                 "filter: pan: {:04x} short: {:04x} extended: {:016x}",
-                filter.pan_id, filter.short, filter.extended
+                filter.pan_id,
+                filter.short,
+                filter.extended
             );
         }
     }
@@ -268,16 +292,18 @@ impl Lab {
     fn execute(&mut self, line: &str, input: &mut Input) {
         if let Some(command) = parse_lab(line) {
             match command {
-                Err(message) => println!("error: {message}"),
-                Ok(LabCommand::Power(None)) => println!("{}", proto::Power(self.radio.power_dbm())),
-                Ok(LabCommand::Power(Some(dbm))) => self.radio.set_power(dbm),
+                Err(message) => outln!("error: {message}"),
+                Ok(LabCommand::Power(None)) => outln!("{}", proto::Power(self.radio.power_dbm())),
+                Ok(LabCommand::Power(Some(dbm))) => report(self.radio.set_power(dbm)),
                 Ok(LabCommand::Filter(filter)) => {
                     let mode = filter.map_or(Mode::Promiscuous, Mode::Filter);
-                    self.radio.listen(mode);
+                    report(self.radio.listen(mode));
                     if let Some(f) = filter {
-                        println!(
+                        outln!(
                             "filter: pan: {:04x} short: {:04x} extended: {:016x}",
-                            f.pan_id, f.short, f.extended
+                            f.pan_id,
+                            f.short,
+                            f.extended
                         );
                     }
                 }
@@ -290,14 +316,14 @@ impl Lab {
         match proto::parse(line) {
             Ok(Command::Empty) | Ok(Command::ShellColors(_)) => {}
             Ok(Command::Sleep) => self.radio.sleep(),
-            Ok(Command::Receive) => self.radio.listen(Mode::Promiscuous),
-            Ok(Command::ChannelGet) => println!("{}", self.radio.channel()),
-            Ok(Command::ChannelSet(channel)) => self.radio.set_channel(channel),
+            Ok(Command::Receive) => report(self.radio.listen(Mode::Promiscuous)),
+            Ok(Command::ChannelGet) => outln!("{}", self.radio.channel()),
+            Ok(Command::ChannelSet(channel)) => report(self.radio.set_channel(channel)),
             // Handled by `parse_lab`; the shared parser is never reached.
             Ok(Command::PowerGet) | Ok(Command::PowerSet(_)) => {}
             Ok(Command::Transmit(request)) => self.transmit(&request, input),
             Ok(Command::Version) => {
-                println!(
+                outln!(
                     "{}",
                     Version {
                         firmware_version: FIRMWARE_VERSION
@@ -306,21 +332,21 @@ impl Lab {
             }
             Ok(Command::Help) => {
                 for help in proto::HELP_LINES.iter().chain(LAB_HELP) {
-                    println!("{help}");
+                    outln!("{help}");
                 }
             }
-            Ok(Command::Stats) => println!("{}", self.stats),
+            Ok(Command::Stats) => outln!("{}", self.stats),
             Ok(Command::ShellEcho(on)) => self.echo = on,
             Err(error @ CommandError::NotFound(_))
             | Err(error @ CommandError::WrongArguments(_))
-            | Err(error @ CommandError::Invalid(_)) => println!("{error}"),
+            | Err(error @ CommandError::Invalid(_)) => outln!("{error}"),
         }
     }
 }
 
 /// Console input from USB-Serial/JTAG.
 struct Input {
-    usb: UsbSerialJtag<'static, esp_hal::Blocking>,
+    usb: UsbSerialJtagRx<'static, esp_hal::Blocking>,
     line: LineAssembler<{ proto::MAX_LINE_LEN }>,
     complete: bool,
 }
@@ -335,9 +361,9 @@ impl Input {
             match self.line.push(byte) {
                 Push::Line => self.complete = true,
                 Push::Overflow => {
-                    println!("error: line longer than {} octets", proto::MAX_LINE_LEN)
+                    outln!("error: line longer than {} octets", proto::MAX_LINE_LEN)
                 }
-                Push::Pending if echo => esp_println::print!("{}", byte as char),
+                Push::Pending if echo => out!("{}", byte as char),
                 Push::Pending => {}
             }
         }
@@ -363,6 +389,9 @@ fn main() -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default());
     esp_alloc::heap_allocator!(size: HEAP_BYTES);
 
+    let (usb_rx, usb_tx) = UsbSerialJtag::new(peripherals.USB_DEVICE).split();
+    console::init(usb_tx);
+
     let radio = Radio::new(
         peripherals.IEEE802154,
         proto::DEFAULT_CHANNEL,
@@ -375,11 +404,11 @@ fn main() -> ! {
         echo: true,
     };
     let mut input = Input {
-        usb: UsbSerialJtag::new(peripherals.USB_DEVICE),
+        usb: usb_rx,
         line: LineAssembler::default(),
         complete: false,
     };
-    println!(
+    outln!(
         "{}",
         Version {
             firmware_version: FIRMWARE_VERSION
@@ -391,7 +420,7 @@ fn main() -> ! {
         lab.print_frames();
         if input.poll(lab.echo) {
             if lab.echo {
-                println!();
+                outln!();
             }
             let len = input.take(&mut line);
             let text = core::str::from_utf8(&line[..len]).unwrap_or("");
