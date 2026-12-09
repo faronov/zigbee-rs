@@ -180,12 +180,24 @@ fn main() -> ! {
 
     let verdict =
         FlashVerdict::from_jedec(product::flash::read_jedec_id(), &product::layout::ACTIVE);
-    let rng = esp_hal::rng::Rng::new();
-    let cookie = loop {
-        let value = rng.random();
-        if value != 0 {
-            break value;
-        }
+    // Session cookie (spec 5.5: a new random one at every boot). Before the
+    // radio runs, the RNG is only pseudo-random unless an entropy source
+    // feeds it: the SAR ADC's noise while the cookie is drawn (the NCP has
+    // no other use for the ADC or the RNG peripheral).
+    let cookie = {
+        let source = esp_hal::rng::TrngSource::new(peripherals.RNG, peripherals.ADC1);
+        let cookie = loop {
+            // `Trng` exists while the source does; the plain RNG otherwise.
+            let value = match esp_hal::rng::Trng::try_new() {
+                Ok(trng) => trng.random(),
+                Err(_) => esp_hal::rng::Rng::new().random(),
+            };
+            if value != 0 {
+                break value;
+            }
+        };
+        drop(source);
+        cookie
     };
 
     #[cfg(feature = "transport-usj")]

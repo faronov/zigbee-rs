@@ -195,21 +195,25 @@ async fn main(_spawner: Spawner) {
     }
 
     let (ieee_factory, eui_source) = efr32s2_hal::devinfo::ieee_address();
-    // Session cookie: not from the SE TRNG (unproven on hardware, and a
-    // boot-time failure would leave the NCP without a session), so it
-    // mixes the EUI-64 with the HFXO/LFRCO start-up timing. It only has to
-    // differ between boots of this NCP (spec 5.3), not be secret.
-    let cookie = {
-        let low = u32::from_le_bytes([
-            ieee_factory[0],
-            ieee_factory[1],
-            ieee_factory[2],
-            ieee_factory[3],
-        ]);
-        let mixed = low ^ efr32s2_hal::delay::cycles() ^ efr32s2_hal::rtcc::now().rotate_left(16);
-        if mixed == 0 { 1 } else { mixed }
-    };
-    let (port, opened) = compose(radio, flash);
+    // What entropy there is without the SE TRNG (unproven on hardware,
+    // and a boot-time failure would leave the NCP without a session): the
+    // EUI-64 and the HFXO/LFRCO start-up timing, nearly the same on every
+    // boot. Taken here, before the journals' work blurs the timing.
+    let entropy = u32::from_le_bytes([
+        ieee_factory[0],
+        ieee_factory[1],
+        ieee_factory[2],
+        ieee_factory[3],
+    ]) ^ efr32s2_hal::delay::cycles()
+        ^ efr32s2_hal::rtcc::now().rotate_left(16);
+    let (port, opened, mut identity) = compose(radio, flash);
+    // Session cookie (spec 5.5): the boot counter in the identity window
+    // makes it change at every boot.
+    let boot = ncp_coordinator_app::boot::draw(&mut identity, entropy);
+    if boot.unrecorded {
+        log::warn!("boot counter not recorded: session cookie from start-up timing only");
+    }
+    let cookie = boot.cookie;
     match opened {
         Opened::Existing => log::info!("NV journals preserved"),
         Opened::Fresh => log::warn!("blank NV (no valid journal): erased"),
@@ -240,11 +244,12 @@ async fn main(_spawner: Spawner) {
         stack_allowed: true,
     };
     log::info!(
-        "{} {} on {} ({:?})",
+        "{} {} on {} ({:?}), boot {}",
         product::MODEL,
         ncp_identity.fw_version,
         product::BOARD_NAME,
-        cause
+        cause,
+        boot.boots
     );
     // The first run on a new board reads the crystal tuning and identity
     // sources here (ZRHP LOG endpoint).
@@ -269,7 +274,7 @@ async fn main(_spawner: Spawner) {
 fn compose(
     radio: efr32s2_hal::radio::RadioToken,
     flash: efr32s2_hal::flash::Efr32s2Flash,
-) -> (Port, Opened) {
+) -> (Port, Opened, stores::IdentityStore) {
     static PROFILE: StaticCell<Profile> = StaticCell::new();
     let profile = PROFILE.init(DeviceProfile::new(
         1,
@@ -285,6 +290,7 @@ fn compose(
         children,
         green_power,
         aps_tables,
+        identity,
     } = stores;
     static SECURITY: StaticCell<stores::SecurityStore> = StaticCell::new();
     let security = SECURITY.init(security);
@@ -303,7 +309,7 @@ fn compose(
     );
     static GP_STORE: StaticCell<stores::GreenPowerStore> = StaticCell::new();
     app.set_green_power_store(GP_STORE.init(green_power));
-    (TcPort::new(app, ieee, clock_ms), opened)
+    (TcPort::new(app, ieee, clock_ms), opened, identity)
 }
 
 /// The coordinator device, built in place around the parent MAC, and its

@@ -59,7 +59,9 @@ pub type ChildStore = ChildTableJournal<ChildFlash, { CHILDREN.sector }>;
 /// GP combo journal (Proxy Table 8 + Sink Table 16).
 pub type GreenPowerStore = GpProxyJournal<GreenPowerFlash, { GREEN_POWER.sector }>;
 pub type ApsTableStore = ApsTableJournal<ApsTableFlash, { APS_TABLES.sector }>;
-/// IEEE override and persisted settings (reserved; not used yet).
+/// The identity record: the NCP's boot counter (its session cookie,
+/// `ncp_coordinator_app::boot`); IEEE override and persisted settings
+/// reserved.
 pub type IdentityStore = SettingsJournal<IdentityFlash, { IDENTITY.sector }>;
 
 #[cfg(feature = "ncp")]
@@ -103,6 +105,8 @@ pub struct Stores {
     pub children: ChildStore,
     pub green_power: GreenPowerStore,
     pub aps_tables: ApsTableStore,
+    /// Opened after the policy above, which may erase it with the rest.
+    pub identity: IdentityStore,
 }
 
 /// Open every journal of this role from the exclusive raw flash handle.
@@ -146,6 +150,7 @@ pub fn open(flash: Flash, role_tag: u16) -> Result<(Stores, Opened), SecuritySto
                 0,
                 APS_TABLES.sector as u32,
             ),
+            identity: IdentityStore::new(IdentityFlash::new_unchecked(), 0, IDENTITY.sector as u32),
         }
     };
     Ok((stores, opened))

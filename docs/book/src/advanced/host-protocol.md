@@ -565,7 +565,13 @@ wire:    03 42 21 01 02 02 02 06 02 03 01 01 01 01 05 79 3e 4f b1 00
 Each side has a `cookie`:
 
 - The NCP draws a new random non-zero 32-bit cookie from the hardware RNG at
-  every boot.
+  every boot. It must differ from the previous boot's: a host takes a
+  reboot that keeps the cookie for a resynchronisation of the same running
+  instance (3 below) and may replay nothing. An NCP without a usable
+  hardware RNG at boot mixes a boot counter kept in its non-volatile
+  storage into the cookie (the zigbee-rs EFR32MG24 NCP: the identity
+  window). A host should still check `EVT_NCP_READY.network_state`
+  against what it last saw: a different state means the NCP restarted.
 - The host draws a new one every time it opens the port, or every time its
   link object is (re)created.
 
