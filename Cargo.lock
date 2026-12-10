@@ -861,6 +861,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "esp-idf-radio"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "embassy-time",
+ "embassy-time-driver",
+ "log",
+ "zigbee-crypto",
+ "zigbee-mac",
+ "zigbee-types",
+]
+
+[[package]]
 name = "esp-metadata-generated"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

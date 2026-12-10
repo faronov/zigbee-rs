@@ -1,0 +1,6 @@
+[toolchain]
+# zigbee-rs-hub firmware/s31hub's pin: upstream nightly with rust-src (std
+# for riscv32imafc-esp-espidf is built here). nightly-2026-08-01 (the
+# esp-hal images' ESP_PHY_RUST_TOOLCHAIN) cannot build std for ESP-IDF.
+channel = "nightly-2026-07-27"
+components = ["rust-src", "clippy", "rustfmt"]

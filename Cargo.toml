@@ -31,6 +31,7 @@ members = [
     "bootloaders/cortex-m-boot",
     "bootloaders/layout",
     "esp32h2-sleep",
+    "esp-idf-radio",
 ]
 exclude = [
     "cc26x2-hal",
@@ -64,6 +65,7 @@ exclude = [
     "tools/efr32s2-lab",
     "tools/nrf52840-radio-lab",
     "tools/esp32s31-radio-lab",
+    "tools/esp32s31-idf-radio-lab",
     "examples/telink-tlsr8258-radio",
     "tlsr8258-hal",
     "tlsr8258-rt",

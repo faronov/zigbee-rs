@@ -44,6 +44,7 @@ pub mod soft_mac;
     feature = "esp32h2",
     feature = "esp32c5",
     feature = "esp32s31",
+    feature = "esp-shared",
     feature = "nrf52840",
     any(feature = "nrf52833", feature = "cc26x2")
 ))]
@@ -72,7 +73,8 @@ mod esp_identity;
     feature = "esp32c6",
     feature = "esp32h2",
     feature = "esp32c5",
-    feature = "esp32s31"
+    feature = "esp32s31",
+    feature = "esp-shared"
 ))]
 mod esp_entropy;
 
@@ -110,6 +112,22 @@ pub mod nrf_fem;
     feature = "esp32s31"
 ))]
 pub mod esp;
+
+/// ESP pieces shared with platform crates outside this one (`esp-shared`):
+/// the ESP-IDF radio backend (`esp-idf-radio`) runs the same hardware-RNG
+/// health test and the same AES-128 known-answer vectors as the esp-hal
+/// backend (`esp`).
+#[cfg(feature = "esp-shared")]
+pub mod esp_shared {
+    /// FIPS-197 C.1 and SP 800-38A F.1.1 AES-128 vectors
+    /// `(key, plaintext, ciphertext)` that every hardware AES engine of this
+    /// crate must reproduce before it is used.
+    pub use crate::aes_kat::AES_128_KATS;
+    /// Health-checked RNG word stream and its failure (see the module
+    /// documentation of `esp_entropy`): start-up test plus repetition count
+    /// test, final until reset.
+    pub use crate::esp_entropy::{Entropy, Failure as EntropyFailure, STARTUP_WORDS};
+}
 
 #[cfg(any(feature = "nrf52840", feature = "nrf52833"))]
 pub mod nrf;

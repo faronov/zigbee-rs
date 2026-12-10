@@ -132,6 +132,9 @@ jobs:
       - run: cargo test -p gpd-app --features bidirectional --locked
       # Timed TX (GP rxAfterTx replies) through SoftMac and the mock MAC.
       - run: cargo test -p zigbee-mac --features timed-tx,green-power,mock --lib --locked
+      # ESP-IDF radio backend: the embassy-time driver over esp_timer and the
+      # driver's per-frame RSSI (the plain build runs in --workspace).
+      - run: cargo test -p esp-idf-radio --features time-driver,rx-rssi --locked
       # Do not combine these with --workspace/--all-features: unification hid
       # missing mandatory TCLK features in both production frontends.
       - run: cargo test -p router-app --no-default-features --test production_graph --locked
@@ -787,6 +790,7 @@ jobs:
       - run: cargo clippy -p zigbee-nwk --all-targets --features router,green-power --locked -- -D warnings
       - run: cargo clippy -p zigbee-zrhp --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p efr32-gbl --all-targets --locked -- -D warnings
+      - run: cargo clippy -p esp-idf-radio --all-targets --features time-driver,rx-rssi --locked -- -D warnings
 
   fmt:
     name: Format
@@ -878,6 +882,9 @@ jobs:
           cargo fmt --manifest-path tools/efr32s2-lab/Cargo.toml -- --check
           cargo fmt --manifest-path tools/nrf52840-radio-lab/Cargo.toml -- --check
           cargo fmt --manifest-path tools/esp32s31-radio-lab/Cargo.toml -- --check
+          # ESP-IDF v6.1.1 lab: formatted here, built locally only
+          # (tools/esp32s31-idf-radio-lab/README.md, "CI: why local only").
+          cargo fmt --manifest-path tools/esp32s31-idf-radio-lab/Cargo.toml -- --check
           cargo fmt --manifest-path phy6222-hal/Cargo.toml -- --check
           cargo fmt --manifest-path boards/efr32mg1-tradfri/Cargo.toml -- --check
           cargo fmt --manifest-path products/efr32mg1-tradfri/Cargo.toml -- --check
@@ -1485,6 +1492,35 @@ jobs:
             tools/esp32s31-radio-lab/target/riscv32imafc-unknown-none-elf/release/esp32s31-radio-lab
             tools/esp32s31-radio-lab/target/riscv32imafc-unknown-none-elf/release/esp32s31-radio-lab.app.bin
           if-no-files-found: error
+
+  # ESP-IDF radio backend (`esp-idf-radio`): no_std over a hand-declared
+  # ESP-IDF v6.1.1 C API, so no ESP-IDF build. Checked (not linked) for the
+  # ESP32-S31 target, and its 802.15.4 callbacks must stay in IRAM touching
+  # only internal-RAM data (object-code check).
+  check-esp-idf-radio:
+    name: Check ESP-IDF radio backend (riscv32imafc)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb
+        with:
+          toolchain: ${{ env.ESP_PHY_RUST_TOOLCHAIN }}
+          targets: riscv32imafc-unknown-none-elf
+          components: llvm-tools, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: riscv32imafc-esp-idf-radio-${{ env.ESP_PHY_RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Check and lint for the target
+        run: |
+          for FEATURES in "" "time-driver,rx-rssi"; do
+            cargo check -p esp-idf-radio --target riscv32imafc-unknown-none-elf --locked \
+              ${FEATURES:+--features "$FEATURES"}
+            # --no-deps: the workspace crates are linted on the host toolchain.
+            cargo clippy -p esp-idf-radio --no-deps --target riscv32imafc-unknown-none-elf --locked \
+              ${FEATURES:+--features "$FEATURES"} -- -D warnings
+          done
+      - name: IRAM/DRAM placement of the driver callbacks
+        run: ./tools/check-idf-radio-iram.sh
 
   build-nrf52840-uf2:
     name: Build nRF52840 sensor UF2 (${{ matrix.board }})

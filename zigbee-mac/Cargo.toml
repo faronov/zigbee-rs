@@ -152,6 +152,10 @@ ncp-capacity = []
 # `ieee802154-energy-detect`): NWK formation channel selection and
 # Mgmt_NWK_Update ED scans. Off by default; images without it are unchanged.
 energy-detect = ["esp-radio?/ieee802154-energy-detect"]
+# ESP pieces shared with the ESP-IDF radio backend crate (`esp-idf-radio`):
+# the hardware-RNG health test and the AES-128 known-answer vectors, as
+# `zigbee_mac::esp_shared`. No dependency and no code for images without it.
+esp-shared = []
 nrf52840 = [
     "hardware-aes-nrf",
     "dep:embassy-nrf52840",

@@ -250,6 +250,15 @@ fn read_u16(frame: &[u8], offset: usize) -> Option<u16> {
     ]))
 }
 
+// Declared after the code above so its lines (panic locations) are those
+// of images that do not use it.
+impl<const N: usize> AckPendingTable<N> {
+    /// The armed sources, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = &MacAddress> + '_ {
+        self.entries[..self.len].iter()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

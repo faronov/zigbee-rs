@@ -1,0 +1,8 @@
+# ESP32-S31 IDF radio lab (16 MB flash). The second stage bootloader is at
+# 0x2000 on the S31, the table at ESP-IDF's default 0x8000. One factory app
+# (64 KiB-aligned for the S31's MMU pages); `nvs` also holds the PHY
+# calibration data.
+#
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x6000
+factory,  app,  factory, 0x10000,  0x300000

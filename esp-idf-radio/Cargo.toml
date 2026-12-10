@@ -1,0 +1,39 @@
+[package]
+name = "esp-idf-radio"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "zigbee-rs IEEE 802.15.4 PHY, AES, entropy and time over the ESP-IDF C APIs, for running the stack inside an ESP-IDF application"
+
+# No esp-idf-sys/esp-idf-hal/esp-idf-svc: the ESP-IDF v6.1.1 C API this crate
+# uses is declared in `src/sys.rs`, so zigbee-rs CI never builds ESP-IDF. The
+# ESP-IDF application that links this crate provides the symbols.
+[dependencies]
+zigbee-mac = { path = "../zigbee-mac", features = ["esp-shared"] }
+zigbee-types = { path = "../zigbee-types" }
+zigbee-crypto = { path = "../zigbee-crypto" }
+embassy-time = { version = "0.4", default-features = false }
+log = { workspace = true }
+# `time-driver` only: an `embassy-time` driver over `esp_timer`.
+embassy-time-driver = { version = "0.2", optional = true }
+critical-section = { version = "1.1", optional = true }
+
+[dev-dependencies]
+# Host tests always run the `time_driver` module over the fake `esp_timer`.
+embassy-time-driver = "0.2"
+critical-section = { version = "1.1", features = ["std"] }
+
+[features]
+default = []
+# Received-frame RSSI in `PhyRxFrame` (zigbee-mac `rx-rssi`): the RSSI
+# ESP-IDF reports for each frame (`esp_ieee802154_frame_info_t::rssi`).
+rx-rssi = ["zigbee-mac/rx-rssi"]
+# `embassy-time` driver over `esp_timer_get_time` with wake-ups from one
+# `esp_timer` one-shot (`time_driver`). Enable it only when no other
+# embassy-time driver (e.g. esp-idf-svc's) is linked.
+time-driver = [
+    "dep:embassy-time-driver",
+    "dep:critical-section",
+    "embassy-time-driver/tick-hz-1_000_000",
+]
