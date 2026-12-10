@@ -59,6 +59,9 @@ jobs:
       # docs/flasher/dmax.js: the SONOFF Dongle Max flow's decisions (the runner's preinstalled Node).
       - name: Test the web flasher's SONOFF Dongle Max decisions
         run: node --version && node --test tools/test_flasher_dmax.mjs
+      # docs/flasher/gate.js: the untested-hardware gate, on both install paths of the page.
+      - name: Test the web flasher's untested-hardware gate
+        run: node --test tools/test_flasher_gate.mjs
       - name: Release signing tool (tools/ncp-release/sign_manifest.py, throwaway keys)
         env:
           ZRH_REQUIRE_ED25519: "1"

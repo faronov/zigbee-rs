@@ -109,8 +109,9 @@ def prepare(
     page = (flasher / "index.html").read_text()
     page = page.replace("@REVISION@", revision).replace("@RUN_URL@", run_url)
     (site / "index.html").write_text(page)
-    # The SONOFF Dongle Max flow's decisions (an ES module the page imports).
+    # The SONOFF Dongle Max flow's decisions and the untested-hardware gate (ES modules the page imports).
     shutil.copyfile(flasher / "dmax.js", site / "dmax.js")
+    shutil.copyfile(flasher / "gate.js", site / "gate.js")
     (site / "console").mkdir()
     shutil.copyfile(flasher / "console.html", site / "console" / "index.html")
     shutil.copyfile(releases / "releases.json", site / "releases.json")

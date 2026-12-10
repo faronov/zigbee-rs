@@ -64,9 +64,13 @@ A hub release's manifest says `"hardware_tested": false` for an image whose
 board no unit has run the firmware on yet (zigbee-rs-hub's board registry:
 the board's status is neither `hil-qualified` nor `field-tested`). The page
 marks it *untested on hardware* and installs it only after a confirmation
-(a backup, own risk), per board: switching boards asks again. A release
-without the field (from before) installs as before; a value other than
-`true` or `false` keeps the release off the site.
+(a backup, own risk), on every install path, including the SONOFF Dongle
+Max's own flow. One confirmation covers one board in one release: another
+board or another release asks again. A release from before the field asks
+the same for its `experimental` entries (nothing records a unit running
+them, e.g. the HMG-01 Plus images of zigbee-rs-hub v0.6.0) and installs its
+other entries as before; a value other than `true` or `false` keeps the
+release off the site.
 
 ## Boards listed without an install button
 

@@ -178,6 +178,13 @@
       <h3>b. What is on the dongle, and what will be written</h3>
       <div id="dmax-analysis"><p class="muted">Shown after the backup.</p></div>
       <div id="dmax-plan"></div>
+      <!-- The untested-hardware confirmation of this flow (docs/flasher/gate.js); one confirmation with #untested-ok. -->
+      <div id="dmax-untested-box" class="hidden danger" style="margin-top:.8rem">
+        <strong>Untested on hardware.</strong> This release does not record a unit of this board running this
+        firmware: its pins may come from the vendor's firmware or a template, not from a unit. It may not boot, and the
+        way back is the backup the board's guide asks for. <label class="check" style="margin-top:.4rem"><input type="checkbox" id="dmax-untested-ok">
+        I have a backup and install an untested image at my own risk.</label>
+      </div>
       <div class="hidden" id="dmax-confirm-box" style="margin-top:.8rem"><label class="check"><input type="checkbox" id="dmax-confirm">
         <span id="dmax-confirm-text"></span></label></div>
       <div class="install" style="margin-top:.8rem"><button class="button" id="dmax-install" disabled>Install</button></div>
@@ -231,9 +238,9 @@
         <div id="detect-result" class="muted" style="font-size:.9rem;margin-top:.5rem"></div>
       </div>
       <div id="untested-box" class="hidden danger" style="margin-top:.8rem">
-        <strong>Untested on hardware.</strong> No unit of this board has run this firmware yet: its pins come from
-        the vendor's firmware or a template, not from a unit. It may not boot, and the way back is the backup the
-        board's guide asks for. <label class="check" style="margin-top:.4rem"><input type="checkbox" id="untested-ok">
+        <strong>Untested on hardware.</strong> This release does not record a unit of this board running this
+        firmware: its pins may come from the vendor's firmware or a template, not from a unit. It may not boot, and the
+        way back is the backup the board's guide asks for. <label class="check" style="margin-top:.4rem"><input type="checkbox" id="untested-ok">
         I have a backup and install an untested image at my own risk.</label>
       </div>
       <div class="install" id="install-box" style="margin-top:1rem">
@@ -264,6 +271,7 @@
 
 <script type="module" src="./vendor/esp-web-tools/install-button.js"></script>
 <script type="module">
+  import {needsConfirmation, confirmationKey, confirmed} from './gate.js';
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const hex = (n) => '0x' + n.toString(16).toUpperCase();
@@ -384,9 +392,10 @@
   let detection = null;           // {port, chipFamily, flashId, flashBytes, table}
   let preferredLayout = null;     // board id chosen by hand (or from the URL)
   let userErase = false;
-  // The board whose untested-hardware confirmation is ticked (a new board asks again).
+  // The untested-hardware confirmation ticked (./gate.js confirmationKey: this board in this release; another board
+  // or release asks again), and the key of the board shown.
   let untestedOk = null;
-  let shownBoard = null;
+  let shownKey = null;
   const tableCache = new Map();   // partition table URL -> Uint8Array
 
   function bySemver(a, b) {
@@ -655,7 +664,7 @@
         Apple Home warns about an uncertified accessory; Google Home needs the test vendor in a Google Home Developer
         Console project. Its own update channel: the standard image and this one are never offered each other; switching
         is an upload of the other image's app file in the hub's web UI</dd>` : ''}
-      ${board.experimental || board.hardware_status || board.hardware_tested === false ? `<dt>Status</dt><dd>${board.experimental ? '<span class="badge pre" style="margin-left:0">experimental</span> ' : ''}${board.hardware_tested === false ? '<span class="badge pre" style="margin-left:0">untested on hardware</span> ' : ''}${esc(board.hardware_status)}</dd>` : ''}
+      ${board.experimental || board.hardware_status || needsConfirmation(board) ? `<dt>Status</dt><dd>${board.experimental ? '<span class="badge pre" style="margin-left:0">experimental</span> ' : ''}${needsConfirmation(board) ? '<span class="badge pre" style="margin-left:0">untested on hardware</span> ' : ''}${esc(board.hardware_status)}</dd>` : ''}
       <dt>Chip</dt><dd>${esc(board.chip_family)}, ${esc(board.flash_size)} flash${entry.group ? ' (selected image)' : ''}</dd>
       <dt>Layout</dt><dd><code>${esc(board.layout)}</code>${board.psram ? `, ${esc(board.psram)} PSRAM build` : ''}${esc(featureText(board))}${board.note ? ` · ${esc(board.note)}` : ''}</dd>
       ${board.transport ? `<dt>Host link</dt><dd>${esc(board.transport)}</dd>` : ''}
@@ -710,6 +719,14 @@
     $('manual-box').innerHTML = manual ? manualInstall(board) : '';
 
     const button = $('install');
+    // RFC 0001 decision Q2 (zigbee-rs-hub): an image the release does not record as run on a unit of its board
+    // installs only after the confirmation (./gate.js), on either path: ESP Web Tools below, or the SONOFF Dongle
+    // Max flow (its own box in step 3; dmaxButtons and dmaxInstall check it).
+    shownKey = confirmationKey(release, board);
+    const untested = needsConfirmation(board);
+    $('dmax-untested-box').classList.toggle('hidden', !(guided && untested));
+    $('dmax-untested-ok').checked = untested && untestedOk === shownKey;
+    if (guided) dmaxButtons();
     if (manual) {
       $('untested-box').classList.add('hidden');
       button.removeAttribute('manifest');
@@ -721,13 +738,9 @@
       history.replaceState(null, '', url);
       return;
     }
-    // RFC 0001 decision Q2 (zigbee-rs-hub): an image no unit of its board has run installs only after the
-    // confirmation; an older release without the field installs as before.
-    shownBoard = board.id;
-    const untested = board.hardware_tested === false;
     $('untested-box').classList.toggle('hidden', !untested);
-    $('untested-ok').checked = untested && untestedOk === board.id;
-    if (!blocked && untested && untestedOk !== board.id) blocked = 'Confirm the untested board above to install';
+    $('untested-ok').checked = untested && untestedOk === shownKey;
+    if (!blocked && !confirmed(release, board, untestedOk)) blocked = 'Confirm the untested board above to install';
     button.setAttribute('manifest', board.manifests[erase ? 'erase' : 'update']);
     button.classList.toggle('erase', erase);
     button.dataset.blocked = blocked || '';
@@ -855,7 +868,9 @@
     $('dmax-start').textContent = s?.backup ? 'Start again (new backup)' : 'Connect and back up the whole flash (16 MiB)';
     $('dmax-confirm').disabled = !ready || D.busy;
     if ($('dmax-confirm').disabled) $('dmax-confirm').checked = false;
-    $('dmax-install').disabled = !ready || D.busy || !$('dmax-confirm').checked;
+    // The untested-hardware confirmation of the planned board and release (./gate.js).
+    const gate = !!D.plan && confirmed(D.plan.release, D.plan.board, untestedOk);
+    $('dmax-install').disabled = !ready || D.busy || !gate || !$('dmax-confirm').checked;
     $('dmax-install').textContent = p && p.action !== 'refuse'
       ? `${p.action === 'install' ? 'Install' : 'Update to'} ${D.plan.release.version}: write ${p.writes.map((w) => w.label).join(', then ')}`
       : 'Install';
@@ -1253,7 +1268,8 @@
 
   async function dmaxInstall() {
     const s = D.session, P = D.plan, dm = D.mod;
-    if (D.busy || !s?.loader || !s.saved || !P || P.plan.action === 'refuse' || !$('dmax-confirm').checked) return;
+    if (D.busy || !s?.loader || !s.saved || !P || P.plan.action === 'refuse' || !$('dmax-confirm').checked
+      || !confirmed(P.release, P.board, untestedOk)) return;
     const p = P.plan;
     const say = (html, cls = 'muted') => { $('dmax-write').className = cls; $('dmax-write').innerHTML = html; };
     let verified = 0;
@@ -1486,7 +1502,8 @@
       render();
     });
     $('erase').addEventListener('change', () => { if (!$('erase').disabled) userErase = $('erase').checked; render(); });
-    $('untested-ok').addEventListener('change', () => { untestedOk = $('untested-ok').checked ? shownBoard : null; render(); });
+    $('untested-ok').addEventListener('change', () => { untestedOk = $('untested-ok').checked ? shownKey : null; render(); });
+    $('dmax-untested-ok').addEventListener('change', () => { untestedOk = $('dmax-untested-ok').checked ? shownKey : null; render(); });
     // ?selftest=<flash MB>&table=<flash size of the variant whose table the chip holds | erased | other>:
     // a simulated detection (no port, install stays blocked), for checking the selection without hardware.
     if (params.has('selftest') && entries.get($('board').value).group) {

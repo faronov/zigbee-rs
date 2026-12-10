@@ -395,7 +395,9 @@ class FlasherSiteTests(unittest.TestCase):
 
     def test_an_untested_board_is_listed_and_installed_only_after_a_confirmation(self):
         """zigbee-rs-hub RFC 0001 decision Q2: a manifest entry with `hardware_tested: false` reaches the page,
-        which asks before installing it; the field must be a boolean; a release without it installs as before."""
+        which asks before installing it; the field must be a boolean. The page's gate (docs/flasher/gate.js: also an
+        `experimental` entry of a release without the field, e.g. hub-v0.6.0's hmg01-plus) and both install paths
+        are tested in tools/test_flasher_gate.mjs."""
         tag, (m, assets, pre, published) = hub_release_with_lite("ncp-v0.6.0", "0.6.0", published="2026-12-10T10:00:00Z",
                                                                  web_install=True)
         m["boards"][1]["hardware_tested"] = False
@@ -404,20 +406,18 @@ class FlasherSiteTests(unittest.TestCase):
         boards = index["products"][0]["releases"][0]["boards"]
         self.assertIs(boards[1]["hardware_tested"], False)
         self.assertNotIn("hardware_tested", boards[0])
+        # What gate.js reads of a release without the field: `experimental` reaches the page too.
+        self.assertIs(boards[1]["experimental"], True)
         SITE.cmd_check(mock.Mock(dir=str(out)))
         bad = json.loads(json.dumps(m))
         bad["boards"][1]["hardware_tested"] = "no"
         with self.assertRaisesRegex(SITE.SiteError, "hardware_tested must be true or false"):
             SITE.validate_manifest(bad, tag)
         page = (ROOT / "docs/flasher/index.html").read_text()
-        # The confirmation (per board: another board asks again), the install blocked until it is ticked, the
-        # badge; only `false` asks (an older release has no field).
         self.assertIn('id="untested-box"', page)
-        self.assertIn('id="untested-ok"', page)
-        self.assertIn("const untested = board.hardware_tested === false;", page)
-        self.assertIn("if (!blocked && untested && untestedOk !== board.id) blocked = 'Confirm the untested board above to install';", page)
+        self.assertIn('id="dmax-untested-box"', page)
+        self.assertIn("import {needsConfirmation, confirmationKey, confirmed} from './gate.js';", page)
         self.assertIn("untested on hardware</span>", page)
-        self.assertIn("$('untested-box').classList.add('hidden');", page)
 
     def test_console_sets_up_a_gateway(self):
         console = (ROOT / "docs/flasher/console.html").read_text()
