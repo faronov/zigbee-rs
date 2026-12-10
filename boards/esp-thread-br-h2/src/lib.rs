@@ -148,20 +148,46 @@ mod tests {
         assert_eq!(THREAD_BR_H2_UART.rts_cts_gpio.is_some(), RTS_CTS_WIRED);
     }
 
-    /// The `wiring` of a `tools/ncp-release/boards.json` entry (by its
-    /// `name`), as written there.
-    fn released_wiring(name: &str) -> Option<&'static str> {
+    /// The entries of `tools/ncp-release/boards.json` as (name, features,
+    /// `wiring` as written there), in file order. A flat array of flat
+    /// objects but for `wiring`: enough to split on `"name": `.
+    fn released_boards() -> Vec<(&'static str, Vec<&'static str>, Option<&'static str>)> {
         let json = include_str!("../../../tools/ncp-release/boards.json");
-        let start = json.find(&format!("\"name\": \"{name}\""))?;
-        let entry = &json[start..];
-        let entry = &entry[..entry[1..].find("\"name\": ").map_or(entry.len(), |e| e + 1)];
-        let wiring = &entry[entry.find("\"wiring\": ")? + "\"wiring\": ".len()..];
-        Some(&wiring[..=wiring.find('}')?])
+        let value = |entry: &'static str, key: &str| {
+            let at = entry.find(&format!("\"{key}\": \""))? + key.len() + 5;
+            Some(&entry[at..at + entry[at..].find('"')?])
+        };
+        json.split("\"name\": ")
+            .skip(1)
+            .map(|entry| {
+                let name = &entry[1..1 + entry[1..].find('"').unwrap()];
+                let features = value(entry, "features")
+                    .unwrap_or_else(|| panic!("{name}: no features"))
+                    .split(',')
+                    .collect();
+                let wiring = entry.find("\"wiring\": ").map(|at| {
+                    let w = &entry[at + "\"wiring\": ".len()..];
+                    &w[..=w.find('}').unwrap()]
+                });
+                (name, features, wiring)
+            })
+            .collect()
     }
 
-    /// What boards.json must say for an image built with these RTS/CTS pins.
-    fn wiring(rts_cts: Option<(u8, u8)>) -> String {
+    /// What boards.json must say for an image built with these features:
+    /// this crate's UART pins and the RTS/CTS pins of the board feature it
+    /// names (`rtscts-reserved-lines`, `zbbridge-pr2`, or none).
+    fn wiring_for(features: &[&str]) -> String {
         let w = THREAD_BR_H2_UART;
+        let rts_cts = match (
+            features.contains(&"rtscts-reserved-lines"),
+            features.contains(&"zbbridge-pr2"),
+        ) {
+            (true, false) => Some(RESERVED_LINES_RTS_CTS),
+            (false, true) => Some(ZBBRIDGE_PR2_RTS_CTS),
+            (false, false) => None,
+            (true, true) => panic!("one board: rtscts-reserved-lines or zbbridge-pr2"),
+        };
         let flow = rts_cts.map_or(String::new(), |(rts, cts)| {
             format!(", \"rts\": {rts}, \"cts\": {cts}")
         });
@@ -174,19 +200,22 @@ mod tests {
     #[test]
     fn the_released_boards_wiring_is_this_crates() {
         // tools/ncp-release/boards.json's `wiring` (the H2 side, which
-        // zigbee-rs-hub checks its board definitions against): this crate's
-        // constants for the board each image is built for. Every feature
-        // set checks both entries; CI builds each.
-        assert_eq!(
-            released_wiring("h2-br"),
-            Some(wiring(Some(RESERVED_LINES_RTS_CTS)).as_str())
-        );
-        assert_eq!(
-            released_wiring("h2-pr2"),
-            Some(wiring(Some(ZBBRIDGE_PR2_RTS_CTS)).as_str())
-        );
-        // The USB-Serial-JTAG images have no UART wiring.
-        assert_eq!(released_wiring("h2-usj"), None);
+        // zigbee-rs-hub checks its board definitions against): for every
+        // UART image, what this crate's constants give for the features it
+        // is built with; none for the other images. Feature-independent:
+        // every feature set CI builds checks all entries.
+        let boards = released_boards();
+        assert!(boards.len() >= 4, "{boards:?}");
+        let mut uart = 0;
+        for (name, features, wiring) in &boards {
+            if features.contains(&"transport-uart") {
+                uart += 1;
+                assert_eq!(*wiring, Some(wiring_for(features).as_str()), "{name}");
+            } else {
+                assert_eq!(*wiring, None, "{name}: wiring without transport-uart");
+            }
+        }
+        assert!(uart >= 2, "the Thread BR and ZBBridge-PR2 images");
     }
 
     #[test]
