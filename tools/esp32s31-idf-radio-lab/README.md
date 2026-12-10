@@ -10,9 +10,9 @@ application (target `riscv32imafc-esp-espidf`) that drives
 (`radio-lab-protocol`). The host scripts and the nRF52840 radio-lab workflow
 work unchanged.
 
-It is a test instrument: not a shipped image, no Zigbee stack. **Nothing in
-it has run on hardware yet**; it is built locally only (see
-[CI](#ci-why-local-only)).
+It is a test instrument: not a shipped image, no Zigbee stack. It is built
+locally only (see [CI](#ci-why-local-only)); the hardware results are under
+[Results](#results).
 
 ## How it is put together
 
@@ -135,6 +135,21 @@ These are the hardware gates of `esp-idf-radio` (ESP32 platform guide,
 8. **AES / RNG / EUI-64:** `aes`, `rng 16`, `eui64` (also in `selftest`).
 9. **Flash erase vs radio (H4):** not exercised by this lab (it writes no
    flash).
+
+## Results
+
+| Gate | Result (ESP32-S31 Function CoreBoard 1, 2026-12-10) |
+|---|---|
+| `selftest` | 38/38. TX power −24..21 dBm; AES KATs and 16 random blocks equal to software AES; RNG health test; EUI-64 from eFuse; ED on 11..26 (16 samples each, no timeout); CCA + TX on 11..26 (`sent` first try); the ACK wait to nobody ends `no_ack` after 2.8 ms; 0 `handle_done` failures, TX or ED timeouts. |
+| TX | S31 `transmit` ×20 on channel 20: the nRF52840 sniffer captured 20/20 with a valid FCS. |
+| RX | nRF → S31 `receive`, 20 frames 50 ms apart per burst: 20/20 unicast and 20/20 broadcast, also after 20 s idle; overflow 0, `crc_error` 0. |
+| Filter and auto-ACK | `filter 1234 5678`: AR frames to 0x5678 20/20 `acked` by the S31; to 0x5679 0/10 (`no_ack`). |
+| Frame Pending | MAC Data Requests from 0xABCD: without a pending entry 10/10 `ack_frame_pending: 0`; with `pending 1234 abcd on` 10/10 `ack_frame_pending: 1` (the driver's per-frame decision; the FP bit on the air was not captured: the nRF was the transmitter). |
+| S31 ACK wait | MAC Data Requests to a neighbouring network's coordinator: 10/10 `acked`, `frame_pending: 0`; the sniffer saw 10 requests and 10 ACKs. |
+
+Not covered: CCA against a jammer, ED against a known interferer, long runs,
+coexistence with Wi-Fi, and flash erase while receiving (H4; this lab writes
+no flash).
 
 ## CI: why local only
 

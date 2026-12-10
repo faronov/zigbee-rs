@@ -1134,8 +1134,16 @@ of the running code on hardware.
 
 ## ESP-IDF radio backend (`esp-idf-radio`)
 
-**Validation: host-tested only.** Nothing in this section has run on an
-ESP32-S31 (or any chip) yet.
+**Validation: radio primitives lab-tested on an ESP32-S31** with
+`tools/esp32s31-idf-radio-lab`:
+- TX and RX against the nRF52840 radio lab;
+- hardware auto-ACK behind the address filter;
+- the per-poll Frame Pending decision;
+- the ACK wait, cross-checked by the sniffer;
+- AES, the RNG and the EUI-64.
+
+See the lab's README for the numbers. The Zigbee stack has not run on this
+backend yet (H4), and flash erase while receiving is not measured yet.
 
 `esp-idf-radio` is a platform crate for running the zigbee-rs stack *inside
 an ESP-IDF (`std`) application* instead of on esp-hal: the hosted ESP32-S31
