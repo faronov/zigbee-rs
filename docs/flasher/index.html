@@ -230,6 +230,12 @@
         <button class="button secondary" id="detect">Connect and read flash and PSRAM</button>
         <div id="detect-result" class="muted" style="font-size:.9rem;margin-top:.5rem"></div>
       </div>
+      <div id="untested-box" class="hidden danger" style="margin-top:.8rem">
+        <strong>Untested on hardware.</strong> No unit of this board has run this firmware yet: its pins come from
+        the vendor's firmware or a template, not from a unit. It may not boot, and the way back is the backup the
+        board's guide asks for. <label class="check" style="margin-top:.4rem"><input type="checkbox" id="untested-ok">
+        I have a backup and install an untested image at my own risk.</label>
+      </div>
       <div class="install" id="install-box" style="margin-top:1rem">
         <esp-web-install-button id="install">
           <button slot="activate" id="install-label">Install</button>
@@ -378,6 +384,9 @@
   let detection = null;           // {port, chipFamily, flashId, flashBytes, table}
   let preferredLayout = null;     // board id chosen by hand (or from the URL)
   let userErase = false;
+  // The board whose untested-hardware confirmation is ticked (a new board asks again).
+  let untestedOk = null;
+  let shownBoard = null;
   const tableCache = new Map();   // partition table URL -> Uint8Array
 
   function bySemver(a, b) {
@@ -646,7 +655,7 @@
         Apple Home warns about an uncertified accessory; Google Home needs the test vendor in a Google Home Developer
         Console project. Its own update channel: the standard image and this one are never offered each other; switching
         is an upload of the other image's app file in the hub's web UI</dd>` : ''}
-      ${board.experimental || board.hardware_status ? `<dt>Status</dt><dd>${board.experimental ? '<span class="badge pre" style="margin-left:0">experimental</span> ' : ''}${esc(board.hardware_status)}</dd>` : ''}
+      ${board.experimental || board.hardware_status || board.hardware_tested === false ? `<dt>Status</dt><dd>${board.experimental ? '<span class="badge pre" style="margin-left:0">experimental</span> ' : ''}${board.hardware_tested === false ? '<span class="badge pre" style="margin-left:0">untested on hardware</span> ' : ''}${esc(board.hardware_status)}</dd>` : ''}
       <dt>Chip</dt><dd>${esc(board.chip_family)}, ${esc(board.flash_size)} flash${entry.group ? ' (selected image)' : ''}</dd>
       <dt>Layout</dt><dd><code>${esc(board.layout)}</code>${board.psram ? `, ${esc(board.psram)} PSRAM build` : ''}${esc(featureText(board))}${board.note ? ` · ${esc(board.note)}` : ''}</dd>
       ${board.transport ? `<dt>Host link</dt><dd>${esc(board.transport)}</dd>` : ''}
@@ -702,6 +711,7 @@
 
     const button = $('install');
     if (manual) {
+      $('untested-box').classList.add('hidden');
       button.removeAttribute('manifest');
       button.dataset.blocked = 'Not installable from this page';
       $('install-label').disabled = true;
@@ -711,6 +721,13 @@
       history.replaceState(null, '', url);
       return;
     }
+    // RFC 0001 decision Q2 (zigbee-rs-hub): an image no unit of its board has run installs only after the
+    // confirmation; an older release without the field installs as before.
+    shownBoard = board.id;
+    const untested = board.hardware_tested === false;
+    $('untested-box').classList.toggle('hidden', !untested);
+    $('untested-ok').checked = untested && untestedOk === board.id;
+    if (!blocked && untested && untestedOk !== board.id) blocked = 'Confirm the untested board above to install';
     button.setAttribute('manifest', board.manifests[erase ? 'erase' : 'update']);
     button.classList.toggle('erase', erase);
     button.dataset.blocked = blocked || '';
@@ -1469,6 +1486,7 @@
       render();
     });
     $('erase').addEventListener('change', () => { if (!$('erase').disabled) userErase = $('erase').checked; render(); });
+    $('untested-ok').addEventListener('change', () => { untestedOk = $('untested-ok').checked ? shownBoard : null; render(); });
     // ?selftest=<flash MB>&table=<flash size of the variant whose table the chip holds | erased | other>:
     // a simulated detection (no port, install stays blocked), for checking the selection without hardware.
     if (params.has('selftest') && entries.get($('board').value).group) {

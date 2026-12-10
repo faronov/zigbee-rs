@@ -58,6 +58,16 @@ format the tool does not read (a newer schema) leaves the release listed
 without it, and the page says so; a hub release without one (0.5.0 and
 earlier) shows that it has none.
 
+## Boards no unit has run yet
+
+A hub release's manifest says `"hardware_tested": false` for an image whose
+board no unit has run the firmware on yet (zigbee-rs-hub's board registry:
+the board's status is neither `hil-qualified` nor `field-tested`). The page
+marks it *untested on hardware* and installs it only after a confirmation
+(a backup, own risk), per board: switching boards asks again. A release
+without the field (from before) installs as before; a value other than
+`true` or `false` keeps the release off the site.
+
 ## Boards listed without an install button
 
 A board whose release manifest says `"web_install": false` is shown with its
@@ -532,7 +542,7 @@ time) for ESP Web Tools. A board with `"web_install": false` (default
 `true`) is never installed through ESP Web Tools (unless it is erase-only,
 above); `flash` then lists the
 parts in their USB write order, `install_steps` the instructions the page
-shows, `experimental` and `hardware_status` its state, and
+shows, `experimental`, `hardware_tested` and `hardware_status` its state, and
 `stock_partition_table` (offset, size, SHA-256) the table the parts are
 for (the SONOFF Dongle Max flow compares the chip's table with it). `host_install` names a host
 firmware that writes the image itself and downloads it from this site, as
