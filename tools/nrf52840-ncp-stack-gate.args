@@ -25,14 +25,15 @@ __euninit
 --min-gap
 16384
 
-# Frames above 8 KiB must be reviewed. Ncp::new_into (inlined into
-# `new_ncp`) builds the ZRHP link engine by value, and the APS security
-# state is built in place through one 10 KiB `init_field` frame: both boot
-# only, siblings of the other composition steps, never under the serve loop.
+# Frames above 8 KiB must be reviewed. Ncp::new_into (inlined into the
+# shared `ncp_coordinator_app::setup::new_ncp`) builds the ZRHP link engine
+# by value, and the APS security state is built in place through one 10 KiB
+# `init_field` frame: both boot only, siblings of the other composition
+# steps, never under the serve loop.
 --max-frame
 8192
 --frame-allow
-nrf52840_ncp::new_ncp=32768
+ncp_coordinator_app::setup::new_ncp::<16>=32768
 --frame-allow
 zigbee_types::init_field::<zigbee_aps::security::ApsSecurity, <zigbee_aps::security::ApsSecurity>::new>=10752
 
@@ -44,7 +45,7 @@ zigbee_types::init_field::<zigbee_aps::security::ApsSecurity, <zigbee_aps::secur
 --entry
 TaskStorage<nrf52840_ncp::____embassy_main_task::\{closure#0\}>>::poll$
 --task-extra
-RingLogger as log::Log>::log$
+RingLogger(<.*>)? as log::Log>::log$
 
 # Interrupts: the NVIC vectors straight to the handlers; each preempting
 # handler adds a Cortex-M4F exception frame with lazy FP state (26 words)
@@ -63,10 +64,12 @@ RingLogger as log::Log>::log$
 boot=^nrf52840_ncp::compose$=16896
 # Ncp::new_into (31 904 B).
 --chain-budget
-ncp=^nrf52840_ncp::new_ncp$=32768
-# serve: the NCP loop (19 856 B: Trust Center step -> child journal scan).
+ncp=^ncp_coordinator_app::setup::new_ncp::<16>$=32768
+# serve: the NCP loop (19 856 B: Trust Center step -> child journal scan),
+# the shared loop's root future (`ncp_coordinator_app::serve`) since
+# 2026-12-10.
 --chain-budget
-serve=^nrf52840_ncp::run::\{closure#0\}$=20480
+serve=NcpLoop<.*>>::run::<nrf52840_ncp::Hooks>::\{closure#0\}$=20480
 # The main task's poll, boot included (33 096 B).
 --chain-budget
 task=TaskStorage<nrf52840_ncp::____embassy_main_task::\{closure#0\}>>::poll$=33792

@@ -476,6 +476,7 @@ dependencies = [
  "zigbee-nwk",
  "zigbee-runtime",
  "zigbee-types",
+ "zigbee-zcl",
  "zigbee-zrhp",
 ]
 

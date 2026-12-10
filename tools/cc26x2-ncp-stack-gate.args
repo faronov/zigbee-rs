@@ -27,12 +27,13 @@ __euninit
 4096
 
 # Frames above 8 KiB must be reviewed. Ncp::new_into (inlined into the
-# example's `new_ncp` boot step) still builds the ZRHP link engine by value:
-# boot only, a sibling of the composition steps, never under the serve loop.
+# shared `ncp_coordinator_app::setup::new_ncp` boot step) still builds the
+# ZRHP link engine by value: boot only, a sibling of the composition steps,
+# never under the serve loop.
 --max-frame
 8192
 --frame-allow
-cc26x2_ncp::new_ncp=16384
+ncp_coordinator_app::setup::new_ncp::<16>=16384
 
 # Task context: `main` runs the executor, which polls the main task through
 # a pointer (the second entry adds its depth). Every `log!` reaches the ring
@@ -42,7 +43,7 @@ cc26x2_ncp::new_ncp=16384
 --entry
 TaskStorage<cc26x2_ncp::____embassy_main_task::\{closure#0\}>>::poll$
 --task-extra
-RingLogger as log::Log>::log$
+RingLogger(<.*>)? as log::Log>::log$
 
 # Interrupts: the NVIC vectors straight to the handlers (no dispatcher);
 # each preempting handler adds a Cortex-M4F exception frame with lazy FP
@@ -60,7 +61,7 @@ RingLogger as log::Log>::log$
 --chain-budget
 boot=^cc26x2_ncp::compose$=11776
 --chain-budget
-ncp=^cc26x2_ncp::new_ncp$=16896
+ncp=^ncp_coordinator_app::setup::new_ncp::<16>$=16896
 # serve: the main task's poll, direct calls (19 912 B).
 --chain-budget
 serve=TaskStorage<cc26x2_ncp::____embassy_main_task::\{closure#0\}>>::poll$=20480

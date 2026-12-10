@@ -3,20 +3,157 @@
 Platform-independent ZRHP v1 network co-processor
 ([spec](../../docs/book/src/advanced/host-protocol.md)): the zigbee-rs
 coordinator and Trust Center (`router_app::TrustCenterCoordinatorApp`) behind
-the shared `zigbee-zrhp` link and message codecs. The product supplies the
-transport (`HostTransport`), the identity (`NcpIdentity`) and the stack
-composition; this crate has no board, product or vendor dependency.
+the shared `zigbee-zrhp` link and message codecs, its composition (`setup`)
+and its loop (`serve`). The product supplies the radio, the NV stores, the
+transport (`HostTransport`), the identity (`NcpIdentity`) and the platform
+services (`NcpPlatform`); this crate has no board, product or vendor
+dependency.
 
 | Layer | Crate |
 |---|---|
-| Composition root (ESP32-H2/C6) | `examples/esp32-ncp` |
+| Composition root (ESP32-H2/C6, and ESP32-S31 from the same source) | `examples/esp32-ncp` (`examples/esp32s31-ncp`) |
 | Product: layout, NV stores, transport policy | `products/esp32-zigbee-ncp` |
 | Board (Thread BR, H2 side) | `boards/esp-thread-br-h2` |
 | Transports (USJ, UART + UHCI DMA) | `esp-serial-stream` |
+| Composition root (nRF52840 DK, dongles) | `examples/nrf52840-ncp` (product `products/nrf52840-ncp`) |
 | Composition root (EFR32MG24: RF-BM-MG24B1, Dongle-M; build-only) | `examples/efr32mg24-ncp` (product `products/efr32mg24`, Gecko/GBL update path) |
 | Composition root (CC2652P7; build-only) | `examples/cc26x2-ncp` |
-| NCP dispatch, ports | this crate |
+| NCP dispatch, ports, composition, loop | this crate |
 | Lab host harness | `tools/zrhp-host` |
+
+## Composing an NCP on a platform
+
+Every NCP image composes the same stack and runs the same loop; only the
+peripherals, the stores and the platform behaviour differ. The composition
+root (`main.rs`) keeps platform startup, resource construction and the
+event loop's hooks; the rest is here.
+
+**Composition** (`setup`, host-tested in `tests/setup.rs`):
+
+* `CoordinatorParts` — what the product supplies, each in its own boot
+  step: `mac()` (the radio as a parent MAC, hardware AES and any IEEE
+  override applied, with its active IEEE; does not return if the radio
+  cannot start), `open_security(slot)` (the security journal under the
+  product's opening policy, into its slot; on `Err` the slot counts as
+  empty), `check_security` (an optional product guard after the identity
+  guard, e.g. a role tag), `open_stores()` (child, Trust Center, APS-table
+  and GP journals). The associated types name the MAC and the stores (they
+  own their data, `'static`); `Error` is the NV policy's failure.
+* `CoordinatorSlots<'a, P>` — `&mut MaybeUninit<_>` storage for the
+  profile, the device, the security journal, the app, the GP store and the
+  port. The caller owns and places every slot (a `StaticCell` in internal
+  RAM on the images, a `#[link_section]` static in external RAM where the
+  tables should live there); the library has no statics, no allocation, and
+  constructs every large object in place.
+* `compose(slots, &mut parts, &CoordinatorConfig, clock_ms)` — composes for
+  the life of the firmware: builds the coordinator device (always on,
+  mains, all 2.4 GHz channels, the Combined Interface endpoint
+  `NcpProfile`), guards the security journal against another EUI-64
+  (`reset_security_state_if_identity_changed`, then `check_security`),
+  builds the `TrustCenterCoordinatorApp` with durable children, APS tables
+  and the GP combo's store, and returns the `TcPort` (`PortOf<'a, P>`) in
+  its slot. The stack is composed but not started: the host starts it
+  (`NWK_INIT`/`NWK_FORM`). Each step is a separate non-inlined frame (the
+  images' stack gates bound the chain `boot`). Errors are `ComposeError`
+  (product NV policy, unusable IEEE, security guard, app); what a failed
+  composition had built is dropped again, in reverse order.
+* `compose_scoped(&mut slots, &mut parts, &config, clock_ms, session)` —
+  composes for one session: runs the async closure `session` with the
+  port, then tears down in reverse construction order (port, app with its
+  child/TC/APS stores, GP store, security journal, device with its MAC and
+  PHY, profile) and clears the host indication queue, also when the
+  returned future is dropped early. The slots are then empty and can be
+  composed again. As with `std::thread::scope`, the port's lifetime is
+  chosen by `compose_scoped` and cannot leave the closure, so no reference
+  into the slots survives the teardown (leaking the future with
+  `mem::forget` only leaks the objects).
+* `new_ncp(slot, identity, cookie, now_us)` — the `Ncp` dispatcher in place,
+  its own boot frame; a new session builds a new one in the same slot (it
+  holds no resources). `NcpIdentity::coordinator(fw, chip, board, product)`
+  fills the stack capacities of this build; set the rest with struct update
+  syntax.
+
+**Loop** (`serve`):
+
+* `NcpClock` — static `now_us()`/`now_ms()` (direct calls, so the stack
+  gates see them).
+* `NcpLoop::new(ncp, host, port, platform, &log)` and `run(&mut hooks)` or
+  `pass(&mut hooks)` (one pass, for a caller that interleaves other work):
+  service the host link, run queued stack operations with the link
+  serviced after each, report dropped indications, then step the stack when
+  it runs or idle until the next link deadline (at most 1 ms) when it does
+  not. `run` returns when a hook stops it.
+* `NcpHooks<L>` — the chip side: `poll` at the top of every pass
+  (diagnostics, fault checks, trial windows, watchdogs), `request` for a due
+  `PlatformRequest` (`SYS_RESET`: drain the transport, then reboot or enter
+  the bootloader, or stop the loop), `idle(max_us)` (a timer, a wait for any
+  interrupt, a thread sleep). `poll` and `request` return
+  `ControlFlow<Self::Stop>`: `Break(stop)` ends `run` with `stop`. The NCP
+  images reset the chip in `request` and set `Stop = Infallible`, so their
+  `run` never returns (`match ….run(&mut hooks).await {}`).
+* `RingLogger<N, K>` — the `log` sink for the LOG endpoint's ring.
+
+```rust,ignore
+struct Parts { /* the radio and flash peripherals, the opening report */ }
+impl CoordinatorParts for Parts { /* mac, open_security, open_stores */ }
+
+static LOG: LogRing<16> = LogRing::new();
+static LOGGER: RingLogger<16, Clock> = RingLogger::new(&LOG);
+
+let port = setup::compose(
+    CoordinatorSlots {
+        profile: PROFILE.uninit(),
+        device: DEVICE.uninit(),
+        security: SECURITY.uninit(),
+        app: APP.uninit(),
+        green_power: GP_STORE.uninit(),
+        port: PORT.uninit(),
+    },
+    &mut parts,
+    &CONFIG,
+    Clock::now_ms,
+)?;
+let ncp = setup::new_ncp(NCP.uninit(), identity, cookie, Clock::now_us());
+match NcpLoop::new(ncp, host, port, &mut platform, &LOG).run(&mut Hooks).await {}
+```
+
+**In process (no serial link).** A firmware that also runs the host (a hub
+on the same chip) composes the NCP with `compose_scoped` and gives
+`NcpLoop` an in-memory byte pipe as its `HostTransport` (`read`/`write` on
+two rings, `info()` reporting the link kind; `tx_backlog` 0); its host side
+runs a `zigbee-zrhp` host link on the other end of the pipe. Its hooks idle
+with the RTOS's delay and stop the loop on `SYS_RESET`
+(`ControlFlow::Break`); the task then tears down and composes again, which
+is its reset:
+
+```rust,ignore
+loop {
+    let mut parts = HubParts::new(); // takes the radio again
+    let stopped = setup::compose_scoped(&mut slots, &mut parts, &CONFIG, Clock::now_ms,
+        async |port| {
+            let ncp = setup::new_ncp(&mut ncp_slot, identity, next_cookie(), Clock::now_us());
+            NcpLoop::new(ncp, &mut pipe, port, &mut platform, &LOG).run(&mut hooks).await
+        },
+    )
+    .await;
+    // Err: composition failed (slots empty again); Ok(request): SYS_RESET.
+}
+```
+
+Teardown drops the MAC with its PHY, so the next `mac()` can take the
+radio again only if the PHY's `Drop` releases it. `esp-idf-radio`'s
+`IdfRadioPhy` does (as of `s31-h2-idf-radio` 26b2a0c9): its `Drop`
+disables the driver, unregisters the event callbacks and frees the
+`AlreadyInUse` claim, and `IdfRadioPhy::new` resets the shared driver
+state. The esp-hal, nRF, EFR32 and CC26x2 PHYs make no such promise; their
+images reset the chip instead. Nothing else changes: the NCP still speaks
+ZRHP, so the host code is the one a serial NCP uses.
+`tests/setup.rs` runs this on the host: the composition over a mock MAC
+and RAM stores in caller-owned slots, the loop with test hooks, and the
+host link in the hooks (session, `SYS_ECHO`, `NWK_FORM`, `SYS_RESET`
+stopping the loop, teardown, a second session in the same slots), and
+every failing composition step followed by a working session, with
+drop-counting stores (no leak, no double drop).
 
 ## Implemented (host-tested end to end over an in-memory link)
 

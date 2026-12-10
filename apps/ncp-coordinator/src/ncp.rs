@@ -205,6 +205,34 @@ pub struct NcpIdentity {
     pub stack_allowed: bool,
 }
 
+impl NcpIdentity {
+    /// An image's identity with the coordinator defaults: the stack's
+    /// `max_children` and `max_tc_devices` of this build, `KEY_EXPORT` on,
+    /// the stack allowed; no build ID, chip revision, flash size or reset
+    /// reason (set them with struct update syntax).
+    pub const fn coordinator(
+        fw_version: &'static str,
+        chip: u8,
+        board: &'static str,
+        product: &'static str,
+    ) -> Self {
+        Self {
+            fw_version,
+            build_id: [0; 8],
+            chip,
+            chip_rev: 0,
+            flash_size: 0,
+            board,
+            product,
+            reset_reason: 0,
+            key_export: true,
+            max_children: zigbee_runtime::child_store::MAX_PERSISTED_CHILDREN as u32,
+            max_tc_devices: zigbee_bdb::trust_center::MAX_TRUST_CENTER_DEVICES as u32,
+            stack_allowed: true,
+        }
+    }
+}
+
 /// What the platform must do after [`Ncp::service`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlatformRequest {
@@ -2872,7 +2900,8 @@ pub(crate) fn push_event<'a, T: zigbee_zrhp::codec::Wire<'a> + zigbee_zrhp::msg:
 impl<const LOG_N: usize> Ncp<LOG_N> {
     /// [`Self::new`] directly into caller-provided (normally static)
     /// storage, field by field: neither the NCP (about 33 KiB) nor its link
-    /// engine (about 22 KiB) is built on the stack and moved.
+    /// engine (about 22 KiB) is built on the stack and moved. Firmware
+    /// calls it through [`crate::setup::new_ncp`], its own boot frame.
     pub fn new_into(
         dst: &mut core::mem::MaybeUninit<Self>,
         identity: NcpIdentity,
