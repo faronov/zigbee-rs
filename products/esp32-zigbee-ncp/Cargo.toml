@@ -3,7 +3,7 @@ name = "esp32-zigbee-ncp-product"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "ESP32-H2 ZRHP network co-processor product: identity, flash layouts, NV journals, transport selection"
+description = "ESP32-H2/C6/S31 ZRHP network co-processor product: identity, flash layouts, NV journals, transport selection"
 repository = "https://github.com/faronov/zigbee-rs"
 publish = false
 
@@ -42,14 +42,23 @@ zigbee-gp = { path = "../../zigbee-gp", features = ["sink"] }
 # Signs test envelopes (host tests of the FW_* signature policy).
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
+# Version ranges for the chip crates: the H2/C6 images (examples/esp32-ncp)
+# lock esp-hal 1.0.0 / esp-storage 0.7; the ESP32-S31 image
+# (examples/esp32s31-ncp) locks esp-hal 1.2.x / esp-storage 0.10 and
+# enables their `esp32s31` features itself (1.0.0/0.7 have none).
 [target.'cfg(target_os = "none")'.dependencies]
 critical-section = "1.2"
 # Same configuration as the board crates: the ROM flash routines run with
-# interrupts masked (see boards/esp32-zigbee-devkit/Cargo.toml).
-esp-storage = { version = "0.7", default-features = false, features = [
+# interrupts masked (see boards/esp32-zigbee-devkit/Cargo.toml). H2/C6 only
+# construct `FlashStorage`; on the ESP32-S31 the error type is all this crate
+# takes from it, and every access goes through the board's `RawFlash`.
+esp-storage = { version = ">=0.7, <0.11", default-features = false, features = [
     "bytewise-read",
     "critical-section",
 ] }
+# ESP32-S31: the board's shared esp-storage instance (`flash::RawFlash`,
+# NOR semantics only) and its start-up flash size check.
+esp32-zigbee-devkit = { path = "../../boards/esp32-zigbee-devkit", optional = true }
 esp-thread-br-h2 = { path = "../../boards/esp-thread-br-h2", optional = true }
 # PTA (`pta`): the radio's external-coexistence hooks and per-scene
 # priorities (local patch `ieee802154-extcoex`, vendor/esp-radio/LOCAL-PATCHES.md).
@@ -59,7 +68,7 @@ esp-radio = { version = "=0.17.0", default-features = false, features = [
     "unstable",
 ], optional = true }
 esp-serial-stream = { path = "../../esp-serial-stream" }
-esp-hal = { version = "=1.0.0", features = ["unstable"] }
+esp-hal = { version = ">=1.0.0, <1.3", features = ["unstable"] }
 router-app = { path = "../../apps/router", default-features = false, features = ["centralized-tclk", "global-aps-counter", "ncp-capacity"] }
 
 [features]
@@ -79,6 +88,15 @@ esp32c6 = [
     "esp-serial-stream/esp32c6",
     "esp-hal/esp32c6",
     "esp-radio?/esp32c6",
+]
+# ESP32-S31-Function-CoreBoard-1 (esp-hal 1.2 / esp-radio 1.0.0-beta.1 train,
+# examples/esp32s31-ncp): USB-Serial-JTAG only, the 4 MB table on the 16 MiB
+# flash, flash access through the board's `RawFlash`. No PTA.
+esp32s31 = [
+    "dep:esp32-zigbee-devkit",
+    "esp32-zigbee-devkit/esp32s31",
+    "esp32-zigbee-devkit-product/esp32s31",
+    "esp-serial-stream/esp32s31",
 ]
 # Host transport, exactly one per image (spec 11.4).
 transport-usj = []

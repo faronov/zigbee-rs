@@ -46,6 +46,8 @@ use crate::esp_aes::{AesDriver, AesRegisters};
 pub use crate::esp_aes::AesEngineError;
 pub use crate::esp_phy_track::PhyTrackStats;
 pub use esp_radio::ieee802154::SuspendError;
+#[cfg(feature = "esp32s31")]
+pub use radio_phy::enable_s31_trng;
 pub use radio_phy::{
     DEFAULT_TX_POWER_DBM, ESP_PENDING_RX, EspRadioPhy, EspSoftMac, phy_track_stats,
 };

@@ -128,6 +128,13 @@ mod shared {
         STATE.store(IDLE, Ordering::Release);
     }
 
+    /// Whether the start-up RDID found the fitted [`super::FLASH_SIZE`]
+    /// (builds the instance if nobody has yet).
+    pub fn capacity_verified() -> bool {
+        init();
+        !matches!(STATE.load(Ordering::Acquire), FAILED | UNINIT)
+    }
+
     /// NOR read (`read_nor`): no sector buffer, no erase.
     pub fn read(offset: u32, bytes: &mut [u8]) -> Result<(), FlashStorageError> {
         with(|flash| flash.read_nor(offset, bytes))
@@ -164,6 +171,17 @@ mod shared {
         STATE.store(IDLE, Ordering::Release);
         result
     }
+}
+
+/// ESP32-S31: the fitted flash size, as esp-storage's start-up RDID found
+/// it ([`shared`]): `Some(FLASH_SIZE)` when it matched, `None` when it did
+/// not (every access then fails with `WRONG_CAPACITY`). Builds the shared
+/// instance if nobody has yet. Products use it instead of issuing their own
+/// RDID: on the S31 an RDID after the first ROM flash operation is not
+/// reliable.
+#[cfg(feature = "esp32s31")]
+pub fn fitted_size() -> Option<u32> {
+    shared::capacity_verified().then_some(FLASH_SIZE)
 }
 
 impl RawFlash {

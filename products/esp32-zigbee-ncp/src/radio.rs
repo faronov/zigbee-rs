@@ -1,4 +1,4 @@
-//! Radio facts of the ESP32-H2/C6 802.15.4 block the NCP reports (spec
+//! Radio facts of the ESP32-H2/C6/S31 802.15.4 block the NCP reports (spec
 //! 7.2 `NWK_SET_TX_POWER`, `EVT_ENERGY_SCAN_RESULT`; 7.8 MAC counters).
 //! No RF front-end module is fitted, so radio values are antenna values.
 
@@ -7,10 +7,17 @@
 /// (`esp_ieee802154_pib.c` `ieee802154_txpower_convert`, esp-radio
 /// `pib.rs`) programs index `(dbm - MIN) / 3 + INDEX_MIN`, i.e. 3 dB steps
 /// from `MIN`, and index 15 (the maximum) at or above `MAX`.
-#[cfg(not(feature = "esp32c6"))]
+#[cfg(not(any(feature = "esp32c6", feature = "esp32s31")))]
 const TX_POWER_RANGE: (i8, i8) = (-24, 20);
 #[cfg(feature = "esp32c6")]
 const TX_POWER_RANGE: (i8, i8) = (-15, 20);
+/// ESP32-S31: the PHY library's TX power table (`bt_bb_get_tx_pwr_table`,
+/// which the local driver maps with, as ESP-IDF v6.1 does: the highest entry
+/// not above the request), read on the lab board: -24..21 dBm in 3 dB steps
+/// (tools/esp32s31-radio-lab README). The same steps as [`tx_power_step`];
+/// the radio's own table stays authoritative (`RadioPhy::capabilities`).
+#[cfg(feature = "esp32s31")]
+const TX_POWER_RANGE: (i8, i8) = (-24, 21);
 
 /// The output for a requested `dbm`: clamped to the range and rounded down
 /// to a 3 dB step above the minimum; the maximum itself is exact.
@@ -98,7 +105,19 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "esp32c6"))]
+    #[cfg(feature = "esp32s31")]
+    #[test]
+    fn s31_steps_are_the_phy_table() {
+        // 16 entries, -24..=21 in 3 dB steps; every one is its own step.
+        for entry in (-24..=21i8).step_by(3) {
+            assert_eq!(tx_power_step(entry), entry);
+        }
+        assert_eq!(tx_power_step(20), 18);
+        assert_eq!(tx_power_step(10), 9);
+        assert_eq!(tx_power_step(i8::MAX), 21);
+    }
+
+    #[cfg(not(any(feature = "esp32c6", feature = "esp32s31")))]
     #[test]
     fn h2_steps_match_the_driver_index() {
         // index = (dbm + 24) / 3: 10 dBm (the default) is index 11, -24 + 33.
