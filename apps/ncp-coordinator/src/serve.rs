@@ -9,12 +9,21 @@
 //! [`PlatformRequest`] (reboot), and how to idle (timer, wait for an
 //! interrupt, sleep a thread). [`NcpClock`] is the monotonic time base.
 //!
+//! Stopping: a hook ends the loop by returning
+//! `ControlFlow::Break(stop)`, and [`NcpLoop::run`] returns `stop`. The NCP
+//! images reset the chip inside the hook instead (their
+//! [`NcpHooks::Stop`] is `Infallible`); an NCP running as a task of a
+//! larger firmware stops on `SYS_RESET`, tears its composition down
+//! ([`crate::setup::compose_scoped`]) and composes a new one with a new
+//! [`Ncp`].
+//!
 //! The transport is any [`HostTransport`]: a UART or USB byte stream on the
 //! NCP images, or an in-memory pipe when the host runs in the same
 //! firmware (no serial link; the host side speaks ZRHP over the other end
 //! of the pipe).
 
 use core::marker::PhantomData;
+use core::ops::ControlFlow;
 
 use crate::log_ring::LogRing;
 use crate::ncp::{Ncp, PlatformRequest};
@@ -38,15 +47,23 @@ pub trait NcpClock {
 /// so a hook can reach the host link, the port and the platform.
 #[allow(async_fn_in_trait)]
 pub trait NcpHooks<L> {
+    /// What [`NcpLoop::run`] returns when a hook stops it
+    /// (`core::convert::Infallible` for a loop that never stops).
+    type Stop;
+
     /// Top of every pass, before the host link is serviced: diagnostics,
-    /// fault checks, trial windows. Default: nothing.
-    fn poll(&mut self, _ncp: &mut L) {}
+    /// fault checks, trial windows. `Break` stops the loop. Default:
+    /// nothing.
+    fn poll(&mut self, _ncp: &mut L) -> ControlFlow<Self::Stop> {
+        ControlFlow::Continue(())
+    }
 
     /// The NCP asks for `request` (`SYS_RESET`); its response has been
-    /// handed to the transport. Normally does not return (the platform
-    /// reboots); if it does, the request is handed out again on the next
-    /// pass.
-    async fn request(&mut self, ncp: &mut L, request: PlatformRequest);
+    /// handed to the transport. Carry it out: reboot (does not return), or
+    /// `Break` to stop the loop so the caller can tear the NCP down and
+    /// start a new one. On `Continue` the request is handed out again on
+    /// the next pass.
+    async fn request(&mut self, ncp: &mut L, request: PlatformRequest) -> ControlFlow<Self::Stop>;
 
     /// Nothing to do: wait at most `max_us` (100 µs ..= 1 ms, earlier when
     /// a link deadline is due). Returning early (on any interrupt) is fine;
@@ -54,12 +71,17 @@ pub trait NcpHooks<L> {
     async fn idle(&mut self, max_us: u64);
 }
 
-/// The body of [`NcpLoop::pass`], shared with [`NcpLoop::run`].
+/// The body of [`NcpLoop::pass`], shared with [`NcpLoop::run`]; a hook's
+/// `Break(stop)` returns `$stop(stop)`.
 macro_rules! pass {
-    ($loop:ident, $hooks:ident) => {{
-        $hooks.poll(&mut *$loop);
-        if let Some(request) = $loop.service() {
-            $hooks.request(&mut *$loop, request).await;
+    ($loop:ident, $hooks:ident, $stop:expr) => {{
+        if let ControlFlow::Break(stop) = $hooks.poll(&mut *$loop) {
+            return $stop(stop);
+        }
+        if let Some(request) = $loop.service()
+            && let ControlFlow::Break(stop) = $hooks.request(&mut *$loop, request).await
+        {
+            return $stop(stop);
         }
         while $loop
             .ncp
@@ -134,18 +156,20 @@ where
     /// request goes to [`NcpHooks::request`]), every queued stack operation
     /// with the link serviced after each, then one bounded stack step when
     /// the stack runs, or [`NcpHooks::idle`] until the next link deadline
-    /// (at most 1 ms) when it does not.
-    pub async fn pass<H: NcpHooks<Self>>(&mut self, hooks: &mut H) {
-        pass!(self, hooks);
+    /// (at most 1 ms) when it does not. `Break` when a hook stopped it.
+    pub async fn pass<H: NcpHooks<Self>>(&mut self, hooks: &mut H) -> ControlFlow<H::Stop> {
+        pass!(self, hooks, ControlFlow::Break);
+        ControlFlow::Continue(())
     }
 
-    /// [`Self::pass`] forever. The pass is expanded in this future rather
-    /// than awaited as a nested one: the root future is on every stack chain
-    /// of the NCP loop and lives in the executor's frame.
-    pub async fn run<H: NcpHooks<Self>>(mut self, hooks: &mut H) -> ! {
+    /// [`Self::pass`] until a hook stops the loop; returns the hook's
+    /// value (never, for `Stop = Infallible`). The pass is expanded in this
+    /// future rather than awaited as a nested one: the root future is on
+    /// every stack chain of the NCP loop and lives in the executor's frame.
+    pub async fn run<H: NcpHooks<Self>>(mut self, hooks: &mut H) -> H::Stop {
         let this = &mut self;
         loop {
-            pass!(this, hooks);
+            pass!(this, hooks, core::convert::identity);
         }
     }
 }

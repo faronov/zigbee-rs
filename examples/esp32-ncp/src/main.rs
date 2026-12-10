@@ -33,8 +33,10 @@ extern crate alloc;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+use core::convert::Infallible;
 use core::future::Future;
 use core::mem::MaybeUninit;
+use core::ops::ControlFlow;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
@@ -315,7 +317,7 @@ fn main() -> ! {
 /// executor) is not part of `main`'s frame under the composition steps.
 #[inline(never)]
 fn serve(ncp: Loop) -> ! {
-    block_on(ncp.run(&mut Hooks))
+    match block_on(ncp.run(&mut Hooks)) {}
 }
 
 /// The USB-Serial-JTAG host link in static storage (its own frame).
@@ -382,7 +384,7 @@ struct Parts {
 #[derive(Debug)]
 struct RoleTagError;
 
-impl CoordinatorParts<'static> for Parts {
+impl CoordinatorParts for Parts {
     type Mac = Mac;
     type Security = stores::SecurityStore;
     type Children = stores::ChildStore;
@@ -398,10 +400,10 @@ impl CoordinatorParts<'static> for Parts {
         radio_mac(radio, aes, self.ieee_override, &mut self.factory_ieee)
     }
 
-    fn open_security(
+    fn open_security<'s>(
         &mut self,
-        slot: &'static mut MaybeUninit<stores::SecurityStore>,
-    ) -> Result<&'static mut stores::SecurityStore, RoleTagError> {
+        slot: &'s mut MaybeUninit<stores::SecurityStore>,
+    ) -> Result<&'s mut stores::SecurityStore, RoleTagError> {
         Ok(slot.write(stores::security_store()))
     }
 
@@ -510,7 +512,10 @@ fn radio_mac(
 struct Hooks;
 
 impl NcpHooks<Loop> for Hooks {
-    fn poll(&mut self, ncp: &mut Loop) {
+    /// The chip resets instead of stopping the loop.
+    type Stop = Infallible;
+
+    fn poll(&mut self, ncp: &mut Loop) -> ControlFlow<Infallible> {
         lab::tick(ncp.host);
         lab::stall(now_us());
         radio_watch(now_us());
@@ -527,9 +532,14 @@ impl NcpHooks<Loop> for Hooks {
         // could not honour stops the arbiter until reboot (spec 11.5).
         #[cfg(feature = "pta")]
         ncp.platform.poll_coex();
+        ControlFlow::Continue(())
     }
 
-    async fn request(&mut self, _ncp: &mut Loop, request: PlatformRequest) {
+    async fn request(
+        &mut self,
+        _ncp: &mut Loop,
+        request: PlatformRequest,
+    ) -> ControlFlow<Infallible> {
         // Mode 1 (ROM download) is entered by the host through the USJ
         // DTR/RTS lines or the board's BOOT line; both modes reboot.
         let PlatformRequest::Reset { .. } = request;

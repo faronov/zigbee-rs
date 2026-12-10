@@ -29,7 +29,9 @@
 // The NCP service and Trust Center step futures nest deeply.
 #![recursion_limit = "256"]
 
+use core::convert::Infallible;
 use core::mem::MaybeUninit;
+use core::ops::ControlFlow;
 use embassy_executor::Spawner;
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
 use embassy_nrf::{bind_interrupts, peripherals, rng};
@@ -348,9 +350,9 @@ async fn main(spawner: Spawner) {
             stack.size
         );
     }
-    NcpLoop::new(ncp, host, port, &mut platform, &LOG)
+    match NcpLoop::new(ncp, host, port, &mut platform, &LOG)
         .run(&mut Hooks)
-        .await
+        .await {}
 }
 
 /// The main stack cortex-m-rt painted at reset (`_stack_end` ..
@@ -393,7 +395,7 @@ struct Parts {
 #[derive(Debug)]
 struct JournalError;
 
-impl CoordinatorParts<'static> for Parts {
+impl CoordinatorParts for Parts {
     type Mac = Mac;
     type Security = stores::SecurityStore;
     type Children = stores::ChildStore;
@@ -408,10 +410,10 @@ impl CoordinatorParts<'static> for Parts {
 
     /// The NV journals under the product's opening policy: the security
     /// journal opened in its slot, the token for the others kept.
-    fn open_security(
+    fn open_security<'s>(
         &mut self,
-        slot: &'static mut MaybeUninit<stores::SecurityStore>,
-    ) -> Result<&'static mut stores::SecurityStore, JournalError> {
+        slot: &'s mut MaybeUninit<stores::SecurityStore>,
+    ) -> Result<&'s mut stores::SecurityStore, JournalError> {
         let flash = self.flash.take().ok_or(JournalError)?;
         let (security, journals, opened) =
             stores::open(flash, product::ROLE_TAG, slot).map_err(|_| JournalError)?;
@@ -490,7 +492,14 @@ fn radio_mac(mut phy: Phy) -> CoordinatorMac<Mac> {
 struct Hooks;
 
 impl<'r> NcpHooks<Loop<'r>> for Hooks {
-    async fn request(&mut self, ncp: &mut Loop<'r>, request: PlatformRequest) {
+    /// The chip resets instead of stopping the loop.
+    type Stop = Infallible;
+
+    async fn request(
+        &mut self,
+        ncp: &mut Loop<'r>,
+        request: PlatformRequest,
+    ) -> ControlFlow<Infallible> {
         let PlatformRequest::Reset { mode } = request;
         // The response went out with the request; let it drain. USB: the
         // pump task needs the executor, so yield while waiting.

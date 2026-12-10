@@ -28,7 +28,9 @@ use cc26x2_dongle::BoardResources;
 use cc26x2_hal::chip::Identity;
 use cc26x2_hal::reset::{ResetSource, system_reset};
 use cc26x2_ncp_product as product;
+use core::convert::Infallible;
 use core::mem::MaybeUninit;
+use core::ops::ControlFlow;
 
 use embassy_executor::Spawner;
 use embassy_time::{Instant, Timer};
@@ -230,9 +232,9 @@ async fn main(_spawner: Spawner) {
             stack.size
         );
     }
-    NcpLoop::new(ncp, host, port, &mut platform, &LOG)
+    match NcpLoop::new(ncp, host, port, &mut platform, &LOG)
         .run(&mut Hooks)
-        .await
+        .await {}
 }
 
 /// The main stack cortex-m-rt painted at reset (`_stack_end` .. `_stack_start`).
@@ -271,7 +273,7 @@ struct Parts {
 #[derive(Debug)]
 struct JournalError;
 
-impl CoordinatorParts<'static> for Parts {
+impl CoordinatorParts for Parts {
     type Mac = Mac;
     type Security = stores::SecurityStore;
     type Children = stores::ChildStore;
@@ -289,10 +291,10 @@ impl CoordinatorParts<'static> for Parts {
 
     /// The NV journals under the product's opening policy: the security
     /// journal opened in its slot, the token for the others kept.
-    fn open_security(
+    fn open_security<'s>(
         &mut self,
-        slot: &'static mut MaybeUninit<stores::SecurityStore>,
-    ) -> Result<&'static mut stores::SecurityStore, JournalError> {
+        slot: &'s mut MaybeUninit<stores::SecurityStore>,
+    ) -> Result<&'s mut stores::SecurityStore, JournalError> {
         let flash = self.flash.take().ok_or(JournalError)?;
         let (security, journals, opened) =
             stores::open(flash, product::ROLE_TAG, slot).map_err(|_| JournalError)?;
@@ -378,7 +380,14 @@ fn radio_mac(
 struct Hooks;
 
 impl<'r> NcpHooks<Loop<'r>> for Hooks {
-    async fn request(&mut self, _ncp: &mut Loop<'r>, request: PlatformRequest) {
+    /// The chip resets instead of stopping the loop.
+    type Stop = Infallible;
+
+    async fn request(
+        &mut self,
+        _ncp: &mut Loop<'r>,
+        request: PlatformRequest,
+    ) -> ControlFlow<Infallible> {
         // Mode 1 (ROM bootloader) is entered by the host through the
         // bridge's DTR/RTS lines, or on a gateway by its ESP32 (BSL and
         // RESET GPIOs; CCFG backdoor DIO15); both modes reboot.

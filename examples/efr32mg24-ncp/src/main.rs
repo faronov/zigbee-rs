@@ -35,7 +35,9 @@
 // The NCP service and Trust Center step futures nest deeply.
 #![recursion_limit = "256"]
 
+use core::convert::Infallible;
 use core::mem::MaybeUninit;
+use core::ops::ControlFlow;
 
 use efr32mg24_product as product;
 use efr32s2_hal::reset::take_reset_cause;
@@ -261,9 +263,9 @@ async fn main(_spawner: Spawner) {
     static NCP: StaticCell<ncp_coordinator_app::Ncp<LOG_RECORDS>> = StaticCell::new();
     let ncp = setup::new_ncp(NCP.uninit(), ncp_identity, cookie, Clock::now_us());
     let mut platform = Mg24Platform;
-    NcpLoop::new(ncp, host, port, &mut platform, &LOG)
+    match NcpLoop::new(ncp, host, port, &mut platform, &LOG)
         .run(&mut Hooks)
-        .await
+        .await {}
 }
 
 /// The radio and the NV journals as the coordinator's parts.
@@ -290,7 +292,7 @@ struct JournalStores {
 #[derive(Debug)]
 struct JournalError;
 
-impl CoordinatorParts<'static> for Parts {
+impl CoordinatorParts for Parts {
     type Mac = Mac;
     type Security = stores::SecurityStore;
     type Children = stores::ChildStore;
@@ -308,10 +310,10 @@ impl CoordinatorParts<'static> for Parts {
 
     /// Every journal of this role under the product's opening policy; the
     /// security journal goes to its slot, the others wait in `stores`.
-    fn open_security(
+    fn open_security<'s>(
         &mut self,
-        slot: &'static mut MaybeUninit<stores::SecurityStore>,
-    ) -> Result<&'static mut stores::SecurityStore, JournalError> {
+        slot: &'s mut MaybeUninit<stores::SecurityStore>,
+    ) -> Result<&'s mut stores::SecurityStore, JournalError> {
         let flash = self.flash.take().ok_or(JournalError)?;
         let (stores, opened) = stores::open(flash, product::ROLE_TAG).map_err(|_| JournalError)?;
         let stores::Stores {
@@ -397,16 +399,24 @@ fn radio_mac(radio: efr32s2_hal::radio::RadioToken) -> CoordinatorMac<Mac> {
 struct Hooks;
 
 impl<'r> NcpHooks<Loop<'r>> for Hooks {
+    /// The chip resets instead of stopping the loop.
+    type Stop = Infallible;
+
     /// After every stack step: a poisoned Secure Engine never recovers
     /// without a reset, and the NCP cannot form or key a network without
     /// it.
-    fn poll(&mut self, ncp: &mut Loop<'r>) {
+    fn poll(&mut self, ncp: &mut Loop<'r>) -> ControlFlow<Infallible> {
         if let Err(fatal) = product::fatal::check_platform() {
             fatal_reset(ncp, fatal)
         }
+        ControlFlow::Continue(())
     }
 
-    async fn request(&mut self, ncp: &mut Loop<'r>, request: PlatformRequest) {
+    async fn request(
+        &mut self,
+        ncp: &mut Loop<'r>,
+        request: PlatformRequest,
+    ) -> ControlFlow<Infallible> {
         let PlatformRequest::Reset { mode } = request;
         // The response went out with the request; let it drain.
         let drained = Instant::now();
