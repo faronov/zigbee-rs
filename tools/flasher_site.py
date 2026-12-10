@@ -215,6 +215,10 @@ def validate_manifest(manifest: dict, tag: str) -> None:
             check_file(fw.get("file"), f"{tag}/{bid}/fw_update", offset=False)
         if not isinstance(board.get("web_install", True), bool):
             raise SiteError(f"{tag}/{bid}: web_install must be true or false")
+        # Whether a unit of the board ran the firmware (zigbee-rs-hub RFC 0001 decision Q2): the page asks
+        # before it installs an image with `false`; absent (older releases) means it does not ask.
+        if not isinstance(board.get("hardware_tested", True), bool):
+            raise SiteError(f"{tag}/{bid}: hardware_tested must be true or false")
         host = board.get("host_install")
         if host is not None and (host not in HOST_INSTALL_PARTS
                                  or any(role not in files for role in HOST_INSTALL_PARTS[host])):
