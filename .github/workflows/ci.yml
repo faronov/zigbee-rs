@@ -882,6 +882,9 @@ jobs:
           cargo fmt --manifest-path tools/efr32s2-lab/Cargo.toml -- --check
           cargo fmt --manifest-path tools/nrf52840-radio-lab/Cargo.toml -- --check
           cargo fmt --manifest-path tools/esp32s31-radio-lab/Cargo.toml -- --check
+          # ESP-IDF v6.1.1 lab: formatted here, built locally only
+          # (tools/esp32s31-idf-radio-lab/README.md, "CI: why local only").
+          cargo fmt --manifest-path tools/esp32s31-idf-radio-lab/Cargo.toml -- --check
           cargo fmt --manifest-path phy6222-hal/Cargo.toml -- --check
           cargo fmt --manifest-path boards/efr32mg1-tradfri/Cargo.toml -- --check
           cargo fmt --manifest-path products/efr32mg1-tradfri/Cargo.toml -- --check

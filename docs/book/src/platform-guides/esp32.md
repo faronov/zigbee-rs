@@ -1227,6 +1227,12 @@ runs the health test after `esp_ieee802154_enable`.
 
 ### Hardware gates (open)
 
+`tools/esp32s31-idf-radio-lab` runs `IdfRadioPhy` on the S31 inside an
+ESP-IDF v6.1.1 application (the hub's setup) behind the radio-lab console
+protocol, so the nRF52840 radio-lab workflow drives it; its README maps
+each command to the gate it proves. It is built locally (ESP-IDF in CI
+would need a cache of about 1.35 GB this repository does not have).
+
 1. Raw TX/RX and Imm-Ack timing against the nRF52840 radio lab: CCA busy,
    ACK with and without Frame Pending, no-ACK, ACK sequence filtering.
 2. Address filtering (PAN ID, short, EUI-64 byte order) and promiscuous
