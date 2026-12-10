@@ -3,7 +3,7 @@
 The ESP32-C5 joins later and differs in its HAL release train, board pins and
 missing sleep/temperature paths; see [ESP32-C5](#esp32-c5). The ESP32-S31
 follows the C5 pattern on a newer train and is build- and host-tested only;
-see [ESP32-S31](#esp32-s31-build-level). Everything else on this page applies
+see [ESP32-S31](#esp32-s31-bring-up). Everything else on this page applies
 to all chips unless it names one.
 
 The ESP products share a board flash resource, product profile/storage/OTA
@@ -888,13 +888,14 @@ measurement. Observation: repeated copies of one GPDF-tunnel broadcast
 from a GPD alias are logged as `[NWK] Frame counter replay` and dropped
 (not yet compared with the C6/H2 routers).
 
-## ESP32-S31 (build level)
+## ESP32-S31 (bring-up)
 
-**Status: builds and host tests only.** No S31 Zigbee image has run on
-hardware yet: join, interview, persistence across reset, OTA, the status LED
-colours and power are all open (see [open gates](#what-is-open-on-the-s31)).
-Only the raw radio and the `zigbee-mac` backend primitives below are
-hardware-proven, with the lab tool.
+**Status: the always-on End Device and Router images are lab-tested on
+hardware** against a zigbee-rs hub (ZRHP NCP coordinator). Join, security,
+interview, secured commands, journal writes, resume after reset and leave
+all passed. The sleepy sensor, router children, Green Power, OTA, the
+status LED colour order and power are still open (see
+[open gates](#what-is-open-on-the-s31)).
 
 Board: ESP32-S31-Function-CoreBoard-1 (ESP32-S31-WROOM-3 module; the lab
 board is an ESP32-S31NRV16, revision v0.0, 16 MB flash, 16 MB embedded
@@ -1018,13 +1019,28 @@ its colour byte order is the board crate's GRB default until
   (`NoTemperatureSource`), as the C5 does.
 - **Second core:** never started.
 
+### Lab results (2026-12-10)
+
+The coordinator was a zigbee-rs hub with a zigbee-rs ZRHP NCP (ESP32-H2).
+For these runs only, a local edit limited the channel mask to the lab
+network's channel.
+
+| Image | Result |
+|---|---|
+| always-on End Device (`ed`) | **Join:** first attempt, unique TCLK, Verify-Key → Confirm-Key SUCCESS; the ED Timeout was accepted after security was up. **Interview:** complete (`ESP32-S31-ED`). **Commands:** Identify confirmed by the device, before and after a reset. **Journal:** records appended, earlier records unchanged byte for byte. **Reset:** resumed from the journal (same address, no association or key transport). **Leave:** Mgmt_Leave, then a factory reset that keeps the counter reservations. |
+| Router (`router`) | **Role guard:** cleared the ED's network state (`role changed`). **Join and security:** as for the ED; the router started. **Interview:** complete (`ESP32-S31-Router`). **Routing:** route discovery to the coordinator; a Mgmt_Lqi read of its neighbour table by the hub. **Commands:** Identify confirmed before and after a reset. **Reset:** resumed with router operation restored. **Leave:** works. **LED:** the RGB self-test ran; the colour order is not yet checked visually. |
+
 ### What is open on the S31
 
-Hardware gates still open: Zigbee join and interview, secured traffic,
-persistence and resume after reset, frame-counter durability, the router's
-children and Frame Pending, a real OTA upgrade with reboot into the new
-image and retained network state, the LED colour order, and any power
-measurement.
+Hardware gates still open:
+- the sleepy sensor image;
+- the router's children and Frame Pending (no child joined through the S31);
+- Green Power;
+- a real OTA upgrade with reboot into the new image and retained network
+  state;
+- the LED colour order (visual check);
+- long-duration stability, and operation next to Wi-Fi or BLE;
+- any power measurement.
 
 ### Already proven on hardware (lab tool)
 
