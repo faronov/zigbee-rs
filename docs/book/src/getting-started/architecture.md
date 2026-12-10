@@ -264,3 +264,10 @@ For the same product behavior on a new MCU:
 
 Only the board/platform adapters and product selections should change. The
 profile, shared application, `ZigbeeNode`, and protocol crates stay the same.
+
+A ZRHP network co-processor follows the same recipe with the shared NCP
+composition and loop: the product implements
+`ncp_coordinator_app::setup::CoordinatorParts` (radio and NV stores), the
+composition root provides the storage slots and the loop's hooks
+(`serve::NcpHooks`), and `setup::compose` / `serve::NcpLoop` do the rest
+([host protocol, 3.5](../advanced/host-protocol.md#35-composing-an-ncp-on-a-platform)).

@@ -183,7 +183,7 @@ Planned placement, following the repository layering rules:
 | Piece | Location (new) | Depends on |
 |---|---|---|
 | `zigbee-zrhp`: COBS, CRC-32C, frames, sessions, ARQ, credits, scheduler (`link`); message, command and record codecs (`msg`, `records`); optional host helpers (resume, retry cache, TID map) | `zigbee-zrhp/` in the zigbee-rs workspace. `no_std` by default; features `alloc` (growable host queues) and `std` (blocking/async serial adapters, desktop tools). The embedded hub uses it from esp-idf-svc `std` on the ESP32-S3. | `heapless`, `zigbee-types` only. No runtime, board, product or vendor SDK. |
-| NCP application (command dispatch, caches, GP sink events) | `apps/ncp-coordinator/` | `zigbee-runtime`, `zigbee-zrhp` |
+| NCP application (command dispatch, caches, GP sink events; the coordinator composition `setup` and the NCP loop `serve` every image shares) | `apps/ncp-coordinator/` | `zigbee-runtime`, `zigbee-zrhp` |
 | ESP32-H2 NCP product (layout, NV partitions, identity, signed update, transport choice) | `products/esp32-zigbee-ncp/` | app, chip HAL, board |
 | Boards | ESP32-H2 devkit (USJ, or UART through an external bridge with RTS/CTS); Espressif Thread BR / Zigbee GW board, H2 side (UART0 to the S3, PTA, BOOT/EN driven by the host) | chip HAL |
 | Byte-stream transports (USJ, UART + optional RTS/CTS, UHCI DMA RX) | chip HAL / platform glue exposing `embedded-io(-async)` `Read + Write` | `esp-hal` |
@@ -344,6 +344,35 @@ NCP images** (decision N6, amended 2026-11-18): NCP rollback is on the H2
   rare.
 
 ---
+
+### 3.5 Composing an NCP on a platform
+
+The NCP images (`examples/esp32-ncp`, `examples/nrf52840-ncp`,
+`examples/efr32mg24-ncp`, `examples/cc26x2-ncp`) share their composition
+and loop through `ncp_coordinator_app::{setup, serve}`; each `main.rs`
+keeps platform startup, resource construction and the loop's hooks:
+
+1. Implement `setup::CoordinatorParts` for the product: the radio as a
+   parent MAC with its active IEEE (`mac`), the security journal under the
+   product's NV policy (`open_security`, optional `check_security`) and the
+   other journals (`open_stores`).
+2. Provide the storage: one `&mut MaybeUninit<_>` per large object in
+   `setup::CoordinatorSlots` (profile, device, security journal, app, GP
+   store, port), placed by the composition root (a `StaticCell`, or a
+   `#[link_section]` static in external RAM). The library allocates
+   nothing and keeps no statics.
+3. `setup::compose` builds the coordinator in place (each step in its own
+   frame, bounded by the image's stack gate) and returns the port;
+   `setup::new_ncp` places the dispatcher.
+4. Run `serve::NcpLoop::run` with a `serve::NcpClock` and `serve::NcpHooks`
+   (per-pass diagnostics and fault checks, the `SYS_RESET` action, how to
+   idle).
+
+The transport is any `HostTransport`. A firmware that runs the host in
+the same image (no serial link) passes an in-memory byte pipe and runs the
+`zigbee-zrhp` host link on its other end; the protocol is unchanged.
+`apps/ncp-coordinator/tests/setup.rs` exercises that case on the host, and
+`apps/ncp-coordinator/README.md` describes the API.
 
 ## 4. Transports
 
