@@ -2043,6 +2043,13 @@ Rules:
   cannot establish a ZRHP session or for first provisioning. It is a
   manual/development path with an operator-supplied image (11.5); firmware
   rollback itself is the NCP's A/B slots (8.9).
+- **Availability.** An NCP offers `FW_*` only where a failed update can
+  roll back. The ESP32-S31 NCP (`chip` 13) has no second-stage bootloader
+  with app rollback yet (it needs ESP-IDF 6.1): it does not report the
+  `FW_UPDATE` capability, and `FW_BEGIN` and every other `FW_*` answer
+  `UNSUPPORTED_COMMAND` until such a bootloader is built and proven. It is
+  installed and recovered over USB (espflash/esptool through its
+  USB-Serial-JTAG port).
 
 #### Gecko bootloader path (EFR32MG24 NCPs)
 

@@ -1062,7 +1062,7 @@ has not run on hardware.
 | fitted flash | `SYS_GET_INFO.flash_size` from the board's start-up RDID check (16 MiB), not a second RDID; a failed check reports 0 and every flash access fails |
 | session cookie | esp-hal 1.2.3 has no S31 `TrngSource`: the NCP starts the TRNG with `zigbee_mac::esp::enable_s31_trng` (ESP-IDF `rng_ll_enable`) and takes a word once two in a row differ |
 | TX power | −24…+21 dBm in 3 dB steps (the PHY table read on the lab board) |
-| firmware update | `FW_*` into the inactive slot with the app-side boot check and trial window; no S31 rollback bootloader is built (`products/esp32-zigbee-ncp/bootloader` has H2/C6 ones), so a new image that never reaches its own boot check is not rolled back by the bootloader |
+| firmware update | **disabled** until an ESP-IDF 6.1 S31 bootloader with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` is built and proven (`products/esp32-zigbee-ncp/bootloader` has H2/C6 builds from IDF 5.5.1 only). Without it a signed image that crashed before its own boot check would boot-loop with no rollback. So the S31 build (`platform::FW_DISABLED` = `NoRollbackBootloader`) runs no `otadata` boot check, does not report the `FW_UPDATE` capability, and answers every `FW_*` with `UNSUPPORTED_COMMAND`. Install and recover the NCP over USB: espflash/esptool through the USB-Serial-JTAG port |
 | opt-level | esp-hal at 2, the rest at `s` (as the sensor) |
 
 CI job `Build ESP32 ZRHP NCP (s31-usj)` runs the `c6-usj` checks: build and
@@ -1072,7 +1072,8 @@ hardware AES only, and the stack gate (`tools/esp32-ncp-stack-gate.args`).
 Hardware gates still open for the NCP: form a network, the hub over USJ
 (session, `SYS_*`, flow control under load), a device join with unique
 TCLK, journal persistence and reset/resume with monotonic frame counters,
-`FW_*` update and trial/rollback, and long-run stability.
+and long-run stability. `FW_*` update and trial/rollback follow once the
+S31 rollback bootloader exists.
 
 ### Already proven on hardware (lab tool)
 
