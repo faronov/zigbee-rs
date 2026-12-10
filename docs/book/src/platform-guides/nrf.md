@@ -330,7 +330,7 @@ USB port was not connected in the lab).
 
 ### Status LEDs (PCA10059)
 
-**Not yet seen on hardware.** The `pca10059` image shows the NCP's state
+**Seen on hardware** (a PCA10059, 2026-12-10, as the zigbee-rs-hub ESP32-S31's USB-host NCP). The `pca10059` image shows the NCP's state
 on the dongle's LEDs (Nordic nRF52840 Dongle User Guide, "Buttons and
 LEDs": LD1 green P0.06; LD2 RGB red P0.08, green P1.09, blue P0.12; all
 active low; `boards/nrf52840-pca10059`):

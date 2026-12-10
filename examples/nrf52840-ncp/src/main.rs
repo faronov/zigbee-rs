@@ -23,7 +23,7 @@
 //! it has a software entry (`product::system`). `FW_*` is not built in:
 //! images are installed by J-Link (DK), UF2 or nRF5 SDK DFU (dongles). On the
 //! PCA10059 the LEDs show the NCP status and radio activity
-//! (`product::status_led`; not yet seen on hardware).
+//! (`product::status_led`; seen on a PCA10059).
 
 #![no_std]
 #![no_main]

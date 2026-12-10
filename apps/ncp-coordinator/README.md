@@ -109,8 +109,8 @@ event loop's hooks; the rest is here.
   flashes, so a burst flickers) are the patterns, host-tested. Every
   method has a no-op default and `STATUS` defaults to `false`: an image
   without a light derives nothing and reads no counter. Used by the
-  nRF52840 PCA10059 image (`products/nrf52840-ncp` `status_led`; not yet
-  seen on hardware).
+  nRF52840 PCA10059 image (`products/nrf52840-ncp` `status_led`; seen on
+  a PCA10059, 2026-12-10).
 * `RingLogger<N, K>` — the `log` sink for the LOG endpoint's ring.
 
 ```rust,ignore

@@ -1,5 +1,5 @@
 //! The NCP status light ([`ncp_coordinator_app::status`]) on the board's
-//! LEDs. **Not yet seen on hardware.**
+//! LEDs. Seen on a PCA10059 (2026-12-10).
 //!
 //! PCA10059 (`pca10059`): LED2 (RGB) shows `NcpStatus::rgb`: red no host
 //! session, blue a session without a network, green the network up,
