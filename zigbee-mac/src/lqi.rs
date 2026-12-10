@@ -106,6 +106,19 @@ pub const fn from_rssi_dbm(rssi_dbm: i8) -> u8 {
     (((clamped - floor) as u16) * 255 / 80) as u8
 }
 
+/// IEEE 802.15.4 energy-detect level (`0..=255`, larger is more energy) for
+/// an ED measurement in dBm, as the ESP32 802.15.4 PHYs report it: linear
+/// from -100 dBm (0) to +5 dBm (255), saturating at both ends (the BL702
+/// backend uses the same line).
+///
+/// Shared by the esp-hal ESP backend (`energy-detect`) and the ESP-IDF
+/// radio backend (`esp-idf-radio`), so both report the same scale.
+#[inline]
+pub fn ed_from_dbm(dbm: i8) -> u8 {
+    let level = (i16::from(dbm) + 100).clamp(0, 105);
+    (level * 255 / 105) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +221,21 @@ mod tests {
             let clamped = (raw as i16).clamp(-100, -20);
             let expected = (((clamped + 100) as u16) * 255 / 80) as u8;
             assert_eq!(from_rssi_dbm(raw), expected, "mismatch at {raw} dBm");
+        }
+    }
+
+    #[test]
+    fn energy_detect_scale_is_linear_and_saturating() {
+        assert_eq!(ed_from_dbm(i8::MIN), 0);
+        assert_eq!(ed_from_dbm(-100), 0);
+        assert_eq!(ed_from_dbm(-75), 60);
+        assert_eq!(ed_from_dbm(5), 255);
+        assert_eq!(ed_from_dbm(i8::MAX), 255);
+        let mut previous = 0;
+        for dbm in i8::MIN..=i8::MAX {
+            let level = ed_from_dbm(dbm);
+            assert!(level >= previous, "ED level fell at {dbm} dBm");
+            previous = level;
         }
     }
 

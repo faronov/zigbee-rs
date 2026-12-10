@@ -1441,7 +1441,7 @@ fn read_efuse_ieee() -> IeeeAddress {
 
 /// Hardware ED scan on the current channel (local esp-radio patch
 /// `ieee802154-energy-detect`). The radio reports the average RSS in dBm,
-/// mapped linearly from -100..=+5 dBm onto 0..=255 like the BL702 backend.
+/// mapped linearly from -100..=+5 dBm onto 0..=255 (`crate::lqi::ed_from_dbm`).
 /// Reception pauses for the measurement and resumes afterwards.
 #[cfg(feature = "energy-detect")]
 async fn energy_detect(phy: &mut EspRadioPhy<'_>, duration_us: u32) -> Result<u8, PhyError> {
@@ -1455,8 +1455,8 @@ async fn energy_detect(phy: &mut EspRadioPhy<'_>, duration_us: u32) -> Result<u8
         Instant::now() + embassy_time::Duration::from_micros(u64::from(symbols) * 16 + 2_000);
     loop {
         if let Some(dbm) = phy.driver.take_energy_detect() {
-            let level = (i16::from(dbm) + 100).clamp(0, 105);
-            return Ok((level * 255 / 105) as u8);
+            let level = crate::lqi::ed_from_dbm(dbm);
+            return Ok(level);
         }
         if Instant::now() >= deadline {
             phy.driver.cancel_energy_detect();

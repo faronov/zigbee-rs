@@ -25,11 +25,11 @@
 //! refused (each caller fails on it) instead of using the words.
 
 /// Words the start-up test draws.
-pub(crate) const STARTUP_WORDS: usize = 16;
+pub const STARTUP_WORDS: usize = 16;
 
 /// Why the RNG's words are refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Failure {
+pub enum Failure {
     /// Two equal words among the start-up test's.
     Startup(u32),
     /// A word equal to the one drawn before it.
@@ -38,7 +38,7 @@ pub(crate) enum Failure {
 
 impl Failure {
     /// The test that failed, for the log.
-    pub(crate) const fn test(self) -> &'static str {
+    pub const fn test(self) -> &'static str {
         match self {
             Self::Startup(_) => "start-up test",
             Self::Repeated(_) => "repetition count test",
@@ -46,7 +46,7 @@ impl Failure {
     }
 
     /// The repeated word.
-    pub(crate) const fn word(self) -> u32 {
+    pub const fn word(self) -> u32 {
         match self {
             Self::Startup(word) | Self::Repeated(word) => word,
         }
@@ -54,14 +54,14 @@ impl Failure {
 }
 
 /// The checked RNG word stream (see the module documentation).
-pub(crate) struct Entropy {
+pub struct Entropy {
     last: u32,
     failed: Option<Failure>,
 }
 
 impl Entropy {
     /// Runs the start-up test on [`STARTUP_WORDS`] words from `next`.
-    pub(crate) fn start(mut next: impl FnMut() -> u32) -> Self {
+    pub fn start(mut next: impl FnMut() -> u32) -> Self {
         let mut words = [0u32; STARTUP_WORDS];
         for word in &mut words {
             *word = next();
@@ -76,14 +76,14 @@ impl Entropy {
     }
 
     /// The failure that ended the stream, if any.
-    pub(crate) const fn failed(&self) -> Option<Failure> {
+    pub const fn failed(&self) -> Option<Failure> {
         self.failed
     }
 
     /// Fills `output` with words from `next` (little-endian, the last one
     /// cut), each checked against the one before it. On a failure, now or
     /// earlier, `output` is zeroed.
-    pub(crate) fn fill(
+    pub fn fill(
         &mut self,
         output: &mut [u8],
         mut next: impl FnMut() -> u32,
