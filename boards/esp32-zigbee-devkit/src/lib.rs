@@ -59,7 +59,25 @@ pub enum Board {
     /// Espressif ESP32-C5-DevKitC-1 (v1.2: WS2812 on GPIO27, BOOT on GPIO28).
     EspressifC5DevKitC1,
     /// Espressif ESP32-S31-Function-CoreBoard-1 (ESP32-S31-WROOM-3, 16 MiB
-    /// flash: addressable RGB LED on GPIO60, BOOT on GPIO61).
+    /// flash, 16 MiB PSRAM). This crate drives the addressable RGB LED on
+    /// GPIO60 and the flash. BOOT is on GPIO61. Also fitted (Espressif user
+    /// guide and schematic V1.0), but not driven by this crate:
+    ///
+    /// - USB 2.0 HS OTG Type-A port in host mode (the module's HS PHY,
+    ///   `USB_DP`/`USB_DM`). VBUS comes through a TPS2051C 500 mA switch
+    ///   whose EN is pulled up to 5 V (no GPIO); FLG goes only to a test
+    ///   point.
+    /// - USB Serial/JTAG Type-C (GPIO33/34).
+    /// - A CP2102N USB-to-UART bridge on UART0 (TX GPIO58, RX GPIO59), with
+    ///   the DTR/RTS auto-download circuit.
+    /// - ES8311 audio codec with the on-board microphone: I2C SDA GPIO51,
+    ///   SCL GPIO50; I2S MCLK GPIO52, SCLK GPIO53, ASDOUT GPIO54, LRCK
+    ///   GPIO55, DSDIN GPIO56.
+    /// - NS4150B 3 W class-D amplifier (`PA_CTRL` GPIO57) driving a 1.25 mm
+    ///   speaker connector.
+    /// - YT8531 10/100/1000 Ethernet PHY on RGMII with an RJ45.
+    /// - Reset button, header J2 with the free GPIOs, and J5 to measure the
+    ///   module's current.
     EspressifS31FunctionCoreBoard1,
 }
 

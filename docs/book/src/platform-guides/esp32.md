@@ -895,8 +895,9 @@ from a GPD alias are logged as `[NWK] Frame counter replay` and dropped
 **Status: the always-on End Device and Router images are lab-tested on
 hardware** against a zigbee-rs hub (ZRHP NCP coordinator). Join, security,
 interview, secured commands, journal writes, resume after reset and leave
-all passed. The sleepy sensor, router children, Green Power, OTA, the
-status LED colour order and power are still open (see
+all passed. The status LED colour order is verified on the board (GRB).
+The sleepy sensor, router children, Green Power, OTA and power are still
+open (see
 [open gates](#what-is-open-on-the-s31)).
 
 Board: ESP32-S31-Function-CoreBoard-1 (ESP32-S31-WROOM-3 module; the lab
@@ -1001,16 +1002,23 @@ made with `--flash-size 4mb`, as on the other chips.
 
 | resource | S31-Function-CoreBoard-1 | source |
 |---|---|---|
-| status LED | addressable RGB LED on GPIO60 (RMT channel 0; GRB assumed, **unverified**) | Espressif user guide: "Addressable RGB LED, driven by GPIO60" |
+| status LED | WS2812 (D7) on GPIO60 through a BSS138 level shifter to 5 V (RMT channel 0); colour order **GRB, verified on the board** | Espressif user guide: "Addressable RGB LED, driven by GPIO60"; schematic V1.0 |
 | BOOT button | GPIO61 (active low, pull-up) | user guide, header J2: "BOOT, GPIO61" |
 | console | USB Serial/JTAG (esp-println) | |
 | flash | 16 MiB on the ESP32-S31-WROOM-3; the product uses the 4 MiB layout | user guide ordering information |
 | second-stage bootloader | flash `0x2000` | ESP-IDF v6.1.1 `ESP_ROM_BOOTLOADER_OFFSET_FLASH` |
+| USB host | USB 2.0 HS OTG Type-A (the module's HS PHY, `USB_DP`/`USB_DM`); VBUS through a TPS2051C 500 mA switch, EN pulled up to 5 V (no GPIO), FLG only to test point TP1. Present, not driven by zigbee-rs | user guide; schematic V1.0 |
+| USB-to-UART | CP2102N (a CH9102X variant is noted) on UART0, TX GPIO58 / RX GPIO59, DTR/RTS auto-download | user guide header J2; schematic V1.0 |
+| audio | ES8311 codec with the on-board microphone (I2C SDA GPIO51, SCL GPIO50; I2S MCLK GPIO52, SCLK GPIO53, ASDOUT GPIO54, LRCK GPIO55, DSDIN GPIO56), NS4150B 3 W class-D amplifier (`PA_CTRL` GPIO57), 1.25 mm speaker connector. Present, not driven | user guide; schematic V1.0 |
+| Ethernet | YT8531 10/100/1000 PHY on RGMII, RJ45. Present, not driven by zigbee-rs (the zigbee-rs-hub S31 image uses it) | user guide |
+| other | Reset button; header J2 with the free GPIOs; J5 jumper to measure the module's current | user guide |
 
 The RMT default clock on the S31 is the 80 MHz PLL, so the 16 MHz LED tick
-of the other boards is exact. The user guide does not name the LED part:
-its colour byte order is the board crate's GRB default until
-`status-led-selftest` has been checked on a board.
+of the other boards is exact. The schematic fits a WS2812. Its colour byte
+order was checked on the lab board on 2026-12-10: GRB frames for red, green,
+blue and white (sent through the ESP-IDF RMT driver from the S31 hub image)
+showed exactly those colours. zigbee-rs's encoder sends the same GRB frame;
+its own `status-led-selftest` run was not watched.
 
 ### What the S31 does not have yet
 
@@ -1033,7 +1041,7 @@ network's channel.
 | Image | Result |
 |---|---|
 | always-on End Device (`ed`) | **Join:** first attempt, unique TCLK, Verify-Key → Confirm-Key SUCCESS; the ED Timeout was accepted after security was up. **Interview:** complete (`ESP32-S31-ED`). **Commands:** Identify confirmed by the device, before and after a reset. **Journal:** records appended, earlier records unchanged byte for byte. **Reset:** resumed from the journal (same address, no association or key transport). **Leave:** Mgmt_Leave, then a factory reset that keeps the counter reservations. |
-| Router (`router`) | **Role guard:** cleared the ED's network state (`role changed`). **Join and security:** as for the ED; the router started. **Interview:** complete (`ESP32-S31-Router`). **Routing:** route discovery to the coordinator; a Mgmt_Lqi read of its neighbour table by the hub. **Commands:** Identify confirmed before and after a reset. **Reset:** resumed with router operation restored. **Leave:** works. **LED:** the RGB self-test ran; the colour order is not yet checked visually. |
+| Router (`router`) | **Role guard:** cleared the ED's network state (`role changed`). **Join and security:** as for the ED; the router started. **Interview:** complete (`ESP32-S31-Router`). **Routing:** route discovery to the coordinator; a Mgmt_Lqi read of its neighbour table by the hub. **Commands:** Identify confirmed before and after a reset. **Reset:** resumed with router operation restored. **Leave:** works. **LED:** the RGB self-test ran (the colour order was verified separately, see Board). |
 
 ### What is open on the S31
 
@@ -1043,7 +1051,6 @@ Hardware gates still open:
 - Green Power;
 - a real OTA upgrade with reboot into the new image and retained network
   state;
-- the LED colour order (visual check);
 - long-duration stability, and operation next to Wi-Fi or BLE;
 - any power measurement.
 
