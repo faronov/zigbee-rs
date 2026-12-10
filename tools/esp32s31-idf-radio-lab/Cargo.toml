@@ -1,0 +1,50 @@
+[package]
+name = "esp32s31-idf-radio-lab"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/faronov/zigbee-rs"
+description = "ESP32-S31 radio lab on ESP-IDF v6.1.1: drives esp-idf-radio's IdfRadioPhy through the radio-lab text protocol (lab tool, not a shipped image)"
+publish = false
+
+# A workspace of its own (excluded from the root workspace): an ESP-IDF
+# v6.1.1 std application for riscv32imafc-esp-espidf, built with
+# -Zbuild-std and esp-idf-sys, with its own Cargo.lock. The setup is
+# zigbee-rs-hub's firmware/s31hub (the hosted S31 hub, step H0), which boots
+# on the board.
+[workspace]
+
+[[bin]]
+name = "esp32s31-idf-radio-lab"
+harness = false
+test = false
+
+[dependencies]
+# Exact, as zigbee-rs-hub's firmware/s31hub (ESP-IDF v6.1.1 support).
+# Default features: no embassy-time driver of its own, so esp-idf-radio's
+# `time-driver` is the only one linked. `critical-section`: the
+# implementation that driver's queue lock uses.
+esp-idf-svc = { version = "=0.54.2", features = ["critical-section"] }
+esp-idf-radio = { path = "../../esp-idf-radio", features = ["time-driver", "rx-rssi"] }
+zigbee-mac = { path = "../../zigbee-mac" }
+zigbee-crypto = { path = "../../zigbee-crypto" }
+zigbee-types = { path = "../../zigbee-types" }
+radio-lab-protocol = { path = "../radio-lab-protocol" }
+embassy-time = { version = "0.4", default-features = false }
+log = "0.4"
+
+[build-dependencies]
+embuild = "0.33"
+
+[package.metadata.esp-idf-sys]
+esp_idf_sdkconfig_defaults = ["sdkconfig.defaults"]
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+debug = true
+lto = "fat"
+
+[profile.dev]
+opt-level = "z"
+debug = true

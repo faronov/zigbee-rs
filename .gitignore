@@ -20,3 +20,6 @@
 /tc32-stage*/
 # Python bytecode caches
 __pycache__/
+
+# ESP-IDF installs of the ESP-IDF lab tools (esp-idf-sys .embuild, ~3.5 GB).
+.embuild

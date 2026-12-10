@@ -1,0 +1,27 @@
+[build]
+target = "riscv32imafc-esp-espidf"
+
+[target.riscv32imafc-esp-espidf]
+linker = "ldproxy"
+# As zigbee-rs-hub's firmware/s31hub: `espidf_picolibc` (ESP-IDF 6 links
+# picolibc; std's libc needs its `O_*` values), 64-bit time.
+rustflags = ["--cfg", "espidf_time64", "--cfg", "espidf_picolibc"]
+
+[unstable]
+# riscv32imafc-esp-espidf is a tier 3 target: std built here.
+build-std = ["std", "panic_abort"]
+build-std-features = []
+trim-paths = true
+
+[env]
+MCU = "esp32s31"
+# The ESP32-S31 needs ESP-IDF >= 6.1.
+ESP_IDF_VERSION = "v6.1.1"
+# espup's libclang for the bindings instead of ESP-IDF's 1.7 GB esp-clang
+# (as the hub; LIBCLANG_PATH or ~/.espup/esp-clang).
+ESP_IDF_INSTALL_CLANG = "false"
+# partitions.csv into esp-idf-sys's CMake project, where ESP-IDF resolves
+# CONFIG_PARTITION_TABLE_CUSTOM_FILENAME: the build's partition-table.bin
+# is this lab's table (esp-idf-sys ESP_IDF_GLOB_*).
+ESP_IDF_GLOB_LAB_BASE = { value = ".", relative = true }
+ESP_IDF_GLOB_LAB_PARTITIONS = "partitions.csv"
