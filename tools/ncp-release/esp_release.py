@@ -3,7 +3,10 @@
 
 Used by `.github/workflows/ncp-release.yml` (tagged GitHub releases) and
 `ncp-release-artifacts.yml` (ad-hoc CI artifacts). Board definitions live in
-`boards.json` next to this file. The release manifest format is the contract
+`boards.json` next to this file; a UART board's `wiring` (its host UART on
+the NCP chip: instance, TX, RX, RTS/CTS GPIOs) is checked against its board
+crate's constants by that crate's tests, and zigbee-rs-hub checks its own
+board definitions against it. The release manifest format is the contract
 with the web flasher (`tools/flasher_site.py`); it is documented in the book
 (`docs/book/src/getting-started/web-flasher.md`).
 

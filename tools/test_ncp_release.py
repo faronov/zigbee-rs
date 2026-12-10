@@ -488,6 +488,24 @@ class LayoutTest(unittest.TestCase):
         with self.assertRaisesRegex(REL.ReleaseError, "ChipMismatch"):
             REL.check_app_layout(fixtures.application("esp32c6"), "esp32h2", parts)
 
+    def test_uart_boards_state_their_wiring(self):
+        # `wiring`: the NCP's host UART on its own chip (UART instance, TX, RX and, when wired, RTS/CTS GPIOs).
+        # boards/esp-thread-br-h2's test checks the values against its constants; zigbee-rs-hub checks its board
+        # definitions against this file (decision Q8 of its RFC 0001).
+        for spec in REL.BOARDS:
+            with self.subTest(board=spec["name"]):
+                uart = "transport-uart" in spec["features"].split(",")
+                self.assertEqual("wiring" in spec, uart)
+                if not uart:
+                    continue
+                w = spec["wiring"]
+                self.assertLessEqual({"uart", "tx", "rx"}, set(w))
+                self.assertLessEqual(set(w), {"uart", "tx", "rx", "rts", "cts"})
+                self.assertEqual("rts" in w, "cts" in w)
+                self.assertTrue(all(type(v) is int and v >= 0 for v in w.values()))
+                pins = [w[k] for k in ("tx", "rx", "rts", "cts") if k in w]
+                self.assertEqual(len(pins), len(set(pins)))
+
     def test_boards_the_hub_installs_say_so(self):
         # zigbee-rs-hub downloads these from the flasher's site (which then keeps a copy of the app); the PR2's H2
         # has no USB port, so the web flasher lists it with its steps only.
