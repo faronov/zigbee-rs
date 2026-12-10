@@ -317,6 +317,10 @@ jobs:
             manifest: esp-serial-stream/Cargo.toml
             workspace: esp-serial-stream
             features: ""
+          - name: ESP serial stream (ESP32-S31 USJ)
+            manifest: esp-serial-stream/Cargo.toml
+            workspace: esp-serial-stream
+            features: esp32s31
           - name: ESP Thread Border Router H2 board
             manifest: boards/esp-thread-br-h2/Cargo.toml
             workspace: boards/esp-thread-br-h2
@@ -355,6 +359,12 @@ jobs:
             manifest: products/esp32-zigbee-ncp/Cargo.toml
             workspace: products/esp32-zigbee-ncp
             features: esp32c6,transport-usj
+          # ESP32-S31 NCP: identity, TX power table, S31 running-image MMU
+          # decoder against the NCP layout, flash verdict from a known size.
+          - name: ESP32-S31 NCP product (USB-Serial-JTAG)
+            manifest: products/esp32-zigbee-ncp/Cargo.toml
+            workspace: products/esp32-zigbee-ncp
+            features: esp32s31,transport-usj
           # ESP32-C5 (esp-hal 1.1 / esp-radio 0.18 train; no light sleep).
           - name: ESP32-C5 sensor product
             manifest: products/esp32-zigbee-devkit/Cargo.toml
@@ -878,6 +888,7 @@ jobs:
           cargo fmt --manifest-path products/esp32-zigbee-ncp/Cargo.toml -- --check
           cargo fmt --manifest-path apps/ncp-coordinator/Cargo.toml -- --check
           cargo fmt --manifest-path examples/esp32-ncp/Cargo.toml -- --check
+          cargo fmt --manifest-path examples/esp32s31-ncp/Cargo.toml -- --check
           cargo fmt --manifest-path boards/phy62x2-evk/Cargo.toml -- --check
           cargo fmt --manifest-path boards/pb03f-kit/Cargo.toml -- --check
           cargo fmt --manifest-path products/pb03f-kit/Cargo.toml -- --check
@@ -2108,6 +2119,83 @@ jobs:
           path: examples/esp32-ncp/target/riscv32imac-unknown-none-elf/release/esp32-ncp-${{ matrix.name }}.app.bin
           if-no-files-found: error
 
+  # ESP32-S31 ZRHP NCP over USB-Serial-JTAG: the `c6-usj` image on the S31.
+  # Same source as examples/esp32-ncp, on the esp-hal 1.2 / esp-radio
+  # 1.0.0-beta.1 / esp-storage 0.10 train pinned by
+  # examples/esp32s31-ncp/Cargo.lock. CI builds and lints it; the hardware
+  # results are in docs/book/src/platform-guides/esp32.md.
+  build-esp32s31-ncp:
+    name: Build ESP32 ZRHP NCP (s31-usj)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb
+        with:
+          toolchain: ${{ env.ESP_PHY_RUST_TOOLCHAIN }}
+          targets: riscv32imafc-unknown-none-elf
+          components: rust-src, llvm-tools, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: examples/esp32s31-ncp
+          key: riscv32imafc-esp32s31-ncp-${{ env.ESP_PHY_RUST_TOOLCHAIN }}-${{ hashFiles('examples/esp32s31-ncp/Cargo.lock') }}
+      - uses: taiki-e/install-action@b6ff580856c41316412a0b9b60540fbc6f8c82cc # v2.86.7
+        with:
+          tool: espflash@${{ env.ESPFLASH_VERSION }}
+      - name: Build, lint and size-check the NCP image
+        working-directory: examples/esp32s31-ncp
+        env:
+          CSV: ../../products/esp32-zigbee-ncp/partitions/esp32h2-ncp-4mb.csv
+          NAME: s31-usj
+        run: |
+          ARGS=(--release --locked -Z build-std=core,alloc)
+          cargo build "${ARGS[@]}"
+          cargo clippy "${ARGS[@]}" -- -D warnings
+          ELF=target/riscv32imafc-unknown-none-elf/release/esp32-ncp
+          # Fails when the image does not fit the NCP ota_0 slot.
+          espflash save-image --skip-update-check --chip esp32s31 \
+            --partition-table "$CSV" --target-app-partition ota_0 \
+            "$ELF" "$ELF-$NAME.app.bin"
+          # Both OTA slots valid, `.text` on an MMU page of its own.
+          python3 ../../tools/check-esp-image-layout.py --chip esp32s31 \
+            --partition-table "$CSV" "$ELF-$NAME.app.bin"
+          # The host link owns the serial port: no console printing may link.
+          NM="$(find "$(rustc --print sysroot)" -name llvm-nm -type f | head -n1)"
+          if "$NM" -C "$ELF" | grep -q 'esp_println'; then
+            echo "::error::esp-println is linked into the NCP image"
+            exit 1
+          fi
+          # Trust Center AES-MMO (Verify-Key, install codes) and all CCM*
+          # must run on the ESP AES engine: no software AES core.
+          SYMS="$("$NM" --demangle "$ELF")"
+          if grep -Eq 'aes::soft|SoftwareAes128|SoftwareAesProvider' <<<"$SYMS" ||
+            ! grep -Eq 'EspHardwareAes128|EspAesEngine' <<<"$SYMS"; then
+            echo "::error::the NCP image does not use the hardware AES backend alone"
+            exit 1
+          fi
+          "$NM" -S --size-sort -C "$ELF" | tail -n 12
+          # Static stack budget (boot composition, executor, Trust Center
+          # chains and nested interrupts) against the RAM left above .bss.
+          LLVM_BIN_DIR="$(dirname "$NM")" python3 ../../tools/esp32-ncp-stack-gate.py \
+            "$ELF" @../../tools/esp32-ncp-stack-gate.args
+      - name: esp-storage guard (tools/clippy-esp32s31, every path crate as built for the S31)
+        working-directory: examples/esp32s31-ncp
+        # clippy-driver as RUSTC_WRAPPER lints the path crates too (board,
+        # products, zigbee-*), not only this package; registry crates stay
+        # capped. Only clippy::disallowed_methods is enforced here.
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/tools/clippy-esp32s31
+        run: |
+          export RUSTC_WRAPPER="$(rustup which clippy-driver)"
+          ARGS=(--release --locked -Z build-std=core,alloc --target-dir target/s31-guard
+            --config 'target.riscv32imafc-unknown-none-elf.rustflags=["-A","clippy::all","-D","clippy::disallowed_methods"]')
+          cargo check "${ARGS[@]}"
+      - name: Upload NCP image
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: esp32-ncp-s31-usj
+          path: examples/esp32s31-ncp/target/riscv32imafc-unknown-none-elf/release/esp32-ncp-s31-usj.app.bin
+          if-no-files-found: error
+
   # ESP32-C5: esp-hal 1.1 / esp-radio 0.18 train (the first with C5 802.15.4),
   # pinned by examples/esp32c5-sensor/Cargo.lock; the 802.15.4 driver is the
   # C6/H2 one (vendor/esp-radio-0.18/LOCAL-PATCHES.md, checked below).
@@ -2285,6 +2373,19 @@ jobs:
               exit 1
             fi
           done
+      - name: esp-storage guard (tools/clippy-esp32s31, every path crate as built for the S31)
+        working-directory: examples/esp32s31-sensor
+        # clippy-driver as RUSTC_WRAPPER lints the path crates too (board,
+        # products, zigbee-*), not only this package; registry crates stay
+        # capped. Only clippy::disallowed_methods is enforced here.
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/tools/clippy-esp32s31
+        run: |
+          export RUSTC_WRAPPER="$(rustup which clippy-driver)"
+          ARGS=(--release --locked -Z build-std=core,alloc --target-dir target/s31-guard
+            --config 'target.riscv32imafc-unknown-none-elf.rustflags=["-A","clippy::all","-D","clippy::disallowed_methods"]')
+          cargo check "${ARGS[@]}"
+          cargo check "${ARGS[@]}" --no-default-features --features router
       - name: ESP32-S31 OTA preflight and size report
         run: |
           DIR=examples/esp32s31-sensor/target/riscv32imafc-unknown-none-elf/release

@@ -17,6 +17,12 @@
 //!    root resets. A reset of any kind before `FW_CONFIRM` also rolls back
 //!    (the next boot finds the boot-attempt mark without a confirmation).
 //!
+//! A build may disable firmware update outright ([`FW_DISABLED`]): the
+//! ESP32-S31 has no second-stage bootloader with ESP-IDF's app rollback yet
+//! ([`FwDisabled::NoRollbackBootloader`]). [`boot`] then uses
+//! [`Platform::boot_without_fw`]: no `otadata` check, no `FW_UPDATE`
+//! capability, and every `FW_*` request fails with `UNSUPPORTED_COMMAND`.
+//!
 //! # Signature policy
 //!
 //! Release builds accept only format-1 images in a signed MCUboot envelope
@@ -44,6 +50,26 @@ pub const TRIAL_WINDOW_MS: u64 = 10 * 60 * 1_000;
 /// Whether this image is a development build (`dev-unsigned-fw`).
 pub const DEV_BUILD: bool = cfg!(feature = "dev-unsigned-fw");
 
+/// Why a build offers no firmware update at all, whatever the flash holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FwDisabled {
+    /// No second-stage bootloader with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`
+    /// exists for this chip (ESP32-S31: it needs ESP-IDF >= 6.1;
+    /// `bootloader/` has H2/C6 builds only). Without it, a signed image that
+    /// crashes before its own boot check would boot-loop with no rollback,
+    /// so `FW_*` is refused; the image is installed and recovered over USB
+    /// (espflash/esptool through USB-Serial-JTAG).
+    NoRollbackBootloader,
+}
+
+/// This build's firmware-update policy: `Some` disables `FW_*` and the
+/// `otadata` boot check ([`Platform::boot_without_fw`]).
+pub const FW_DISABLED: Option<FwDisabled> = if cfg!(feature = "esp32s31") {
+    Some(FwDisabled::NoRollbackBootloader)
+} else {
+    None
+};
+
 /// What the boot check found; see the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootOutcome {
@@ -60,6 +86,8 @@ pub enum BootOutcome {
     /// No executing-slot evidence or a foreign partition table: `FW_*` is
     /// not offered.
     FwUnavailable(BootCheckError),
+    /// The build disables `FW_*` ([`FW_DISABLED`]); no boot check ran.
+    FwDisabled(FwDisabled),
 }
 
 /// Result of [`Platform::poll_trial`].
@@ -136,14 +164,7 @@ impl<F: OtaFlash, S: SettingsStore> Platform<F, S> {
         trial_window_ms: u64,
         now_ms: u64,
     ) -> (Self, BootOutcome) {
-        let mut identity = IdentityItem::new(identity);
-        let (boot_ieee, identity_error) = match identity.ieee_override() {
-            Ok(ieee) => (ieee, None),
-            Err(error) => {
-                log::error!("[ID] identity item unreadable: {:?}", error);
-                (None, Some(error))
-            }
-        };
+        let (identity, boot_ieee, identity_error) = Self::read_identity(identity);
         let mut outcome = match fw::check_boot(&mut flash) {
             Ok(BootCheck::Confirmed) => BootOutcome::Confirmed,
             Ok(BootCheck::PendingVerify { slot }) => BootOutcome::Trial { slot },
@@ -180,6 +201,39 @@ impl<F: OtaFlash, S: SettingsStore> Platform<F, S> {
             },
             outcome,
         )
+    }
+
+    /// Boot with firmware update disabled (`reason`): read the identity item
+    /// only. No `otadata` check runs and nothing is written to `otadata`;
+    /// `fw_supported` is false and every `FW_*` request is `Unsupported`.
+    pub fn boot_without_fw(identity: S, reason: FwDisabled) -> (Self, BootOutcome) {
+        let (identity, boot_ieee, identity_error) = Self::read_identity(identity);
+        log::warn!("[FW] firmware update disabled: {:?}", reason);
+        (
+            Self {
+                fw: None,
+                identity,
+                boot_ieee,
+                identity_error,
+                trial_deadline_ms: None,
+                factory_ieee: None,
+                coex: None,
+                mac_counters: None,
+            },
+            BootOutcome::FwDisabled(reason),
+        )
+    }
+
+    fn read_identity(identity: S) -> (IdentityItem<S>, Option<[u8; 8]>, Option<IdentityError>) {
+        let mut identity = IdentityItem::new(identity);
+        let (boot_ieee, identity_error) = match identity.ieee_override() {
+            Ok(ieee) => (ieee, None),
+            Err(error) => {
+                log::error!("[ID] identity item unreadable: {:?}", error);
+                (None, Some(error))
+            }
+        };
+        (identity, boot_ieee, identity_error)
     }
 
     /// The IEEE override read at boot (`None` = factory EUI-64). A later
@@ -413,9 +467,13 @@ pub fn product_policy(running_version: u32) -> FwPolicy {
 }
 
 /// [`Platform::boot`] on the hardware with [`product_policy`] and
-/// [`TRIAL_WINDOW_MS`].
+/// [`TRIAL_WINDOW_MS`], or [`Platform::boot_without_fw`] when this build
+/// disables firmware update ([`FW_DISABLED`]).
 #[cfg(target_os = "none")]
 pub fn boot(running_version: u32, now_ms: u64) -> (EspPlatform, BootOutcome) {
+    if let Some(reason) = FW_DISABLED {
+        return Platform::boot_without_fw(crate::stores::identity_store(), reason);
+    }
     Platform::boot(
         crate::fw_flash::NcpOtaFlash::new(),
         crate::stores::identity_store(),

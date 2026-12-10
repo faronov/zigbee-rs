@@ -931,7 +931,10 @@ esp-storage 0.10 differs from 0.9 in ways that matter here:
   security-journal append would break its power-loss guarantee. The S31
   instance never leaves the board's `flash::shared` module, which exposes
   only NOR `read`/`write`/`erase`, so no code outside it can reach the
-  inherent methods.
+  inherent methods. CI enforces it: the S31 jobs lint every path crate as
+  built for the S31 with `tools/clippy-esp32s31/clippy.toml`, which
+  disallows `esp_storage::FlashStorage::{new, write, read}`. The one allowed
+  `new` is in `flash::shared`.
 - **Flash size:** it sizes every `FlashStorage` with a hardware RDID
   command when it is constructed, and documents that `new` may be called
   only once. On the S31 that RDID is valid only before the application's
@@ -1041,6 +1044,55 @@ Hardware gates still open:
 - the LED colour order (visual check);
 - long-duration stability, and operation next to Wi-Fi or BLE;
 - any power measurement.
+
+### ZRHP NCP (`s31-usj`)
+
+`examples/esp32s31-ncp` is the C6 `c6-usj` NCP on the S31: ZRHP v1 over
+USB-Serial-JTAG, coordinator and Trust Center with the GP combo, the same
+`zigbee-mac` set (`esp-parent` with Frame Pending in the hardware auto-ACK,
+`pan-coordinator`, `energy-detect`, `ncp-capacity`). It builds
+`examples/esp32-ncp/src/main.rs` (binary `esp32-ncp`, version checked equal to
+that package's) with its own lockfile on the S31 train, so the H2/C6 NCP
+lockfile and images stay as they are. **Lab-tested on hardware**: host
+session, network formation, a device join with the hub's interview and
+commands, and resume after reset (below).
+
+| item | S31 NCP |
+|---|---|
+| identity | model `ESP32-S31-NCP`, `SYS_NEGOTIATE.chip` 13, board `esp32-s31-function-coreboard-1` |
+| transport | USB-Serial-JTAG only (`esp-serial-stream` feature `esp32s31`: esp-hal 1.2.3's driver under `esp_hal::usb`; the S31 `USB_DEVICE` registers have the C6's fields). No UART stream, no Thread BR board, no PTA (`PTA_COEX` is not claimed) |
+| flash layout | the NCP's own 4 MB table (`esp32h2-ncp-4mb.csv`: `ota_0`/`ota_1` 1.875 MiB, `zbnv` 192 KiB at `0x3D0000`), as on the C6, in the first 4 MiB of the 16 MiB flash; bootloader at `0x2000`. Not the devkit product's table: an NCP never resumes a devkit image's `zbnv` |
+| flash access | every journal window and the `FW_*` slot writer go through the board's shared `RawFlash` (NOR only); the product constructs no esp-storage instance on the S31 |
+| fitted flash | `SYS_GET_INFO.flash_size` from the board's start-up RDID check (16 MiB), not a second RDID; a failed check reports 0 and every flash access fails |
+| session cookie | esp-hal 1.2.3 has no S31 `TrngSource`: the NCP starts the TRNG with `zigbee_mac::esp::enable_s31_trng` (ESP-IDF `rng_ll_enable`) and takes a word once two in a row differ |
+| TX power | −24…+21 dBm in 3 dB steps (the PHY table read on the lab board) |
+| firmware update | **disabled** until an ESP-IDF 6.1 S31 bootloader with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` is built and proven (`products/esp32-zigbee-ncp/bootloader` has H2/C6 builds from IDF 5.5.1 only). Without it a signed image that crashed before its own boot check would boot-loop with no rollback. So the S31 build (`platform::FW_DISABLED` = `NoRollbackBootloader`) runs no `otadata` boot check, does not report the `FW_UPDATE` capability, and answers every `FW_*` with `UNSUPPORTED_COMMAND`. Install and recover the NCP over USB: espflash/esptool through the USB-Serial-JTAG port |
+| opt-level | esp-hal at 2, the rest at `s` (as the sensor) |
+
+CI job `Build ESP32 ZRHP NCP (s31-usj)` runs the `c6-usj` checks: build and
+clippy, ota_0 fit, the layout check (`text-page.x`), no `esp_println`,
+hardware AES only, and the stack gate (`tools/esp32-ncp-stack-gate.args`).
+
+Lab results (2026-12-10), with `hubctl --serial` over the board's
+USB-Serial-JTAG port:
+
+| Gate | Result |
+|---|---|
+| Host session | ZRHP session up at once. `SYS_GET_INFO`: fw 0.1.9, chip 13, the board string, 16 MiB flash. The session cookie came from the TRNG (a different value after every reset). |
+| Formation | Factory-new `zbnv` (erased): formed a network on an empty channel; the coordinator was at `0x0000` and the host owned the network. |
+| Reset → resume | `SYS_RESET`: the NCP came back with the same PAN, EPID and channel from its own journal. The NWK and APS frame counters started above the previous reservation (NWK 10,241 → 11,266; limit 13,313), so none was reused. |
+| Firmware update | `FW_GET_SLOTS` → `UNSUPPORTED_COMMAND`, as designed. |
+| Device join | An EFR32MG24 Router (EK2703A) joined through the S31 by association: `EVT_DEVICE_JOINED` (parent `0x0000`, capability `0x8E`, admitted), `EVT_DEVICE_AUTHORIZED` result 0 (network key used), then result 1 with link-key type 1: **unique TCLK verified**. |
+| Hub over the NCP | `hubctl serve` (the hub application) imported the device from the NCP's tables and interviewed it (`EK2703A-Router`, interview complete). Identify was confirmed by the device. The topology scan read both neighbour tables: the S31 lists the Router as its child, the Router lists the S31 as its parent. |
+| Reset with a device | `SYS_RESET`: the NCP resumed with the device in its tables. The frame counters started above the previous reservation, and Identify was again confirmed by the device. `devices/remove`: the Router left (Mgmt_Leave). |
+
+Hardware gates still open for the NCP:
+- end-device children through the S31 (Frame Pending, indirect delivery);
+- flow control under load;
+- long-run stability.
+
+`FW_*` update and trial/rollback follow once the S31 rollback bootloader
+exists.
 
 ### Already proven on hardware (lab tool)
 

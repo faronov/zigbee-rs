@@ -21,8 +21,11 @@ Every image comes from a tagged GitHub release, never from a CI artifact:
 | SONOFF Zigbee Bridge Pro Gen2 (ZBBridge-PR2), S3, **with the Matter bridge** (experimental: Matter, test certificates; HA needs test-net DCL) | `zrh-pr2-matter`: `zrh-pr2` with the hub's Matter bridge, test attestation | `hub-v*` | its own entry, labelled (`edition: "matter"`); the same layout as `zrh-pr2`; its own update channel (board id `sonoff-zbbridge-pr2-matter`) |
 | SONOFF Dongle Max (experimental) | `zrh-donglem`: the hub on SONOFF's EmberZNet NCP, in `ota_1` of SONOFF's partition table | `hub-v*` (since 0.3.0) | **the page's own USB flow**, never ESP Web Tools: backup first, no erase (below) |
 
-There is no ESP32-C5 or ESP32-S31 NCP image (those ports have router and
-sensor examples only).
+There is no ESP32-C5 NCP image (that port has router and sensor examples
+only). The ESP32-S31 NCP (`examples/esp32s31-ncp`, USB-Serial-JTAG) is
+lab-tested on hardware (see the ESP32 platform guide) but not released
+here; its firmware update is disabled until an S31 rollback bootloader
+exists, so install it over USB with espflash/esptool.
 
 ## Before you install: the compatibility passport
 

@@ -523,8 +523,12 @@ fn start_entropy() -> Entropy {
 ///
 /// esp-hal 1.3 has its own TRNG driver for the S31 (#6919 train); this goes
 /// when the S31 train moves there.
+///
+/// Public for images that draw random words before the radio exists (the
+/// ZRHP NCP's session cookie). Running it again restarts the generator and
+/// its start-up test; [`EspRadioPhy::new`] always runs it.
 #[cfg(feature = "esp32s31")]
-fn enable_s31_trng() {
+pub fn enable_s31_trng() {
     let clock_reset = esp_hal::peripherals::LP_PERI::regs();
     let trng = esp_hal::peripherals::RNG::regs();
     clock_reset

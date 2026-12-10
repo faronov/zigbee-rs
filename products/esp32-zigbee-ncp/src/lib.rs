@@ -1,4 +1,5 @@
-//! ESP32-H2 ZRHP network co-processor product.
+//! ESP32-H2 ZRHP network co-processor product, with ESP32-C6 and ESP32-S31
+//! variants.
 //!
 //! The NCP runs a zigbee-rs coordinator, Trust Center and Green Power combo
 //! and speaks ZRHP v1 to a host
@@ -18,20 +19,41 @@
 //! * PTA coexistence on the Thread BR board (`pta`, feature `pta`).
 //!
 //! The coordinator stack, the ZRHP protocol and the NCP command dispatch
-//! live in the shared crates; the composition root is
-//! `examples/esp32h2-ncp`.
+//! live in the shared crates; the composition root is `examples/esp32-ncp`
+//! (H2/C6; the ESP32-S31 image `examples/esp32s31-ncp` builds the same
+//! source on the esp-hal 1.2 train).
+//!
+//! ESP32-S31 (`esp32s31`, ESP32-S31-Function-CoreBoard-1): USB-Serial-JTAG
+//! only, the 4 MB table on the 16 MiB flash, every flash access through the
+//! board's shared `RawFlash` (NOR semantics; esp-storage 0.10's sector
+//! rewriting `write` is unreachable), the fitted size from the board's
+//! start-up check. No PTA, no Thread BR board, core 1 never started.
+//! Build- and host-tested only.
 
 #![cfg_attr(not(test), no_std)]
 
-#[cfg(all(target_os = "none", not(any(feature = "esp32h2", feature = "esp32c6"))))]
-compile_error!("select the chip: esp32h2 or esp32c6");
-#[cfg(all(feature = "esp32h2", feature = "esp32c6"))]
-compile_error!("select exactly one chip: esp32h2 or esp32c6");
 #[cfg(all(
-    feature = "esp32c6",
+    target_os = "none",
+    not(any(feature = "esp32h2", feature = "esp32c6", feature = "esp32s31"))
+))]
+compile_error!("select the chip: esp32h2, esp32c6 or esp32s31");
+#[cfg(any(
+    all(feature = "esp32h2", feature = "esp32c6"),
+    all(feature = "esp32h2", feature = "esp32s31"),
+    all(feature = "esp32c6", feature = "esp32s31"),
+))]
+compile_error!("select exactly one chip: esp32h2, esp32c6 or esp32s31");
+#[cfg(all(
+    any(feature = "esp32c6", feature = "esp32s31"),
     any(feature = "thread-br-h2", feature = "waveshare-h2-zero")
 ))]
 compile_error!("the selected board carries an ESP32-H2");
+// The S31 board has only the USB-Serial-JTAG link here (no UART stream),
+// no PTA wiring, and its 16 MiB flash takes the 4 MB table.
+#[cfg(all(feature = "esp32s31", feature = "transport-uart"))]
+compile_error!("the ESP32-S31 NCP speaks ZRHP over USB-Serial-JTAG only (transport-usj)");
+#[cfg(all(feature = "esp32s31", feature = "flash-2mb"))]
+compile_error!("the ESP32-S31-WROOM-3 fits 16 MiB flash: use the 4 MB table");
 #[cfg(all(feature = "thread-br-h2", feature = "waveshare-h2-zero"))]
 compile_error!("select one board");
 #[cfg(all(feature = "zbbridge-pr2", feature = "rtscts-reserved-lines"))]
@@ -69,12 +91,21 @@ mod test_support;
 pub mod transport;
 
 pub const MANUFACTURER: &str = "Zigbee-RS";
-#[cfg(not(feature = "esp32c6"))]
+#[cfg(not(any(feature = "esp32c6", feature = "esp32s31")))]
 pub const MODEL: &str = "ESP32-H2-NCP";
 #[cfg(feature = "esp32c6")]
 pub const MODEL: &str = "ESP32-C6-NCP";
-/// `SYS_NEGOTIATE.chip`: 1 = ESP32-H2, 2 = ESP32-C6.
-pub const CHIP: u8 = if cfg!(feature = "esp32c6") { 2 } else { 1 };
+#[cfg(feature = "esp32s31")]
+pub const MODEL: &str = "ESP32-S31-NCP";
+/// `SYS_NEGOTIATE.chip`: 1 = ESP32-H2, 2 = ESP32-C6, 13 = ESP32-S31
+/// (host-protocol.md 7.1).
+pub const CHIP: u8 = if cfg!(feature = "esp32c6") {
+    2
+} else if cfg!(feature = "esp32s31") {
+    13
+} else {
+    1
+};
 /// `SYS_GET_INFO.board`: the ZBBridge-PR2's own name, so its hub tells this
 /// image (RTS/CTS on GPIO11/12, 2 MB) from the Thread BR board's.
 pub const BOARD_NAME: &str = if cfg!(feature = "zbbridge-pr2") {
@@ -85,6 +116,8 @@ pub const BOARD_NAME: &str = if cfg!(feature = "zbbridge-pr2") {
     "waveshare-esp32-h2-zero"
 } else if cfg!(feature = "esp32c6") {
     "esp32-c6-devkit"
+} else if cfg!(feature = "esp32s31") {
+    "esp32-s31-function-coreboard-1"
 } else {
     "esp32-h2-devkitm-1"
 };
@@ -116,5 +149,13 @@ mod tests {
         assert!(MODEL.len() <= 32 && BOARD_NAME.len() <= 32 && PRODUCT_NAME.len() <= 32);
         assert_ne!(ROLE_TAG, 0x5201);
         assert_ne!(ROLE_TAG, 0x5202);
+    }
+
+    #[cfg(feature = "esp32s31")]
+    #[test]
+    fn s31_identity() {
+        assert_eq!(MODEL, "ESP32-S31-NCP");
+        assert_eq!(CHIP, 13);
+        assert_eq!(BOARD_NAME, "esp32-s31-function-coreboard-1");
     }
 }

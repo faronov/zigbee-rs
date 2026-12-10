@@ -35,6 +35,27 @@ costs the sensor `.text` +1,842 B, `.rodata` +240 B, `.rwtext` +120 B
 layout check (`.rodata` and `.text` share the page at 0x40010000), so the
 page alignment costs that image 49,008 B of flash padding, not RAM.
 
+### ESP32-S31 ZRHP NCP (2026-12-10)
+
+`examples/esp32s31-ncp` (`s31-usj`, the `c6-usj` NCP on the S31), same
+tree and toolchain, against the C6 `c6-usj` image (`--locked`, no change to
+its lockfile). Build-tested only.
+
+| image | application image | file-backed | `.text` | `.rodata` | `.data` | `.bss` |
+|---|---:|---:|---:|---:|---:|---:|
+| esp32-ncp `s31-usj` | 803,664 | 803,556 | 719,452 | 62,976 | 12,636 | 160,324 |
+| esp32-ncp `c6-usj` | 786,544 | 786,188 | 708,620 | 61,652 | 8,288 | 159,752 |
+
+Both fit the NCP's 1,966,080 B `ota_0` slot. The S31 image is 17.4 KB
+larger in file-backed flash, mostly esp-hal 1.2.3 / esp-radio 1.0 code and
+data. It has firmware update disabled (no rollback bootloader yet): the
+`otadata` boot check is not linked, which saved 1,466 B, while the unused
+`FW_*` staging engine stays linked behind the always-empty platform slot.
+Its stack gate leaves 228,172 B above the static worst case (265,068 B
+usable). Against the base commit the `c6-usj` and `h2-usj` images keep
+`.data` and `.bss`; `.text` is 18 B and `.rodata` 4 B smaller (the boot's
+identity read moved into a helper; a panic-location path).
+
 ## Trimmed source paths (2026-12-08)
 
 Panic and `log` locations used to embed the absolute path of every source

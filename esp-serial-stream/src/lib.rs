@@ -1,4 +1,4 @@
-//! Non-blocking serial byte streams for the ESP32-H2/C6 host links.
+//! Non-blocking serial byte streams for the ESP32-H2/C6/S31 host links.
 //!
 //! Two transports carry a host protocol (ZRHP) between a Zigbee NCP and its
 //! host, and both must keep the Zigbee loop running whatever the host does:
@@ -18,6 +18,11 @@
 //! exist only for the chip target and are build-checked; their behaviour on
 //! hardware (USJ throughput and host-absent handling, UART DMA receive
 //! under flash load, rate switching) is still an open hardware gate.
+//!
+//! ESP32-S31 (feature `esp32s31`, esp-hal 1.2): [`usj::UsjStream`] only.
+//! Its USB_DEVICE registers have the same fields as the C6/H2's and esp-hal
+//! 1.2.3 has the USB-Serial-JTAG driver for it (under `esp_hal::usb`); the
+//! UHCI UART stream is not ported. Build-checked only.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -26,8 +31,15 @@ pub mod usb_burst;
 
 #[cfg(all(target_os = "none", any(feature = "esp32h2", feature = "esp32c6")))]
 pub mod uart;
-#[cfg(all(target_os = "none", any(feature = "esp32h2", feature = "esp32c6")))]
+#[cfg(all(
+    target_os = "none",
+    any(feature = "esp32h2", feature = "esp32c6", feature = "esp32s31")
+))]
 pub mod usj;
 
-#[cfg(all(feature = "esp32h2", feature = "esp32c6"))]
-compile_error!("select at most one of the esp32h2 or esp32c6 features");
+#[cfg(any(
+    all(feature = "esp32h2", feature = "esp32c6"),
+    all(feature = "esp32h2", feature = "esp32s31"),
+    all(feature = "esp32c6", feature = "esp32s31"),
+))]
+compile_error!("select at most one of the esp32h2, esp32c6 or esp32s31 features");

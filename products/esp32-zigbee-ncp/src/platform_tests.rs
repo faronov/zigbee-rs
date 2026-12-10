@@ -196,6 +196,62 @@ fn the_ieee_override_applies_at_the_next_boot_and_reverts_to_factory() {
     );
 }
 
+/// The ESP32-S31 build: no rollback bootloader, so no `FW_UPDATE`
+/// capability and every `FW_*` request is `Unsupported`
+/// (`UNSUPPORTED_COMMAND`), even with a flash that would pass the check.
+#[test]
+fn fw_disabled_boot_refuses_fw_and_keeps_ieee() {
+    // No flash is passed at all: no boot check, no `otadata` access.
+    let settings = Settings::default();
+    let (mut platform, outcome) = Platform::<MockFlash, Settings>::boot_without_fw(
+        settings.clone(),
+        FwDisabled::NoRollbackBootloader,
+    );
+    assert_eq!(
+        outcome,
+        BootOutcome::FwDisabled(FwDisabled::NoRollbackBootloader)
+    );
+    assert!(!platform.fw_supported());
+    assert!(!platform.fw_trial_pending());
+    let request = FwImage {
+        image_size: 4096,
+        format: FORMAT_ESP_APP,
+        sha256: [0; 32],
+        version: 0x0104_0000,
+        flags: 0,
+    };
+    assert_eq!(platform.fw_begin(&request), Err(PlatformError::Unsupported));
+    assert_eq!(
+        platform.fw_write(0, &[0; 4]),
+        Err(PlatformError::Unsupported)
+    );
+    assert_eq!(platform.fw_finish(), Err(PlatformError::Unsupported));
+    assert_eq!(platform.fw_activate(), Err(PlatformError::Unsupported));
+    assert_eq!(platform.fw_confirm(), Err(PlatformError::Unsupported));
+    assert_eq!(platform.fw_abort(), Err(PlatformError::Unsupported));
+    assert_eq!(platform.fw_slots(&mut []), Err(PlatformError::Unsupported));
+    assert_eq!(platform.poll_trial(u64::MAX), TrialPoll::Idle);
+    // The identity service still works.
+    let ieee = [1, 2, 3, 4, 5, 6, 7, 8];
+    assert!(platform.ieee_rewritable());
+    platform.set_ieee_override(Some(ieee)).unwrap();
+    let (platform, _) = Platform::<MockFlash, Settings>::boot_without_fw(
+        settings,
+        FwDisabled::NoRollbackBootloader,
+    );
+    assert_eq!(platform.boot_ieee_override(), Some(ieee));
+}
+
+/// The policy per chip: only the ESP32-S31 disables `FW_*`.
+#[test]
+fn fw_policy_of_this_build() {
+    if cfg!(feature = "esp32s31") {
+        assert_eq!(FW_DISABLED, Some(FwDisabled::NoRollbackBootloader));
+    } else {
+        assert_eq!(FW_DISABLED, None);
+    }
+}
+
 #[test]
 fn without_running_image_evidence_fw_is_unsupported_but_ieee_works() {
     let flash = MockFlash::new();

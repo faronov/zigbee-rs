@@ -50,6 +50,19 @@ impl FlashVerdict {
         }
     }
 
+    /// From a size already known to be the fitted one (`None`: unknown),
+    /// e.g. the ESP32-S31 board's start-up check.
+    pub const fn from_size(flash_size: Option<u32>, layout: &Layout) -> Self {
+        match flash_size {
+            None => Self::Unknown,
+            Some(flash_size) if flash_size < layout.flash_end() => Self::TooSmall {
+                flash_size,
+                layout_end: layout.flash_end(),
+            },
+            Some(flash_size) => Self::Fits { flash_size },
+        }
+    }
+
     pub const fn stack_allowed(&self) -> bool {
         !matches!(self, Self::TooSmall { .. })
     }
@@ -100,6 +113,29 @@ mod tests {
         assert!(FlashVerdict::from_jedec(ID_2MB, &LAYOUT_2MB).stack_allowed());
         assert!(FlashVerdict::from_jedec(ID_4MB, &LAYOUT_2MB).stack_allowed());
         assert!(FlashVerdict::from_jedec(ID_4MB, &LAYOUT_4MB).stack_allowed());
+    }
+
+    #[test]
+    fn a_known_size_gives_the_same_verdicts_as_its_jedec_id() {
+        for (id, size) in [(ID_2MB, 2u32 << 20), (ID_4MB, 4 << 20)] {
+            for layout in [&LAYOUT_2MB, &LAYOUT_4MB] {
+                assert_eq!(
+                    FlashVerdict::from_size(Some(size), layout),
+                    FlashVerdict::from_jedec(id, layout)
+                );
+            }
+        }
+        // ESP32-S31-WROOM-3: 16 MiB, the 4 MB table fits.
+        assert_eq!(
+            FlashVerdict::from_size(Some(16 << 20), &LAYOUT_4MB),
+            FlashVerdict::Fits {
+                flash_size: 16 << 20
+            }
+        );
+        assert_eq!(
+            FlashVerdict::from_size(None, &LAYOUT_4MB),
+            FlashVerdict::Unknown
+        );
     }
 
     #[test]

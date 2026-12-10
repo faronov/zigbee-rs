@@ -28,6 +28,10 @@ use critical_section::Mutex;
 use esp_hal::Blocking;
 use esp_hal::handler;
 use esp_hal::peripherals::USB_DEVICE;
+// esp-hal 1.2 (ESP32-S31) moved the driver under `esp_hal::usb`.
+#[cfg(feature = "esp32s31")]
+use esp_hal::usb::usb_serial_jtag::{UsbSerialJtag, UsbSerialJtagRx, UsbSerialJtagTx};
+#[cfg(not(feature = "esp32s31"))]
 use esp_hal::usb_serial_jtag::{UsbSerialJtag, UsbSerialJtagRx, UsbSerialJtagTx};
 
 use crate::ring::{ByteRing, Consumer, Producer};

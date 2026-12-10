@@ -117,6 +117,11 @@ uart-stall-lab = ["dep:critical-section"]
 opt-level = "s"
 lto = true
 
+# `src/main.rs` is also the source of the ESP32-S31 image
+# (examples/esp32s31-ncp), which enables `esp32s31`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("esp32s31"))'] }
+
 [patch.crates-io]
 esp-hal = { path = "../../vendor/esp-hal" }
 esp-radio = { path = "../../vendor/esp-radio" }

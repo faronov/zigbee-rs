@@ -1,0 +1,106 @@
+[package]
+name = "esp32s31-ncp"
+# The NCP firmware version: must equal examples/esp32-ncp (build.rs checks).
+version = "0.1.9"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# zigbee-rs ZRHP v1 network co-processor (coordinator + Trust Center) for the
+# ESP32-S31-Function-CoreBoard-1, over USB-Serial-JTAG: the C6 `c6-usj`
+# image on the S31.
+#   cargo build --release
+#
+# Same source as examples/esp32-ncp (`src/main.rs` there); a separate
+# package because the S31 needs the esp-hal 1.2 / esp-radio 1.0.0-beta.1 /
+# esp-storage 0.10 release train (this lockfile, as examples/esp32s31-sensor)
+# while the H2/C6 NCP lockfile pins esp-hal 1.0.0. The binary keeps the
+# name `esp32-ncp`, so the NCP tools (stack gate, release scripts) see the
+# same crate.
+#
+# Lab-tested on hardware (ESP32 platform guide, "ZRHP NCP (`s31-usj`)"):
+# session, formation, a device join, reset/resume. Firmware update is
+# disabled on the S31 until a rollback bootloader exists.
+[[bin]]
+name = "esp32-ncp"
+path = "../esp32-ncp/src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+esp32-zigbee-ncp-product = { path = "../../products/esp32-zigbee-ncp", features = ["esp32s31"] }
+# Executor and SYSTIMER embassy time driver (layout-independent glue).
+esp32-zigbee-devkit-product = { path = "../../products/esp32-zigbee-devkit", features = ["esp32s31"] }
+ncp-coordinator-app = { path = "../../apps/ncp-coordinator" }
+# GP combo (spec 7.11) as on the H2/C6: Proxy Basic, the sink and the
+# TempMaster (timed TX from the radio interrupts).
+router-app = { path = "../../apps/router", default-features = false, features = ["centralized-tclk", "global-aps-counter", "ncp-capacity", "green-power-sink", "green-power-bidirectional"] }
+zigbee-runtime = { path = "../../zigbee-runtime", default-features = false, features = [
+    "centralized-tclk",
+    "trust-center",
+    "global-aps-counter",
+    "host-passthrough",
+    "ncp-capacity",
+    "green-power-ncp",
+    "green-power-bidirectional",
+] }
+# The C6 NCP's MAC set: parent MAC with Frame Pending in the hardware
+# auto-ACK (`esp-parent`), PAN coordinator, energy-detect formation scan and
+# the 64-entry Frame Pending table.
+zigbee-mac = { path = "../../zigbee-mac", features = ["esp32s31", "esp-parent", "pan-coordinator", "energy-detect", "ncp-capacity"] }
+zigbee-aps = { path = "../../zigbee-aps" }
+zigbee-bdb = { path = "../../zigbee-bdb", default-features = false }
+zigbee-types = { path = "../../zigbee-types" }
+zigbee-zcl = { path = "../../zigbee-zcl", default-features = false }
+esp-serial-stream = { path = "../../esp-serial-stream", features = ["esp32s31"] }
+
+# ESP32-S31 HAL and runtime (esp-hal 1.2 release train; the set of
+# tools/esp32s31-radio-lab and examples/esp32s31-sensor). No esp-println:
+# the host link owns the USB-Serial-JTAG port.
+esp-bootloader-esp-idf = { version = "0.6", default-features = false, features = ["esp32s31"] }
+esp-hal = { version = "=1.2.3", features = ["esp32s31", "unstable"] }
+esp-radio = { version = "=1.0.0-beta.1", default-features = false, features = ["esp32s31", "ieee802154", "unstable"] }
+esp-alloc = { version = "0.11", features = ["esp32s31"] }
+# Not used directly: select the S31 chip of the crates the shared crates
+# take as version ranges (their manifests cannot name `esp32s31`, which the
+# older releases lack). esp-storage 0.10's `embedded-storage` trait impls
+# are opt-in; the board's shared `RawFlash` uses only its NOR methods.
+esp-sync = { version = "0.3", features = ["esp32s31"] }
+esp-storage = { version = "0.10", default-features = false, features = ["esp32s31", "embedded-storage", "bytewise-read", "critical-section"] }
+static_cell = "2"
+log = "0.4"
+embassy-time = "0.4"
+# 64-bit atomics (`src/main.rs` counters): the S31 cores have 32-bit
+# atomics only, so portable-atomic falls back to esp-hal's critical section
+# (multi-core safe). Not the C6/H2 `unsafe-assume-single-core` shim, which
+# refuses targets with native atomic CAS.
+portable-atomic = { version = "1", features = ["critical-section"] }
+
+[features]
+default = ["esp32s31", "transport-usj"]
+# Always on: the shared `src/main.rs` selects the S31 reset causes and the
+# session-cookie source with it.
+esp32s31 = []
+transport-usj = ["esp32-zigbee-ncp-product/transport-usj"]
+# Development firmware policy (never in shipped images): FW_* accepts
+# unsigned images and, with FW_BEGIN flags bit0, downgrades.
+dev-unsigned-fw = ["esp32-zigbee-ncp-product/dev-unsigned-fw"]
+
+# Features of the shared source that the S31 image does not offer (UART
+# transport and its boards, PTA, the UART lab tools).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("transport-uart", "rtscts-reserved-lines", "zbbridge-pr2", "pta", "boot-trace", "uart-stall-lab"))'] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+
+# esp-hal's ESP32-S31 flash and sleep paths need opt-level 2 or 3 (esp-hal
+# 1.3.0 release notes); the NCP writes flash (journals, FW_* slots).
+[profile.release.package.esp-hal]
+opt-level = 2
+
+[patch.crates-io]
+# esp-radio 1.0.0-beta.1 with the local IEEE 802.15.4 driver
+# (vendor/esp-radio-1.0/LOCAL-PATCHES.md). esp-hal 1.2.3 from crates.io.
+esp-radio = { path = "../../vendor/esp-radio-1.0" }

@@ -118,6 +118,9 @@ mod shared {
         // SAFETY: nothing else in these images owns FLASH; this is the only
         // place that constructs the S31 esp-storage instance.
         let token = unsafe { esp_hal::peripherals::FLASH::steal() };
+        // The one S31 esp-storage instance (tools/clippy-esp32s31 disallows
+        // `FlashStorage::new` everywhere else).
+        #[allow(clippy::disallowed_methods)]
         let storage = FlashStorage::new(token);
         if storage.capacity() != super::FLASH_SIZE as usize {
             STATE.store(FAILED, Ordering::Release);
@@ -126,6 +129,13 @@ mod shared {
         // SAFETY: this caller holds IN_USE.
         unsafe { *SLOT.0.get() = Some(storage) };
         STATE.store(IDLE, Ordering::Release);
+    }
+
+    /// Whether the start-up RDID found the fitted [`super::FLASH_SIZE`]
+    /// (builds the instance if nobody has yet).
+    pub fn capacity_verified() -> bool {
+        init();
+        !matches!(STATE.load(Ordering::Acquire), FAILED | UNINIT)
     }
 
     /// NOR read (`read_nor`): no sector buffer, no erase.
@@ -164,6 +174,17 @@ mod shared {
         STATE.store(IDLE, Ordering::Release);
         result
     }
+}
+
+/// ESP32-S31: the fitted flash size, as esp-storage's start-up RDID found
+/// it ([`shared`]): `Some(FLASH_SIZE)` when it matched, `None` when it did
+/// not (every access then fails with `WRONG_CAPACITY`). Builds the shared
+/// instance if nobody has yet. Products use it instead of issuing their own
+/// RDID: on the S31 an RDID after the first ROM flash operation is not
+/// reliable.
+#[cfg(feature = "esp32s31")]
+pub fn fitted_size() -> Option<u32> {
+    shared::capacity_verified().then_some(FLASH_SIZE)
 }
 
 impl RawFlash {

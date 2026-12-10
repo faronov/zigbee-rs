@@ -856,6 +856,7 @@ dependencies = [
  "esp-serial-stream",
  "esp-storage",
  "esp-thread-br-h2",
+ "esp32-zigbee-devkit",
  "esp32-zigbee-devkit-product",
  "log",
  "mcuboot-image",
