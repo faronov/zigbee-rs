@@ -2,9 +2,12 @@
 //!
 //! Brings up the clock, the host transport (USB-Serial-JTAG, or UART with
 //! DMA receive on the Thread Border Router board), the radio as a parent
-//! MAC, the product's NV journals and the Trust Center coordinator, then
-//! runs the NCP loop: service the host link, run queued stack operations,
-//! step the stack once the host has started it (`NWK_INIT`/`NWK_FORM`).
+//! MAC and the product's NV journals, composes the Trust Center
+//! coordinator with them (`ncp_coordinator_app::setup`), then runs the NCP
+//! loop (`ncp_coordinator_app::serve`): service the host link, run queued
+//! stack operations, step the stack once the host has started it
+//! (`NWK_INIT`/`NWK_FORM`). This file keeps the chip-specific parts: the
+//! peripherals, the boot checks, the radio diagnostics and the reset.
 //!
 //! The coordinator runs the Green Power combo (Proxy Basic, sink and
 //! TempMaster; spec 7.11) with its tables in the `zbnv` GP journal; the
@@ -31,72 +34,47 @@ extern crate alloc;
 esp_bootloader_esp_idf::esp_app_desc!();
 
 use core::future::Future;
+use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use embassy_time::{Duration, Instant, Timer};
 use esp32_zigbee_devkit_product::executor::block_on;
 use esp32_zigbee_ncp_product as product;
-use ncp_coordinator_app::log_ring::level_code;
-use ncp_coordinator_app::tc::TcPort;
-use ncp_coordinator_app::{LogRing, Ncp, NcpIdentity, PlatformRequest};
+use ncp_coordinator_app::setup::{
+    self, ComposeError, CoordinatorConfig, CoordinatorMac, CoordinatorParts, CoordinatorSlots,
+    CoordinatorStores,
+};
+use ncp_coordinator_app::{
+    LogRing, Ncp, NcpClock, NcpHooks, NcpIdentity, NcpLoop, PlatformRequest, RingLogger,
+};
 use product::flash_size::FlashVerdict;
 use product::platform::{BootOutcome, EspPlatform, TrialPoll};
 use product::stores;
-use router_app::{
-    NoDiagnostics, NoStatus, NoSupervisor, PersistentApsTables, PersistentChildren, RouterParts,
-    TrustCenterCoordinatorApp,
-};
+use router_app::PersistentApsTables;
 #[cfg(feature = "transport-uart")]
 use static_cell::ConstStaticCell;
 use static_cell::StaticCell;
-use zigbee_aps::PROFILE_HOME_AUTOMATION;
 use zigbee_mac::esp::EspRouterMac;
 use zigbee_mac::{PibAttribute, PibValue};
-use zigbee_runtime::ZigbeeDevice;
-use zigbee_runtime::node::ZigbeeNode;
-use zigbee_runtime::power::PowerMode;
-use zigbee_runtime::profile::{ApplicationProfile, DeviceProfile, RangeExtender};
-use zigbee_runtime::role::Router;
-use zigbee_types::ChannelMask;
-use zigbee_zcl::DeviceId;
-use zigbee_zcl::clusters::basic::PowerSource;
 
 type Mac = EspRouterMac<'static>;
-type Profile = DeviceProfile<RangeExtender>;
-type App = TrustCenterCoordinatorApp<
-    'static,
-    Mac,
-    stores::SecurityStore,
-    Profile,
-    stores::ChildStore,
-    stores::TrustCenterStore,
-    NoStatus,
-    NoSupervisor,
-    NoDiagnostics,
-    router_app::NoObserver,
-    PersistentApsTables<stores::ApsTableStore>,
->;
 /// The app lives in its own static storage, constructed in place; the port
 /// only borrows it (no app-sized value ever crosses the stack).
-type Port = TcPort<&'static mut App>;
+type App = setup::AppOf<'static, Parts>;
+type Port = setup::PortOf<'static, Parts>;
+type Loop =
+    NcpLoop<'static, LOG_RECORDS, product::host::Host, &'static mut App, EspPlatform, Clock>;
 
 const LOG_RECORDS: usize = 16;
 static LOG: LogRing<LOG_RECORDS> = LogRing::new();
+static LOGGER: RingLogger<LOG_RECORDS, Clock> = RingLogger::new(&LOG);
 
-struct RingLogger;
-
-impl log::Log for RingLogger {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        level_code(metadata.level()) <= LOG.level()
-    }
-    fn log(&self, record: &log::Record) {
-        LOG.push(clock_ms(), level_code(record.level()), *record.args());
-    }
-    fn flush(&self) {}
-}
-
-static LOGGER: RingLogger = RingLogger;
+const CONFIG: CoordinatorConfig = CoordinatorConfig {
+    manufacturer: product::MANUFACTURER,
+    model: product::MODEL,
+    policy: &product::POLICY,
+};
 
 /// Version word `0xMMmmrrrr` of this image (`FW_*` downgrade policy and
 /// `FW_GET_SLOTS`), from the same `CARGO_PKG_VERSION` the app descriptor
@@ -109,8 +87,16 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     esp_hal::system::software_reset()
 }
 
-fn clock_ms() -> u32 {
-    Instant::now().as_millis() as u32
+/// The embassy time base (SYSTIMER).
+struct Clock;
+
+impl NcpClock for Clock {
+    fn now_us() -> u64 {
+        Instant::now().as_micros()
+    }
+    fn now_ms() -> u32 {
+        Instant::now().as_millis() as u32
+    }
 }
 
 fn now_us() -> u64 {
@@ -277,14 +263,15 @@ fn main() -> ! {
         peripherals.DMA_CH0,
     );
 
-    let mut factory_ieee = [0; 8];
-    let port = compose(
-        peripherals.IEEE802154,
-        peripherals.AES,
-        platform.boot_ieee_override(),
-        &mut factory_ieee,
-    );
-    platform.set_factory_ieee(factory_ieee);
+    let mut parts = Parts {
+        radio: Some((peripherals.IEEE802154, peripherals.AES)),
+        ieee_override: platform.boot_ieee_override(),
+        factory_ieee: [0; 8],
+    };
+    let port = compose(&mut parts);
+    // A journal pre-erase masks interrupts: only while the radio is idle.
+    port.set_radio_idle_check(radio_idle);
+    platform.set_factory_ieee(parts.factory_ieee);
     platform.attach_mac_counters(mac_counters);
     #[cfg(feature = "pta")]
     attach_pta(
@@ -295,18 +282,16 @@ fn main() -> ! {
         peripherals.GPIO3,
     );
     let identity = NcpIdentity {
-        fw_version: env!("CARGO_PKG_VERSION"),
         build_id: BUILD_ID,
-        chip: product::CHIP,
-        chip_rev: 0,
         flash_size: verdict.reported_size(),
-        board: product::BOARD_NAME,
-        product: product::PRODUCT_NAME,
         reset_reason: if trial { 5 } else { reset_reason() },
-        key_export: true,
-        max_children: zigbee_runtime::child_store::MAX_PERSISTED_CHILDREN as u32,
-        max_tc_devices: zigbee_bdb::trust_center::MAX_TRUST_CENTER_DEVICES as u32,
         stack_allowed: verdict.stack_allowed(),
+        ..NcpIdentity::coordinator(
+            env!("CARGO_PKG_VERSION"),
+            product::CHIP,
+            product::BOARD_NAME,
+            product::PRODUCT_NAME,
+        )
     };
     log::info!(
         "{} {} on {}",
@@ -321,22 +306,16 @@ fn main() -> ! {
         );
     }
     static NCP: StaticCell<Ncp<LOG_RECORDS>> = StaticCell::new();
-    static PORT: StaticCell<Port> = StaticCell::new();
-    let ncp = new_ncp(NCP.uninit(), identity, cookie);
+    let ncp = setup::new_ncp(NCP.uninit(), identity, cookie, now_us());
     lab::stage(9);
-    serve(ncp, host, PORT.init(port), platform)
+    serve(NcpLoop::new(ncp, host, port, platform, &LOG))
 }
 
 /// Run the NCP loop. A separate frame: the root future (moved into the
 /// executor) is not part of `main`'s frame under the composition steps.
 #[inline(never)]
-fn serve(
-    ncp: &'static mut Ncp<LOG_RECORDS>,
-    host: &'static mut product::host::Host,
-    port: &'static mut Port,
-    platform: &'static mut EspPlatform,
-) -> ! {
-    block_on(run(ncp, host, port, platform))
+fn serve(ncp: Loop) -> ! {
+    block_on(ncp.run(&mut Hooks))
 }
 
 /// The USB-Serial-JTAG host link in static storage (its own frame).
@@ -386,66 +365,116 @@ fn uart_host(
     HOST.init(product::host::Host::new(stream))
 }
 
-/// Radio, stores, device and Trust Center coordinator in static storage.
-/// `ieee_override` (the persisted identity item) replaces the factory
-/// EUI-64 before anything reads the MAC's extended address.
-///
-/// Each large object is constructed in its own non-inlined step, directly
-/// in static storage where its constructor allows it (the device, the app),
-/// so no step's temporaries stack on another's and no app-sized value ever
-/// crosses the stack (boot stack budget, see `tools/esp32-ncp-stack-gate.py`).
-#[inline(never)]
-fn compose(
-    radio: esp_hal::peripherals::IEEE802154<'static>,
-    aes: esp_hal::peripherals::AES<'static>,
+/// The radio and the `zbnv` journals as the coordinator's parts.
+struct Parts {
+    radio: Option<(
+        esp_hal::peripherals::IEEE802154<'static>,
+        esp_hal::peripherals::AES<'static>,
+    )>,
+    /// The persisted identity item, applied before anything reads the
+    /// MAC's extended address.
     ieee_override: Option<[u8; 8]>,
-    factory_ieee: &mut [u8; 8],
-) -> Port {
-    static PROFILE: StaticCell<Profile> = StaticCell::new();
-    let profile = PROFILE.init(DeviceProfile::new(
-        1,
-        PROFILE_HOME_AUTOMATION,
-        DeviceId::COMBINED_INTERFACE,
-        RangeExtender,
-    ));
-    let (device, ieee) = compose_device(radio, aes, ieee_override, profile, factory_ieee);
-    let security = compose_security(device, ieee);
-    let app = compose_app(ZigbeeNode::new(device, security, profile));
-    // GP combo: Proxy and Sink Tables in the `zbnv` GP journal.
+    /// The eFuse EUI-64 (written by [`radio_mac`]).
+    factory_ieee: [u8; 8],
+}
+
+/// The security journal of another role image could not be cleared.
+#[derive(Debug)]
+struct RoleTagError;
+
+impl CoordinatorParts<'static> for Parts {
+    type Mac = Mac;
+    type Security = stores::SecurityStore;
+    type Children = stores::ChildStore;
+    type TrustCenter = stores::TrustCenterStore;
+    type ApsTables = PersistentApsTables<stores::ApsTableStore>;
+    type GreenPower = stores::GreenPowerStore;
+    type Error = RoleTagError;
+
+    fn mac(&mut self) -> CoordinatorMac<Mac> {
+        let Some((radio, aes)) = self.radio.take() else {
+            halt()
+        };
+        radio_mac(radio, aes, self.ieee_override, &mut self.factory_ieee)
+    }
+
+    fn open_security(
+        &mut self,
+        slot: &'static mut MaybeUninit<stores::SecurityStore>,
+    ) -> Result<&'static mut stores::SecurityStore, RoleTagError> {
+        Ok(slot.write(stores::security_store()))
+    }
+
+    /// Persisted keys/counters may never be resumed by another role image.
+    fn check_security(&mut self, security: &mut stores::SecurityStore) -> Result<(), RoleTagError> {
+        match security.select_role_tag(product::ROLE_TAG) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(RoleTagError),
+        }
+    }
+
+    fn open_stores(
+        &mut self,
+    ) -> CoordinatorStores<
+        stores::ChildStore,
+        stores::TrustCenterStore,
+        PersistentApsTables<stores::ApsTableStore>,
+        stores::GreenPowerStore,
+    > {
+        CoordinatorStores {
+            children: stores::child_store(),
+            trust_center: stores::trust_center_store(),
+            aps_tables: PersistentApsTables::new(stores::aps_table_store()),
+            // GP combo: Proxy and Sink Tables in the `zbnv` GP journal.
+            green_power: stores::green_power_store(),
+        }
+    }
+}
+
+/// Radio, stores, device and Trust Center coordinator in static storage,
+/// each built in place in its own step (boot stack budget, see
+/// `tools/esp32-ncp-stack-gate.py`, chain `boot`).
+#[inline(never)]
+fn compose(parts: &mut Parts) -> &'static mut Port {
+    static PROFILE: StaticCell<setup::NcpProfile> = StaticCell::new();
+    static DEVICE: StaticCell<zigbee_runtime::ZigbeeDevice<Mac, zigbee_runtime::role::Router>> =
+        StaticCell::new();
+    static SECURITY: StaticCell<stores::SecurityStore> = StaticCell::new();
+    static APP: StaticCell<App> = StaticCell::new();
     static GP_STORE: StaticCell<stores::GreenPowerStore> = StaticCell::new();
-    app.set_green_power_store(GP_STORE.init(stores::green_power_store()));
-    let mut port = TcPort::new(app, ieee, clock_ms);
-    port.set_radio_idle_check(radio_idle);
-    port
+    static PORT: StaticCell<Port> = StaticCell::new();
+    let slots = CoordinatorSlots {
+        profile: PROFILE.uninit(),
+        device: DEVICE.uninit(),
+        security: SECURITY.uninit(),
+        app: APP.uninit(),
+        green_power: GP_STORE.uninit(),
+        port: PORT.uninit(),
+    };
+    match setup::compose(slots, parts, &CONFIG, Clock::now_ms) {
+        Ok(port) => port,
+        Err(error) => {
+            if matches!(
+                error,
+                ComposeError::SecurityGuard(_) | ComposeError::Parts(RoleTagError)
+            ) {
+                log::error!("security journal guard failed");
+            }
+            halt()
+        }
+    }
 }
 
-/// The coordinator device, built in place around the parent MAC, and the
-/// active IEEE.
-#[inline(never)]
-fn compose_device(
-    radio: esp_hal::peripherals::IEEE802154<'static>,
-    aes: esp_hal::peripherals::AES<'static>,
-    ieee_override: Option<[u8; 8]>,
-    profile: &Profile,
-    factory_ieee: &mut [u8; 8],
-) -> (&'static mut ZigbeeDevice<Mac, Router>, [u8; 8]) {
-    static DEVICE: StaticCell<ZigbeeDevice<Mac, Router>> = StaticCell::new();
-    let mut ieee = [0; 8];
-    let device = device_builder(radio, aes, ieee_override, profile, &mut ieee, factory_ieee)
-        .build_coordinator_into(DEVICE.uninit());
-    (device, ieee)
-}
-
-/// The radio as a parent MAC with the AES engine and the IEEE override.
-/// A separate frame: the PHY and MAC temporaries of the conversion are
-/// released before the device is assembled.
+/// The radio as a parent MAC with the AES engine and the IEEE override,
+/// and the active IEEE. A separate frame: the PHY and MAC temporaries of
+/// the conversion are released before the device is assembled.
 #[inline(never)]
 fn radio_mac(
     radio: esp_hal::peripherals::IEEE802154<'static>,
     aes: esp_hal::peripherals::AES<'static>,
     ieee_override: Option<[u8; 8]>,
     factory_ieee: &mut [u8; 8],
-) -> Mac {
+) -> CoordinatorMac<Mac> {
     let ieee802154 = esp_radio::ieee802154::Ieee802154::new(radio);
     let mut phy =
         zigbee_mac::esp::EspRadioPhy::new(ieee802154, esp_radio::ieee802154::Config::default());
@@ -471,128 +500,44 @@ fn radio_mac(
     {
         halt()
     }
-    mac
-}
-
-/// The configured device builder around the parent MAC; `ieee` receives the
-/// active IEEE. A separate frame: the MAC and the by-value builder chain's
-/// temporaries are released before the device is assembled.
-#[inline(never)]
-fn device_builder(
-    radio: esp_hal::peripherals::IEEE802154<'static>,
-    aes: esp_hal::peripherals::AES<'static>,
-    ieee_override: Option<[u8; 8]>,
-    profile: &Profile,
-    ieee: &mut [u8; 8],
-    factory_ieee: &mut [u8; 8],
-) -> zigbee_runtime::builder::DeviceBuilder<Mac> {
-    let mac = radio_mac(radio, aes, ieee_override, factory_ieee);
     // The active IEEE: the override, else the factory eFuse EUI-64.
-    *ieee = mac.pib().extended_address();
-    if *ieee == [0; 8] || *ieee == [0xFF; 8] {
-        halt()
-    }
-    ZigbeeDevice::builder(mac)
-        .power_mode(PowerMode::AlwaysOn)
-        .manufacturer(product::MANUFACTURER)
-        .model(product::MODEL)
-        .power_source(PowerSource::MainsSinglePhase)
-        .channels(ChannelMask::ALL_2_4GHZ)
-        .endpoint(
-            profile.endpoint(),
-            profile.profile_id(),
-            profile.device_id(),
-            |endpoint| profile.configure_endpoint(endpoint),
-        )
+    let ieee = mac.pib().extended_address();
+    CoordinatorMac { mac, ieee }
 }
 
-/// The security journal, guarded against another EUI-64 or role image.
-#[inline(never)]
-fn compose_security(
-    device: &mut ZigbeeDevice<Mac, Router>,
-    ieee: [u8; 8],
-) -> &'static mut stores::SecurityStore {
-    static SECURITY: StaticCell<stores::SecurityStore> = StaticCell::new();
-    let security = SECURITY.init(stores::security_store());
-    // Persisted keys/counters may never be resumed under another EUI-64 or
-    // by another role image.
-    if device
-        .reset_security_state_if_identity_changed(security, ieee)
-        .is_err()
-        || security.select_role_tag(product::ROLE_TAG).is_err()
-    {
-        log::error!("security journal guard failed");
-        halt()
-    }
-    security
-}
+/// The chip side of the NCP loop: radio and link diagnostics, the firmware
+/// trial window, PTA, the reset.
+struct Hooks;
 
-/// The Trust Center coordinator app, constructed in its static storage.
-#[inline(never)]
-fn compose_app(
-    node: ZigbeeNode<'static, Mac, stores::SecurityStore, Profile, Router>,
-) -> &'static mut App {
-    static APP: StaticCell<App> = StaticCell::new();
-    TrustCenterCoordinatorApp::new_with_aps_tables_into(
-        APP.uninit(),
-        node,
-        PersistentChildren::new(stores::child_store()),
-        PersistentApsTables::new(stores::aps_table_store()),
-        stores::trust_center_store(),
-        &product::POLICY,
-        RouterParts::new(NoStatus, NoSupervisor, NoDiagnostics),
-    )
-    .unwrap_or_else(|_| halt())
-}
-
-async fn run(
-    ncp: &mut Ncp<LOG_RECORDS>,
-    host: &mut product::host::Host,
-    port: &mut Port,
-    platform: &mut EspPlatform,
-) -> ! {
-    loop {
-        lab::tick(host);
+impl NcpHooks<Loop> for Hooks {
+    fn poll(&mut self, ncp: &mut Loop) {
+        lab::tick(ncp.host);
         lab::stall(now_us());
         radio_watch(now_us());
         radio_stats(now_us());
         phy_track_log(now_us());
         #[cfg(feature = "transport-uart")]
-        uart_stats(now_us(), host);
+        uart_stats(now_us(), ncp.host);
         // Trial window without FW_CONFIRM: the previous image is selected
         // (or the next boot's check selects it); restart into it.
-        if let TrialPoll::Expired { .. } = platform.poll_trial(now_ms()) {
+        if let TrialPoll::Expired { .. } = ncp.platform.poll_trial(now_ms()) {
             esp_hal::system::software_reset();
         }
         // PTA fails closed: a coexistence-library request the OS adapter
         // could not honour stops the arbiter until reboot (spec 11.5).
         #[cfg(feature = "pta")]
-        platform.poll_coex();
-        if let Some(PlatformRequest::Reset { .. }) =
-            ncp.service_with(now_us(), host, port, platform, &LOG)
-        {
-            // Mode 1 (ROM download) is entered by the host through the USJ
-            // DTR/RTS lines or the board's BOOT line; both modes reboot.
-            esp_hal::system::software_reset();
-        }
-        while ncp.drive_with(port, platform, now_us).await {
-            ncp.service_with(now_us(), host, port, platform, &LOG);
-        }
-        let dropped = zigbee_runtime::host_passthrough::take_dropped();
-        if dropped != 0 {
-            ncp.note_indications_dropped(dropped);
-        }
-        if port.running() {
-            // Bounded by the 2 ms receive slice of `product::POLICY`.
-            if let Err(error) = port.step().await {
-                log::error!("stack step failed: {:?}", error);
-            }
-        } else {
-            let until = ncp
-                .next_deadline()
-                .map_or(1_000, |at| at.saturating_sub(now_us()));
-            Nap::new(until.clamp(100, 1_000)).await;
-        }
+        ncp.platform.poll_coex();
+    }
+
+    async fn request(&mut self, _ncp: &mut Loop, request: PlatformRequest) {
+        // Mode 1 (ROM download) is entered by the host through the USJ
+        // DTR/RTS lines or the board's BOOT line; both modes reboot.
+        let PlatformRequest::Reset { .. } = request;
+        esp_hal::system::software_reset();
+    }
+
+    async fn idle(&mut self, max_us: u64) {
+        Nap::new(max_us).await
     }
 }
 
@@ -630,16 +575,6 @@ impl Future for Nap {
 #[inline(never)]
 fn boot_platform() -> (EspPlatform, BootOutcome) {
     product::platform::boot(FW_VERSION, now_ms())
-}
-
-/// The NCP in static storage (its own frame, see `boot_platform`).
-#[inline(never)]
-fn new_ncp(
-    slot: &'static mut core::mem::MaybeUninit<Ncp<LOG_RECORDS>>,
-    identity: NcpIdentity,
-    cookie: u32,
-) -> &'static mut Ncp<LOG_RECORDS> {
-    Ncp::new_into(slot, identity, cookie, now_us())
 }
 
 /// The Thread BR board's PTA lines, disabled until the host sets

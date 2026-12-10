@@ -26,12 +26,13 @@
 16384
 
 # Frames above 12 KiB must be reviewed. Ncp::new_into (inlined into the
-# example's `new_ncp` boot step) still builds the ZRHP link engine
-# (22.5 KiB) by value: boot only, beside the deeper composition.
+# shared `ncp_coordinator_app::setup::new_ncp` boot step) once built the
+# ZRHP link engine (22.5 KiB) by value: boot only, beside the deeper
+# composition.
 --max-frame
 12288
 --frame-allow
-esp32_ncp::new_ncp=23552
+ncp_coordinator_app::setup::new_ncp::<16>=23552
 
 # Task context: `main` reaches the composition steps and, through the
 # executor, the root future's polls by direct calls. Every `log!` reaches the
@@ -39,7 +40,7 @@ esp32_ncp::new_ncp=23552
 --entry
 ^main$
 --task-extra
-RingLogger as log::Log>::log$
+RingLogger(<.*>)? as log::Log>::log$
 
 # Interrupts: `_start_TrapN_trap` reserves a 64 B frame, `handle_interrupts`
 # dispatches through the vector table with interrupts re-enabled (a higher
@@ -63,6 +64,9 @@ RingLogger as log::Log>::log$
 # their budgets after the GP features; both raised to keep >= 512 B of
 # regression headroom. The stack itself is all RAM above .bss: H2 Thread-BR
 # 70 000 B usable, static worst case 36 848 B, a 33 152 B gap.
+# 2026-12-10, shared composition (ncp_coordinator_app::setup): boot
+# 32 352 B on the H2 (+256 B), serve 31 456 B (+112 B: the root future
+# carries the loop's hooks).
 --chain-budget
 boot=^esp32_ncp::compose$=33792
 # serve: +1 760 B in the root future's poll frame (2026-11-19) for the
