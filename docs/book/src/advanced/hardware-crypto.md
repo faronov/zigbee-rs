@@ -61,6 +61,7 @@ runs recorded in their platform guides.
 | nRF52840 / nRF52833 | ECB | CPU only; radio CCM block unused | ZHA |
 | ESP32-H2 / C6 / C5 | AES accelerator | CPU only | ZHA |
 | ESP32 NCP | AES accelerator | Trust Center path moved to the provider | build |
+| ESP-IDF application (`esp-idf-radio`) | ESP-IDF `esp_aes_crypt_ecb` | the driver takes the AES/SHA hardware lock per block, shared with mbedTLS (TLS); task context only | host |
 | TLSR8258 | AES-128 ECB | CPU only | ZHA |
 | BL702 (sensor, ED, router) | SEC_ENG AES | CPU only; the parent PHY delegates to the wrapped radio's engine | silicon KAT + secured ZHA join (sensor); silent reset/resume pending |
 | EFR32MG1 | CRYPTO | Gecko Bootloader may gate CRYPTO: clock restore re-runs the KAT | ZHA |

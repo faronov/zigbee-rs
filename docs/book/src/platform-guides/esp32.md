@@ -4,7 +4,9 @@ The ESP32-C5 joins later and differs in its HAL release train, board pins and
 missing sleep/temperature paths; see [ESP32-C5](#esp32-c5). The ESP32-S31
 follows the C5 pattern on a newer train and is build- and host-tested only;
 see [ESP32-S31](#esp32-s31-bring-up). Everything else on this page applies
-to all chips unless it names one.
+to all chips unless it names one. To run the stack inside an ESP-IDF
+application instead of on esp-hal, see
+[ESP-IDF radio backend](#esp-idf-radio-backend-esp-idf-radio).
 
 The ESP products share a board flash resource, product profile/storage/OTA
 implementation, and the platform-independent sleepy-sensor lifecycle.
@@ -1129,6 +1131,113 @@ access goes through the S31 PAC:
 
 The lab's `esp32s31-mac-check` binary checked these and the flash MMU entry
 of the running code on hardware.
+
+## ESP-IDF radio backend (`esp-idf-radio`)
+
+**Validation: host-tested only.** Nothing in this section has run on an
+ESP32-S31 (or any chip) yet.
+
+`esp-idf-radio` is a platform crate for running the zigbee-rs stack *inside
+an ESP-IDF (`std`) application* instead of on esp-hal: the hosted ESP32-S31
+hub (zigbee-rs-hub's S31 image), where Wi-Fi, TLS and the web UI are ESP-IDF
+and the Zigbee coordinator is zigbee-rs. It is the same split as everywhere
+else, with ESP-IDF's C driver in place of esp-radio underneath:
+
+```text
+zigbee-rs stack (NWK / APS / ZDO / BDB / ZCL, zigbee-runtime)
+        ↓
+zigbee-mac SoftMacCore (IdfSoftMac / IdfParentMac)
+        ↓
+esp-idf-radio IdfRadioPhy (RadioPhy + PlatformServices + AES)
+        ↓
+ESP-IDF v6.1.1 C API: esp_ieee802154_*, esp_aes_*, esp_fill_random, esp_timer
+```
+
+| Concern | ESP-IDF API | Notes |
+|---|---|---|
+| TX | `esp_ieee802154_transmit(frame, cca = true)` | one CCA + TX; the radio waits for the Imm-Ack (auto-ACK RX) and the driver reports it, so `type Tx = AckWaitTx` with real CCA (the esp-hal backend has none) |
+| RX | `rx_done` callback → 32-frame ring → `esp_ieee802154_receive_handle_done` | the driver keeps the receiver on (`rx_when_idle`) and auto-ACKs in hardware |
+| Address filter | `set_panid`/`set_short_address`/`set_extended_address`, `set_promiscuous` | the EUI-64 in over-the-air order, as `IeeeAddress` stores it; promiscuous mode turns auto-ACK off |
+| Frame Pending (parent) | `set_pending_mode(ENABLE)`, `add/clear_pending_addr`, `reset_pending_table` | mirror of zigbee-mac's `AckPendingTable` (64 sources); each Data Request carries its own ACK's decision (`frame_info.pending`), `POLL_ACK_REPORT = Exact` |
+| ED | `esp_ieee802154_energy_detect` + `ed_done` | windows of at most 65 535 symbols (16-bit register), highest reported, `lqi::ed_from_dbm` scale |
+| Sleep | `esp_ieee802154_sleep` / `receive` | vetoed while `macRxOnWhenIdle` or promiscuous |
+| AES | `esp_aes_setkey` + `esp_aes_crypt_ecb` | start-up KATs as the esp-hal backend (fail closed); the driver takes the AES lock per block (shared with mbedTLS/TLS), task context only |
+| Entropy | `esp_fill_random` | through zigbee-mac's RNG health test (start-up + repetition count), refused after a failure |
+| Time | `esp_timer_get_time`; optional `embassy-time` driver over an `esp_timer` one-shot (feature `time-driver`) | the PHY polls with `embassy_time::Timer`; zigbee-runtime itself needs no embassy-time |
+| Identity | `esp_read_mac(ESP_MAC_IEEE802154)` reversed | same EUI-64 as the esp-hal backend |
+
+Not supported (explicit): timed transmission (`timed-tx`'s `transmit_at`
+and GP triggered replies), software `send_ack`, acknowledged transmission
+in promiscuous mode (reported as no ACK).
+
+The crate is `no_std` and depends on no `esp-idf-*` crate: `src/sys.rs`
+declares each function and type by hand, citing the ESP-IDF v6.1.1 header
+and line it mirrors, so zigbee-rs CI never builds ESP-IDF. Host tests link
+`#[no_mangle]` fakes of the same symbols (signatures checked at compile
+time) that model the driver: callbacks after the call returns, synchronous
+TX failure, abort by `receive`, buffer return, source-match table.
+
+### Interrupt context, IRAM and PSRAM
+
+The driver calls the callbacks from its 802.15.4 interrupt, and sometimes
+synchronously inside its own calls under its spinlock. They do bounded work
+only: copy the frame into the ring and return the driver buffer, or publish
+a TX/ED result in an atomic. No logging, allocation, waker or lock. The
+async PHY methods poll those atomics (TX every 100 µs, receive every 200 µs,
+as the esp-hal backend's receive). The radio DMA reads the TX frame from a
+static buffer; a dropped transmit future aborts the transmission
+(`esp_ieee802154_receive`) before the buffer can be reused.
+
+Placement rules (checked in CI by `tools/check-idf-radio-iram.sh` on the
+S31 target's object code):
+
+- every callback is in its own `.iram1.zrs_idf_*` section (ESP-IDF's
+  `IRAM_ATTR` input section);
+- the ring, the TX/ED state and the TX frame are in `.dram1.zrs_idf_*`
+  (`DRAM_ATTR`): internal RAM, never PSRAM or flash (about 4.2 KiB);
+- the callbacks reference nothing but those statics and
+  `esp_ieee802154_receive_handle_done`: no `memcpy`, no panic path.
+
+ESP-IDF v6.1.1 allocates the 802.15.4 interrupt without
+`ESP_INTR_FLAG_IRAM`, so it is held off while the flash cache is disabled
+(flash erase/write), and `esp_ieee802154_receive_handle_done` itself is a
+flash function. The IRAM placement removes cache-miss latency and keeps the
+callbacks valid should ESP-IDF make the interrupt IRAM-safe. **Open (H4):**
+measure what a flash erase costs the radio (frames, ACKs, Frame Pending
+decisions while the interrupt is held off).
+
+### sdkconfig the application must set
+
+| Option | Value | Why |
+|---|---|---|
+| `CONFIG_IEEE802154_ENABLED` | `y` | the driver |
+| `CONFIG_IEEE802154_PENDING_TABLE_SIZE` | `64` (≥ `ACK_PENDING_SOURCES`) | default 20: the 21st sleepy child with queued data fails as a transaction overflow |
+| `CONFIG_IEEE802154_RX_BUFFER_SIZE` | default `20` | frames are copied out and returned in the callback |
+| `CONFIG_IEEE802154_TIMING_OPTIMIZATION` | `y` (default) | TX/RX/stop paths of the driver in IRAM |
+| `CONFIG_IEEE802154_MULTI_PAN_ENABLE` | `n` (default) | the PHY programs interface 0 |
+| `CONFIG_IEEE802154_CCA_MODE` / `_CCA_THRESHOLD` | defaults (ED, -75 dBm) | the CCA before every transmission |
+| `CONFIG_IEEE802154_SLEEP_ENABLE` | `n` | a coordinator keeps its receiver on |
+| `CONFIG_MBEDTLS_HARDWARE_AES` | `y` (default) | `esp_aes_*` on the accelerator |
+| `CONFIG_MBEDTLS_AES_HW_SMALL_DATA_LEN_OPTIM` | `y` (default) | single blocks in block mode, no DMA bounce buffers |
+| `CONFIG_OPENTHREAD_ENABLED`, ESP Zigbee SDK | off | `IdfRadioPhy::new` must be the radio's only owner (callbacks register only while it is disabled) |
+
+The hardware RNG gives true random numbers while the RF subsystem is on
+(ESP-IDF Programming Guide, "Random Number Generation"); `IdfRadioPhy::new`
+runs the health test after `esp_ieee802154_enable`.
+
+### Hardware gates (open)
+
+1. Raw TX/RX and Imm-Ack timing against the nRF52840 radio lab: CCA busy,
+   ACK with and without Frame Pending, no-ACK, ACK sequence filtering.
+2. Address filtering (PAN ID, short, EUI-64 byte order) and promiscuous
+   scans.
+3. ED results against a known interferer.
+4. Parent role: a sleepy child polls, Frame Pending from the source-match
+   table, per-poll marks.
+5. AES KAT and secured traffic on the chip, concurrently with TLS.
+6. Entropy health test with the RF on.
+7. Flash erase/write while receiving (H4).
+8. Long-duration coordinator stability next to Wi-Fi.
 
 ## Hardware validation
 
