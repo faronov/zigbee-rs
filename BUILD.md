@@ -210,6 +210,23 @@ the shared OTA deadline fix was already 369,184 B; the fix added 64 B without
 changing the budget or selected compiler at the time. That artificial budget
 has since been removed; physical OTA and other validation checks remain.
 
+### ESP-IDF radio backend (`esp-idf-radio`)
+
+`esp-idf-radio` is a workspace member (no ESP-IDF build involved; it
+declares the ESP-IDF v6.1.1 C API itself). Host tests run against fakes of
+that API; the target is only checked, never linked, here:
+
+```bash
+cargo test -p esp-idf-radio --locked
+cargo test -p esp-idf-radio --features time-driver,rx-rssi --locked
+cargo +nightly-2026-08-01 check -p esp-idf-radio --target riscv32imafc-unknown-none-elf --locked
+cargo +nightly-2026-08-01 clippy -p esp-idf-radio --no-deps --target riscv32imafc-unknown-none-elf --locked -- -D warnings
+tools/check-idf-radio-iram.sh +nightly-2026-08-01
+```
+
+The ESP-IDF application (zigbee-rs-hub) links it and sets the sdkconfig
+listed in the ESP32 platform guide.
+
 ## BL702 XT-ZB1
 
 ```bash
