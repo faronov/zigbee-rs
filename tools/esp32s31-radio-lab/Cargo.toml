@@ -13,13 +13,25 @@ path = "src/main.rs"
 test = false
 bench = false
 
+# zigbee-mac's ESP backend on the S31 without the Zigbee stack: AES
+# known-answer test, eFuse EUI-64, TX power range (src/bin/mac_check.rs).
+[[bin]]
+name = "esp32s31-mac-check"
+path = "src/bin/mac_check.rs"
+test = false
+bench = false
+
 # ESP32-S31 bring-up gate 2 (raw IEEE 802.15.4) on the first release train
 # with S31 802.15.4 support: esp-hal 1.2.x with esp-radio 1.0.0-beta.1 (it
-# requires `esp-hal ~1.2.0`). The 802.15.4 driver is esp-radio's own, used
-# unmodified: this lab measures the upstream driver before the local driver
-# port (README.md, "Upstream driver behaviour").
+# requires `esp-hal ~1.2.0`). The 802.15.4 driver is the local driver
+# (`[patch.crates-io]` below), as in `zigbee-mac`'s ESP backend; README.md,
+# "Why the local driver". `esp32s31-mac-check` also links `zigbee-mac`.
 [dependencies]
 radio-lab-protocol = { path = "../radio-lab-protocol" }
+zigbee-mac = { path = "../../zigbee-mac", features = ["esp32s31"] }
+log = "0.4"
+# `zigbee-mac` reads `embassy_time::Instant`; mac-check supplies the clock.
+embassy-time-driver = { version = "0.2", features = ["tick-hz-1_000_000"] }
 
 esp-hal = { version = "=1.2.3", features = ["esp32s31", "unstable"] }
 esp-radio = { version = "=1.0.0-beta.1", default-features = false, features = ["esp32s31", "ieee802154", "ieee802154-energy-detect", "ieee802154-ack-pending", "unstable"] }

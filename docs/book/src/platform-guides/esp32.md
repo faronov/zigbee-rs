@@ -915,8 +915,33 @@ These checks ran against the nRF52840 radio lab. The lab's README lists the
 results, and the problems of upstream esp-radio 1.0.0-beta.1's own driver
 that led to using the local one.
 
-The Zigbee images follow the C5 pattern: chip
-register access through the S31 PAC, then the board, product and images.
+`zigbee-mac`'s ESP backend has an `esp32s31` feature. Its chip register
+access goes through the S31 PAC:
+
+- **AES:** the S31 holds AES in a coupled reset with the digital-signature
+  block. The backend releases `HP_SYS_CLKRST.CRYPTO_CTRL0` `CRYPTO_RST_EN`
+  and `CRYPTO_DS_RST_EN` before the known-answer test, as ESP-IDF v6.1.1's
+  `aes_ll.h` does.
+- **EUI-64:** from `EFUSE.RD_MAC_SYS0/1`, as on the C5.
+- **TX power range:** from the PHY library's table.
+- **Entropy:** esp-hal 1.2.x reads the TRNG (`TRNG.CRC_SYNC_DATA`) but never
+  enables it, and the second-stage bootloader stops it before the
+  application. Every word was then the same, and `esp_entropy`'s start-up
+  test refused all keys. The backend starts the TRNG with ESP-IDF v6.1.1's
+  `rng_ll_enable()` sequence before that test. esp-hal 1.3 has its own S31
+  TRNG driver.
+
+The flash MMU of the S31 differs from the C6/H2/C5:
+
+- 1024 entries;
+- page size code 0/1/2/3 = 256/128/64/32 KiB;
+- page number in bits 0..10, `FLASH_VALID` bit 12, `FLASH_SENSITIVE` bit 13;
+- PSRAM on its own MMU (`SPI_MEM_S`).
+
+The lab's `esp32s31-mac-check` binary checked all of this on hardware. The
+product's running-image check gets an S31 decoder with the S31 product.
+
+Next: the board, product and images, following the C5 pattern.
 
 ## Hardware validation
 

@@ -323,9 +323,24 @@ const RX_POLL_INTERVAL_US: u64 = 200;
 
 // ESP-IDF v5.5.1 `hal/<chip>/ieee802154_ll.h` IEEE802154_TXPOWER_VALUE_MIN/MAX.
 #[cfg(any(feature = "esp32c6", feature = "esp32c5"))]
-const TX_POWER_RANGE: (i8, i8) = (-15, 20);
-#[cfg(not(any(feature = "esp32c6", feature = "esp32c5")))]
-const TX_POWER_RANGE: (i8, i8) = (-24, 20);
+fn tx_power_range() -> (i8, i8) {
+    (-15, 20)
+}
+#[cfg(feature = "esp32h2")]
+fn tx_power_range() -> (i8, i8) {
+    (-24, 20)
+}
+/// ESP32-S31: the PHY library's table, as ESP-IDF v6.1.1 maps the power
+/// (`vendor/esp-radio-1.0/LOCAL-PATCHES.md`, `ieee802154-s31-txpower`). A
+/// library without a table supports no setting.
+#[cfg(feature = "esp32s31")]
+fn tx_power_range() -> (i8, i8) {
+    let table = esp_radio::ieee802154::tx_power_table();
+    match (table.first(), table.last()) {
+        (Some(&min), Some(&max)) => (min, max),
+        _ => (i8::MAX, i8::MIN),
+    }
+}
 
 /// SrcID whose GPDF triggers the armed GP reply (`timed-tx`).
 #[cfg(feature = "timed-tx")]
@@ -464,7 +479,8 @@ fn rssi_compensation_db() -> i8 {
     })
 }
 
-/// ESP32-C6/C5: ESP-IDF's `IEEE802154_RSSI_COMPENSATION_VALUE` is 0.
+/// ESP32-C6/C5 (ESP-IDF v5.5.1) and ESP32-S31 (v6.1.1):
+/// `IEEE802154_RSSI_COMPENSATION_VALUE` is 0.
 #[cfg(not(feature = "esp32h2"))]
 const fn rssi_compensation_db() -> i8 {
     0
@@ -473,6 +489,8 @@ const fn rssi_compensation_db() -> i8 {
 /// The RNG's start-up test (`crate::esp_entropy`); a failure is logged
 /// here and refuses every later `fill_random`.
 fn start_entropy() -> Entropy {
+    #[cfg(feature = "esp32s31")]
+    enable_s31_trng();
     let rng = esp_hal::rng::Rng::new();
     let entropy = Entropy::start(|| rng.random());
     if let Some(failure) = entropy.failed() {
@@ -483,6 +501,70 @@ fn start_entropy() -> Entropy {
         );
     }
     entropy
+}
+
+/// ESP32-S31: start the LP TRNG that `esp_hal::rng::Rng` reads
+/// (`TRNG.CRC_SYNC_DATA`).
+///
+/// esp-hal 1.2.x reads that register but never enables the generator. The
+/// ESP-IDF second-stage bootloader enables it for its own use and disables it
+/// again before starting the application ("Disabling RNG early entropy
+/// source"). So without this, every word is the same: on hardware
+/// `crate::esp_entropy`'s start-up test failed with one value repeated, and
+/// no key could be made (fail-closed).
+///
+/// This is ESP-IDF v6.1.1 `hal/esp32s31/include/hal/rng_ll.h`
+/// `rng_ll_enable()` step by step:
+/// - bus clock, module clock, reset;
+/// - noise source and position BIT(4);
+/// - health-test cutoffs 0x1f/0x12, start-up test over 1024 samples;
+/// - health tests on, 256-bit output mode, noise CRC, sampling, start the
+///   start-up test.
+///
+/// esp-hal 1.3 has its own TRNG driver for the S31 (#6919 train); this goes
+/// when the S31 train moves there.
+#[cfg(feature = "esp32s31")]
+fn enable_s31_trng() {
+    let clock_reset = esp_hal::peripherals::LP_PERI::regs();
+    let trng = esp_hal::peripherals::RNG::regs();
+    clock_reset
+        .rng_ctrl()
+        .modify(|_, w| w.lp_rng_clk_en().set_bit());
+    trng.date().modify(|_, w| w.clk_en().set_bit());
+    clock_reset
+        .rng_ctrl()
+        .modify(|_, w| w.lp_rng_rst_en().set_bit());
+    clock_reset
+        .rng_ctrl()
+        .modify(|_, w| w.lp_rng_rst_en().clear_bit());
+    // SAFETY: field values of ESP-IDF's `rng_ll_enable` for this chip.
+    trng.conf().modify(|_, w| unsafe {
+        w.noise_source_sel()
+            .bits(1 << 4)
+            .noise_pos_sel()
+            .bits(1 << 4)
+            .repetition_value_c()
+            .bits(0x1f)
+            .adpative_value_c()
+            .bits(0x12)
+    });
+    // SAFETY: as above.
+    trng.debug_conf().modify(|_, w| unsafe {
+        w.startup_test_limit()
+            .bits(1024)
+            .health_test_bypass()
+            .clear_bit()
+    });
+    trng.conf().modify(|_, w| {
+        w.random_output_mode()
+            .set_bit()
+            .noise_crc_en()
+            .set_bit()
+            .sample_enable()
+            .set_bit()
+    });
+    trng.debug_conf()
+        .modify(|_, w| w.startup_test_start().set_bit());
 }
 
 impl<'a> EspRadioPhy<'a> {
@@ -1013,8 +1095,8 @@ impl RadioPhy for EspRadioPhy<'_> {
         PhyCapabilities {
             hardware_auto_ack: true,
             hardware_address_filter: true,
-            tx_power_min: TX_POWER_RANGE.0,
-            tx_power_max: TX_POWER_RANGE.1,
+            tx_power_min: tx_power_range().0,
+            tx_power_max: tx_power_range().1,
         }
     }
 
@@ -1125,7 +1207,8 @@ impl RadioPhy for EspRadioPhy<'_> {
 
     /// esp-radio quantises the requested power to the radio's 3 dB steps.
     fn set_tx_power(&mut self, dbm: i8) -> Result<(), PhyError> {
-        if !(TX_POWER_RANGE.0..=TX_POWER_RANGE.1).contains(&dbm) {
+        let (min, max) = tx_power_range();
+        if !(min..=max).contains(&dbm) {
             return Err(PhyError::Unsupported);
         }
         self.update_config(|cfg| cfg.txpower = dbm);
@@ -1319,15 +1402,16 @@ fn apply_radio_policy(cfg: &mut Config) {
     cfg.rx_queue_size = cfg.rx_queue_size.max(RADIO_RX_QUEUE_DEPTH);
 }
 
-/// Read the factory EUI-64 from the ESP32-C6/H2/C5 eFuse, in over-the-air order.
+/// Read the factory EUI-64 from the ESP32-C6/H2/C5/S31 eFuse, in over-the-air order.
 ///
 /// Same value as ESP-IDF `esp_read_mac(ESP_MAC_IEEE802154)`: base-MAC OUI,
 /// the `MAC_EXT` bytes, then the base-MAC NIC (see `crate::esp_identity`).
 fn read_efuse_ieee() -> IeeeAddress {
     // BLOCK1 words RD_MAC_SYS_0/1 of the selected chip's PAC EFUSE register
-    // block (+0x44/+0x48 on C6, H2 and C5). Only the accessor names differ
-    // between the PACs. MAC_EXT is RD_MAC_SYS_1[31:16] on all three; the bit
-    // extraction lives in `esp_identity` (host-tested).
+    // block (+0x44/+0x48 on C6, H2 and C5; +0x50/+0x54 on the S31). Only the
+    // accessor names differ between the PACs. MAC_EXT is RD_MAC_SYS_1[31:16]
+    // on all four (S31: ESP-IDF v6.1.1 `esp_efuse_table.csv`, BLK1 bits
+    // 48..63); the bit extraction lives in `esp_identity` (host-tested).
     let efuse = esp_hal::peripherals::EFUSE::regs();
     #[cfg(feature = "esp32c6")]
     let (lo, hi) = (
@@ -1339,7 +1423,7 @@ fn read_efuse_ieee() -> IeeeAddress {
         efuse.rd_mac_sys_0().read().bits(),
         efuse.rd_mac_sys_1().read().bits(),
     );
-    #[cfg(feature = "esp32c5")]
+    #[cfg(any(feature = "esp32c5", feature = "esp32s31"))]
     let (lo, hi) = (
         efuse.rd_mac_sys0().read().bits(),
         efuse.rd_mac_sys1().read().bits(),

@@ -453,7 +453,13 @@ pub trait RadioPhy {
 
 #[cfg(all(
     feature = "timed-tx",
-    any(test, feature = "esp32c6", feature = "esp32h2", feature = "esp32c5")
+    any(
+        test,
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32c5",
+        feature = "esp32s31"
+    )
 ))]
 #[inline(always)]
 pub(crate) fn transmit_with_deadline(

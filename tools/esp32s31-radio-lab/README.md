@@ -16,6 +16,9 @@ and does not run the Zigbee stack. CI builds it, lints it and creates its
 application image. See [Validation](#validation) for what has run on
 hardware.
 
+A second binary, `esp32s31-mac-check`, checks `zigbee-mac`'s ESP backend
+(feature `esp32s31`) on the chip: see [MAC backend check](#mac-backend-check).
+
 ## Console
 
 The console is the chip's USB-Serial/JTAG port (`303a:1001`). It speaks the
@@ -110,6 +113,13 @@ built for 32 KiB MMU pages. It logs `MMU page size mismatch, configured:
 0x8000, found: 0x10000` and still boots this image. espflash 4.7.0 builds it
 for 64 KiB pages (espflash #1093).
 
+The MAC backend check is the other binary:
+
+```sh
+cargo build --release --bin esp32s31-mac-check
+espflash flash --chip esp32s31 target/riscv32imafc-unknown-none-elf/release/esp32s31-mac-check
+```
+
 **Back up the factory flash before the first write.** For example:
 `esptool read-flash 0 0x1000000 backup.bin`, then `verify-flash`.
 esptool ≥ 5.2.0 is required for the S31.
@@ -145,6 +155,31 @@ Upstream driver (first lab version, #82, 2026-12-09):
 | S31 TX → sniffer | 20/20 FCS OK. |
 | HW auto-ACK | 30/30 (data SFD → ACK SFD median 851 µs, about 243 µs turnaround); 0/10 for another short address. |
 | ED during auto-ACK traffic | No error once the ED path went through an idle driver. |
+
+### MAC backend check
+
+`esp32s31-mac-check` (`src/bin/mac_check.rs`) prints one `mac-check:` line
+per item and `mac-check-done: pass: N fail: M`. It checks:
+
+| Item | What it proves |
+|---|---|
+| `rng_words` | `EspRadioPhy::new` enabled the TRNG and `esp_entropy`'s start-up test passed; four words differ. |
+| `aes_kat` | Hardware AES known-answer test, after the S31 coupled-reset release (`HP_SYS_CLKRST.CRYPTO_CTRL0`). |
+| `tx_power_range` | `RadioPhy::capabilities` reports the PHY library's table range. |
+| `rssi_compensation_db` | 0, as ESP-IDF v6.1.1's S31 `ieee802154_ll.h`. |
+| `mac_ext` | The eFuse words the EUI-64 comes from (`EFUSE.RD_MAC_SYS0/1`) are programmed. |
+| `flash_mmu` | The SPI0 flash MMU entry of the running code is valid, not encrypted, and maps the application at 0x10000. |
+| `soft_mac` | `into_soft_mac` read the EUI-64 and built the MAC. |
+
+Result, 2026-12-09: 7/7, on four resets. Page code 2 (64 KiB pages), raw
+entry 0x1001 (page 1 + `FLASH_VALID`). The TRNG words differed on every
+reset.
+
+Before the TRNG enable, the start-up test failed: every word was the same.
+esp-hal 1.2.3 reads `TRNG.CRC_SYNC_DATA` but never starts the generator, and
+the second-stage bootloader stops it before the application starts
+(`Disabling RNG early entropy source`). `zigbee-mac` now starts it with
+ESP-IDF v6.1.1's `rng_ll_enable()` sequence.
 
 **Not covered:**
 - RSSI calibration.

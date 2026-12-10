@@ -69,6 +69,7 @@ const AES_WAIT_LIMIT: u32 = 100_000;
 /// the former fixed-address implementation.
 struct EspAesRegisters;
 
+#[cfg(not(feature = "esp32s31"))]
 fn release_aes_coupled_reset() {
     // ESP-IDF's C6/H2/C5 `aes_ll_reset_register()` clears the Digital Signature
     // reset after resetting AES: the two blocks share reset logic, and AES can
@@ -79,6 +80,18 @@ fn release_aes_coupled_reset() {
     esp_hal::peripherals::SYSTEM::regs()
         .ds_conf()
         .modify(|_, w| w.ds_rst_en().clear_bit());
+}
+
+/// ESP32-S31: ESP-IDF v6.1.1 `esp_hal_security/esp32s31/include/hal/aes_ll.h`
+/// `aes_ll_reset_register()` releases the parent crypto and the Digital
+/// Signature resets in `HP_SYS_CLKRST.CRYPTO_CTRL0` after the AES reset,
+/// "otherwise AES is held in reset". esp-hal's AES clock guard only toggles
+/// `crypto_aes_rst_en`.
+#[cfg(feature = "esp32s31")]
+fn release_aes_coupled_reset() {
+    esp_hal::peripherals::HP_SYS_CLKRST::regs()
+        .crypto_ctrl0()
+        .modify(|_, w| w.crypto_rst_en().clear_bit().crypto_ds_rst_en().clear_bit());
 }
 
 impl EspAesRegisters {
