@@ -13,6 +13,9 @@
 //!   storage from the product's MAC and stores ([`setup::CoordinatorParts`]).
 //! * [`serve`] — the NCP loop ([`serve::NcpLoop`]) with platform hooks
 //!   ([`serve::NcpHooks`]) and the clock ([`serve::NcpClock`]).
+//! * [`status`] — the NCP status for an indicator ([`status::NcpStatus`]:
+//!   host session, network, permit join; radio activity), opted into
+//!   through [`serve::NcpHooks`].
 //! * [`log_ring::LogRing`] — UTF-8 records for the LOG endpoint.
 //! * [`child_poll`] — `EVT_CHILD_POLL` rate limiting (per child and
 //!   globally).
@@ -56,6 +59,7 @@ pub mod retry;
 pub mod route_record;
 pub mod serve;
 pub mod setup;
+pub mod status;
 pub mod tables;
 pub mod tc;
 pub mod transport;
@@ -65,4 +69,5 @@ pub use ncp::{Ncp, NcpIdentity, PlatformRequest};
 pub use platform::{NcpPlatform, NoPlatform};
 pub use port::CoordinatorPort;
 pub use serve::{NcpClock, NcpHooks, NcpLoop};
+pub use status::NcpStatus;
 pub use transport::HostTransport;

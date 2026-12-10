@@ -4,12 +4,16 @@
 //! green P1.09, blue P0.12. SW1 is active low on P1.06 with a pull-up and is
 //! available to the application after the bootloader transfers control. The
 //! side RESET button drives nRESET (P0.18) and enters the resident bootloader.
+//! (Nordic nRF52840 Dongle (PCA10059) User Guide, "Buttons and LEDs"; the
+//! nRF5 SDK `pca10059.h` board header.)
 
 #![no_std]
 
 use embassy_nrf::{gpio, peripherals};
 
 pub const STATUS_LED_ACTIVE_LOW: bool = true;
+/// Every LED2 channel is active low as well.
+pub const LED2_ACTIVE_LOW: bool = true;
 pub const HAS_USER_BUTTON: bool = true;
 pub const BUTTON_ACTIVE_LOW: bool = true;
 

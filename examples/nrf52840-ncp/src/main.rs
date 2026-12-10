@@ -21,7 +21,9 @@
 //! (`product::fatal`), so the next `EVT_NCP_READY` reports `reset_reason`
 //! 6. `SYS_RESET` mode 1 reboots into the board's resident bootloader when
 //! it has a software entry (`product::system`). `FW_*` is not built in:
-//! images are installed by J-Link (DK), UF2 or nRF5 SDK DFU (dongles).
+//! images are installed by J-Link (DK), UF2 or nRF5 SDK DFU (dongles). On the
+//! PCA10059 the LEDs show the NCP status and radio activity
+//! (`product::status_led`; not yet seen on hardware).
 
 #![no_std]
 #![no_main]
@@ -200,6 +202,7 @@ fn radio_counters() -> RadioCounters {
         tx_started: counters.tx_frames.wrapping_add(counters.tx_busy),
         tx_no_ack: counters.tx_no_ack,
         frame_pending_acks: counters.acks_frame_pending,
+        frames: counters.rx_frames.wrapping_add(counters.tx_frames),
     }
 }
 
@@ -350,8 +353,12 @@ async fn main(spawner: Spawner) {
             stack.size
         );
     }
+    #[cfg(feature = "pca10059")]
+    let leds = product::status_led::StatusLeds::new(p.P0_06, p.P0_08, p.P1_09, p.P0_12);
+    #[cfg(not(feature = "pca10059"))]
+    let leds = product::status_led::StatusLeds;
     match NcpLoop::new(ncp, host, port, &mut platform, &LOG)
-        .run(&mut Hooks)
+        .run(&mut Hooks { leds })
         .await {}
 }
 
@@ -488,12 +495,31 @@ fn radio_mac(mut phy: Phy) -> CoordinatorMac<Mac> {
 }
 
 /// The chip side of the NCP loop: the reset (the watchdog is fed by its
-/// own task).
-struct Hooks;
+/// own task) and the board's status light (`product::status_led`).
+struct Hooks {
+    leds: product::status_led::StatusLeds,
+}
 
 impl<'r> NcpHooks<Loop<'r>> for Hooks {
     /// The chip resets instead of stopping the loop.
     type Stop = Infallible;
+
+    const STATUS: bool = product::status_led::ENABLED;
+
+    fn poll(&mut self, _ncp: &mut Loop<'r>) -> ControlFlow<Infallible> {
+        if product::status_led::ENABLED {
+            self.leds.render(Clock::now_ms());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn status(&mut self, status: ncp_coordinator_app::NcpStatus) {
+        self.leds.set_status(status);
+    }
+
+    fn radio_activity(&mut self) {
+        self.leds.radio_activity();
+    }
 
     async fn request(
         &mut self,

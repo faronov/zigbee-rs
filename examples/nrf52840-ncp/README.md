@@ -41,6 +41,11 @@ an application only if its settings page (`0xFF000`) marks it valid with
 its CRC-32; a DFU writes it, a probe does not. With a probe, program the
 packaged `*-probe.hex` (application + settings page), not the `.hex`.
 
+**PCA10059 LEDs** (not yet seen on hardware): LD2 red = no host session,
+blue = session without a network, green = network up, blinking white =
+joining permitted; LD1 flashes on radio frames received or transmitted
+(rate limited). See the platform guide, "Status LEDs (PCA10059)".
+
 **DK host link.** The J-Link OB VCOM corrupts host → NCP USB transfers
 longer than 64 bytes while its mass storage is enabled: write at most 64
 bytes per transfer (`tools/zrhp-host --write-chunk 64`; zigbee-rs-hub 0.5.0

@@ -91,6 +91,26 @@ event loop's hooks; the rest is here.
   `ControlFlow<Self::Stop>`: `Break(stop)` ends `run` with `stop`. The NCP
   images reset the chip in `request` and set `Stop = Infallible`, so their
   `run` never returns (`match ….run(&mut hooks).await {}`).
+* Status indication (`status`, opt-in): a product with a status light sets
+  `NcpHooks::STATUS = true`; the loop then derives an `NcpStatus` after the
+  host link and the queued operations of every pass and calls
+  `NcpHooks::status(s)` when it changes (and at the first pass), and
+  `NcpHooks::radio_activity()` in each pass in which the platform's frame
+  counter `NcpPlatform::radio_frames()` (RX + TX since boot) moved. The
+  status comes from state the NCP already keeps: `NoHost` without a ZRHP
+  session (`Ncp::host_ready`: link established and `SYS_NEGOTIATE`d; a
+  keepalive timeout or a host reset ends it), `HostNoNetwork` with a
+  session and no running network (`CoordinatorPort::state`), `NetworkUp`,
+  and `PermitJoin` while `permit_join_remaining_s() != 0` (overrides
+  `NetworkUp`). `NcpLoop::status()` reads it directly. Both calls run in the
+  loop's task and must not block; render time-based patterns from `poll`.
+  `NcpStatus::rgb(now_ms)` (red / blue / green / white blinking 250 ms) and
+  `ActivityFlash` (25 ms flash per trigger, at least 40 ms dark between
+  flashes, so a burst flickers) are the patterns, host-tested. Every
+  method has a no-op default and `STATUS` defaults to `false`: an image
+  without a light derives nothing and reads no counter. Used by the
+  nRF52840 PCA10059 image (`products/nrf52840-ncp` `status_led`; not yet
+  seen on hardware).
 * `RingLogger<N, K>` — the `log` sink for the LOG endpoint's ring.
 
 ```rust,ignore

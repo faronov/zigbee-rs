@@ -9,6 +9,12 @@
 //! [`PlatformRequest`] (reboot), and how to idle (timer, wait for an
 //! interrupt, sleep a thread). [`NcpClock`] is the monotonic time base.
 //!
+//! Status indication: a product with a status light sets
+//! [`NcpHooks::STATUS`]; the loop then derives the [`NcpStatus`] after the
+//! host link and the queued operations of every pass and reports changes
+//! ([`NcpHooks::status`]) and radio activity ([`NcpHooks::radio_activity`],
+//! from [`NcpPlatform::radio_frames`]). Without it the loop reads nothing.
+//!
 //! Stopping: a hook ends the loop by returning
 //! `ControlFlow::Break(stop)`, and [`NcpLoop::run`] returns `stop`. The NCP
 //! images reset the chip inside the hook instead (their
@@ -28,6 +34,8 @@ use core::ops::ControlFlow;
 use crate::log_ring::LogRing;
 use crate::ncp::{Ncp, PlatformRequest};
 use crate::platform::NcpPlatform;
+use crate::port::CoordinatorPort;
+use crate::status::NcpStatus;
 use crate::tc::{TcApp, TcPort};
 use crate::transport::HostTransport;
 
@@ -69,6 +77,22 @@ pub trait NcpHooks<L> {
     /// a link deadline is due). Returning early (on any interrupt) is fine;
     /// the transport is polled again at once.
     async fn idle(&mut self, max_us: u64);
+
+    /// Whether this product shows the NCP status ([`Self::status`],
+    /// [`Self::radio_activity`]). `false` (default): the loop derives no
+    /// status and reads no radio counter.
+    const STATUS: bool = false;
+
+    /// The NCP status changed (also reported at the first pass). Called
+    /// from the loop, after the host link and the queued operations of a
+    /// pass; must not block. Render time-based patterns (a blink) from
+    /// [`Self::poll`]. Default: nothing.
+    fn status(&mut self, _status: NcpStatus) {}
+
+    /// The platform's radio frame counter ([`NcpPlatform::radio_frames`])
+    /// moved since the last pass: at least one frame was received or
+    /// transmitted. Same context as [`Self::status`]. Default: nothing.
+    fn radio_activity(&mut self) {}
 }
 
 /// The body of [`NcpLoop::pass`], shared with [`NcpLoop::run`]; a hook's
@@ -91,6 +115,9 @@ macro_rules! pass {
             // A request that becomes due here is handed out again at the
             // next pass's service.
             let _ = $loop.service();
+        }
+        if H::STATUS {
+            $loop.indicate($hooks);
         }
         let dropped = zigbee_runtime::host_passthrough::take_dropped();
         if dropped != 0 {
@@ -118,6 +145,10 @@ pub struct NcpLoop<'r, const LOG_N: usize, T, A: TcApp, P, K> {
     pub port: &'r mut TcPort<A>,
     pub platform: &'r mut P,
     pub log: &'r LogRing<LOG_N>,
+    /// Last status reported to [`NcpHooks::status`].
+    status: Option<NcpStatus>,
+    /// [`NcpPlatform::radio_frames`] at the last pass.
+    radio_frames: Option<u32>,
     clock: PhantomData<fn() -> K>,
 }
 
@@ -141,7 +172,34 @@ where
             port,
             platform,
             log,
+            status: None,
+            radio_frames: None,
             clock: PhantomData,
+        }
+    }
+
+    /// The status the NCP is in now (see [`crate::status`]).
+    pub fn status(&self) -> NcpStatus {
+        NcpStatus::derive(
+            self.ncp.host_ready(),
+            self.port.state(),
+            self.port.permit_join_remaining_s(),
+        )
+    }
+
+    /// Report a status change and radio activity to `hooks`
+    /// ([`NcpHooks::STATUS`]).
+    fn indicate<H: NcpHooks<Self>>(&mut self, hooks: &mut H) {
+        let status = self.status();
+        if self.status != Some(status) {
+            self.status = Some(status);
+            hooks.status(status);
+        }
+        if let Some(frames) = self.platform.radio_frames() {
+            if self.radio_frames.is_some_and(|seen| seen != frames) {
+                hooks.radio_activity();
+            }
+            self.radio_frames = Some(frames);
         }
     }
 
