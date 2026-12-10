@@ -5,10 +5,12 @@
 //!
 //! Brings up the HFXO, the SYSRTC time base and the host USART
 //! (`products/efr32mg24` transport policy), the radio as a parent MAC
-//! with PAN-coordinator support, the product's NV journals and the Trust
-//! Center coordinator with the Green Power combo, then runs the NCP loop:
-//! service the host link, run queued stack operations, step the stack once
-//! the host has started it (`NWK_INIT`/`NWK_FORM`).
+//! with PAN-coordinator support and the product's NV journals, composes the
+//! Trust Center coordinator with the Green Power combo from them
+//! (`ncp_coordinator_app::setup`), then runs the NCP loop
+//! (`ncp_coordinator_app::serve`): service the host link, run queued stack
+//! operations, step the stack once the host has started it
+//! (`NWK_INIT`/`NWK_FORM`).
 //!
 //! The UART carries only ZRHP: logs go to the ZRHP LOG endpoint. A panic,
 //! a HardFault or a poisoned Secure Engine (the TRNG, the NCP's only
@@ -33,54 +35,38 @@
 // The NCP service and Trust Center step futures nest deeply.
 #![recursion_limit = "256"]
 
+use core::mem::MaybeUninit;
+
 use efr32mg24_product as product;
 use efr32s2_hal::reset::take_reset_cause;
 use embassy_executor::Spawner;
 use embassy_time::{Instant, Timer};
-use ncp_coordinator_app::log_ring::level_code;
-use ncp_coordinator_app::tc::TcPort;
-use ncp_coordinator_app::{LogRing, Ncp, NcpIdentity, PlatformRequest};
+use ncp_coordinator_app::setup::{
+    self, CoordinatorConfig, CoordinatorMac, CoordinatorParts, CoordinatorSlots, CoordinatorStores,
+};
+use ncp_coordinator_app::{
+    LogRing, NcpClock, NcpHooks, NcpIdentity, NcpLoop, PlatformRequest, RingLogger,
+};
 use product::board::resources::BoardResources;
 use product::fatal::Fatal;
+use product::platform::Mg24Platform;
 use product::stores::{self, Opened};
 use product::transport::Host;
-use router_app::{
-    NoDiagnostics, NoStatus, NoSupervisor, PersistentApsTables, PersistentChildren, RouterParts,
-    TrustCenterCoordinatorApp,
-};
+use router_app::PersistentApsTables;
 use static_cell::StaticCell;
-use zigbee_aps::PROFILE_HOME_AUTOMATION;
 use zigbee_mac::efr32s2::{Efr32s2RadioPhy, Efr32s2RouterMac};
 use zigbee_runtime::ZigbeeDevice;
-use zigbee_runtime::node::ZigbeeNode;
-use zigbee_runtime::power::PowerMode;
-use zigbee_runtime::profile::{ApplicationProfile, DeviceProfile, RangeExtender};
 use zigbee_runtime::role::Router;
-use zigbee_types::ChannelMask;
-use zigbee_zcl::DeviceId;
-use zigbee_zcl::clusters::basic::PowerSource;
 
 #[allow(unused_imports)]
 use efr32s2_hal::vectors::__INTERRUPTS;
 
 type Mac = Efr32s2RouterMac<{ product::TX_POWER_DBM }>;
-type Profile = DeviceProfile<RangeExtender>;
-type App = TrustCenterCoordinatorApp<
-    'static,
-    Mac,
-    stores::SecurityStore,
-    Profile,
-    stores::ChildStore,
-    stores::TrustCenterStore,
-    NoStatus,
-    NoSupervisor,
-    NoDiagnostics,
-    router_app::NoObserver,
-    PersistentApsTables<stores::ApsTableStore>,
->;
 /// The app lives in its own static storage, constructed in place; the port
 /// only borrows it.
-type Port = TcPort<&'static mut App>;
+type App = setup::AppOf<'static, Parts>;
+type Port = setup::PortOf<'static, Parts>;
+type Loop<'r> = NcpLoop<'r, LOG_RECORDS, Host, &'static mut App, Mg24Platform, Clock>;
 
 /// ZRHP build record: `tools/efr32-gbl` patches the build ID into the
 /// packaged image and its GBL metadata (spec 7.9, Gecko bootloader path).
@@ -91,29 +77,26 @@ static BUILD_INFO: product::gecko::BuildInfo =
 
 const LOG_RECORDS: usize = 16;
 static LOG: LogRing<LOG_RECORDS> = LogRing::new();
+static LOGGER: RingLogger<LOG_RECORDS, Clock> = RingLogger::new(&LOG);
 /// How long a fatal fault is served to the host before the reset.
 const FATAL_REPORT_MS: u64 = 100;
 
-struct RingLogger;
+const CONFIG: CoordinatorConfig = CoordinatorConfig {
+    manufacturer: product::MANUFACTURER,
+    model: product::MODEL,
+    policy: &product::POLICY,
+};
 
-impl log::Log for RingLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        level_code(metadata.level()) <= LOG.level()
+/// The embassy time base (SYSRTC).
+struct Clock;
+
+impl NcpClock for Clock {
+    fn now_us() -> u64 {
+        Instant::now().as_micros()
     }
-    fn log(&self, record: &log::Record<'_>) {
-        LOG.push(clock_ms(), level_code(record.level()), *record.args());
+    fn now_ms() -> u32 {
+        Instant::now().as_millis() as u32
     }
-    fn flush(&self) {}
-}
-
-static LOGGER: RingLogger = RingLogger;
-
-fn clock_ms() -> u32 {
-    Instant::now().as_millis() as u32
-}
-
-fn now_us() -> u64 {
-    Instant::now().as_micros()
 }
 
 /// Stop: interrupts masked, the host sees no further frames. Used only for
@@ -206,7 +189,22 @@ async fn main(_spawner: Spawner) {
         ieee_factory[3],
     ]) ^ efr32s2_hal::delay::cycles()
         ^ efr32s2_hal::rtcc::now().rotate_left(16);
-    let (port, opened, mut identity) = compose(radio, flash);
+    // The parts are scoped to the composition: they never live in the main
+    // task's future.
+    let (port, opened, mut identity) = {
+        let mut parts = Parts {
+            radio: Some(radio),
+            flash: Some(flash),
+            stores: None,
+            identity: None,
+            opened: Opened::Existing,
+        };
+        let port = compose(&mut parts);
+        let Some(identity) = parts.identity.take() else {
+            halt()
+        };
+        (port, parts.opened, identity)
+    };
     // Session cookie (spec 5.5): the boot counter in the identity window
     // makes it change at every boot.
     let boot = ncp_coordinator_app::boot::draw(&mut identity, entropy);
@@ -230,18 +228,15 @@ async fn main(_spawner: Spawner) {
         Opened::RoleChanged => log::warn!("journal of another role: keys cleared"),
     }
     let ncp_identity = NcpIdentity {
-        fw_version: env!("CARGO_PKG_VERSION"),
         build_id: BUILD_INFO.build_id(),
-        chip: product::CHIP,
-        chip_rev: 0,
         flash_size: product::layout::FLASH_SIZE,
-        board: product::BOARD_NAME,
-        product: product::PRODUCT_NAME,
         reset_reason: product::fatal::zrhp_reset_reason(cause, previous),
-        key_export: true,
-        max_children: zigbee_runtime::child_store::MAX_PERSISTED_CHILDREN as u32,
-        max_tc_devices: zigbee_bdb::trust_center::MAX_TRUST_CENTER_DEVICES as u32,
-        stack_allowed: true,
+        ..NcpIdentity::coordinator(
+            env!("CARGO_PKG_VERSION"),
+            product::CHIP,
+            product::BOARD_NAME,
+            product::PRODUCT_NAME,
+        )
     };
     log::info!(
         "{} {} on {} ({:?}), boot {}",
@@ -263,160 +258,170 @@ async fn main(_spawner: Spawner) {
         u64::from_le_bytes(ieee_factory),
         eui_source
     );
-    static NCP: StaticCell<Ncp<LOG_RECORDS>> = StaticCell::new();
-    static PORT: StaticCell<Port> = StaticCell::new();
-    let ncp = new_ncp(NCP.uninit(), ncp_identity, cookie);
-    run(ncp, host, PORT.init(port)).await
+    static NCP: StaticCell<ncp_coordinator_app::Ncp<LOG_RECORDS>> = StaticCell::new();
+    let ncp = setup::new_ncp(NCP.uninit(), ncp_identity, cookie, Clock::now_us());
+    let mut platform = Mg24Platform;
+    NcpLoop::new(ncp, host, port, &mut platform, &LOG)
+        .run(&mut Hooks)
+        .await
 }
 
-/// Radio, stores, device and Trust Center coordinator in static storage.
-#[inline(never)]
-fn compose(
-    radio: efr32s2_hal::radio::RadioToken,
-    flash: efr32s2_hal::flash::Efr32s2Flash,
-) -> (Port, Opened, stores::IdentityStore) {
-    static PROFILE: StaticCell<Profile> = StaticCell::new();
-    let profile = PROFILE.init(DeviceProfile::new(
-        1,
-        PROFILE_HOME_AUTOMATION,
-        DeviceId::COMBINED_INTERFACE,
-        RangeExtender,
-    ));
-    let (device, ieee) = compose_device(radio, profile);
-    let (stores, opened) = stores::open(flash, product::ROLE_TAG).unwrap_or_else(|_| halt());
-    let stores::Stores {
-        security,
-        trust_center,
-        children,
-        green_power,
-        aps_tables,
-        identity,
-    } = stores;
-    static SECURITY: StaticCell<stores::SecurityStore> = StaticCell::new();
-    let security = SECURITY.init(security);
-    // Persisted keys/counters may never be resumed under another EUI-64.
-    if device
-        .reset_security_state_if_identity_changed(security, ieee)
-        .is_err()
-    {
-        halt()
+/// The radio and the NV journals as the coordinator's parts.
+struct Parts {
+    radio: Option<efr32s2_hal::radio::RadioToken>,
+    flash: Option<efr32s2_hal::flash::Efr32s2Flash>,
+    /// The journals other than the security journal, once opened.
+    stores: Option<JournalStores>,
+    /// The boot counter (session cookie), read after the composition.
+    identity: Option<stores::IdentityStore>,
+    /// How the product's opening policy found the NV window.
+    opened: Opened,
+}
+
+/// [`stores::Stores`] less the security and identity journals.
+struct JournalStores {
+    trust_center: stores::TrustCenterStore,
+    children: stores::ChildStore,
+    green_power: stores::GreenPowerStore,
+    aps_tables: stores::ApsTableStore,
+}
+
+/// The NV journals could not be opened.
+#[derive(Debug)]
+struct JournalError;
+
+impl CoordinatorParts<'static> for Parts {
+    type Mac = Mac;
+    type Security = stores::SecurityStore;
+    type Children = stores::ChildStore;
+    type TrustCenter = stores::TrustCenterStore;
+    type ApsTables = PersistentApsTables<stores::ApsTableStore>;
+    type GreenPower = stores::GreenPowerStore;
+    type Error = JournalError;
+
+    fn mac(&mut self) -> CoordinatorMac<Mac> {
+        let Some(radio) = self.radio.take() else {
+            halt()
+        };
+        radio_mac(radio)
     }
-    let app = compose_app(
-        ZigbeeNode::new(device, security, profile),
-        children,
-        aps_tables,
-        trust_center,
-    );
-    static GP_STORE: StaticCell<stores::GreenPowerStore> = StaticCell::new();
-    app.set_green_power_store(GP_STORE.init(green_power));
-    (TcPort::new(app, ieee, clock_ms), opened, identity)
+
+    /// Every journal of this role under the product's opening policy; the
+    /// security journal goes to its slot, the others wait in `stores`.
+    fn open_security(
+        &mut self,
+        slot: &'static mut MaybeUninit<stores::SecurityStore>,
+    ) -> Result<&'static mut stores::SecurityStore, JournalError> {
+        let flash = self.flash.take().ok_or(JournalError)?;
+        let (stores, opened) = stores::open(flash, product::ROLE_TAG).map_err(|_| JournalError)?;
+        let stores::Stores {
+            security,
+            trust_center,
+            children,
+            green_power,
+            aps_tables,
+            identity,
+        } = stores;
+        self.stores = Some(JournalStores {
+            trust_center,
+            children,
+            green_power,
+            aps_tables,
+        });
+        self.identity = Some(identity);
+        self.opened = opened;
+        Ok(slot.write(security))
+    }
+
+    fn open_stores(
+        &mut self,
+    ) -> CoordinatorStores<
+        stores::ChildStore,
+        stores::TrustCenterStore,
+        PersistentApsTables<stores::ApsTableStore>,
+        stores::GreenPowerStore,
+    > {
+        let Some(JournalStores {
+            trust_center,
+            children,
+            green_power,
+            aps_tables,
+        }) = self.stores.take()
+        else {
+            halt()
+        };
+        CoordinatorStores {
+            children,
+            trust_center,
+            aps_tables: PersistentApsTables::new(aps_tables),
+            green_power,
+        }
+    }
 }
 
-/// The coordinator device, built in place around the parent MAC, and its
-/// IEEE address.
+/// Radio, stores, device and Trust Center coordinator in static storage,
+/// each built in place in its own step of the shared composition.
 #[inline(never)]
-fn compose_device(
-    radio: efr32s2_hal::radio::RadioToken,
-    profile: &Profile,
-) -> (&'static mut ZigbeeDevice<Mac, Router>, [u8; 8]) {
+fn compose(parts: &mut Parts) -> &'static mut Port {
+    static PROFILE: StaticCell<setup::NcpProfile> = StaticCell::new();
     static DEVICE: StaticCell<ZigbeeDevice<Mac, Router>> = StaticCell::new();
-    // Fails with `Unsupported` on an xG24 board that names no crystal.
+    static SECURITY: StaticCell<stores::SecurityStore> = StaticCell::new();
+    static APP: StaticCell<App> = StaticCell::new();
+    static GP_STORE: StaticCell<stores::GreenPowerStore> = StaticCell::new();
+    static PORT: StaticCell<Port> = StaticCell::new();
+    let slots = CoordinatorSlots {
+        profile: PROFILE.uninit(),
+        device: DEVICE.uninit(),
+        security: SECURITY.uninit(),
+        app: APP.uninit(),
+        green_power: GP_STORE.uninit(),
+        port: PORT.uninit(),
+    };
+    setup::compose(slots, parts, &CONFIG, Clock::now_ms).unwrap_or_else(|_| halt())
+}
+
+/// The radio as a parent MAC, and its IEEE address. Fails on an xG24 board
+/// that names no crystal (`Unsupported`): the NCP stops.
+#[inline(never)]
+fn radio_mac(radio: efr32s2_hal::radio::RadioToken) -> CoordinatorMac<Mac> {
     let mac: Mac = Efr32s2RadioPhy::new(radio)
         .ok()
         .and_then(|phy| phy.into_parent_mac().ok())
         .unwrap_or_else(|| halt());
     let ieee = mac.pib().extended_address();
-    if ieee == [0; 8] || ieee == [0xFF; 8] {
-        halt()
-    }
-    let device = ZigbeeDevice::builder(mac)
-        .power_mode(PowerMode::AlwaysOn)
-        .manufacturer(product::MANUFACTURER)
-        .model(product::MODEL)
-        .power_source(PowerSource::MainsSinglePhase)
-        .channels(ChannelMask::ALL_2_4GHZ)
-        .endpoint(
-            profile.endpoint(),
-            profile.profile_id(),
-            profile.device_id(),
-            |endpoint| profile.configure_endpoint(endpoint),
-        )
-        .build_coordinator_into(DEVICE.uninit());
-    (device, ieee)
+    CoordinatorMac { mac, ieee }
 }
 
-/// The Trust Center coordinator app, constructed in its static storage.
-#[inline(never)]
-fn compose_app(
-    node: ZigbeeNode<'static, Mac, stores::SecurityStore, Profile, Router>,
-    children: stores::ChildStore,
-    aps_tables: stores::ApsTableStore,
-    trust_center: stores::TrustCenterStore,
-) -> &'static mut App {
-    static APP: StaticCell<App> = StaticCell::new();
-    TrustCenterCoordinatorApp::new_with_aps_tables_into(
-        APP.uninit(),
-        node,
-        PersistentChildren::new(children),
-        PersistentApsTables::new(aps_tables),
-        trust_center,
-        &product::POLICY,
-        RouterParts::new(NoStatus, NoSupervisor, NoDiagnostics),
-    )
-    .unwrap_or_else(|_| halt())
-}
+/// The chip side of the NCP loop: the Secure Engine check, the reset into
+/// the application or the Gecko bootloader.
+struct Hooks;
 
-/// The NCP in static storage (its own frame).
-#[inline(never)]
-fn new_ncp(
-    slot: &'static mut core::mem::MaybeUninit<Ncp<LOG_RECORDS>>,
-    identity: NcpIdentity,
-    cookie: u32,
-) -> &'static mut Ncp<LOG_RECORDS> {
-    Ncp::new_into(slot, identity, cookie, now_us())
-}
-
-async fn run(ncp: &mut Ncp<LOG_RECORDS>, host: &mut Host, port: &mut Port) -> ! {
-    let mut platform = product::platform::Mg24Platform;
-    loop {
-        // After every stack step: a poisoned Secure Engine never recovers
-        // without a reset, and the NCP cannot form or key a network
-        // without it.
+impl<'r> NcpHooks<Loop<'r>> for Hooks {
+    /// After every stack step: a poisoned Secure Engine never recovers
+    /// without a reset, and the NCP cannot form or key a network without
+    /// it.
+    fn poll(&mut self, ncp: &mut Loop<'r>) {
         if let Err(fatal) = product::fatal::check_platform() {
-            fatal_reset(ncp, host, port, fatal)
+            fatal_reset(ncp, fatal)
         }
-        if let Some(PlatformRequest::Reset { mode }) =
-            ncp.service_with(now_us(), host, port, &mut platform, &LOG)
-        {
-            // The response went out with the request; let it drain.
-            let drained = Instant::now();
-            while !host.tx_idle() && drained.elapsed().as_millis() < 50 {}
-            if mode == 1 {
-                // Gecko bootloader (GBL over XMODEM at 115 200).
-                efr32s2_hal::gecko_bootloader::reboot_to_bootloader();
-            }
-            efr32s2_hal::reset::system_reset();
+    }
+
+    async fn request(&mut self, ncp: &mut Loop<'r>, request: PlatformRequest) {
+        let PlatformRequest::Reset { mode } = request;
+        // The response went out with the request; let it drain.
+        let drained = Instant::now();
+        while !ncp.host.tx_idle() && drained.elapsed().as_millis() < 50 {}
+        if mode == 1 {
+            // Gecko bootloader (GBL over XMODEM at 115 200).
+            efr32s2_hal::gecko_bootloader::reboot_to_bootloader();
         }
-        while ncp.drive_with(port, &mut platform, now_us).await {
-            ncp.service_with(now_us(), host, port, &mut platform, &LOG);
-        }
-        let dropped = zigbee_runtime::host_passthrough::take_dropped();
-        if dropped != 0 {
-            ncp.note_indications_dropped(dropped);
-        }
-        if port.running() {
-            // Bounded by the 2 ms receive slice of `product::POLICY`.
-            if let Err(error) = port.step().await {
-                log::error!("stack step failed: {:?}", error);
-            }
-        } else {
-            // The USART receive interrupt does not wake this task: poll the
-            // ring at least every millisecond.
-            let until = ncp
-                .next_deadline()
-                .map_or(1_000, |at| at.saturating_sub(now_us()));
-            Timer::after_micros(until.clamp(100, 1_000)).await;
-        }
+        efr32s2_hal::reset::system_reset();
+    }
+
+    async fn idle(&mut self, max_us: u64) {
+        // The USART receive interrupt does not wake this task: poll the
+        // ring at least every millisecond.
+        Timer::after_micros(max_us).await
     }
 }
 
@@ -424,14 +429,13 @@ async fn run(ncp: &mut Ncp<LOG_RECORDS>, host: &mut Host, port: &mut Port) -> ! 
 /// window so a connected host can read it, then record it and reset.
 /// Requests that arrive in the window die with the reset.
 #[inline(never)]
-fn fatal_reset(ncp: &mut Ncp<LOG_RECORDS>, host: &mut Host, port: &mut Port, fatal: Fatal) -> ! {
+fn fatal_reset(ncp: &mut Loop<'_>, fatal: Fatal) -> ! {
     log::error!("fatal: {:?}; controlled reset", fatal);
-    let mut platform = product::platform::Mg24Platform;
     let started = Instant::now();
     while started.elapsed().as_millis() < FATAL_REPORT_MS {
-        let _ = ncp.service_with(now_us(), host, port, &mut platform, &LOG);
+        let _ = ncp.service();
     }
     let drained = Instant::now();
-    while !host.tx_idle() && drained.elapsed().as_millis() < 50 {}
+    while !ncp.host.tx_idle() && drained.elapsed().as_millis() < 50 {}
     product::fatal::reset(fatal)
 }
