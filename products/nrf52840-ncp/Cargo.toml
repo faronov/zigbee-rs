@@ -1,6 +1,6 @@
 [package]
 name = "nrf52840-ncp-product"
-version = "0.1.9"
+version = "0.1.9-rc.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "zigbee-rs ZRHP network co-processor products for nRF52840 boards (DK over the J-Link VCOM, USB dongles over CDC-ACM)"
