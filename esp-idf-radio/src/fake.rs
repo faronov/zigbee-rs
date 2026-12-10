@@ -94,6 +94,9 @@ struct State {
     calls: Vec<Call>,
     tx_script: VecDeque<TxScript>,
     tx_in_flight: Option<usize>,
+    /// A received frame whose auto-ACK is being sent (driver state
+    /// `TX_ACK`): `(psdu, rssi, configured Frame Pending)`.
+    in_tx_ack: Option<(Vec<u8>, i8, bool)>,
     ed_script: VecDeque<Option<i8>>,
     events: VecDeque<Event>,
     pending_table: Vec<(Vec<u8>, bool)>,
@@ -119,6 +122,7 @@ impl State {
             calls: Vec::new(),
             tx_script: VecDeque::new(),
             tx_in_flight: None,
+            in_tx_ack: None,
             ed_script: VecDeque::new(),
             events: VecDeque::new(),
             pending_table: Vec::new(),
@@ -305,16 +309,65 @@ pub fn advance_to_alarm() {
     crate::time_driver::test_support::fire_alarm();
 }
 
-/// A frame arrives (`psdu` = MAC bytes without FCS).
-pub fn receive_frame(mac: &[u8], rssi: i8, acked_with_fp: bool) {
+/// A frame arrives (`mac` = MAC bytes without FCS); `configured_fp` is the
+/// Frame Pending the driver configured for its auto-ACK
+/// (`frame_info.pending`).
+pub fn receive_frame(mac: &[u8], rssi: i8, configured_fp: bool) {
+    state().events.push_back(Event::Rx {
+        psdu: psdu_of(mac, rssi),
+        rssi,
+        acked_with_fp: configured_fp,
+    });
+}
+
+/// How the driver abandons an auto-ACK in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckAbort {
+    /// `IEEE802154_RX_ABORT_BY_TX_ACK_COEX_BREAK`: the coexistence arbiter
+    /// took the radio during the ACK.
+    CoexBreak,
+    /// `IEEE802154_RX_ABORT_BY_TX_ACK_TIMEOUT`.
+    AckTimeout,
+}
+
+/// A frame arrives whose auto-ACK, configured with Frame Pending
+/// `configured_fp`, the driver then abandons in its interrupt
+/// (`isr_handle_tx_ack_phase_rx_abort`): ESP-IDF v6.1.1 delivers it through
+/// `rx_done` with exactly the arguments of an acknowledged frame
+/// (`esp_ieee802154_dev.c`: `receive_done` with the same buffer and
+/// `frame_info`, whose `pending` was set before the ACK), so the model is
+/// the same event; `_reason` only names the case.
+pub fn receive_frame_ack_aborted(mac: &[u8], rssi: i8, configured_fp: bool, _reason: AckAbort) {
+    receive_frame(mac, rssi, configured_fp);
+}
+
+/// A frame arrives and its auto-ACK (Frame Pending `configured_fp`) is on
+/// the air when the PHY next calls the driver: `esp_ieee802154_energy_detect`
+/// or `_sleep` stop it (`stop_current_operation` → `stop_tx_ack`), which
+/// delivers the frame synchronously, inside that call, ACK abandoned.
+pub fn frame_in_tx_ack(mac: &[u8], rssi: i8, configured_fp: bool) {
+    state().in_tx_ack = Some((psdu_of(mac, rssi), rssi, configured_fp));
+}
+
+fn psdu_of(mac: &[u8], rssi: i8) -> Vec<u8> {
     let mut psdu = vec![mac.len() as u8 + 2];
     psdu.extend_from_slice(mac);
     psdu.extend_from_slice(&[rssi as u8, 0x7F]);
-    state().events.push_back(Event::Rx {
-        psdu,
-        rssi,
-        acked_with_fp,
-    });
+    psdu
+}
+
+/// `stop_tx_ack`: deliver the frame being acknowledged, ACK abandoned.
+fn stop_tx_ack() {
+    let (held, callbacks) = {
+        let mut state = state();
+        (state.in_tx_ack.take(), state.callbacks)
+    };
+    if let (Some((psdu, rssi, configured_fp)), Some(callbacks)) = (held, callbacks) {
+        let index = take_free_buffer(&mut state());
+        write_buffer(index, &psdu, rssi, configured_fp);
+        // SAFETY: the PHY's callback with a driver buffer.
+        unsafe { (callbacks.rx_done_cb.unwrap())(buffer_ptr(index), info_ptr(index)) };
+    }
 }
 
 /// A malformed frame with this PHR arrives.
@@ -506,6 +559,7 @@ fake!(
 );
 fake!(
     fn esp_ieee802154_sleep() -> EspErr {
+        stop_tx_ack();
         record(Call::Sleep)
     }
 );
@@ -672,6 +726,7 @@ fake!(
 );
 fake!(
     fn esp_ieee802154_energy_detect(duration: u32) -> EspErr {
+        stop_tx_ack();
         let mut state = state();
         state.calls.push(Call::EnergyDetect(duration));
         if let Some(power) = state.ed_script.pop_front().unwrap_or(Some(-90)) {

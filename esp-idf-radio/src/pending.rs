@@ -6,7 +6,7 @@
 //! `ieee802154/driver/esp_ieee802154_ack.c`). In
 //! `ESP_IEEE802154_AUTO_PENDING_ENABLE` mode, which the PHY selects at start
 //! (the driver's default, `AUTO_PENDING_DISABLE`, would set Frame Pending in
-//! every ACK to a Data Request), the bit is 1 exactly when the Data
+//! every ACK to a Data Request), the bit it configures is 1 exactly when the Data
 //! Request's source address is in the driver's table. The table holds raw
 //! over-the-air address octets (it `memcmp`s the received source field):
 //! short addresses little-endian, extended addresses as

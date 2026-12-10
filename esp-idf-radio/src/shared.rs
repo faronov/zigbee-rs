@@ -57,7 +57,8 @@ pub const RX_RING_DEPTH: usize = 32;
 const RING_MASK: u32 = RX_RING_DEPTH as u32 - 1;
 const _: () = assert!(RX_RING_DEPTH.is_power_of_two() && RX_RING_DEPTH <= 1 << 16);
 
-/// Slot flag: the driver's auto-ACK to this frame had Frame Pending set.
+/// Slot flag: the driver configured Frame Pending for its auto-ACK to this
+/// frame (its intent; the ACK may have been abandoned).
 const SLOT_ACKED_WITH_FP: u8 = 1;
 
 #[repr(C)]
@@ -252,10 +253,15 @@ impl Shared {
             unsafe {
                 let rssi = core::ptr::addr_of!((*info).rssi).read_volatile();
                 let pending = core::ptr::addr_of!((*info).pending).read_volatile();
-                // The driver sets `pending` only for frames it auto-ACKs
-                // (`isr_handle_rx_done`) and never clears it; clear it so a
-                // later frame in this driver buffer that was not ACKed does
-                // not inherit this decision.
+                // `pending` is the Frame Pending the driver configured for
+                // this frame's auto-ACK (`isr_handle_rx_done`, before the ACK
+                // is sent); the frame arrives here with it also when that
+                // ACK was abandoned (TX-ACK timeout, coexistence break,
+                // `stop_tx_ack`), so it is the driver's intent, not an
+                // on-air fact (`IdfRadioPhy`'s `POLL_ACK_REPORT`). The driver
+                // sets it only for frames it auto-ACKs and never clears it;
+                // clear it so a later frame in this driver buffer that was
+                // not ACKed does not inherit this decision.
                 core::ptr::addr_of_mut!((*info).pending).write_volatile(false);
                 (rssi, pending)
             }

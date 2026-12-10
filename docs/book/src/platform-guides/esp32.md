@@ -1138,7 +1138,8 @@ of the running code on hardware.
 `tools/esp32s31-idf-radio-lab`:
 - TX and RX against the nRF52840 radio lab;
 - hardware auto-ACK behind the address filter;
-- the per-poll Frame Pending decision;
+- the per-poll Frame Pending the driver configures (the bit on the air not
+  captured yet);
 - the ACK wait, cross-checked by the sniffer;
 - AES, the RNG and the EUI-64.
 
@@ -1166,7 +1167,7 @@ ESP-IDF v6.1.1 C API: esp_ieee802154_*, esp_aes_*, esp_fill_random, esp_timer
 | TX | `esp_ieee802154_transmit(frame, cca = true)` | one CCA + TX; the radio waits for the Imm-Ack (auto-ACK RX) and the driver reports it, so `type Tx = AckWaitTx` with real CCA (the esp-hal backend has none) |
 | RX | `rx_done` callback → 32-frame ring → `esp_ieee802154_receive_handle_done` | the driver keeps the receiver on (`rx_when_idle`) and auto-ACKs in hardware |
 | Address filter | `set_panid`/`set_short_address`/`set_extended_address`, `set_promiscuous` | the EUI-64 in over-the-air order, as `IeeeAddress` stores it; promiscuous mode turns auto-ACK off |
-| Frame Pending (parent) | `set_pending_mode(ENABLE)`, `add/clear_pending_addr`, `reset_pending_table` | mirror of zigbee-mac's `AckPendingTable` (64 sources); each Data Request carries its own ACK's decision (`frame_info.pending`), `POLL_ACK_REPORT = Exact` |
+| Frame Pending (parent) | `set_pending_mode(ENABLE)`, `add/clear_pending_addr`, `reset_pending_table` | mirror of zigbee-mac's `AckPendingTable` (64 sources); each Data Request is marked with the FP the driver configured for its ACK (`frame_info.pending`), which holds frames back; `POLL_ACK_REPORT = Unknown`, because the driver delivers a poll whose ACK it abandoned (TX-ACK timeout, coexistence break, `stop_tx_ack`) the same way |
 | ED | `esp_ieee802154_energy_detect` + `ed_done` | windows of at most 65 535 symbols (16-bit register), highest reported, `lqi::ed_from_dbm` scale |
 | Sleep | `esp_ieee802154_sleep` / `receive` | vetoed while `macRxOnWhenIdle` or promiscuous |
 | AES | `esp_aes_setkey` + `esp_aes_crypt_ecb` | start-up KATs as the esp-hal backend (fail closed); the driver takes the AES lock per block (shared with mbedTLS/TLS), task context only |

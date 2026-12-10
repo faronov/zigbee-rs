@@ -93,7 +93,7 @@ Extensions (as `tools/esp32s31-radio-lab` where it has them):
 
 | Command | What it proves |
 |---|---|
-| `filter <pan> <short>` (hex) / `filter off` | `set_address_filter`: PAN ID, short address and the **factory EUI-64** (in over-the-air order) programmed, hardware auto-ACK on. A peer's AR frames to that short address or EUI-64 are ACKed by the S31. Prints `filter: pan: .. short: .. extended: <EUI-64, display order>`. In `filter` mode each received Data Request is followed by `poll: seq: .. ack_frame_pending: 0/1`, the Frame Pending decision the driver reported for **that frame's** auto-ACK (`POLL_ACK_REPORT = Exact`). |
+| `filter <pan> <short>` (hex) / `filter off` | `set_address_filter`: PAN ID, short address and the **factory EUI-64** (in over-the-air order) programmed, hardware auto-ACK on. A peer's AR frames to that short address or EUI-64 are ACKed by the S31. Prints `filter: pan: .. short: .. extended: <EUI-64, display order>`. In `filter` mode each received Data Request is followed by `poll: seq: .. configured_frame_pending: 0/1`: the Frame Pending the driver **configured** for that frame's auto-ACK (`frame_info.pending`), its intent. ESP-IDF v6.1.1 delivers the frame the same way when it abandoned the ACK (TX-ACK timeout, coexistence break, a stop by ED/sleep), so the line does not prove the ACK went on air or carried that bit; `esp-idf-radio` reports polls as `PollAckReport::Unknown` for this reason. Only a capture of the ACK proves the bit on air. |
 | `pending <pan> <short\|eui64> on\|off`, `pending clear` | The parent role's Frame Pending source table (`set_ack_frame_pending`, `clear_ack_frame_pending`): armed sources get FP = 1 in the hardware ACK to their Data Requests (`AUTO_PENDING_ENABLE`), others FP = 0. The EUI-64 is typed most significant octet first. A full table answers `error: pending: source table full`. |
 | `ed [11..26\|all] [n]` | `energy_detect` (8 symbols = 128 µs per sample, about 1 ms apart): `ed: channel: .. samples: .. timeouts: .. min: .. mean: .. max: ..` in dBm, converted back from the IEEE 0..255 level (0.4 dB steps). `timeouts`: measurements without an ED_DONE. |
 | `info` | Chip revision and cores (`esp_chip_info`), factory EUI-64, channel, power, mode, TX power range, and the `idf_radio:` counters (`rx_frames`, `rx_ring_full`, `rx_invalid`, `handle_done_failed`, `tx_started`, `tx_done`, `tx_failed`, `tx_timeouts`, `ed_timeouts`). |
@@ -125,8 +125,9 @@ These are the hardware gates of `esp-idf-radio` (ESP32 platform guide,
 5. **Frame Pending:** S31 `filter 1234 0000`, `pending 1234 <child short> on`;
    the nRF sends a MAC Data Request (AR, PAN ID compression, source = that
    short address) to 1234/0000 with `transmit .. ack`: `acked`, and the
-   S31 prints `poll: .. ack_frame_pending: 1`; `pending .. off` → the next
-   poll prints `ack_frame_pending: 0`. The FP bit on the air needs a capture
+   S31 prints `poll: .. configured_frame_pending: 1`; `pending .. off` →
+   the next poll prints `configured_frame_pending: 0`. These are the
+   driver's intent; the FP bit on the air needs a capture
    of the ACK (a second sniffer, or the nRF's `received:` output if it
    prints the ACK).
 6. **CCA:** nRF `transmit .. repeat 1000 5` on the channel; S31
@@ -144,7 +145,7 @@ These are the hardware gates of `esp-idf-radio` (ESP32 platform guide,
 | TX | S31 `transmit` ×20 on channel 20: the nRF52840 sniffer captured 20/20 with a valid FCS. |
 | RX | nRF → S31 `receive`, 20 frames 50 ms apart per burst: 20/20 unicast and 20/20 broadcast, also after 20 s idle; overflow 0, `crc_error` 0. |
 | Filter and auto-ACK | `filter 1234 5678`: AR frames to 0x5678 20/20 `acked` by the S31; to 0x5679 0/10 (`no_ack`). |
-| Frame Pending | MAC Data Requests from 0xABCD: without a pending entry 10/10 `ack_frame_pending: 0`; with `pending 1234 abcd on` 10/10 `ack_frame_pending: 1` (the driver's per-frame decision; the FP bit on the air was not captured: the nRF was the transmitter). |
+| Frame Pending | MAC Data Requests from 0xABCD: without a pending entry 10/10 FP = 0 configured; with `pending 1234 abcd on` 10/10 FP = 1 configured (the driver's per-frame intent, printed then as `ack_frame_pending:`, now `configured_frame_pending:`; the requests were `acked`, but the FP bit on the air was not captured: the nRF was the transmitter). |
 | S31 ACK wait | MAC Data Requests to a neighbouring network's coordinator: 10/10 `acked`, `frame_pending: 0`; the sniffer saw 10 requests and 10 ACKs. |
 
 Not covered: CCA against a jammer, ED against a known interferer, long runs,

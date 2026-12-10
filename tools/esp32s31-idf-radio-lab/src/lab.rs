@@ -347,13 +347,16 @@ impl Lab {
                 time_us: now_us(),
             }
         );
-        // The auto-ACK decision the driver reported for this Data Request
-        // (`esp_ieee802154_frame_info_t::pending`).
+        // The Frame Pending the driver configured for this Data Request's
+        // auto-ACK (`esp_ieee802154_frame_info_t::pending`): its intent. The
+        // driver delivers the frame the same way when it abandoned the ACK
+        // (TX-ACK timeout, coexistence break, a stop), so this is not proof
+        // of what went on air.
         if matches!(self.mode, Mode::Filter(_))
             && zigbee_mac::ack_pending::data_request_source(mpdu).is_some()
         {
             outln!(
-                "poll: seq: {} ack_frame_pending: {}",
+                "poll: seq: {} configured_frame_pending: {}",
                 mpdu[2],
                 u8::from(!self.frame.acked_without_frame_pending())
             );

@@ -225,8 +225,10 @@ impl Drop for TxInFlight {
 ///   (`rx_when_idle`) and auto-ACKs matching frames in hardware; the
 ///   callback copies each frame into a [`crate::RX_RING_DEPTH`]-frame ring.
 /// - **Parent role**: Frame Pending of each auto-ACK from the driver's
-///   source-match table (see [`crate::ACK_PENDING_SOURCES`]); each received Data Request is
-///   marked with its ACK's decision ([`PollAckReport::Exact`]).
+///   source-match table (see [`crate::ACK_PENDING_SOURCES`]); each received
+///   Data Request is marked with the Frame Pending the driver configured for
+///   its ACK, which holds frames back but is reported as unknown
+///   ([`PollAckReport::Unknown`]: an aborted ACK is delivered the same way).
 /// - **Not supported** (explicit errors/defaults): timed transmission
 ///   (`timed-tx`'s `transmit_at`/GP triggered replies), software ACK
 ///   ([`RadioPhy::send_ack`]), acknowledged transmission in promiscuous mode
@@ -398,9 +400,12 @@ impl IdfRadioPhy {
                 {
                     received.rssi_dbm = rssi_dbm;
                 }
-                // The driver's auto-ACK decision for this exact frame
-                // (`esp_ieee802154_frame_info_t::pending`): a poll ACKed
-                // without Frame Pending must wait for the next poll.
+                // The Frame Pending the driver configured for this frame's
+                // auto-ACK (`esp_ieee802154_frame_info_t::pending`): its
+                // intent, not proof that the ACK went on air (see
+                // `POLL_ACK_REPORT`). A poll marked FP = 0 waits for the
+                // next poll, which is also right when its ACK was aborted:
+                // the child repeats an unacknowledged poll.
                 if zigbee_mac::ack_pending::data_request_source(data).is_some() {
                     received.set_acked_without_frame_pending(!acked_with_fp);
                 }
@@ -511,9 +516,23 @@ impl RadioPhy for IdfRadioPhy {
     const DEFAULT_TX_POWER_DBM: i8 = DEFAULT_TX_POWER_DBM;
     /// As the esp-hal backend: retrieve frames a parent queued by EUI-64.
     const POLL_EXTENDED_FALLBACK: bool = true;
-    /// Each received Data Request carries its own auto-ACK's Frame Pending
-    /// decision from the driver (`esp_ieee802154_frame_info_t::pending`).
-    const POLL_ACK_REPORT: PollAckReport = PollAckReport::Exact;
+    /// `Unknown`: each Data Request is marked with the Frame Pending the
+    /// driver *configured* for its auto-ACK (`frame_info.pending`, set in
+    /// `isr_handle_rx_done` before the ACK is sent), and the marks hold
+    /// frames back, but they are not reported as the ACK's value.
+    ///
+    /// ESP-IDF v6.1.1 delivers the frame through the same `rx_done`
+    /// callback, with the same `pending`, whether the ACK went out
+    /// (`isr_handle_ack_tx_done`) or was abandoned: a TX-ACK timeout or
+    /// coexistence break (`isr_handle_tx_ack_phase_rx_abort`), or
+    /// `stop_tx_ack` when `esp_ieee802154_energy_detect`, `_sleep` or
+    /// `_receive` with a pending PIB stops the radio mid-ACK. No callback
+    /// tells the two apart (`tx_sfd_done` fires on the ACK's SFD, which an
+    /// ACK broken later also sent, and carries the last TX frame, not the
+    /// ACK). So a mark can be wrong ("acknowledged with FP = 0" for a poll
+    /// that got no ACK), which excludes `MarkedClear` as well as `Exact`
+    /// (`zigbee_mac::PollAckReport`).
+    const POLL_ACK_REPORT: PollAckReport = PollAckReport::Unknown;
 
     fn poll_response_wait_us(&self) -> u32 {
         self.poll_response_wait_us
@@ -680,6 +699,9 @@ impl RadioPhy for IdfRadioPhy {
         SHARED.discard_rx();
         // SAFETY: plain driver call; no transmission is in flight.
         esp_ok(unsafe { sys::esp_ieee802154_sleep() }).map_err(|_| PhyError::Hardware)?;
+        // Stopping the radio delivers a frame whose auto-ACK was on the air
+        // (`stop_tx_ack`) from inside that call: idle reception as well.
+        SHARED.discard_rx();
         self.asleep = true;
         Ok(())
     }

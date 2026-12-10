@@ -2,11 +2,12 @@
 
 use zigbee_crypto::{Aes128Forward, ForwardAesProvider};
 use zigbee_mac::{
-    AckResult, MacError, PhyAddressFilter, PhyError, PhyRxFrame, PlatformServices, RadioPhy,
+    AckResult, MacCommandEvent, MacError, PhyAddressFilter, PhyError, PhyRxFrame, PibAttribute,
+    PibValue, PlatformServices, PollAckReport, RadioPhy,
 };
 use zigbee_types::{IeeeAddress, MacAddress, PanId, ShortAddress};
 
-use crate::fake::{self, Call, TxScript, block_on};
+use crate::fake::{self, AckAbort, Call, TxScript, block_on};
 use crate::sys;
 use crate::{IdfRadioError, IdfRadioPhy, RX_RING_DEPTH, radio_stats};
 
@@ -199,6 +200,8 @@ fn received_rssi_is_the_drivers() {
     assert_eq!(receive(&mut phy, 1_000).unwrap().rssi_dbm, -77);
 }
 
+/// The marks are the Frame Pending the driver *configured* for each
+/// frame's auto-ACK (`frame_info.pending`).
 #[test]
 fn each_data_request_carries_its_own_auto_ack_decision() {
     let _env = fake::Env::new();
@@ -221,6 +224,107 @@ fn each_data_request_carries_its_own_auto_ack_decision() {
             .unwrap()
             .acked_without_frame_pending()
     );
+}
+
+// ── aborted auto-ACKs (the driver's intent, not an on-air fact) ─────────
+
+/// ESP-IDF v6.1.1 delivers a frame whose auto-ACK was abandoned exactly as
+/// an acknowledged one, so no mark may be reported as the ACK's value.
+#[test]
+fn polls_are_reported_unknown() {
+    assert_eq!(
+        <IdfRadioPhy as RadioPhy>::POLL_ACK_REPORT,
+        PollAckReport::Unknown
+    );
+}
+
+#[test]
+fn an_ack_abandoned_in_the_interrupt_still_delivers_its_frame_with_the_intent_mark() {
+    let _env = fake::Env::new();
+    let mut phy = phy();
+    for reason in [AckAbort::CoexBreak, AckAbort::AckTimeout] {
+        for configured_fp in [true, false] {
+            fake::receive_frame_ack_aborted(&DATA_REQUEST, -50, configured_fp, reason);
+            let poll = receive(&mut phy, 1_000).unwrap();
+            assert_eq!(poll.as_slice(), DATA_REQUEST, "{reason:?}");
+            // The mark follows the configured FP (it still holds frames
+            // back for a poll configured FP = 0: the child repeats an
+            // unacknowledged poll).
+            assert_eq!(poll.acked_without_frame_pending(), !configured_fp);
+        }
+    }
+    assert_eq!(fake::buffers_in_use(), 0);
+    assert_eq!(fake::handled().len(), 4);
+}
+
+#[test]
+fn an_ack_stopped_by_energy_detect_delivers_its_frame_inside_the_call() {
+    let _env = fake::Env::new();
+    let mut phy = phy();
+    fake::frame_in_tx_ack(&DATA_REQUEST, -50, true);
+    let ed = phy.energy_detect(128);
+    assert_eq!(block_on(ed), Ok(zigbee_mac::lqi::ed_from_dbm(-90)));
+    // `stop_tx_ack` ran inside `esp_ieee802154_energy_detect`.
+    assert_eq!(radio_stats().rx_frames, 1);
+    assert_eq!(fake::buffers_in_use(), 0);
+    let poll = receive(&mut phy, 0).unwrap();
+    assert_eq!(poll.as_slice(), DATA_REQUEST);
+    assert!(!poll.acked_without_frame_pending());
+}
+
+#[test]
+fn an_ack_stopped_by_sleep_is_discarded_with_the_idle_reception() {
+    let _env = fake::Env::new();
+    let mut phy = phy();
+    phy.set_address_filter(Some(PhyAddressFilter {
+        pan_id: PanId(0x1A62),
+        short_address: ShortAddress(0),
+        extended_address: [3; 8],
+    }))
+    .unwrap();
+    fake::frame_in_tx_ack(&DATA_REQUEST, -50, false);
+    phy.sleep().unwrap();
+    assert_eq!(radio_stats().rx_frames, 1);
+    assert_eq!(fake::buffers_in_use(), 0);
+    phy.wake().unwrap();
+    assert!(receive(&mut phy, 0).is_none());
+}
+
+/// Through the parent core: the configured FP drives the hold
+/// (`acked_without_frame_pending`), the host gets no value
+/// (`ack_frame_pending: None`), for sent and abandoned ACKs alike.
+#[test]
+fn the_parent_mac_reports_auto_acked_polls_as_unknown() {
+    let _env = fake::Env::new();
+    let mut mac = phy().into_parent_mac().unwrap();
+    mac.set_pib(PibAttribute::MacPanId, PibValue::PanId(PanId(0x1A62)))
+        .unwrap();
+    mac.set_pib(
+        PibAttribute::MacShortAddress,
+        PibValue::ShortAddress(ShortAddress(0x0000)),
+    )
+    .unwrap();
+    let cases = [
+        (true, None),
+        (false, None),
+        (true, Some(AckAbort::CoexBreak)),
+        (false, Some(AckAbort::AckTimeout)),
+    ];
+    for (configured_fp, abort) in cases {
+        match abort {
+            None => fake::receive_frame(&DATA_REQUEST, -50, configured_fp),
+            Some(reason) => {
+                fake::receive_frame_ack_aborted(&DATA_REQUEST, -50, configured_fp, reason)
+            }
+        }
+        match block_on(mac.command_event(10_000)).unwrap() {
+            MacCommandEvent::DataRequest(poll) => {
+                assert_eq!(poll.acked_without_frame_pending, !configured_fp);
+                assert_eq!(poll.ack_frame_pending, None);
+            }
+            other => panic!("expected a Data Request, got {other:?}"),
+        }
+    }
 }
 
 // ── transmit ───────────────────────────────────────────────────────────
