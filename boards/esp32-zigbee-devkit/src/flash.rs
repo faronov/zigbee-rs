@@ -67,11 +67,17 @@ pub struct RawFlash {
 /// [`BUSY`] instead of a second, racing instance. The other images keep
 /// their per-view instances.
 ///
-/// The NOR methods are called by name (`read_nor`, `write_nor`, `erase`):
-/// esp-storage 0.10 also has inherent `read`/`write` methods, and its
-/// `write` erases and rewrites each whole 4 KiB sector. Method resolution
-/// prefers those over the `embedded-storage` trait methods, and a sector
-/// rewrite under a journal append would break its power-loss guarantee.
+/// **Only NOR semantics are reachable.** esp-storage 0.10 also has inherent
+/// `read`/`write` methods, and its `write` erases and rewrites each whole
+/// 4 KiB sector. Method resolution prefers inherent methods over the
+/// `embedded-storage` trait methods, so `flash.write(..)` on a
+/// `FlashStorage` silently means that sector rewrite. Under a security
+/// journal append, a rewrite would break the journal's power-loss
+/// guarantee: an interrupted erase loses every record in the sector,
+/// including the frame-counter reservations. So the instance never leaves
+/// this module: [`with`] is private, and the only public operations are
+/// [`read`], [`write`] and [`erase`], which call `read_nor`, `write_nor`
+/// and `erase` by name. Do not add a public accessor to the instance.
 #[cfg(feature = "esp32s31")]
 mod shared {
     use core::cell::UnsafeCell;
@@ -122,8 +128,25 @@ mod shared {
         STATE.store(IDLE, Ordering::Release);
     }
 
-    /// Run `operation` on the shared instance.
-    pub fn with<R>(
+    /// NOR read (`read_nor`): no sector buffer, no erase.
+    pub fn read(offset: u32, bytes: &mut [u8]) -> Result<(), FlashStorageError> {
+        with(|flash| flash.read_nor(offset, bytes))
+    }
+
+    /// NOR program (`write_nor`): bits only go from 1 to 0, nothing else in
+    /// the sector changes. Never esp-storage's inherent `write`.
+    pub fn write(offset: u32, bytes: &[u8]) -> Result<(), FlashStorageError> {
+        with(|flash| flash.write_nor(offset, bytes))
+    }
+
+    /// Sector erase of `from..to`, as `NorFlash::erase`.
+    pub fn erase(from: u32, to: u32) -> Result<(), FlashStorageError> {
+        with(|flash| flash.erase(from, to))
+    }
+
+    /// Run `operation` on the shared instance. Private: see the module
+    /// documentation.
+    fn with<R>(
         operation: impl FnOnce(&mut FlashStorage<'static>) -> Result<R, FlashStorageError>,
     ) -> Result<R, FlashStorageError> {
         init();
@@ -195,7 +218,7 @@ impl ReadNorFlash for RawFlash {
 
     fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
         #[cfg(feature = "esp32s31")]
-        return shared::with(|flash| flash.read_nor(offset, bytes));
+        return shared::read(offset, bytes);
         #[cfg(not(feature = "esp32s31"))]
         self.flash.read(offset, bytes)
     }
@@ -211,14 +234,14 @@ impl NorFlash for RawFlash {
 
     fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
         #[cfg(feature = "esp32s31")]
-        return shared::with(|flash| flash.erase(from, to));
+        return shared::erase(from, to);
         #[cfg(not(feature = "esp32s31"))]
         self.flash.erase(from, to)
     }
 
     fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
         #[cfg(feature = "esp32s31")]
-        return shared::with(|flash| flash.write_nor(offset, bytes));
+        return shared::write(offset, bytes);
         #[cfg(not(feature = "esp32s31"))]
         self.flash.write(offset, bytes)
     }

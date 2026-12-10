@@ -927,7 +927,10 @@ esp-storage 0.10 differs from 0.9 in ways that matter here:
   and its `write` erases and rewrites each whole 4 KiB sector. Method
   resolution prefers inherent methods, so the board calls the NOR methods
   by name (`read_nor`, `write_nor`, `erase`). A sector rewrite under a
-  security-journal append would break its power-loss guarantee.
+  security-journal append would break its power-loss guarantee. The S31
+  instance never leaves the board's `flash::shared` module, which exposes
+  only NOR `read`/`write`/`erase`, so no code outside it can reach the
+  inherent methods.
 - **Flash size:** it sizes every `FlashStorage` with a hardware RDID
   command when it is constructed, and documents that `new` may be called
   only once. On the S31 that RDID is valid only before the application's
