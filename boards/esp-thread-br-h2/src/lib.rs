@@ -77,13 +77,18 @@ pub const THREAD_BR_H2_UART: HostUartWiring = HostUartWiring {
     tx_gpio: 24,
     rx_gpio: 23,
     rts_cts_gpio: if cfg!(feature = "rtscts-reserved-lines") {
-        Some((4, 5))
+        Some(RESERVED_LINES_RTS_CTS)
     } else if cfg!(feature = "zbbridge-pr2") {
         Some(ZBBRIDGE_PR2_RTS_CTS)
     } else {
         None
     },
 };
+
+/// Thread BR board with the reserved 0 Ω links R19/R20 fitted
+/// (`rtscts-reserved-lines`), H2 side: RTS on GPIO4 (to S3 GPIO5), CTS on
+/// GPIO5 (from S3 GPIO4).
+pub const RESERVED_LINES_RTS_CTS: (u8, u8) = (4, 5);
 
 /// ZBBridge-PR2, H2 side: RTS on GPIO11 (to S3 GPIO16), CTS on GPIO12
 /// (from S3 GPIO15).
@@ -141,6 +146,47 @@ mod tests {
             (24, 23)
         );
         assert_eq!(THREAD_BR_H2_UART.rts_cts_gpio.is_some(), RTS_CTS_WIRED);
+    }
+
+    /// The `wiring` of a `tools/ncp-release/boards.json` entry (by its
+    /// `name`), as written there.
+    fn released_wiring(name: &str) -> Option<&'static str> {
+        let json = include_str!("../../../tools/ncp-release/boards.json");
+        let start = json.find(&format!("\"name\": \"{name}\""))?;
+        let entry = &json[start..];
+        let entry = &entry[..entry[1..].find("\"name\": ").map_or(entry.len(), |e| e + 1)];
+        let wiring = &entry[entry.find("\"wiring\": ")? + "\"wiring\": ".len()..];
+        Some(&wiring[..=wiring.find('}')?])
+    }
+
+    /// What boards.json must say for an image built with these RTS/CTS pins.
+    fn wiring(rts_cts: Option<(u8, u8)>) -> String {
+        let w = THREAD_BR_H2_UART;
+        let flow = rts_cts.map_or(String::new(), |(rts, cts)| {
+            format!(", \"rts\": {rts}, \"cts\": {cts}")
+        });
+        format!(
+            "{{\"uart\": {}, \"tx\": {}, \"rx\": {}{flow}}}",
+            w.uart, w.tx_gpio, w.rx_gpio
+        )
+    }
+
+    #[test]
+    fn the_released_boards_wiring_is_this_crates() {
+        // tools/ncp-release/boards.json's `wiring` (the H2 side, which
+        // zigbee-rs-hub checks its board definitions against): this crate's
+        // constants for the board each image is built for. Every feature
+        // set checks both entries; CI builds each.
+        assert_eq!(
+            released_wiring("h2-br"),
+            Some(wiring(Some(RESERVED_LINES_RTS_CTS)).as_str())
+        );
+        assert_eq!(
+            released_wiring("h2-pr2"),
+            Some(wiring(Some(ZBBRIDGE_PR2_RTS_CTS)).as_str())
+        );
+        // The USB-Serial-JTAG images have no UART wiring.
+        assert_eq!(released_wiring("h2-usj"), None);
     }
 
     #[test]
