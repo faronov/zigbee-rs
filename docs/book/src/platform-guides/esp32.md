@@ -1042,7 +1042,7 @@ Hardware gates still open:
 - long-duration stability, and operation next to Wi-Fi or BLE;
 - any power measurement.
 
-### ZRHP NCP (`s31-usj`, build level)
+### ZRHP NCP (`s31-usj`)
 
 `examples/esp32s31-ncp` is the C6 `c6-usj` NCP on the S31: ZRHP v1 over
 USB-Serial-JTAG, coordinator and Trust Center with the GP combo, the same
@@ -1050,8 +1050,9 @@ USB-Serial-JTAG, coordinator and Trust Center with the GP combo, the same
 `pan-coordinator`, `energy-detect`, `ncp-capacity`). It builds
 `examples/esp32-ncp/src/main.rs` (binary `esp32-ncp`, version checked equal to
 that package's) with its own lockfile on the S31 train, so the H2/C6 NCP
-lockfile and images stay as they are. **Build- and host-tested only**: it
-has not run on hardware.
+lockfile and images stay as they are. **Lab-tested on hardware** for the
+host session, network formation and resume after reset (below); no device
+has joined it yet.
 
 | item | S31 NCP |
 |---|---|
@@ -1069,11 +1070,23 @@ CI job `Build ESP32 ZRHP NCP (s31-usj)` runs the `c6-usj` checks: build and
 clippy, ota_0 fit, the layout check (`text-page.x`), no `esp_println`,
 hardware AES only, and the stack gate (`tools/esp32-ncp-stack-gate.args`).
 
-Hardware gates still open for the NCP: form a network, the hub over USJ
-(session, `SYS_*`, flow control under load), a device join with unique
-TCLK, journal persistence and reset/resume with monotonic frame counters,
-and long-run stability. `FW_*` update and trial/rollback follow once the
-S31 rollback bootloader exists.
+Lab results (2026-12-10), with `hubctl --serial` over the board's
+USB-Serial-JTAG port:
+
+| Gate | Result |
+|---|---|
+| Host session | ZRHP session up at once. `SYS_GET_INFO`: fw 0.1.9, chip 13, the board string, 16 MiB flash. The session cookie came from the TRNG (a different value after every reset). |
+| Formation | Factory-new `zbnv` (erased): formed a network on an empty channel; the coordinator was at `0x0000` and the host owned the network. |
+| Reset → resume | `SYS_RESET`: the NCP came back with the same PAN, EPID and channel from its own journal. The NWK and APS frame counters started above the previous reservation (NWK 10,241 → 11,266; limit 13,313), so none was reused. |
+| Firmware update | `FW_GET_SLOTS` → `UNSUPPORTED_COMMAND`, as designed. |
+
+Hardware gates still open for the NCP:
+- a device join with unique TCLK, and the child and route tables;
+- flow control under load;
+- long-run stability.
+
+`FW_*` update and trial/rollback follow once the S31 rollback bootloader
+exists.
 
 ### Already proven on hardware (lab tool)
 
