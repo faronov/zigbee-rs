@@ -366,11 +366,17 @@ keeps platform startup, resource construction and the loop's hooks:
    `setup::new_ncp` places the dispatcher.
 4. Run `serve::NcpLoop::run` with a `serve::NcpClock` and `serve::NcpHooks`
    (per-pass diagnostics and fault checks, the `SYS_RESET` action, how to
-   idle).
+   idle). A hook either resets the chip (the NCP images) or stops the loop.
 
 The transport is any `HostTransport`. A firmware that runs the host in
 the same image (no serial link) passes an in-memory byte pipe and runs the
-`zigbee-zrhp` host link on its other end; the protocol is unchanged.
+`zigbee-zrhp` host link on its other end; the protocol is unchanged. Its
+`SYS_RESET` restarts the NCP task rather than the chip: the hooks stop the
+loop (`ControlFlow::Break`), and `setup::compose_scoped` tears the
+composition down in reverse order (port, app, GP store, security journal,
+device with its MAC and radio, profile) so it can compose again in the
+same slots with a newly taken radio. That needs a PHY whose `Drop` releases
+the radio (`esp-idf-radio`'s `IdfRadioPhy` does).
 `apps/ncp-coordinator/tests/setup.rs` exercises that case on the host, and
 `apps/ncp-coordinator/README.md` describes the API.
 
