@@ -4,8 +4,8 @@ Mirrors products/esp32-zigbee-devkit/src/esp_image.rs, based on ESP-IDF
 v5.5.1 esp_image_format.c, bootloader_common_loader.c and C6/H2/C5 soc.h,
 and ESP-IDF v6.1.1 for the ESP32-S31 (soc.h, ext_mem_defs.h, esp_rom_caps.h).
 Both artifact sizing and Zigbee OTA packaging must use this validator. The
-Rust mirror has no ESP32-S31 map yet: it gains one with the first S31 image
-that takes OTA, together with the shared corpus (CORPUS_CHIPS in the tests).
+Rust mirror (`ChipMap`, `chip_map` in esp_image.rs) has the same maps; the
+shared corpus (CORPUS_CHIPS in the tests) checks that both agree.
 
 This is structural/integrity validation, NOT signature verification,
 anti-rollback enforcement or proof of bootability. Offline tools do not know

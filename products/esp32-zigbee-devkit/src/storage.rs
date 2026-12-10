@@ -21,10 +21,11 @@ use zigbee_runtime::security_journal::{SECURITY_JOURNAL_SECTOR_SIZE, SecuritySta
 
 use crate::migration::{MigrationError, MigrationOutcome};
 
-/// Start of the reserved Zigbee NV window: the last 8 KiB of the physical
-/// flash chip. Deliberately the same addresses used before any partition
-/// table existed, so introducing one does not move
-/// already-joined network state.
+/// Start of the reserved Zigbee NV window: the last 8 KiB of the 4 MiB
+/// partition table (the end of the physical flash chip on the 4 MiB
+/// C6/H2/C5 devkits; the 16 MiB ESP32-S31-WROOM-3 leaves the rest unused).
+/// Deliberately the same addresses used before any partition table existed,
+/// so introducing one does not move already-joined network state.
 pub const NV_OFFSET: u32 = 0x003F_E000;
 /// Size of the reserved Zigbee NV window (two 4 KiB sectors).
 pub const NV_SIZE: usize = 0x0000_2000;
@@ -35,13 +36,13 @@ const SECTOR_B: u32 = SECURITY_JOURNAL_SECTOR_SIZE as u32;
 const _: () = assert!(NV_SIZE == 2 * SECURITY_JOURNAL_SECTOR_SIZE);
 const _: () = assert!(NV_OFFSET as usize + NV_SIZE == 0x0040_0000);
 
-// On both OTA-capable builds `layout` independently mirrors these addresses
-// (it must stay host-testable, so it cannot import this `target_os = "none"`
-// module) — cross-check them here so the two cannot silently drift apart.
-#[cfg(any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+// On every chip `layout` independently mirrors these addresses (it must
+// stay host-testable, so it cannot import this `target_os = "none"` module)
+// — cross-check them here so the two cannot silently drift apart.
 const _: () = assert!(NV_OFFSET == crate::layout::NV_OFFSET);
-#[cfg(any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
 const _: () = assert!(NV_SIZE as u32 == crate::layout::NV_SIZE);
+// The window lies inside the physical flash of the selected board.
+const _: () = assert!(NV_OFFSET + NV_SIZE as u32 <= esp32_zigbee_devkit::flash::FLASH_SIZE);
 
 /// The reserved 8 KiB Zigbee NV window, bounded within the physical chip.
 pub struct SecurityFlash {

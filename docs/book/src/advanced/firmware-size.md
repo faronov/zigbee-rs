@@ -9,6 +9,32 @@ longer enforced. A larger image does not fail a build merely for exceeding a
 previous snapshot's budget. Physical Flash/RAM limits, protected partitions,
 OTA-slot bounds, stack reserves, and linker/layout checks remain mandatory.
 
+## ESP32-S31 images (2026-12-09)
+
+First build of the ESP32-S31 images (`examples/esp32s31-sensor`, esp-hal
+1.2.3 / esp-radio 1.0.0-beta.1, `nightly-2026-08-01`, local macOS build).
+Build, layout and host tests only; no hardware run. "File-backed" is
+`.trap` + `.rwtext` + `.data` + `.flash.appdesc` + `.rodata` + `.text`
+(with the `.wifi` parts) from `llvm-size -A`; the application image is
+`espflash save-image` output and includes the `.text` page padding.
+
+| image | application image | file-backed | `.text` | `.rodata` | `.data` | `.bss` |
+|---|---:|---:|---:|---:|---:|---:|
+| esp32s31-sensor (`sed`, `identify-led`) | 475,712 | 426,604 | 344,568 | 66,264 | 7,216 | 50,868 |
+| esp32s31-ed | 382,368 | 382,264 | 307,656 | 59,224 | 6,824 | 48,436 |
+| esp32s31-router (GP proxy, status LED) | 601,744 | 563,654 | 470,598 | 76,280 | 8,216 | 64,624 |
+| esp32c5-sensor, same tree, for comparison | — | 433,526 | 349,182 | 65,816 | 4,636 | 53,296 |
+| esp32c5-router, same tree, for comparison | — | 570,692 | 475,828 | 75,896 | 5,004 | 67,620 |
+
+All three fit the 2,031,616 B OTA slot. esp-hal is built at `opt-level = 2`
+(its S31 flash and sleep paths require ≥ 2); against esp-hal at `s` this
+costs the sensor `.text` +1,842 B, `.rodata` +240 B, `.rwtext` +120 B
+(image +1,840 B) and the router `.text` +1,684 B, `.rodata` +232 B,
+`.rwtext` −812 B (image +1,680 B). `text-page.x` puts `.text` on its own
+64 KiB MMU page; without it the sensor image is 426,704 B but fails the
+layout check (`.rodata` and `.text` share the page at 0x40010000), so the
+page alignment costs that image 49,008 B of flash padding, not RAM.
+
 ## Trimmed source paths (2026-12-08)
 
 Panic and `log` locations used to embed the absolute path of every source

@@ -710,7 +710,7 @@ impl OtaFlash for EspOtaFlash {
         running_image::detect()
     }
 
-    #[cfg(not(feature = "esp32c5"))]
+    #[cfg(not(any(feature = "esp32c5", feature = "esp32s31")))]
     fn image_compatibility(&mut self) -> Result<ImageCompatibility, FirmwareError> {
         use esp_hal::efuse::Efuse;
         let (major, minor) = Efuse::block_version();
@@ -721,9 +721,9 @@ impl OtaFlash for EspOtaFlash {
         })
     }
 
-    /// esp-hal 1.1 (ESP32-C5): free functions instead of `Efuse::`; same
-    /// `major * 100 + minor` encoding.
-    #[cfg(feature = "esp32c5")]
+    /// esp-hal 1.1/1.2 (ESP32-C5/S31): free functions instead of `Efuse::`;
+    /// same `major * 100 + minor` encoding.
+    #[cfg(any(feature = "esp32c5", feature = "esp32s31"))]
     fn image_compatibility(&mut self) -> Result<ImageCompatibility, FirmwareError> {
         let (major, minor) = esp_hal::efuse::block_version();
         Ok(ImageCompatibility {

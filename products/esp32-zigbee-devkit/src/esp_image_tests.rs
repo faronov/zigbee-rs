@@ -2,6 +2,15 @@ use super::*;
 use crate::layout::OTA_1_OFFSET;
 use crate::sha256::sha256;
 
+/// The address map of the chip this build is for.
+const MAP: ChipMap = match chip_map(EXPECTED_CHIP_ID) {
+    Some(map) => map,
+    None => panic!("no map for the expected chip"),
+};
+const FLASH: u32 = MAP.flash_vaddr;
+const RAM: u32 = MAP.ram.0;
+const RTC: u32 = MAP.rtc_ram.0;
+
 pub(crate) fn compatibility() -> ImageCompatibility {
     ImageCompatibility {
         chip_id: EXPECTED_CHIP_ID,
@@ -11,13 +20,15 @@ pub(crate) fn compatibility() -> ImageCompatibility {
 }
 
 /// A complete unsigned application-format fixture: mapped 256-byte EspAppDesc,
-/// mapped RISC-V code (JAL x0,0 / NOPs), segment headers, checksum padding, hash.
+/// mapped RISC-V code (JAL x0,0 / NOPs), segment headers, checksum padding, hash,
+/// at the flash window of `chip_id`'s map.
 /// Not a header plus arbitrary bytes masquerading as a successful image.
 /// Actual espflash-generated firmware is tested separately with `ESP_OTA_TEST_IMAGE`.
 pub(crate) fn application(chip_id: u16, code_len: usize) -> Vec<u8> {
     let code_len = (code_len.max(4) + 3) & !3;
     let code_offset = HEADER_SIZE + SEGMENT_HEADER_SIZE + APP_DESC_SIZE + SEGMENT_HEADER_SIZE;
-    let code_addr = 0x4200_0000 + code_offset as u32;
+    let flash = chip_map(chip_id).expect("chip map").flash_vaddr;
+    let code_addr = flash + code_offset as u32;
     let mut image = vec![0; HEADER_SIZE];
     image[0] = IMAGE_MAGIC;
     image[1] = 2;
@@ -25,7 +36,7 @@ pub(crate) fn application(chip_id: u16, code_len: usize) -> Vec<u8> {
     image[12..14].copy_from_slice(&chip_id.to_le_bytes());
     image[17..19].copy_from_slice(&u16::MAX.to_le_bytes());
     image[23] = 1;
-    image.extend_from_slice(&0x4200_0020u32.to_le_bytes());
+    image.extend_from_slice(&(flash + 0x20).to_le_bytes());
     image.extend_from_slice(&(APP_DESC_SIZE as u32).to_le_bytes());
     let mut descriptor = [0; APP_DESC_SIZE];
     descriptor[..4].copy_from_slice(&APP_DESC_MAGIC.to_le_bytes());
@@ -114,8 +125,8 @@ fn complete_application_and_all_checksum_padding_lengths() {
 #[test]
 fn accepts_idf_padding_zero_length_segments_and_sixteen_segments() {
     let mut image = append_segment(application(EXPECTED_CHIP_ID, 4), 0, &[0xFE, 0, 0, 0]);
-    image = append_segment(image, 0x4080_0000, &[0x13, 0, 0, 0]);
-    image = append_segment(image, 0x5000_0000, &[0x13, 0, 0, 0]);
+    image = append_segment(image, RAM, &[0x13, 0, 0, 0]);
+    image = append_segment(image, RTC, &[0x13, 0, 0, 0]);
     for _ in image[1]..MAX_SEGMENTS as u8 {
         image = append_segment(image, 0, &[]);
     }
@@ -125,15 +136,11 @@ fn accepts_idf_padding_zero_length_segments_and_sixteen_segments() {
 
 #[test]
 fn rejects_overlapping_loaded_segments_and_accepts_adjacent_ones() {
-    let image = append_segment(
-        application(EXPECTED_CHIP_ID, 4),
-        0x4080_0000,
-        &[0x13, 0, 0, 0],
-    );
-    let adjacent = append_segment(image.clone(), 0x4080_0004, &[0x13, 0, 0, 0]);
+    let image = append_segment(application(EXPECTED_CHIP_ID, 4), RAM, &[0x13, 0, 0, 0]);
+    let adjacent = append_segment(image.clone(), RAM + 4, &[0x13, 0, 0, 0]);
     validate(&adjacent).unwrap();
     rejects(
-        append_segment(image, 0x4080_0000, &[0x13, 0, 0, 0]),
+        append_segment(image, RAM, &[0x13, 0, 0, 0]),
         ImageError::OverlappingSegments,
     );
 }
@@ -252,7 +259,7 @@ fn rejects_missing_descriptor_bad_page_size_and_secure_version() {
 
 #[test]
 fn rejects_bad_load_entry_mapping_and_overlapping_segments() {
-    for address in [0x6000_0000u32, 0xffff_fffc, 0x4087_fffc] {
+    for address in [0x6000_0000u32, 0xffff_fffc, RAM + 0x7_fffc] {
         let mut image = application(EXPECTED_CHIP_ID, 16);
         image[288..292].copy_from_slice(&address.to_le_bytes());
         rejects(image, ImageError::LoadAddress);
@@ -261,12 +268,144 @@ fn rejects_bad_load_entry_mapping_and_overlapping_segments() {
     image[4..8].copy_from_slice(&0x4000_0000u32.to_le_bytes());
     rejects(image, ImageError::EntryAddress);
     let mut image = application(EXPECTED_CHIP_ID, 4);
-    image[24..28].copy_from_slice(&0x4200_0024u32.to_le_bytes());
+    image[24..28].copy_from_slice(&(FLASH + 0x24).to_le_bytes());
     rejects(image, ImageError::MappingAlignment);
     let mut image = application(EXPECTED_CHIP_ID, 4);
-    image[288..292].copy_from_slice(&0x4200_0020u32.to_le_bytes());
+    image[288..292].copy_from_slice(&(FLASH + 0x20).to_le_bytes());
     // Alignment is checked before overlap for mapped segments.
     rejects(image, ImageError::MappingAlignment);
+}
+
+fn validate_for(chip_id: u16, image: &[u8]) -> Result<[u8; DIGEST_SIZE], ImageReadError<()>> {
+    verify_image(
+        image.len() as u32,
+        OTA_1_OFFSET,
+        ImageCompatibility {
+            chip_id,
+            chip_revision: 0,
+            efuse_block_revision: 0,
+        },
+        |offset, out| {
+            out.copy_from_slice(&image[offset as usize..offset as usize + out.len()]);
+            Ok(())
+        },
+    )
+}
+
+/// The maps agree with `partitions/esp_app_image.py` (`CHIPS`).
+#[test]
+fn chip_maps_match_the_python_preflight() {
+    let maps = [
+        (
+            CHIP_ID_ESP32C6,
+            0x4200_0000,
+            256,
+            256,
+            (0x4080_0000, 0x4088_0000),
+        ),
+        (
+            CHIP_ID_ESP32H2,
+            0x4200_0000,
+            256,
+            256,
+            (0x4080_0000, 0x4085_0000),
+        ),
+        (
+            CHIP_ID_ESP32C5,
+            0x4200_0000,
+            256,
+            256,
+            (0x4080_0000, 0x4086_0000),
+        ),
+        (
+            CHIP_ID_ESP32S31,
+            0x4000_0000,
+            1024,
+            32768,
+            (0x2F00_0000, 0x2F08_0000),
+        ),
+    ];
+    for (chip_id, flash, entries, pages, ram) in maps {
+        let map = chip_map(chip_id).unwrap();
+        assert_eq!(
+            (
+                map.chip_id,
+                map.flash_vaddr,
+                map.mmu_entries,
+                map.flash_pages,
+                map.ram
+            ),
+            (chip_id, flash, entries, pages, ram)
+        );
+    }
+    assert_eq!(
+        chip_map(CHIP_ID_ESP32S31).unwrap().rtc_ram,
+        (0x2E00_0000, 0x2E00_8000)
+    );
+    assert_eq!(chip_map(0x0012), None);
+}
+
+/// ESP32-S31 (ESP-IDF v6.1.1): flash window 0x4000_0000 + 64 KiB x 1024
+/// entries, SRAM 0x2F00_0000..0x2F08_0000, LP RAM 0x2E00_0000..0x2E00_8000.
+/// Mirrors `test_esp32s31_map` of the Python preflight.
+#[test]
+fn esp32s31_map_bounds() {
+    let image = application(CHIP_ID_ESP32S31, 16);
+    validate_for(CHIP_ID_ESP32S31, &image).unwrap();
+    for address in [0x2F00_0000, 0x2F07_FFFC, 0x2E00_0000, 0x2E00_7FFC] {
+        let loaded = append_segment(image.clone(), address, &[0x13, 0, 0, 0]);
+        assert!(
+            validate_for(CHIP_ID_ESP32S31, &loaded).is_ok(),
+            "{address:#x}"
+        );
+    }
+    // Past the SRAM and LP RAM, between them and the flash window, and the
+    // PSRAM window. 0x4080_0000 (C6/H2/C5 RAM) is inside the S31 flash
+    // window and is checked there as a mapped segment.
+    for address in [0x2F08_0000u32, 0x2E00_8000, 0x3000_0000, 0x5000_0000] {
+        let loaded = append_segment(image.clone(), address, &[0x13, 0, 0, 0]);
+        assert_eq!(
+            validate_for(CHIP_ID_ESP32S31, &loaded),
+            Err(ImageReadError::Image(ImageError::LoadAddress)),
+            "{address:#x}"
+        );
+    }
+    // Mapped up to the end of the 64 MiB window, not past it.
+    let mut last = image.clone();
+    last[288..292].copy_from_slice(&0x43FF_0128u32.to_le_bytes());
+    last[4..8].copy_from_slice(&0x43FF_0128u32.to_le_bytes());
+    rehash(&mut last);
+    validate_for(CHIP_ID_ESP32S31, &last).unwrap();
+    let mut beyond = image.clone();
+    beyond[288..292].copy_from_slice(&0x4400_0128u32.to_le_bytes());
+    beyond[4..8].copy_from_slice(&0x4400_0128u32.to_le_bytes());
+    rehash(&mut beyond);
+    assert_eq!(
+        validate_for(CHIP_ID_ESP32S31, &beyond),
+        Err(ImageReadError::Image(ImageError::LoadAddress))
+    );
+    // A C6/H2/C5 image is not an S31 image, and the reverse.
+    assert_eq!(
+        validate_for(CHIP_ID_ESP32S31, &application(CHIP_ID_ESP32C5, 16)),
+        Err(ImageReadError::Image(ImageError::ChipMismatch {
+            found: CHIP_ID_ESP32C5
+        }))
+    );
+    assert_eq!(
+        validate_for(CHIP_ID_ESP32C5, &image),
+        Err(ImageReadError::Image(ImageError::ChipMismatch {
+            found: CHIP_ID_ESP32S31
+        }))
+    );
+    // The S31 flash window starts at 0x4000_0000: a C6-style 0x4200_0000
+    // descriptor address is mapped there too, but at another page offset.
+    let mut moved = image.clone();
+    moved[24..28].copy_from_slice(&0x4200_0024u32.to_le_bytes());
+    rehash(&mut moved);
+    assert_eq!(
+        validate_for(CHIP_ID_ESP32S31, &moved),
+        Err(ImageReadError::Image(ImageError::MappingAlignment))
+    );
 }
 
 #[test]
@@ -289,6 +428,7 @@ fn python_preflight_corpus() {
         CHIP_ID_ESP32C6 => "esp32c6",
         CHIP_ID_ESP32H2 => "esp32h2",
         CHIP_ID_ESP32C5 => "esp32c5",
+        CHIP_ID_ESP32S31 => "esp32s31",
         other => panic!("no corpus for chip ID 0x{other:04X}"),
     };
     let directory = std::path::Path::new(&root).join(chip);

@@ -1,4 +1,4 @@
-//! Product configuration for the ESP32-C6/H2/C5 Zigbee sensor firmware.
+//! Product configuration for the ESP32-C6/H2/C5/S31 Zigbee sensor firmware.
 //!
 //! Builds on the physical chip flash exposed by `esp32-zigbee-devkit` (the
 //! board crate) and owns everything that crate deliberately does not:
@@ -17,7 +17,7 @@
 //! * [`pad_isolation`] — ESP-IDF-style isolation of the GPIO pads a product
 //!   declares unused (ESP32-H2), for light-sleep current.
 //!
-//! Both supported chips own a two-slot OTA partition table and firmware
+//! Every supported chip owns a two-slot OTA partition table and firmware
 //! writer:
 //!
 //! * [`layout`] — the 4 MiB partition table these boards are flashed with.
@@ -32,9 +32,14 @@
 //! * [`firmware`] — firmware version helpers shared by the OTA and Basic
 //!   clusters.
 //!
-//! ESP32-C6, ESP32-H2 and ESP32-C5 use distinct OTA image types so a
-//! coordinator cannot offer an application image for the wrong chip. The C5
-//! has no retained light sleep here (`light-sleep` is rejected).
+//! ESP32-C6, ESP32-H2, ESP32-C5 and ESP32-S31 use distinct OTA image types so
+//! a coordinator cannot offer an application image for the wrong chip. The
+//! C5 and S31 have no retained light sleep here (`light-sleep` is rejected).
+//!
+//! The ESP32-S31 uses the same 4 MiB partition table as the other chips on
+//! its 16 MiB flash (the rest stays unused). It is dual-core; these images
+//! run on core 0 only and never start core 1 (esp-hal issue #6573: the
+//! second core faults during flash operations).
 //!
 //! Besides the sleepy sensor, the product owns two mains roles that share the
 //! same partition table and security journal (separated by [`role`] tags):
@@ -51,14 +56,24 @@
     all(feature = "esp32c6", feature = "esp32h2"),
     all(feature = "esp32c6", feature = "esp32c5"),
     all(feature = "esp32h2", feature = "esp32c5"),
+    all(feature = "esp32s31", feature = "esp32c6"),
+    all(feature = "esp32s31", feature = "esp32h2"),
+    all(feature = "esp32s31", feature = "esp32c5"),
 ))]
-compile_error!("select exactly one of the esp32c6, esp32h2 or esp32c5 features");
-#[cfg(not(any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5")))]
-compile_error!("select exactly one of the esp32c6, esp32h2 or esp32c5 features");
+compile_error!("select exactly one of the esp32c6, esp32h2, esp32c5 or esp32s31 features");
+#[cfg(not(any(
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+)))]
+compile_error!("select exactly one of the esp32c6, esp32h2, esp32c5 or esp32s31 features");
 // The retained light-sleep boundary (`sleep::LightSleep`) is a per-chip port
 // of ESP-IDF's PMU sequence; it exists for the C6 and H2 only.
 #[cfg(all(feature = "esp32c5", feature = "light-sleep"))]
 compile_error!("retained light sleep is not implemented for the ESP32-C5");
+#[cfg(all(feature = "esp32s31", feature = "light-sleep"))]
+compile_error!("retained light sleep is not implemented for the ESP32-S31");
 
 #[cfg(all(target_os = "none", feature = "anomaly-record"))]
 pub mod anomaly;
@@ -110,31 +125,76 @@ mod radio_suspend_tests;
 #[path = "../../../vendor/esp-radio/src/ieee802154/fcf.rs"]
 mod radio_fcf_tests;
 
-#[cfg(any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+#[cfg(any(
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 pub mod esp_image;
-#[cfg(any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+#[cfg(any(
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 pub mod firmware;
-#[cfg(any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+#[cfg(any(
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 pub mod layout;
-#[cfg(any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+#[cfg(any(
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 pub mod ota;
 #[cfg(all(
     feature = "sed",
-    any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5")
+    any(
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32c5",
+        feature = "esp32s31"
+    )
 ))]
 pub mod ota_boot;
 #[cfg(all(
     feature = "sed",
-    any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5")
+    any(
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32c5",
+        feature = "esp32s31"
+    )
 ))]
 pub mod ota_transport;
-#[cfg(any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+#[cfg(any(
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 pub mod otadata;
-#[cfg(any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5"))]
+#[cfg(any(
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 pub mod sha256;
 #[cfg(all(
     feature = "signed-ota",
-    any(feature = "esp32c6", feature = "esp32h2", feature = "esp32c5")
+    any(
+        feature = "esp32c6",
+        feature = "esp32h2",
+        feature = "esp32c5",
+        feature = "esp32s31"
+    )
 ))]
 pub mod signed_ota;
 
@@ -149,6 +209,8 @@ pub const MODEL: &str = "ESP32-C6-Sensor";
 pub const MODEL: &str = "ESP32-H2-Sensor";
 #[cfg(feature = "esp32c5")]
 pub const MODEL: &str = "ESP32-C5-Sensor";
+#[cfg(feature = "esp32s31")]
+pub const MODEL: &str = "ESP32-S31-Sensor";
 
 /// Model identifiers of the mains role images.
 #[cfg(feature = "esp32c6")]
@@ -163,6 +225,10 @@ pub const END_DEVICE_MODEL: &str = "ESP32-H2-ED";
 pub const ROUTER_MODEL: &str = "ESP32-C5-Router";
 #[cfg(feature = "esp32c5")]
 pub const END_DEVICE_MODEL: &str = "ESP32-C5-ED";
+#[cfg(feature = "esp32s31")]
+pub const ROUTER_MODEL: &str = "ESP32-S31-Router";
+#[cfg(feature = "esp32s31")]
+pub const END_DEVICE_MODEL: &str = "ESP32-S31-ED";
 
 /// Security-journal role tags (`SecurityStateJournal::select_role_tag`).
 ///
@@ -197,5 +263,8 @@ pub const OTA_IMAGE_TYPE: u16 = 0x0002;
 /// Image type: 0x0003 = ESP32-C5 sensor.
 #[cfg(feature = "esp32c5")]
 pub const OTA_IMAGE_TYPE: u16 = 0x0003;
+/// Image type: 0x0004 = ESP32-S31 sensor.
+#[cfg(feature = "esp32s31")]
+pub const OTA_IMAGE_TYPE: u16 = 0x0004;
 /// Hardware version reported to the OTA server.
 pub const OTA_HARDWARE_VERSION: u16 = 1;

@@ -1,18 +1,21 @@
-//! Flash layout of the 4 MiB ESP32-C6/H2 Zigbee devkit partition table.
+//! Flash layout of the 4 MiB ESP32-C6/H2/C5/S31 Zigbee devkit partition table.
 //!
 //! The single source of truth for the addresses is
 //! `partitions/esp32-4mb-ota.csv`; the constants below mirror it and the unit
 //! tests at the bottom of this file parse the CSV to prove they still agree.
 
-// `esp32_zigbee_devkit::flash` (the board crate) defines the same physical
-// chip constants, but it is `target_os = "none"`-gated so its ROM flash
-// driver dependency does not leak onto the host; this module's unit tests
-// (including the CSV round trip below) must run on the host, so the values
-// are mirrored here instead of re-exported. They are physical facts of the
-// flash chip fitted on every supported devkit and do not change per board
-// revision.
+// `esp32_zigbee_devkit::flash` (the board crate) defines the physical chip
+// constants, but it is `target_os = "none"`-gated so its ROM flash driver
+// dependency does not leak onto the host; this module's unit tests
+// (including the CSV round trip below) must run on the host, so the sector
+// and word sizes are mirrored here instead of re-exported. They are physical
+// facts of the flash fitted on every supported devkit. `FLASH_SIZE` is the
+// table's extent, which `storage` checks against the board's chip size.
 
-/// Total flash size of the supported devkits.
+/// Flash covered by the partition table: the whole chip on the 4 MiB
+/// C6/H2/C5 devkits. The ESP32-S31-WROOM-3 fits 16 MiB
+/// (`esp32_zigbee_devkit::flash::FLASH_SIZE`); this product uses the same
+/// 4 MiB table there and leaves the rest unused.
 pub const FLASH_SIZE: u32 = 0x0040_0000;
 
 /// Flash sector (erase) size.

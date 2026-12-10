@@ -25,7 +25,13 @@
 /// and PMU preparation. This is a policy floor, not a silicon timing guarantee.
 pub const MIN_SLEEP_US: u64 = 20_000;
 
-#[cfg(any(test, all(target_os = "none", not(feature = "esp32c5"))))]
+#[cfg(any(
+    test,
+    all(
+        target_os = "none",
+        not(any(feature = "esp32c5", feature = "esp32s31"))
+    )
+))]
 use accounting::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +84,13 @@ pub struct SleepReport {
     pub top_powered_down: bool,
 }
 
-#[cfg(any(test, all(target_os = "none", not(feature = "esp32c5"))))]
+#[cfg(any(
+    test,
+    all(
+        target_os = "none",
+        not(any(feature = "esp32c5", feature = "esp32s31"))
+    )
+))]
 mod accounting {
     use super::*;
 
@@ -196,14 +208,15 @@ pub use esp32h2_sleep::{Ext1Wake, PowerDown as RetainedPowerDown, SleepMode, TOP
 #[cfg(target_os = "none")]
 pub use hardware::LightSleep;
 
-/// ESP32-C5: no retained light-sleep port. `LightSleep` is uninhabited, so
-/// the shared wake path (`SensorWake`, which takes `Option<LightSleep>`)
-/// compiles and can only ever be given `None`: the CPU idles in WFI.
-#[cfg(all(target_os = "none", feature = "esp32c5"))]
+/// ESP32-C5 and ESP32-S31: no retained light-sleep port. `LightSleep` is
+/// uninhabited, so the shared wake path (`SensorWake`, which takes
+/// `Option<LightSleep>`) compiles and can only ever be given `None`: the CPU
+/// idles in WFI.
+#[cfg(all(target_os = "none", any(feature = "esp32c5", feature = "esp32s31")))]
 mod hardware {
     use super::{SleepError, SleepReport};
 
-    /// No value of this type can exist on the ESP32-C5.
+    /// No value of this type can exist on the ESP32-C5 or ESP32-S31.
     pub enum LightSleep<'d> {
         #[doc(hidden)]
         Unsupported(core::convert::Infallible, core::marker::PhantomData<&'d ()>),
@@ -228,7 +241,10 @@ mod hardware {
     }
 }
 
-#[cfg(all(target_os = "none", not(feature = "esp32c5")))]
+#[cfg(all(
+    target_os = "none",
+    not(any(feature = "esp32c5", feature = "esp32s31"))
+))]
 mod hardware {
     use super::*;
     use esp_hal::{

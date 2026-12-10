@@ -209,6 +209,7 @@ and the hardware-version range.
 | ESP32-C6 devkit sensor | `0x0001` |
 | ESP32-H2 devkit sensor | `0x0002` |
 | ESP32-C5 devkit sensor | `0x0003` |
+| ESP32-S31 devkit sensor (build-tested only) | `0x0004` |
 | ESP32-H2 thermometer (`thermometer.toml`) | `0x0012` |
 | EFR32MG22 sensor (`zrs-boot`) | `0x0022` |
 | BL702 XT-ZB1 sensor | `0x0702` |

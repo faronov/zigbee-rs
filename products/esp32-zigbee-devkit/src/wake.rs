@@ -62,7 +62,12 @@ mod hardware {
     use crate::time_driver;
     use embassy_futures::select::{Either, select};
     use embassy_time::{Duration, Instant, Timer};
-    use esp_hal::gpio::{Input, WakeConfigError, WakeEvent};
+    use esp_hal::gpio::{Input, WakeConfigError};
+    // esp-hal 1.2 (ESP32-S31) replaced `wakeup_enable`/`WakeEvent` with
+    // `WakeupConfig`; the S31 has no light sleep (`LightSleep` is
+    // uninhabited), so no sleep cycle ever arms the button there.
+    #[cfg(not(feature = "esp32s31"))]
+    use esp_hal::gpio::WakeEvent;
     use sensor_sed_app::{SleepDepth, WaitRequest, WakeController, WakeReason};
     use zigbee_mac::esp::EspSoftMac;
 
@@ -193,6 +198,7 @@ mod hardware {
                 return Ok(None);
             }
             self.button.clear_interrupt();
+            #[cfg(not(feature = "esp32s31"))]
             self.button
                 .wakeup_enable(true, WakeEvent::LowLevel)
                 .map_err(WakeError::Gpio)?;
@@ -210,7 +216,10 @@ mod hardware {
                 report.map_or(0, |r| r.missing_systimer_ticks),
             );
             self.button_seen |= self.button.is_low();
+            #[cfg(not(feature = "esp32s31"))]
             let gpio = self.button.wakeup_enable(false, WakeEvent::LowLevel);
+            #[cfg(feature = "esp32s31")]
+            let gpio = Ok::<(), WakeConfigError>(());
             self.button.clear_interrupt();
             let radio = self.mac.wake();
             // A radio that failed to wake must never be reported as the
@@ -246,6 +255,7 @@ mod hardware {
             match *error {
                 WakeError::UnsupportedDepth(depth) => encode(UNSUPPORTED_DEPTH, depth as u32),
                 WakeError::SleepNotConfigured => encode(SLEEP_NOT_CONFIGURED, 0),
+                #[cfg(not(feature = "esp32s31"))]
                 WakeError::Gpio(WakeConfigError::EdgeTriggeringNotSupported) => encode(GPIO, 1),
                 WakeError::Gpio(_) => encode(GPIO, 0),
                 WakeError::Hardware(error) => encode(HARDWARE, hardware_detail(error)),
