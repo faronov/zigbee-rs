@@ -7,10 +7,11 @@
 //!
 //! Brings up the clocks, the watchdog, the host transport
 //! (`products/nrf52840-ncp` transport policy), the interrupt-driven radio
-//! as a parent MAC with PAN-coordinator support and Nordic ECB AES, the
-//! product's NV journals and the Trust Center coordinator with the Green
-//! Power combo, then runs the NCP loop: service the host link, run queued
-//! stack operations, step the stack once the host has started it
+//! as a parent MAC with PAN-coordinator support and Nordic ECB AES and the
+//! product's NV journals, composes the Trust Center coordinator with the
+//! Green Power combo from them (`ncp_coordinator_app::setup`), then runs
+//! the NCP loop (`ncp_coordinator_app::serve`): service the host link, run
+//! queued stack operations, step the stack once the host has started it
 //! (`NWK_INIT`/`NWK_FORM`).
 //!
 //! The host link carries only ZRHP: logs go to the ZRHP LOG endpoint. The
@@ -28,34 +29,28 @@
 // The NCP service and Trust Center step futures nest deeply.
 #![recursion_limit = "256"]
 
+use core::mem::MaybeUninit;
 use embassy_executor::Spawner;
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
 use embassy_nrf::{bind_interrupts, peripherals, rng};
+
 use embassy_time::{Duration, Instant, Ticker, Timer};
-use ncp_coordinator_app::log_ring::level_code;
 use ncp_coordinator_app::platform::{NcpPlatform, PaintedStack};
-use ncp_coordinator_app::tc::TcPort;
-use ncp_coordinator_app::{LogRing, Ncp, NcpIdentity, PlatformRequest};
+use ncp_coordinator_app::setup::{
+    self, CoordinatorConfig, CoordinatorMac, CoordinatorParts, CoordinatorSlots, CoordinatorStores,
+};
+use ncp_coordinator_app::{
+    LogRing, Ncp, NcpClock, NcpHooks, NcpIdentity, NcpLoop, PlatformRequest, RingLogger,
+};
 use nrf52840_ncp_product as product;
 use product::fatal::Fatal;
 use product::platform::{NrfPlatform, RadioCounters};
 use product::stores::{self, Opened};
-use router_app::{
-    NoDiagnostics, NoStatus, NoSupervisor, PersistentApsTables, PersistentChildren, RouterParts,
-    TrustCenterCoordinatorApp,
-};
+use router_app::PersistentApsTables;
 use static_cell::StaticCell;
-use zigbee_aps::PROFILE_HOME_AUTOMATION;
 use zigbee_mac::nrf::{NrfEcbToken, NrfIsrRadioPhy, NrfRadioIrq};
 use zigbee_runtime::ZigbeeDevice;
-use zigbee_runtime::builder::DeviceBuilder;
-use zigbee_runtime::node::ZigbeeNode;
-use zigbee_runtime::power::PowerMode;
-use zigbee_runtime::profile::{ApplicationProfile, DeviceProfile, RangeExtender};
 use zigbee_runtime::role::Router;
-use zigbee_types::ChannelMask;
-use zigbee_zcl::DeviceId;
-use zigbee_zcl::clusters::basic::PowerSource;
 
 #[cfg(not(feature = "usb"))]
 bind_interrupts!(struct Irqs {
@@ -95,23 +90,11 @@ core::arch::global_asm!(
 
 type Phy = radio::Phy;
 type Mac = radio::Mac;
-type Profile = DeviceProfile<RangeExtender>;
-type App = TrustCenterCoordinatorApp<
-    'static,
-    Mac,
-    stores::SecurityStore,
-    Profile,
-    stores::ChildStore,
-    stores::TrustCenterStore,
-    NoStatus,
-    NoSupervisor,
-    NoDiagnostics,
-    router_app::NoObserver,
-    PersistentApsTables<stores::ApsTableStore>,
->;
 /// The app lives in its own static storage, constructed in place; the port
 /// only borrows it.
-type Port = TcPort<&'static mut App>;
+type App = setup::AppOf<'static, Parts>;
+type Port = setup::PortOf<'static, Parts>;
+type Loop<'r> = NcpLoop<'r, LOG_RECORDS, Host, &'static mut App, NrfPlatform, Clock>;
 
 #[cfg(not(feature = "usb"))]
 type Host = product::transport::Host;
@@ -140,27 +123,24 @@ static IMAGE_INFO: product::ImageInfo =
 
 const LOG_RECORDS: usize = 16;
 static LOG: LogRing<LOG_RECORDS> = LogRing::new();
+static LOGGER: RingLogger<LOG_RECORDS, Clock> = RingLogger::new(&LOG);
 
-struct RingLogger;
+const CONFIG: CoordinatorConfig = CoordinatorConfig {
+    manufacturer: product::MANUFACTURER,
+    model: product::MODEL,
+    policy: &product::POLICY,
+};
 
-impl log::Log for RingLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        level_code(metadata.level()) <= LOG.level()
+/// The embassy time base (RTC1).
+struct Clock;
+
+impl NcpClock for Clock {
+    fn now_us() -> u64 {
+        Instant::now().as_micros()
     }
-    fn log(&self, record: &log::Record<'_>) {
-        LOG.push(clock_ms(), level_code(record.level()), *record.args());
+    fn now_ms() -> u32 {
+        Instant::now().as_millis() as u32
     }
-    fn flush(&self) {}
-}
-
-static LOGGER: RingLogger = RingLogger;
-
-fn clock_ms() -> u32 {
-    Instant::now().as_millis() as u32
-}
-
-fn now_us() -> u64 {
-    Instant::now().as_micros()
 }
 
 /// Stop: interrupts masked, the host sees no further frames. Used only for
@@ -313,7 +293,17 @@ async fn main(spawner: Spawner) {
         p.RADIO, p.TIMER0, p.PPI_CH20, p.PPI_CH26, p.PPI_CH27, Irqs, rng,
     );
     let phy = with_fem!(phy, p);
-    let (port, opened) = compose(phy, product::flash::Flash::new(p.NVMC));
+    // The parts are scoped to the composition: they never live in the main
+    // task's future.
+    let (port, opened) = {
+        let mut parts = Parts {
+            phy: Some(phy),
+            flash: Some(product::flash::Flash::new(p.NVMC)),
+            journals: None,
+            opened: Opened::Existing,
+        };
+        (compose(&mut parts), parts.opened)
+    };
     if let Some(fatal) = previous {
         log::error!("previous reset: fatal {:?}", fatal);
     }
@@ -328,18 +318,16 @@ async fn main(spawner: Spawner) {
         Opened::RoleChanged => log::warn!("journal of another role: keys cleared"),
     }
     let ncp_identity = NcpIdentity {
-        fw_version: env!("CARGO_PKG_VERSION"),
         build_id: product::BUILD_ID,
-        chip: product::CHIP,
         chip_rev: chip_revision(),
         flash_size: product::layout::FLASH_SIZE,
-        board: product::BOARD_NAME,
-        product: product::PRODUCT_NAME,
         reset_reason: product::reset::zrhp_reset_reason(resetreas, previous.is_some()),
-        key_export: true,
-        max_children: zigbee_runtime::child_store::MAX_PERSISTED_CHILDREN as u32,
-        max_tc_devices: zigbee_bdb::trust_center::MAX_TRUST_CENTER_DEVICES as u32,
-        stack_allowed: true,
+        ..NcpIdentity::coordinator(
+            env!("CARGO_PKG_VERSION"),
+            product::CHIP,
+            product::BOARD_NAME,
+            product::PRODUCT_NAME,
+        )
     };
     log::info!(
         "{} {} on {} (RESETREAS {:#X}), TX {} dBm, IEEE {:016X}",
@@ -351,9 +339,8 @@ async fn main(spawner: Spawner) {
         u64::from_le_bytes(ieee_factory),
     );
     static NCP: StaticCell<Ncp<LOG_RECORDS>> = StaticCell::new();
-    static PORT: StaticCell<Port> = StaticCell::new();
-    let ncp = new_ncp(NCP.uninit(), ncp_identity, cookie);
-    let platform = NrfPlatform::new(Some(radio_counters), Some(painted_stack()));
+    let ncp = setup::new_ncp(NCP.uninit(), ncp_identity, cookie, Clock::now_us());
+    let mut platform = NrfPlatform::new(Some(radio_counters), Some(painted_stack()));
     if let Some(stack) = platform.stack_usage() {
         log::info!(
             "stack: {} of {} B used by the boot",
@@ -361,7 +348,9 @@ async fn main(spawner: Spawner) {
             stack.size
         );
     }
-    run(ncp, host, PORT.init(port), platform).await
+    NcpLoop::new(ncp, host, port, &mut platform, &LOG)
+        .run(&mut Hooks)
+        .await
 }
 
 /// The main stack cortex-m-rt painted at reset (`_stack_end` ..
@@ -390,44 +379,100 @@ fn chip_revision() -> u16 {
     variant as u16
 }
 
-/// Radio, stores, device and Trust Center coordinator in static storage.
-///
-/// Each large object is constructed in its own non-inlined step, directly
-/// in static storage where its constructor allows it, so no step's
-/// temporaries stack on another's (boot stack budget:
-/// `tools/nrf52840-ncp-stack-gate.args`).
-#[inline(never)]
-fn compose(phy: Phy, flash: product::flash::Flash) -> (Port, Opened) {
-    static PROFILE: StaticCell<Profile> = StaticCell::new();
-    let profile = PROFILE.init(DeviceProfile::new(
-        1,
-        PROFILE_HOME_AUTOMATION,
-        DeviceId::COMBINED_INTERFACE,
-        RangeExtender,
-    ));
-    let (device, ieee) = compose_device(phy, profile);
-    let (security, journals, opened) = compose_security(device, flash, ieee);
-    let app = compose_app(ZigbeeNode::new(device, security, profile), journals);
-    (TcPort::new(app, ieee, clock_ms), opened)
+/// The radio and the NV journals as the coordinator's parts.
+struct Parts {
+    phy: Option<Phy>,
+    flash: Option<product::flash::Flash>,
+    /// The other journals, once the security journal is open.
+    journals: Option<stores::Journals>,
+    /// How the product's opening policy found the NV region.
+    opened: Opened,
 }
 
-/// The coordinator device, built in place around the parent MAC, and its
-/// IEEE address.
+/// The NV journals could not be opened.
+#[derive(Debug)]
+struct JournalError;
+
+impl CoordinatorParts<'static> for Parts {
+    type Mac = Mac;
+    type Security = stores::SecurityStore;
+    type Children = stores::ChildStore;
+    type TrustCenter = stores::TrustCenterStore;
+    type ApsTables = PersistentApsTables<stores::ApsTableStore>;
+    type GreenPower = stores::GreenPowerStore;
+    type Error = JournalError;
+
+    fn mac(&mut self) -> CoordinatorMac<Mac> {
+        radio_mac(self.phy.take().unwrap_or_else(|| halt()))
+    }
+
+    /// The NV journals under the product's opening policy: the security
+    /// journal opened in its slot, the token for the others kept.
+    fn open_security(
+        &mut self,
+        slot: &'static mut MaybeUninit<stores::SecurityStore>,
+    ) -> Result<&'static mut stores::SecurityStore, JournalError> {
+        let flash = self.flash.take().ok_or(JournalError)?;
+        let (security, journals, opened) =
+            stores::open(flash, product::ROLE_TAG, slot).map_err(|_| JournalError)?;
+        self.journals = Some(journals);
+        self.opened = opened;
+        Ok(security)
+    }
+
+    fn open_stores(
+        &mut self,
+    ) -> CoordinatorStores<
+        stores::ChildStore,
+        stores::TrustCenterStore,
+        PersistentApsTables<stores::ApsTableStore>,
+        stores::GreenPowerStore,
+    > {
+        let Some(journals) = self.journals.take() else {
+            halt()
+        };
+        let stores::JournalSet {
+            trust_center,
+            children,
+            green_power,
+            aps_tables,
+        } = journals.open();
+        CoordinatorStores {
+            children,
+            trust_center,
+            aps_tables: PersistentApsTables::new(aps_tables),
+            green_power,
+        }
+    }
+}
+
+/// Radio, stores, device and Trust Center coordinator in static storage,
+/// each built in place in its own step (boot stack budget:
+/// `tools/nrf52840-ncp-stack-gate.args`, chain `boot`).
 #[inline(never)]
-fn compose_device(
-    phy: Phy,
-    profile: &Profile,
-) -> (&'static mut ZigbeeDevice<Mac, Router>, [u8; 8]) {
+fn compose(parts: &mut Parts) -> &'static mut Port {
+    static PROFILE: StaticCell<setup::NcpProfile> = StaticCell::new();
     static DEVICE: StaticCell<ZigbeeDevice<Mac, Router>> = StaticCell::new();
-    let mut ieee = [0; 8];
-    let device = device_builder(phy, profile, &mut ieee).build_coordinator_into(DEVICE.uninit());
-    (device, ieee)
+    static SECURITY: StaticCell<stores::SecurityStore> = StaticCell::new();
+    static APP: StaticCell<App> = StaticCell::new();
+    static GP_STORE: StaticCell<stores::GreenPowerStore> = StaticCell::new();
+    static PORT: StaticCell<Port> = StaticCell::new();
+    let slots = CoordinatorSlots {
+        profile: PROFILE.uninit(),
+        device: DEVICE.uninit(),
+        security: SECURITY.uninit(),
+        app: APP.uninit(),
+        green_power: GP_STORE.uninit(),
+        port: PORT.uninit(),
+    };
+    setup::compose(slots, parts, &CONFIG, Clock::now_ms).unwrap_or_else(|_| halt())
 }
 
-/// The radio with hardware AES as a parent MAC. A separate frame: the PHY
-/// and MAC temporaries are released before the device is assembled.
+/// The radio with hardware AES as a parent MAC, and its IEEE address
+/// (FICR `DEVICEID`). A separate frame: the PHY and MAC temporaries are
+/// released before the device is assembled.
 #[inline(never)]
-fn radio_mac(mut phy: Phy) -> Mac {
+fn radio_mac(mut phy: Phy) -> CoordinatorMac<Mac> {
     let Some(aes) = NrfEcbToken::take() else {
         halt()
     };
@@ -435,134 +480,34 @@ fn radio_mac(mut phy: Phy) -> Mac {
     if radio::install_aes(&mut phy, aes).is_err() {
         halt()
     }
-    phy.into_parent_mac().unwrap_or_else(|_| halt())
+    let mac = phy.into_parent_mac().unwrap_or_else(|_| halt());
+    let ieee = mac.pib().extended_address();
+    CoordinatorMac { mac, ieee }
 }
 
-/// The configured device builder around the parent MAC; `ieee` receives
-/// the MAC's IEEE address (FICR `DEVICEID`).
-#[inline(never)]
-fn device_builder(phy: Phy, profile: &Profile, ieee: &mut [u8; 8]) -> DeviceBuilder<Mac> {
-    let mac = radio_mac(phy);
-    *ieee = mac.pib().extended_address();
-    if *ieee == [0; 8] || *ieee == [0xFF; 8] {
-        halt()
+/// The chip side of the NCP loop: the reset (the watchdog is fed by its
+/// own task).
+struct Hooks;
+
+impl<'r> NcpHooks<Loop<'r>> for Hooks {
+    async fn request(&mut self, ncp: &mut Loop<'r>, request: PlatformRequest) {
+        let PlatformRequest::Reset { mode } = request;
+        // The response went out with the request; let it drain. USB: the
+        // pump task needs the executor, so yield while waiting.
+        let started = Instant::now();
+        while !ncp.host.tx_idle() && started.elapsed().as_millis() < 50 {
+            Timer::after_micros(200).await;
+        }
+        if mode == 1 {
+            product::system::reboot_to_bootloader();
+        }
+        product::system::system_reset();
     }
-    ZigbeeDevice::builder(mac)
-        .power_mode(PowerMode::AlwaysOn)
-        .manufacturer(product::MANUFACTURER)
-        .model(product::MODEL)
-        .power_source(PowerSource::MainsSinglePhase)
-        .channels(ChannelMask::ALL_2_4GHZ)
-        .endpoint(
-            profile.endpoint(),
-            profile.profile_id(),
-            profile.device_id(),
-            |endpoint| profile.configure_endpoint(endpoint),
-        )
-}
 
-/// The NV journals under the product's opening policy: the security
-/// journal opened in its static storage and guarded against another
-/// EUI-64, and the token for the other journals.
-#[inline(never)]
-fn compose_security(
-    device: &mut ZigbeeDevice<Mac, Router>,
-    flash: product::flash::Flash,
-    ieee: [u8; 8],
-) -> (&'static mut stores::SecurityStore, stores::Journals, Opened) {
-    static SECURITY: StaticCell<stores::SecurityStore> = StaticCell::new();
-    let (security, journals, opened) =
-        stores::open(flash, product::ROLE_TAG, SECURITY.uninit()).unwrap_or_else(|_| halt());
-    // Persisted keys/counters may never be resumed under another EUI-64.
-    if device
-        .reset_security_state_if_identity_changed(security, ieee)
-        .is_err()
-    {
-        halt()
-    }
-    (security, journals, opened)
-}
-
-/// The Trust Center coordinator app, constructed in its static storage,
-/// with the GP combo's journal.
-#[inline(never)]
-fn compose_app(
-    node: ZigbeeNode<'static, Mac, stores::SecurityStore, Profile, Router>,
-    journals: stores::Journals,
-) -> &'static mut App {
-    static APP: StaticCell<App> = StaticCell::new();
-    let stores::JournalSet {
-        trust_center,
-        children,
-        green_power,
-        aps_tables,
-    } = journals.open();
-    let app = TrustCenterCoordinatorApp::new_with_aps_tables_into(
-        APP.uninit(),
-        node,
-        PersistentChildren::new(children),
-        PersistentApsTables::new(aps_tables),
-        trust_center,
-        &product::POLICY,
-        RouterParts::new(NoStatus, NoSupervisor, NoDiagnostics),
-    )
-    .unwrap_or_else(|_| halt());
-    static GP_STORE: StaticCell<stores::GreenPowerStore> = StaticCell::new();
-    app.set_green_power_store(GP_STORE.init(green_power));
-    app
-}
-
-/// The NCP in static storage (its own frame).
-#[inline(never)]
-fn new_ncp(
-    slot: &'static mut core::mem::MaybeUninit<Ncp<LOG_RECORDS>>,
-    identity: NcpIdentity,
-    cookie: u32,
-) -> &'static mut Ncp<LOG_RECORDS> {
-    Ncp::new_into(slot, identity, cookie, now_us())
-}
-
-async fn run(
-    ncp: &mut Ncp<LOG_RECORDS>,
-    host: &mut Host,
-    port: &mut Port,
-    mut platform: NrfPlatform,
-) -> ! {
-    loop {
-        if let Some(PlatformRequest::Reset { mode }) =
-            ncp.service_with(now_us(), host, port, &mut platform, &LOG)
-        {
-            // The response went out with the request; let it drain. USB:
-            // the pump task needs the executor, so yield while waiting.
-            let started = Instant::now();
-            while !host.tx_idle() && started.elapsed().as_millis() < 50 {
-                Timer::after_micros(200).await;
-            }
-            if mode == 1 {
-                product::system::reboot_to_bootloader();
-            }
-            product::system::system_reset();
-        }
-        while ncp.drive_with(port, &mut platform, now_us).await {
-            ncp.service_with(now_us(), host, port, &mut platform, &LOG);
-        }
-        let dropped = zigbee_runtime::host_passthrough::take_dropped();
-        if dropped != 0 {
-            ncp.note_indications_dropped(dropped);
-        }
-        if port.running() {
-            // Bounded by the 2 ms receive slice of `product::POLICY`.
-            if let Err(error) = port.step().await {
-                log::error!("stack step failed: {:?}", error);
-            }
-        } else {
-            // The host link's interrupts do not wake this task: poll it at
-            // least every millisecond.
-            let until = ncp
-                .next_deadline()
-                .map_or(1_000, |at| at.saturating_sub(now_us()));
-            Timer::after_micros(until.clamp(100, 1_000)).await;
-        }
+    async fn idle(&mut self, max_us: u64) {
+        // The host link's interrupts do not wake this task: poll it at
+        // least every millisecond.
+        Timer::after_micros(max_us).await
     }
 }
 
