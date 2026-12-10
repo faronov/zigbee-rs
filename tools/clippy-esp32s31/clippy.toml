@@ -1,0 +1,17 @@
+# Clippy configuration for the ESP32-S31 images (esp-storage 0.10), used by
+# the S31 CI jobs through CLIPPY_CONF_DIR with clippy-driver as RUSTC_WRAPPER,
+# so every path crate (board, products, zigbee-*) is linted as built for the
+# S31, not only the example package. See boards/esp32-zigbee-devkit/src/flash.rs.
+disallowed-methods = [
+    # esp-storage 0.10 sizes each instance with an SPI1 RDID that the S31
+    # answers wrongly after the first ROM flash operation (capacity 0), and
+    # documents `new` as once-only. The board's `flash::shared` builds the one
+    # instance (the only allowed call, with `#[allow]`).
+    { path = "esp_storage::FlashStorage::new", reason = "S31: use the board's RawFlash (one shared, capacity-checked instance)" },
+    # Inherent `write` erases and rewrites whole 4 KiB sectors, and method
+    # resolution prefers it over `NorFlash::write`: a sector rewrite under a
+    # journal append breaks its power-loss guarantee.
+    { path = "esp_storage::FlashStorage::write", reason = "sector read-modify-erase-write; use write_nor through the board's RawFlash" },
+    # Inherent `read` (sector-buffered); the board reads with `read_nor`.
+    { path = "esp_storage::FlashStorage::read", reason = "use read_nor through the board's RawFlash" },
+]

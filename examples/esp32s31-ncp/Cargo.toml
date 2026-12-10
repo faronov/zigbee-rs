@@ -18,7 +18,9 @@ publish = false
 # name `esp32-ncp`, so the NCP tools (stack gate, release scripts) see the
 # same crate.
 #
-# Build-tested only: this image has not run on hardware.
+# Lab-tested on hardware (ESP32 platform guide, "ZRHP NCP (`s31-usj`)"):
+# session, formation, a device join, reset/resume. Firmware update is
+# disabled on the S31 until a rollback bootloader exists.
 [[bin]]
 name = "esp32-ncp"
 path = "../esp32-ncp/src/main.rs"

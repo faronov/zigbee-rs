@@ -23,7 +23,9 @@ Every image comes from a tagged GitHub release, never from a CI artifact:
 
 There is no ESP32-C5 NCP image (that port has router and sensor examples
 only). The ESP32-S31 NCP (`examples/esp32s31-ncp`, USB-Serial-JTAG) is
-build-tested only and not released here.
+lab-tested on hardware (see the ESP32 platform guide) but not released
+here; its firmware update is disabled until an S31 rollback bootloader
+exists, so install it over USB with espflash/esptool.
 
 ## Before you install: the compatibility passport
 

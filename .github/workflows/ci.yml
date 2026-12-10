@@ -2122,8 +2122,8 @@ jobs:
   # ESP32-S31 ZRHP NCP over USB-Serial-JTAG: the `c6-usj` image on the S31.
   # Same source as examples/esp32-ncp, on the esp-hal 1.2 / esp-radio
   # 1.0.0-beta.1 / esp-storage 0.10 train pinned by
-  # examples/esp32s31-ncp/Cargo.lock. Build and host checks only: no S31 NCP
-  # image has run on hardware yet.
+  # examples/esp32s31-ncp/Cargo.lock. CI builds and lints it; the hardware
+  # results are in docs/book/src/platform-guides/esp32.md.
   build-esp32s31-ncp:
     name: Build ESP32 ZRHP NCP (s31-usj)
     runs-on: ubuntu-latest
@@ -2177,6 +2177,18 @@ jobs:
           # chains and nested interrupts) against the RAM left above .bss.
           LLVM_BIN_DIR="$(dirname "$NM")" python3 ../../tools/esp32-ncp-stack-gate.py \
             "$ELF" @../../tools/esp32-ncp-stack-gate.args
+      - name: esp-storage guard (tools/clippy-esp32s31, every path crate as built for the S31)
+        working-directory: examples/esp32s31-ncp
+        # clippy-driver as RUSTC_WRAPPER lints the path crates too (board,
+        # products, zigbee-*), not only this package; registry crates stay
+        # capped. Only clippy::disallowed_methods is enforced here.
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/tools/clippy-esp32s31
+        run: |
+          export RUSTC_WRAPPER="$(rustup which clippy-driver)"
+          ARGS=(--release --locked -Z build-std=core,alloc --target-dir target/s31-guard
+            --config 'target.riscv32imafc-unknown-none-elf.rustflags=["-A","clippy::all","-D","clippy::disallowed_methods"]')
+          cargo check "${ARGS[@]}"
       - name: Upload NCP image
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -2361,6 +2373,19 @@ jobs:
               exit 1
             fi
           done
+      - name: esp-storage guard (tools/clippy-esp32s31, every path crate as built for the S31)
+        working-directory: examples/esp32s31-sensor
+        # clippy-driver as RUSTC_WRAPPER lints the path crates too (board,
+        # products, zigbee-*), not only this package; registry crates stay
+        # capped. Only clippy::disallowed_methods is enforced here.
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/tools/clippy-esp32s31
+        run: |
+          export RUSTC_WRAPPER="$(rustup which clippy-driver)"
+          ARGS=(--release --locked -Z build-std=core,alloc --target-dir target/s31-guard
+            --config 'target.riscv32imafc-unknown-none-elf.rustflags=["-A","clippy::all","-D","clippy::disallowed_methods"]')
+          cargo check "${ARGS[@]}"
+          cargo check "${ARGS[@]}" --no-default-features --features router
       - name: ESP32-S31 OTA preflight and size report
         run: |
           DIR=examples/esp32s31-sensor/target/riscv32imafc-unknown-none-elf/release

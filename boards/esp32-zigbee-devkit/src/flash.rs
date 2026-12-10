@@ -118,6 +118,9 @@ mod shared {
         // SAFETY: nothing else in these images owns FLASH; this is the only
         // place that constructs the S31 esp-storage instance.
         let token = unsafe { esp_hal::peripherals::FLASH::steal() };
+        // The one S31 esp-storage instance (tools/clippy-esp32s31 disallows
+        // `FlashStorage::new` everywhere else).
+        #[allow(clippy::disallowed_methods)]
         let storage = FlashStorage::new(token);
         if storage.capacity() != super::FLASH_SIZE as usize {
             STATE.store(FAILED, Ordering::Release);
