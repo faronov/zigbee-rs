@@ -18,6 +18,10 @@
 //! (`SYS_SET_IEEE`, spec 9.4 rule 7) becomes `MacExtendedAddress` and the
 //! active IEEE everywhere; an image on trial (`FW_ACTIVATE`, spec 7.9) must
 //! get `FW_CONFIRM` within the trial window or is rolled back.
+//!
+//! This file is also the source of the ESP32-S31 image
+//! (`examples/esp32s31-ncp`, feature `esp32s31`, esp-hal 1.2 train), which
+//! differs only in its reset-cause names and its session-cookie source.
 
 #![no_std]
 #![no_main]
@@ -124,6 +128,7 @@ fn halt() -> ! {
 }
 
 /// `EVT_NCP_READY.reset_reason` from the chip's reset cause.
+#[cfg(not(feature = "esp32s31"))]
 fn reset_reason() -> u8 {
     use esp_hal::rtc_cntl::SocResetReason as R;
     match esp_hal::system::reset_reason() {
@@ -144,6 +149,56 @@ fn reset_reason() -> u8 {
         Some(R::SysBrownOut) => 4,
         _ => 0,
     }
+}
+
+/// `EVT_NCP_READY.reset_reason` from the chip's reset cause: the ESP32-S31
+/// names of esp-hal 1.2.3, mapped as on the H2/C6.
+#[cfg(feature = "esp32s31")]
+fn reset_reason() -> u8 {
+    use esp_hal::rtc_cntl::SocResetReason as R;
+    match esp_hal::system::reset_reason() {
+        Some(R::ChipPowerOn) => 1,
+        Some(R::CoreSw | R::CpuSw) => 2,
+        // USB-Serial-JTAG DTR/RTS and USB-JTAG resets: host request.
+        Some(R::CoreUsbUart | R::CoreUsbJtag) => 7,
+        Some(
+            R::CoreMwdt0
+            | R::CoreMwdt1
+            | R::CoreRwdt
+            | R::CpuMwdt
+            | R::CpuRwdt
+            | R::SysRwdt
+            | R::SysSuperWdt,
+        ) => 3,
+        Some(R::SysBrownOut) => 4,
+        _ => 0,
+    }
+}
+
+/// ESP32-S31 session cookie (spec 5.5): esp-hal 1.2.3 has no `TrngSource`
+/// for the S31 and never starts its TRNG, so the generator is started with
+/// zigbee-mac's ESP-IDF `rng_ll_enable` sequence (the radio does the same
+/// later) and a word is taken once two in a row differ and it is not 0. A
+/// generator that never varies is logged and its last word used (made
+/// non-zero): the cookie then repeats across boots, and the radio's RNG
+/// start-up test refuses formation and keys (fail-closed).
+#[cfg(feature = "esp32s31")]
+fn session_cookie() -> u32 {
+    zigbee_mac::esp::enable_s31_trng();
+    let rng = esp_hal::rng::Rng::new();
+    let mut previous = rng.random();
+    for _ in 0..64 {
+        let word = rng.random();
+        if word != previous && word != 0 {
+            return word;
+        }
+        previous = word;
+    }
+    log::error!(
+        "hardware RNG repeats 0x{:08x}: session cookie not random",
+        previous
+    );
+    previous | 1
 }
 
 mod lab;
@@ -178,12 +233,14 @@ fn main() -> ! {
     }
     let platform = PLATFORM.init(platform);
 
-    let verdict =
-        FlashVerdict::from_jedec(product::flash::read_jedec_id(), &product::layout::ACTIVE);
+    let verdict: FlashVerdict = product::flash::flash_verdict(&product::layout::ACTIVE);
     // Session cookie (spec 5.5: a new random one at every boot). Before the
     // radio runs, the RNG is only pseudo-random unless an entropy source
     // feeds it: the SAR ADC's noise while the cookie is drawn (the NCP has
     // no other use for the ADC or the RNG peripheral).
+    #[cfg(feature = "esp32s31")]
+    let cookie = session_cookie();
+    #[cfg(not(feature = "esp32s31"))]
     let cookie = {
         let source = esp_hal::rng::TrngSource::new(peripherals.RNG, peripherals.ADC1);
         let cookie = loop {

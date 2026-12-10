@@ -198,6 +198,9 @@ TI_RAM_BASE = 0x1000_0000
 NCP_VERSION_SOURCES = [
     # ESP32-H2/C6: app descriptor, SYS_GET_INFO.fw_version, FW_*.
     ("examples/esp32-ncp", "esp32-ncp", ["examples/esp32-ncp/Cargo.lock"]),
+    # ESP32-S31: the same source and version on the esp-hal 1.2 train
+    # (its build.rs also refuses a version other than examples/esp32-ncp's).
+    ("examples/esp32s31-ncp", "esp32s31-ncp", ["examples/esp32s31-ncp/Cargo.lock"]),
     # CC26x2: SYS_GET_INFO.fw_version.
     ("examples/cc26x2-ncp", "cc26x2-ncp", ["examples/cc26x2-ncp/Cargo.lock"]),
     # EFR32MG24: SYS_GET_INFO.fw_version and the GBL's ZRHP record.
