@@ -16,9 +16,12 @@
 
 use core::cell::RefCell;
 use core::fmt::Write;
+use core::marker::PhantomData;
 
 use critical_section::Mutex;
 use heapless::{Deque, String};
+
+use crate::serve::NcpClock;
 
 pub const MAX_LOG_TEXT: usize = 200;
 
@@ -165,6 +168,42 @@ impl<const N: usize> LogRing<N> {
             })
         })
     }
+}
+
+/// `log::Log` sink that fills a [`LogRing`] (the ZRHP LOG endpoint),
+/// stamping records with [`NcpClock::now_ms`]. Install it with
+/// `log::set_logger` from a `static`:
+///
+/// ```ignore
+/// static LOG: LogRing<16> = LogRing::new();
+/// static LOGGER: RingLogger<16, Clock> = RingLogger::new(&LOG);
+/// ```
+///
+/// Records above the ring's level (`LOG_CONFIG`) are skipped before they
+/// are formatted.
+pub struct RingLogger<const N: usize, K> {
+    ring: &'static LogRing<N>,
+    clock: PhantomData<fn() -> K>,
+}
+
+impl<const N: usize, K> RingLogger<N, K> {
+    pub const fn new(ring: &'static LogRing<N>) -> Self {
+        Self {
+            ring,
+            clock: PhantomData,
+        }
+    }
+}
+
+impl<const N: usize, K: NcpClock> log::Log for RingLogger<N, K> {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        level_code(metadata.level()) <= self.ring.level()
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        self.ring
+            .push(K::now_ms(), level_code(record.level()), *record.args());
+    }
+    fn flush(&self) {}
 }
 
 impl<const N: usize> Inner<N> {
