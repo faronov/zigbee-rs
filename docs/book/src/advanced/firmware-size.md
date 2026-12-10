@@ -35,6 +35,23 @@ costs the sensor `.text` +1,842 B, `.rodata` +240 B, `.rwtext` +120 B
 layout check (`.rodata` and `.text` share the page at 0x40010000), so the
 page alignment costs that image 49,008 B of flash padding, not RAM.
 
+### ESP32-S31 ZRHP NCP (2026-12-10)
+
+`examples/esp32s31-ncp` (`s31-usj`, the `c6-usj` NCP on the S31), same
+tree and toolchain, against the C6 `c6-usj` image (`--locked`, no change to
+its lockfile). Build-tested only.
+
+| image | application image | file-backed | `.text` | `.rodata` | `.data` | `.bss` |
+|---|---:|---:|---:|---:|---:|---:|
+| esp32-ncp `s31-usj` | 805,136 | 805,022 | 720,918 | 62,920 | 12,692 | 160,324 |
+| esp32-ncp `c6-usj` | 786,576 | 786,206 | 708,638 | 61,652 | 8,288 | 159,752 |
+
+Both fit the NCP's 1,966,080 B `ota_0` slot. The S31 image is 18.6 KB
+larger, mostly esp-hal 1.2.3 / esp-radio 1.0 code and data. Its stack gate
+leaves 228,108 B above the static worst case (265,004 B usable). Against
+the base commit the `c6-usj` and `h2-usj` images keep `.text`, `.data` and
+`.bss`; `.rodata` is 4 B smaller (a panic-location path).
+
 ## Trimmed source paths (2026-12-08)
 
 Panic and `log` locations used to embed the absolute path of every source

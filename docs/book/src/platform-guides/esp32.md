@@ -1042,6 +1042,38 @@ Hardware gates still open:
 - long-duration stability, and operation next to Wi-Fi or BLE;
 - any power measurement.
 
+### ZRHP NCP (`s31-usj`, build level)
+
+`examples/esp32s31-ncp` is the C6 `c6-usj` NCP on the S31: ZRHP v1 over
+USB-Serial-JTAG, coordinator and Trust Center with the GP combo, the same
+`zigbee-mac` set (`esp-parent` with Frame Pending in the hardware auto-ACK,
+`pan-coordinator`, `energy-detect`, `ncp-capacity`). It builds
+`examples/esp32-ncp/src/main.rs` (binary `esp32-ncp`, version checked equal to
+that package's) with its own lockfile on the S31 train, so the H2/C6 NCP
+lockfile and images stay as they are. **Build- and host-tested only**: it
+has not run on hardware.
+
+| item | S31 NCP |
+|---|---|
+| identity | model `ESP32-S31-NCP`, `SYS_NEGOTIATE.chip` 13, board `esp32-s31-function-coreboard-1` |
+| transport | USB-Serial-JTAG only (`esp-serial-stream` feature `esp32s31`: esp-hal 1.2.3's driver under `esp_hal::usb`; the S31 `USB_DEVICE` registers have the C6's fields). No UART stream, no Thread BR board, no PTA (`PTA_COEX` is not claimed) |
+| flash layout | the NCP's own 4 MB table (`esp32h2-ncp-4mb.csv`: `ota_0`/`ota_1` 1.875 MiB, `zbnv` 192 KiB at `0x3D0000`), as on the C6, in the first 4 MiB of the 16 MiB flash; bootloader at `0x2000`. Not the devkit product's table: an NCP never resumes a devkit image's `zbnv` |
+| flash access | every journal window and the `FW_*` slot writer go through the board's shared `RawFlash` (NOR only); the product constructs no esp-storage instance on the S31 |
+| fitted flash | `SYS_GET_INFO.flash_size` from the board's start-up RDID check (16 MiB), not a second RDID; a failed check reports 0 and every flash access fails |
+| session cookie | esp-hal 1.2.3 has no S31 `TrngSource`: the NCP starts the TRNG with `zigbee_mac::esp::enable_s31_trng` (ESP-IDF `rng_ll_enable`) and takes a word once two in a row differ |
+| TX power | −24…+21 dBm in 3 dB steps (the PHY table read on the lab board) |
+| firmware update | `FW_*` into the inactive slot with the app-side boot check and trial window; no S31 rollback bootloader is built (`products/esp32-zigbee-ncp/bootloader` has H2/C6 ones), so a new image that never reaches its own boot check is not rolled back by the bootloader |
+| opt-level | esp-hal at 2, the rest at `s` (as the sensor) |
+
+CI job `Build ESP32 ZRHP NCP (s31-usj)` runs the `c6-usj` checks: build and
+clippy, ota_0 fit, the layout check (`text-page.x`), no `esp_println`,
+hardware AES only, and the stack gate (`tools/esp32-ncp-stack-gate.args`).
+
+Hardware gates still open for the NCP: form a network, the hub over USJ
+(session, `SYS_*`, flow control under load), a device join with unique
+TCLK, journal persistence and reset/resume with monotonic frame counters,
+`FW_*` update and trial/rollback, and long-run stability.
+
 ### Already proven on hardware (lab tool)
 
 Gate 2 (raw IEEE 802.15.4) passed on hardware with
