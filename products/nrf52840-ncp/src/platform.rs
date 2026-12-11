@@ -3,7 +3,8 @@
 //! (`NWK_SET_TX_POWER`, capability `TX_POWER`), the radio's energy/LQI
 //! scales, the radio counters (`DIAG_GET_COUNTERS` group `0x02xx`) and the
 //! main stack's high-water mark (group bit 6, `0x0709`/`0x070A`, from the
-//! stack cortex-m-rt paints at reset). Everything else keeps the trait's
+//! stack cortex-m-rt paints at reset) and the radio frame count of the
+//! status light (`crate::status_led`). Everything else keeps the trait's
 //! "unsupported" default.
 
 use ncp_coordinator_app::platform::{NcpPlatform, PaintedStack, StackUsage};
@@ -85,6 +86,8 @@ pub struct RadioCounters {
     pub tx_no_ack: u32,
     /// Imm-Acks sent with Frame Pending set.
     pub frame_pending_acks: u32,
+    /// Frames received (valid FCS) and transmitted, wrapping.
+    pub frames: u32,
 }
 
 /// The nRF52840 NCP's [`NcpPlatform`].
@@ -151,6 +154,11 @@ impl NcpPlatform for NrfPlatform {
             self.base = read();
         }
     }
+
+    /// Since boot, not relative to `DIAG_RESET_COUNTERS`.
+    fn radio_frames(&self) -> Option<u32> {
+        self.counters.map(|read| read().frames)
+    }
 }
 
 #[cfg(test)]
@@ -195,6 +203,7 @@ mod tests {
             tx_started: 10,
             tx_no_ack: 1,
             frame_pending_acks: 2,
+            frames: 30,
         };
         fn read() -> RadioCounters {
             // SAFETY: single-threaded test.
@@ -212,6 +221,7 @@ mod tests {
         seen.clear();
         platform.visit_counters(0x02, &mut |id, value| seen.push((id, value)));
         assert_eq!(seen, [(0x0201, 0), (0x0203, 0), (0x0207, 0)]);
+        assert_eq!(platform.radio_frames(), Some(30), "not reset");
         seen.clear();
         platform.visit_counters(0x01, &mut |id, value| seen.push((id, value)));
         assert!(seen.is_empty());

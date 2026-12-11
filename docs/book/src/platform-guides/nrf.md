@@ -216,7 +216,8 @@ AES) and FICR `DEVICEID` as the EUI-64. ZRHP chip code 3.
 apps/ncp-coordinator (ZRHP dispatch, Trust Center port)
         ↓
 products/nrf52840-ncp: layout, NV windows (partial erase), stores,
-  UARTE0 ring / USB CDC-ACM transport, TX power, fatal record, WDT
+  UARTE0 ring / USB CDC-ACM transport, TX power, fatal record, WDT,
+  status LEDs (PCA10059)
         ↓
 boards/nrf52840-dk (VCOM pins, AT2401C) / pca10059 / mdk-usb-dongle / promicro
         ↓
@@ -326,6 +327,36 @@ USB port was not connected in the lab).
   NWK frame-counter check and was counted (`0x0304`) and logged as a
   replay; a CC2530 end device at the edge of the DK's range produced 55 of
   them in three hours.
+
+### Status LEDs (PCA10059)
+
+**Seen on hardware** (a PCA10059, 2026-12-10, as the zigbee-rs-hub ESP32-S31's USB-host NCP). The `pca10059` image shows the NCP's state
+on the dongle's LEDs (Nordic nRF52840 Dongle User Guide, "Buttons and
+LEDs": LD1 green P0.06; LD2 RGB red P0.08, green P1.09, blue P0.12; all
+active low; `boards/nrf52840-pca10059`):
+
+| LED | meaning |
+|---|---|
+| LD2 red | no ZRHP host session (port closed, host not negotiated, keepalive timeout) |
+| LD2 blue | host session, no network running (before `NWK_FORM`/`NWK_INIT`, after a leave) |
+| LD2 green | network up |
+| LD2 white, blinking (250 ms on/off) | joining permitted (overrides green while open) |
+| LD1 green flash | a radio frame received (valid FCS) or transmitted: 25 ms on, at least 40 ms dark between flashes, so traffic flickers instead of holding it on |
+
+The state comes from the shared NCP loop's opt-in status hook
+(`apps/ncp-coordinator` `status`: `NcpHooks::STATUS`, `status`,
+`radio_activity`): the ZRHP session (`Ncp::host_ready`), the coordinator
+port's network state and permit-join time, and the RADIO handler's
+existing `rx_frames`/`tx_frames` counters
+(`NcpPlatform::radio_frames`), compared once per loop pass. Nothing runs
+in an interrupt: the loop's `poll` hook writes the GPIOs from the main task
+(only on a change). A long synchronous step (a journal page erase,
+formation) holds the LEDs for its duration. Before the loop starts (boot,
+NV open) the LEDs are off. The other boards keep the no-op default (no
+status derived, no counter read); the PCA10059 image is 676 B larger in
+`.text` and 64 B in `.bss` than without it, the others 44 B and 32 B (the
+loop's two state fields and the frame sum; `mdk-dongle` measured). In the resident bootloader,
+LD2 pulses red as the bootloader sets it.
 
 ### Faults, watchdog, resets
 

@@ -6,7 +6,8 @@
 //! own firmware composes it. The scoped form is torn down after each
 //! session (and after every failed composition) and composed again in the
 //! same slots; drop-tracking store wrappers prove nothing leaks or drops
-//! twice.
+//! twice. The test hooks opt into status indication and record what the
+//! loop reports.
 
 use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
@@ -19,7 +20,7 @@ use ncp_coordinator_app::setup::{
     CoordinatorSlots, CoordinatorStores, NcpProfile, PortOf,
 };
 use ncp_coordinator_app::tc::{TcApp, TcPort};
-use ncp_coordinator_app::{LogRing, Ncp, NcpIdentity, NoPlatform, PlatformRequest};
+use ncp_coordinator_app::{LogRing, Ncp, NcpIdentity, NcpPlatform, NcpStatus, PlatformRequest};
 use router_app::{PersistentApsTables, RouterPolicy};
 use zigbee_mac::mock::MockMac;
 use zigbee_runtime::ZigbeeDevice;
@@ -38,7 +39,7 @@ use zigbee_runtime::security_store::{
 use zigbee_runtime::trust_center_store::RamTrustCenterDeviceStore;
 use zigbee_zrhp::codec::{Bytes8, Rest};
 use zigbee_zrhp::msg::ids;
-use zigbee_zrhp::msg::network::{EvtNetworkState, NwkForm};
+use zigbee_zrhp::msg::network::{EvtNetworkState, NwkForm, NwkPermitJoin};
 use zigbee_zrhp::msg::system::{EvtNcpReady, SysEcho, SysNegotiateReq, SysReset};
 
 mod support;
@@ -347,7 +348,19 @@ fn compose(
     Ok((port, ncp))
 }
 
-type Loop<'r, A> = NcpLoop<'r, 8, Pipe, A, NoPlatform, SimClock>;
+/// No platform services; a radio frame counter the test moves.
+#[derive(Default)]
+struct TestPlatform {
+    frames: Option<u32>,
+}
+
+impl NcpPlatform for TestPlatform {
+    fn radio_frames(&self) -> Option<u32> {
+        self.frames
+    }
+}
+
+type Loop<'r, A> = NcpLoop<'r, 8, Pipe, A, TestPlatform, SimClock>;
 
 /// The host side of the in-process link lives in the hooks: every pass
 /// advances the clock by 1 ms and pumps the pipe. A `SYS_RESET` stops the
@@ -357,6 +370,10 @@ struct TestHooks {
     requests: Vec<PlatformRequest>,
     idles: u32,
     stop_on_reset: bool,
+    /// Every `NcpHooks::status` call.
+    statuses: Vec<NcpStatus>,
+    /// `NcpHooks::radio_activity` calls.
+    activity: u32,
 }
 
 impl TestHooks {
@@ -366,6 +383,8 @@ impl TestHooks {
             requests: Vec::new(),
             idles: 0,
             stop_on_reset,
+            statuses: Vec::new(),
+            activity: 0,
         }
     }
 }
@@ -398,6 +417,16 @@ impl<'r, A: TcApp> NcpHooks<Loop<'r, A>> for TestHooks {
         assert!((100..=1_000).contains(&max_us));
         self.idles += 1;
         NOW_US.fetch_add(max_us, Ordering::Relaxed);
+    }
+
+    const STATUS: bool = true;
+
+    fn status(&mut self, status: NcpStatus) {
+        self.statuses.push(status);
+    }
+
+    fn radio_activity(&mut self) {
+        self.activity += 1;
     }
 }
 
@@ -468,7 +497,7 @@ fn composed_ncp_serves_a_host_session_formation_and_reset() {
 
     let log = LogRing::<8>::new();
     let mut pipe = Pipe::default();
-    let mut platform = NoPlatform;
+    let mut platform = TestPlatform::default();
     let mut lp: Loop<'_, _> = NcpLoop::new(ncp, &mut pipe, port, &mut platform, &log);
     let mut hooks = TestHooks::new(false);
     pollster::block_on(async {
@@ -495,6 +524,78 @@ fn composed_ncp_serves_a_host_session_formation_and_reset() {
     });
 }
 
+/// Status indication: the loop reports each status change once (the
+/// first pass too) and radio activity per pass in which the platform's frame
+/// counter moved; permit join overrides the running network, and a host
+/// that restarts is no session until it negotiates again.
+#[test]
+fn the_loop_reports_status_changes_and_radio_activity() {
+    use NcpStatus::{HostNoNetwork, NetworkUp, NoHost, PermitJoin};
+    let mut parts = RamParts::new(IEEE);
+    let (port, ncp) = compose(storage(), &mut parts).unwrap();
+    let log = LogRing::<8>::new();
+    let mut pipe = Pipe::default();
+    let mut platform = TestPlatform { frames: Some(7) };
+    let mut lp: Loop<'_, _> = NcpLoop::new(ncp, &mut pipe, port, &mut platform, &log);
+    let mut hooks = TestHooks::new(false);
+    pollster::block_on(async {
+        passes(&mut lp, &mut hooks, 1).await;
+        assert_eq!(hooks.statuses, [NoHost], "reported at the first pass");
+        assert_eq!(hooks.activity, 0, "the first count is the baseline");
+
+        bring_up(&mut lp, &mut hooks).await;
+        assert_eq!(hooks.statuses, [NoHost, HostNoNetwork]);
+        form(&mut lp, &mut hooks).await;
+        assert_eq!(hooks.statuses, [NoHost, HostNoNetwork, NetworkUp]);
+        assert_eq!(lp.status(), NetworkUp);
+
+        // One activity call per pass in which the counter moved.
+        passes(&mut lp, &mut hooks, 2).await;
+        assert_eq!(hooks.activity, 0);
+        lp.platform.frames = Some(9);
+        passes(&mut lp, &mut hooks, 2).await;
+        assert_eq!(hooks.activity, 1);
+        lp.platform.frames = Some(10);
+        passes(&mut lp, &mut hooks, 1).await;
+        assert_eq!(hooks.activity, 2);
+
+        let mut permit = async |duration_s| {
+            let tid = hooks.host.request(&NwkPermitJoin {
+                duration_s,
+                target: 0x0000,
+                flags: 0,
+            });
+            passes(&mut lp, &mut hooks, 8).await;
+            assert_eq!(hooks.host.response(tid).status(), 0);
+        };
+        permit(60).await;
+        permit(0).await;
+        assert_eq!(
+            hooks.statuses,
+            [NoHost, HostNoNetwork, NetworkUp, PermitJoin, NetworkUp]
+        );
+
+        // The host restarts: a new link, not negotiated yet.
+        hooks.host = Host::new(SimClock::now_us());
+        passes(&mut lp, &mut hooks, 8).await;
+        assert!(hooks.host.event(ids::EVT_NCP_READY).is_some());
+        assert_eq!(hooks.statuses.last(), Some(&NoHost));
+        let negotiate = hooks.host.request(&SysNegotiateReq {
+            major_min: 1,
+            major_max: 1,
+            host_caps: 0,
+            name: Bytes8(b"in-proc"),
+        });
+        passes(&mut lp, &mut hooks, 8).await;
+        assert_eq!(hooks.host.response(negotiate).status(), 0);
+        assert_eq!(
+            hooks.statuses[5..],
+            [NoHost, NetworkUp],
+            "the network stayed up"
+        );
+    });
+}
+
 /// One scoped session over the same slots: compose, bring the session up
 /// (forming a network when `form_network`), run until the host's
 /// `SYS_RESET` stops the loop, tear down. Returns the session's cookie.
@@ -507,7 +608,7 @@ fn scoped_session(
 ) -> Result<u32, ComposeError<&'static str>> {
     let log = LogRing::<8>::new();
     let mut pipe = Pipe::default();
-    let mut platform = NoPlatform;
+    let mut platform = TestPlatform::default();
     let config = parts.config();
     pollster::block_on(setup::compose_scoped(
         slots,

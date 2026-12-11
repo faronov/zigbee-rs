@@ -366,7 +366,9 @@ keeps platform startup, resource construction and the loop's hooks:
    `setup::new_ncp` places the dispatcher.
 4. Run `serve::NcpLoop::run` with a `serve::NcpClock` and `serve::NcpHooks`
    (per-pass diagnostics and fault checks, the `SYS_RESET` action, how to
-   idle). A hook either resets the chip (the NCP images) or stops the loop.
+   idle, and optionally a status light: `NcpHooks::STATUS`, `status`,
+   `radio_activity`, see `apps/ncp-coordinator` `status`). A hook either
+   resets the chip (the NCP images) or stops the loop.
 
 The transport is any `HostTransport`. A firmware that runs the host in
 the same image (no serial link) passes an in-memory byte pipe and runs the

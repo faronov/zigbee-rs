@@ -24,7 +24,8 @@
 //!   EasyDMA receive ring (`uarte`) and USB CDC-ACM (`usb`);
 //! * transmit power ([`platform`]), the fatal-fault record ([`fatal`]), the
 //!   reset reason ([`reset`]), the watchdog and the bootloader entry
-//!   (`system`).
+//!   (`system`);
+//! * the NCP status light on the PCA10059's LEDs (`status_led`).
 //!
 //! The coordinator stack, the ZRHP protocol and the NCP dispatch live in
 //! the shared crates; the composition root is `examples/nrf52840-ncp`.
@@ -59,6 +60,8 @@ pub mod flash;
 pub mod layout;
 pub mod platform;
 pub mod reset;
+#[cfg(target_os = "none")]
+pub mod status_led;
 pub mod stores;
 #[cfg(target_os = "none")]
 pub mod system;

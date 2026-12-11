@@ -192,6 +192,16 @@ pub trait NcpPlatform {
     fn visit_counters(&self, _group_mask: u8, _sink: &mut dyn FnMut(u16, u32)) {}
     /// `DIAG_RESET_COUNTERS` for the groups in `group_mask`.
     fn reset_counters(&mut self, _group_mask: u8) {}
+
+    // ── Status indication (crate::status) ───────────────────────────
+
+    /// Radio frames received and transmitted since boot (wrapping, never
+    /// reset), the radio-activity source of [`crate::NcpHooks::radio_activity`].
+    /// Read once per loop pass, only by a product whose hooks show the
+    /// status. `None`: no counter.
+    fn radio_frames(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// [`NcpPlatform::stack_usage`].
