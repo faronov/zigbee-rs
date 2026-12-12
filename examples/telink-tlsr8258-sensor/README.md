@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # TLSR8258 Zigbee sensor
 
 Pure-Rust TB-04 environmental sleepy end device using the shared

@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # esp32h2-sleep
 
 RAM-resident ESP32-H2 PMU light and deep sleep, ported from ESP-IDF v5.5.1.

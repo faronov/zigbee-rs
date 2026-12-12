@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # nRF52840 ZRHP network co-processor
 
 zigbee-rs coordinator, Trust Center and Green Power combo speaking ZRHP v1

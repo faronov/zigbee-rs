@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # EFR32MG1P TRÅDFRI hardware lab
 
 Standalone, explicitly named hardware diagnostics for the connected

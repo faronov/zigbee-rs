@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # EFR32MG1P TRÅDFRI environmental SED
 
 Pure-Rust production composition for the connected

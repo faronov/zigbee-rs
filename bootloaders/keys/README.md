@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # Default loader keys
 
 Public halves of the project's own ECDSA P-256 image-signing key (the same

@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # EFR32MG21 sensor (BRD4181A + BRD4001A)
 
 `no_std` composition of the shared environmental `SensorApp` on the

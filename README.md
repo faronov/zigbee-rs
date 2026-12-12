@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # zigbee-rs
 
 Heap-free, `no_std`, pure-Rust Zigbee PRO for embedded devices.
@@ -319,6 +321,8 @@ tools use Rust `1.94.1`.
 - [Coordinator and router roles](docs/book/src/advanced/coordinator-router.md)
 - [ZRHP host protocol](docs/book/src/advanced/host-protocol.md) and the
   [NCP application](apps/ncp-coordinator/README.md)
+- The documentation is in English and Russian (the Russian book is under
+  `/ru/` on the site); see [Translating the documentation](docs/TRANSLATING.md)
 
 ## License
 

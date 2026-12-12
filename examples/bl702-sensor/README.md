@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # BL702 pure-Rust Zigbee sensor
 
 Environmental sleepy-end-device profile for the XT-ZB1 without Bouffalo radio

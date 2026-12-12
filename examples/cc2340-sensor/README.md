@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # CC2340R5 Zigbee sensor
 
 Compile-tested `no_std` environmental sensor composition for

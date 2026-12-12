@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # Examples
 
 Hardware examples are standalone firmware crates. Host examples are small,

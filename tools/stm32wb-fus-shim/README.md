@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # STM32WB FUS sequencer (flash-resident)
 
 A ~4.3 KiB CPU1 program that updates the STM32WB coprocessor (CPU2) on a

@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # ESP32-S31 radio lab (sniffer, raw transmitter, self-test)
 
 Lab firmware for the ESP32-S31: bring-up gate 2 of the S31 port. It covers

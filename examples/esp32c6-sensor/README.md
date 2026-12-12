@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # ESP32-C6 Zigbee sensor
 
 `no_std` environmental sleepy-end-device profile on an ESP32-C6 DevKit.

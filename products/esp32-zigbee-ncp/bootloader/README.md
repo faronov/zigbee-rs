@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # NCP second-stage bootloader (A/B rollback)
 
 ESP-IDF **v5.5.1** bootloader built with

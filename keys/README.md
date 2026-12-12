@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # Release keys
 
 `release-manifest-ed25519.pub.pem` (slot 0, the current key) and

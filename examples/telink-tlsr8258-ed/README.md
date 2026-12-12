@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # TLSR8258 always-on End Device
 
 Pure-Rust, mains-powered, RX-on-when-idle TB-04 End Device using

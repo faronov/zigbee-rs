@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # Mock sensor compatibility alias
 
 `mock-sensor` now delegates to the finite

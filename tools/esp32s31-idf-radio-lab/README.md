@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # ESP32-S31 IDF radio lab (esp-idf-radio on the chip)
 
 Lab firmware that proves [`esp-idf-radio`](../../esp-idf-radio) on the
