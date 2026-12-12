@@ -1,5 +1,5 @@
 [English](zcl-table.md) | **Русский**
-<!-- source: zcl-table.md sha256:1a576d70ab9f -->
+<!-- source: zcl-table.md sha256:957dba786c34 -->
 
 # Таблица кластеров ZCL
 
@@ -140,7 +140,8 @@
 | `0x0028` | Fire Sensor | Детектор дыма |
 | `0x002A` | Water Sensor | Датчик протечки |
 | `0x002B` | CO Sensor | Детектор угарного газа |
-| `0x002D` | Personal Emergency | Тревожная кнопка |
+| `0x002C` | Personal Emergency | Тревожная кнопка |
+| `0x002D` | Vibration / Movement Sensor | Датчик вибрации |
 | `0x010F` | Remote Control | Брелок |
 | `0x0115` | Key Fob | Брелок |
 | `0x021D` | Keypad | Охранная клавиатура |

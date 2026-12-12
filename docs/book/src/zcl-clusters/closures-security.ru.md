@@ -167,7 +167,8 @@ let lift = covering.lift_percentage(); // drive the motor towards this
 | `0x0028` | Fire Sensor (пожарный датчик) |
 | `0x002A` | Water Sensor (датчик протечки) |
 | `0x002B` | CO Sensor (датчик CO) |
-| `0x002D` | Personal Emergency (тревожная кнопка) |
+| `0x002C` | Personal Emergency (тревожная кнопка) |
+| `0x002D` | Vibration / Movement Sensor (датчик вибрации/движения) |
 | `0x010F` | Remote Control (пульт) |
 | `0x0115` | Key Fob (брелок) |
 | `0x021D` | Keypad (клавиатура) |
