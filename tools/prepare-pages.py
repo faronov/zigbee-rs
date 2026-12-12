@@ -5,7 +5,8 @@ sensor flasher, publishing sensor firmware only when every required job passes.
 Layout of the site:
   /                     the mdBook
   /flasher/             release flasher (docs/flasher/index.html, its SONOFF
-                        Dongle Max module dmax.js), images of tagged releases
+                        Dongle Max module dmax.js, the English/Russian strings
+                        i18n.js and strings.*.js), images of tagged releases
                         (tools/flasher_site.py fetch) and a vendored ESP Web
                         Tools and esptool-js
   /flasher/console/     Web Serial console with Wi-Fi setup (docs/flasher/console.html)
@@ -70,22 +71,23 @@ def prepare(
                 raise ValueError(f"qualified firmware artifact is missing or empty: {name}")
 
     run_url = f"https://github.com/faronov/zigbee-rs/actions/runs/{run_id}"
+    # English, and the keys of docs/flasher/strings.*.js the page translates them with.
     status = (
-        "Prebuilt firmware passed the required CI checks."
+        '<span data-i18n="sen.passed">Prebuilt firmware passed the required CI checks.</span>'
         if available else
-        "Prebuilt firmware is unavailable: required firmware checks did not all pass."
+        '<span data-i18n="sen.unavailable">Prebuilt firmware is unavailable: required firmware checks did not all pass.</span>'
     )
     status += (
-        f' Revision <code>{revision[:7]}</code>. '
-        f'<a href="{run_url}">View CI results</a>. '
-        "Build checks do not replace hardware qualification."
+        f' <span data-i18n="sen.revision">Revision</span> <code>{revision[:7]}</code>. '
+        f'<a href="{run_url}" data-i18n="sen.ci_results">View CI results</a>. '
+        '<span data-i18n="sen.not_hw">Build checks do not replace hardware qualification.</span>'
     )
     button = (
         '<esp-web-install-button manifest="./manifest.json">'
-        '<button slot="activate">Install Zigbee Sensor</button>'
+        '<button slot="activate"><span data-i18n="sen.install_button">Install Zigbee Sensor</span></button>'
         "</esp-web-install-button>"
         if available else
-        '<button disabled>Prebuilt firmware unavailable</button>'
+        '<button disabled><span data-i18n="sen.unavailable_button">Prebuilt firmware unavailable</span></button>'
     )
     template = replace_slot((flasher / "sensor.html").read_text(), "PREBUILT_INSTALL", button)
     template = replace_slot(template, "PREBUILT_STATUS", status)
@@ -109,9 +111,11 @@ def prepare(
     page = (flasher / "index.html").read_text()
     page = page.replace("@REVISION@", revision).replace("@RUN_URL@", run_url)
     (site / "index.html").write_text(page)
-    # The SONOFF Dongle Max flow's decisions and the untested-hardware gate (ES modules the page imports).
-    shutil.copyfile(flasher / "dmax.js", site / "dmax.js")
-    shutil.copyfile(flasher / "gate.js", site / "gate.js")
+    # The ES modules the pages import: the SONOFF Dongle Max flow's decisions (dmax.js), the untested-hardware gate
+    # (gate.js), the English/Russian strings (i18n.js, strings.*.js; the console and sensor pages import them
+    # from ../).
+    for module in sorted(flasher.glob("*.js")):
+        shutil.copyfile(module, site / module.name)
     (site / "console").mkdir()
     shutil.copyfile(flasher / "console.html", site / "console" / "index.html")
     shutil.copyfile(releases / "releases.json", site / "releases.json")

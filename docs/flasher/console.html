@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>zigbee-rs serial console</title>
+  <title data-i18n="con.page_title">zigbee-rs serial console</title>
   <style>
     :root {
       --bg: #0d1117; --surface: #161b22; --border: #30363d; --text: #e6edf3;
@@ -43,26 +43,30 @@
     .hidden { display: none; }
     label.field { display: flex; flex-direction: column; gap: .2rem; font-size: .85rem; color: var(--muted); }
     footer { color: var(--muted); font-size: .8rem; margin-top: 1.5rem; text-align: center; }
+    .lang-switch { align-self: flex-end; color: var(--muted); font-size: .85rem; margin: -1rem 0 .5rem; }
+    .lang-switch button { background: none; border: none; color: var(--muted); cursor: pointer; font: inherit; font-weight: 600; padding: .1rem .2rem; }
+    .lang-switch button[aria-pressed="true"] { color: var(--text); text-decoration: underline; }
   </style>
 </head>
 <body>
+<nav id="lang-switch" class="lang-switch" aria-label="Language"></nav>
 <main>
-  <h1>zigbee-rs serial console</h1>
-  <p class="subtitle">A terminal for the hub's USB console in the browser, with Wi-Fi setup. Needs Chrome or Edge on a
+  <h1 data-i18n="con.title">zigbee-rs serial console</h1>
+  <p class="subtitle" data-i18n-html="con.subtitle_html">A terminal for the hub's USB console in the browser, with Wi-Fi setup. Needs Chrome or Edge on a
     desktop (Web Serial); Firefox and Safari cannot open serial ports. <a href="../">Back to the web flasher</a>.</p>
 
-  <div id="unsupported" class="card danger-box hidden">
+  <div id="unsupported" class="card danger-box hidden" data-i18n-html="con.unsupported_html">
     <strong>This browser has no Web Serial.</strong> Use Chrome or Edge (version 89 or later) on Windows, macOS or Linux.
   </div>
 
   <section class="card">
-    <h2>Which port</h2>
-    <p style="margin:0">While tbr-hub (or tbr-bridge) runs, the Thread Border Router board's S3 USB port (USB2) shows
+    <h2 data-i18n="con.which_port">Which port</h2>
+    <p style="margin:0" data-i18n-html="con.ports_intro_html">While tbr-hub (or tbr-bridge) runs, the Thread Border Router board's S3 USB port (USB2) shows
       <strong>two serial ports</strong> of the device "Thread BR H2 bridge" (manufacturer zigbee-rs-hub, USB ID
       303A:4002). <strong>The second one is the console.</strong> The port picker shows Espressif devices and the
       usual USB-serial bridges of ESP32 gateways (CH340/CH9102, CP210x, FTDI: the HMG-01 Plus, the Dongle Max, whose
       only port is the console); tick <em>all ports</em> below to see others:</p>
-    <ul style="margin:.4rem 0">
+    <ul style="margin:.4rem 0" data-i18n-html="con.ports_list_html">
       <li><strong>Windows:</strong> two entries "Thread BR H2 bridge (COMx)" or "USB Serial Device (COMx)"
         ("Устройство с последовательным интерфейсом USB"); the console is usually the <em>higher</em> COM number.
         "Communications Port (COM1)" / "Последовательный порт (COM1)" is the PC's own port: not the board.</li>
@@ -77,7 +81,7 @@
         over (<code>s3 usj</code>, a 1 200 bps touch, the flasher). A booting hub replaces it within seconds by its
         two ports; then connect again and pick the second one.</li>
     </ul>
-    <p class="muted" style="margin:0;font-size:.85rem">The page sends an empty line and waits for the console prompt
+    <p class="muted" style="margin:0;font-size:.85rem" data-i18n-html="con.ports_note_html">The page sends an empty line and waits for the console prompt
       <code>&gt;</code> (several tries over about ten seconds, so a booting board has time), and says which port it
       got if there is none. It always opens at 115 200 baud: 1 200 baud on the console port would hand the USB port
       back to USB-Serial-JTAG. It does not toggle DTR/RTS on the hub's ports; on a USB-Serial-JTAG port it releases
@@ -87,35 +91,35 @@
   </section>
 
   <section class="card">
-    <h2>Console</h2>
+    <h2 data-i18n="con.console">Console</h2>
     <div class="row">
-      <button class="primary" id="connect">Connect</button>
-      <button id="disconnect" disabled>Disconnect</button>
-      <label class="muted" style="font-size:.85rem"><input type="checkbox" id="all-ports"> all ports</label>
-      <span class="status" id="status">Not connected.</span>
+      <button class="primary" id="connect" data-i18n="con.connect">Connect</button>
+      <button id="disconnect" disabled data-i18n="con.disconnect">Disconnect</button>
+      <label class="muted" style="font-size:.85rem"><input type="checkbox" id="all-ports"> <span data-i18n="con.all_ports">all ports</span></label>
+      <span class="status" id="status"></span>
     </div>
     <pre id="term"></pre>
     <div class="row">
-      <input id="line" class="mono" placeholder="command, e.g. help (Enter sends; ↑/↓ history)" autocomplete="off" disabled>
-      <button id="send" disabled>Send</button>
+      <input id="line" class="mono" placeholder="command, e.g. help (Enter sends; ↑/↓ history)" autocomplete="off" disabled data-i18n-attr="placeholder:con.line_placeholder">
+      <button id="send" disabled data-i18n="con.send">Send</button>
     </div>
     <div class="row">
       <button data-cmd="help" disabled>help</button>
       <button data-cmd="mode" id="mode-cmd" disabled>mode</button>
       <button data-cmd="hub status" disabled>hub status</button>
       <button data-cmd="wifi" disabled>wifi</button>
-      <button id="token" disabled>Read token</button>
-      <button id="hub-mode" disabled class="hidden">Switch to hub mode</button>
+      <button id="token" disabled data-i18n="con.read_token">Read token</button>
+      <button id="hub-mode" disabled class="hidden" data-i18n="con.hub_mode">Switch to hub mode</button>
       <button id="reboot" class="danger" disabled>Reboot S3</button>
       <span style="flex:1"></span>
-      <button id="clear">Clear</button>
-      <button id="download">Download log</button>
+      <button id="clear" data-i18n="con.clear">Clear</button>
+      <button id="download" data-i18n="con.download">Download log</button>
     </div>
   </section>
 
   <section class="card">
-    <h2>Set up Wi-Fi</h2>
-    <p style="margin:0">Stores the credentials on the hub (<code>wifi set</code>), switches it to hub mode if it boots as
+    <h2 data-i18n="con.wifi_title">Set up Wi-Fi</h2>
+    <p style="margin:0" data-i18n-html="con.wifi_intro_html">Stores the credentials on the hub (<code>wifi set</code>), switches it to hub mode if it boots as
       the bridge (the S3: <code>mode hub</code>, the S3 reboots and the page reconnects; a gateway has no such mode),
       waits for an address and reads the API token. On a gateway (HMG-01 Plus, Dongle Max) whose firmware speaks
       Improv Serial (hub releases after 0.5.0) the web flasher's <em>Connect to Wi-Fi</em> step right after the
@@ -124,25 +128,27 @@
       in the terminal and the log.</p>
     <div class="row" style="margin-top:.7rem">
       <label class="field">SSID<input id="ssid" autocomplete="off" spellcheck="false" disabled></label>
-      <label class="field">Password<input id="password" type="password" autocomplete="off" disabled></label>
-      <button class="primary" id="wifi-setup" disabled style="align-self:flex-end">Set up Wi-Fi</button>
+      <label class="field"><span data-i18n="con.password">Password</span><input id="password" type="password" autocomplete="off" disabled></label>
+      <button class="primary" id="wifi-setup" disabled style="align-self:flex-end" data-i18n="con.wifi_title">Set up Wi-Fi</button>
     </div>
-    <p class="muted" style="font-size:.85rem;margin:.5rem 0 0">The console takes printable ASCII only and splits on
+    <p class="muted" style="font-size:.85rem;margin:.5rem 0 0" data-i18n="con.wifi_rules">The console takes printable ASCII only and splits on
       spaces: the SSID must not contain spaces, the password not start or end with one or contain two in a row
       (set such networks later in the hub's web UI). 2.4 GHz networks only (ESP32, ESP32-S3).</p>
     <div id="wifi-result"></div>
   </section>
 
   <footer>
-    <a href="../">Web flasher</a> ·
-    <a href="https://faronov.github.io/zigbee-rs/getting-started/web-flasher.html">Docs</a> ·
+    <a href="../" data-i18n="con.footer_flasher">Web flasher</a> ·
+    <a href="https://faronov.github.io/zigbee-rs/getting-started/web-flasher.html" data-i18n="con.footer_docs">Docs</a> ·
     <a href="https://github.com/faronov/zigbee-rs-hub">zigbee-rs-hub</a>
   </footer>
 </main>
 
 <script type="module">
+  // This page is served at /flasher/console/: the strings sit next to the flasher's.
+  import {t, th, live, initLang, onLangChange} from '../i18n.js';
+  initLang();
   const $ = (id) => document.getElementById(id);
-  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const BAUD = 115200;
   const ESPRESSIF = 0x303a, USJ_PID = 0x1001, HUB_PID = 0x4002;
@@ -178,10 +184,12 @@
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
 
-  function setStatus(text, cls = '') {
+  // `words`: a function returning the (escaped) status, again on a language switch.
+  function setStatus(words, cls = '') {
     $('status').className = 'status ' + cls;
-    $('status').textContent = text;
+    live($('status'), words);
   }
+  setStatus(() => th('con.not_connected'));
 
   function enable() {
     const on = !!port;
@@ -260,21 +268,20 @@
     enable();
     if (lost) {
       show('\n[port closed]\n');
-      setStatus(expectReboot ? 'The S3 is rebooting: waiting for its console…' :
-        kindOf(p) === 'usj' ? 'The USB-Serial-JTAG port went away: the S3 has probably finished booting and started the hub\'s two "Thread BR H2 bridge" ports. Click Connect and pick the second one.' :
-        'Disconnected (the device went away).', expectReboot ? '' : 'warn');
+      const why = expectReboot ? 'con.rebooting' : kindOf(p) === 'usj' ? 'con.usj_gone' : 'con.gone';
+      setStatus(() => th(why), expectReboot ? '' : 'warn');
     }
   }
 
   async function write(text) {
-    if (!writer) throw new Error('not connected');
+    if (!writer) throw new Error(t('con.err_not_connected'));
     await writer.write(encoder.encode(text));
   }
 
   // Send one console line and collect the output up to the next prompt.
   // `secret` is masked in everything shown or logged, including the device's echo.
   async function command(cmd, {secret = null, timeout = 4000} = {}) {
-    if (cmd.length > MAX_LINE) throw new Error(`the console takes at most ${MAX_LINE} characters per line`);
+    if (cmd.length > MAX_LINE) throw new Error(t('con.err_too_long', {n: MAX_LINE}));
     let got = '';
     let done;
     const finished = new Promise((r) => { done = r; });
@@ -324,8 +331,8 @@
     // The gateway names the word (`unknown command "mode"`); the S3 bridge app does not and keeps `s3 reset`.
     gateway = !m && /unknown command "mode"/.test(reply);
     $('mode-cmd').classList.toggle('hidden', gateway);
-    $('reboot').textContent = gateway ? 'Reboot' : 'Reboot S3';
-    const persisted = m ? (m[3] || 'none (bridge by default)') : null;
+    $('reboot').textContent = t(gateway ? 'con.reboot' : 'con.reboot_s3');
+    const persisted = m ? (m[3] || t('con.persisted_none')) : null;
     // Offered whenever hub mode is not the persisted one (bridge, or `mode hub once`).
     $('hub-mode').classList.toggle('hidden', !m || m[3] === 'Hub');
     return {mode, persisted};
@@ -334,25 +341,22 @@
   async function identify(tries = 7) {
     const kind = port ? kindOf(port) : 'other';
     const r = await probe(tries, (t, seen) => {
-      if (t) setStatus(/ESP-ROM|rst:0x|boot:0x/.test(seen) ? `The S3 is booting (ROM banner seen); waiting for the console… (${t + 1}/${tries})`
-        : `Waiting for the console prompt… (${t + 1}/${tries})`);
+      const banner = /ESP-ROM|rst:0x|boot:0x/.test(seen);
+      if (t) setStatus(() => th(banner ? 'con.booting_try' : 'con.waiting_try', {n: t + 1, tries}));
     });
     isConsole = r.ok;
     if (!port) return false;
     if (!isConsole) {
       const booting = /ESP-ROM|rst:0x|boot:0x/.test(r.seen);
-      setStatus(
-        kind === 'usj' ? (booting
-          ? 'This is the S3\'s USB-Serial-JTAG ("USB JTAG/serial debug unit") and the chip is booting or sits in its ROM loader. A booting hub switches to its two "Thread BR H2 bridge" ports within seconds: click Connect again and pick the second one. If nothing else appears, the chip is in the ROM loader: press RESET (without BOOT).'
-          : 'This is the S3\'s USB-Serial-JTAG ("USB JTAG/serial debug unit"), not the hub console: the hub handed the USB port over (s3 usj, a 1200 bps touch, the flasher) or the chip waits in its ROM loader. Press RESET (without BOOT), then connect to the second "Thread BR H2 bridge" port.')
-        : kind === 'hub' ? 'No console prompt: this is the hub\'s first port (H2 bridge or JSON API). Disconnect and pick the other "Thread BR H2 bridge" port (Windows: the other COM number, usually the higher one).'
-        : kind === 'uart' ? 'No console prompt on this USB-serial port yet: a gateway prints its boot log for a few seconds first (and may have reset when the port opened); click Connect again. A ZRHP NCP DevKit has no text console.'
-        : 'No console prompt on this port. On the Thread BR board pick the second "Thread BR H2 bridge" port; if the board was just booting, click Connect again.', 'warn');
+      const why = kind === 'usj' ? (booting ? 'con.usj_booting' : 'con.usj_idle')
+        : kind === 'hub' ? 'con.hub_first_port' : kind === 'uart' ? 'con.uart_no_prompt' : 'con.no_prompt';
+      setStatus(() => th(why), 'warn');
       enable();
       return false;
     }
     const {persisted} = await readMode();
-    setStatus(`Connected to the hub console${mode ? ` (${mode.toLowerCase()} mode, persisted: ${persisted})` : ''}.`);
+    const shown = mode;
+    setStatus(() => shown ? th('con.connected_mode', {mode: t(shown === 'Hub' ? 'con.mode_hub' : 'con.mode_bridge'), persisted}) : th('con.connected'));
     enable();
     return true;
   }
@@ -362,16 +366,16 @@
     try {
       p = await navigator.serial.requestPort($('all-ports').checked ? {} : {filters: PORT_FILTERS});
     } catch (e) {
-      setStatus(`No port selected: ${e.message}`);
+      setStatus(() => th('common.no_port', {error: e.message}));
       return;
     }
     try {
       await openPort(p);
     } catch (e) {
-      setStatus(`Cannot open the port: ${e.message} (is another program using it?)`, 'warn');
+      setStatus(() => th('con.cannot_open', {error: e.message}), 'warn');
       return;
     }
-    setStatus('Connected; looking for the console prompt…');
+    setStatus(() => th('con.looking'));
     await identify();
   }
 
@@ -418,18 +422,19 @@
     try {
       await command(cmd, {secret: m ? m[1].trim() : null});
     } catch (e) {
-      setStatus(e.message, 'warn');
+      setStatus(() => th('con.error', {error: e.message}), 'warn');
     }
   }
 
+  // The problem as a string key, or null.
   function validate(ssid, password) {
     const printable = /^[\x20-\x7e]*$/;
-    if (!ssid) return 'Enter the SSID.';
-    if (/\s/.test(ssid)) return 'The console cannot set an SSID with spaces.';
-    if (!printable.test(ssid) || !printable.test(password)) return 'Only printable ASCII characters can be typed into the console.';
-    if (ssid.length > 32) return 'An SSID has at most 32 characters.';
-    if (password && (password.length < 8 || password.length > 63)) return 'A WPA2 password has 8 to 63 characters (or leave it empty for an open network).';
-    if (/^ | $|  /.test(password)) return 'The console would change a password with leading, trailing or double spaces.';
+    if (!ssid) return 'con.v_ssid';
+    if (/\s/.test(ssid)) return 'con.v_ssid_spaces';
+    if (!printable.test(ssid) || !printable.test(password)) return 'con.v_ascii';
+    if (ssid.length > 32) return 'con.v_ssid_long';
+    if (password && (password.length < 8 || password.length > 63)) return 'con.v_password_length';
+    if (/^ | $|  /.test(password)) return 'con.v_password_spaces';
     return null;
   }
 
@@ -438,8 +443,9 @@
   // Ethernet], or null.
   const wifiAddress = (reply, gw) => { const m = reply.match(/up, ws:\/\/([0-9.]+)\/api/) || reply.match(/wifi: up ([0-9.]+)/); if (m) return [m[1], false]; const e = gw && reply.match(/ethernet: up ([0-9.]+)/); return e ? [e[1], true] : null; };
 
-  function result(html, cls = 'note') {
-    $('wifi-result').innerHTML = `<div class="${cls}">${html}</div>`;
+  // `words`: a function returning the HTML, again on a language switch.
+  function result(words, cls = 'note') {
+    live($('wifi-result'), () => `<div class="${cls}">${words()}</div>`);
   }
 
   // `mode hub` persists the mode and reboots the S3; its USB ports disappear and come back after the boot.
@@ -465,34 +471,30 @@
     const ssid = $('ssid').value.trim();
     let password = $('password').value;
     const problem = validate(ssid, password);
-    if (problem) { result(esc(problem), 'warn'); return; }
+    if (problem) { result(() => th(problem), 'warn'); return; }
     $('wifi-setup').disabled = true;
     try {
-      result('Storing the Wi-Fi credentials…');
+      result(() => th('con.storing'));
       const set = await command(`wifi set ${ssid}${password ? ' ' + password : ''}`, {secret: password || null});
       $('password').value = '';
       password = null;
-      if (!/stored/.test(set.reply)) { result(`The hub did not store them: <code>${esc(set.reply || 'no reply')}</code>`, 'danger-box'); return; }
+      if (!/stored/.test(set.reply)) { result(() => th('con.not_stored_html', {reply: set.reply || t('con.no_reply')}), 'danger-box'); return; }
 
       const {persisted} = await readMode();
       if (!gateway && mode !== 'Hub') {
-        result(`The hub runs as the USB bridge (persisted mode: ${esc(persisted || 'unknown')}), which has no Wi-Fi.
-          Switching to hub mode with <code>mode hub</code>: the setting is kept, the S3 reboots, its USB ports disappear
-          for a few seconds and this page reopens the console (keep the cable in)…`);
+        result(() => th('con.switching_html', {persisted: persisted || t('con.unknown')}));
         if (!(await switchToHub())) {
-          result(`The credentials are stored and the S3 rebooted into hub mode, but the page could not reopen its console
-            by itself (the browser may ask again for the port after a reboot). Click <em>Connect</em>, pick the second
-            "Thread BR H2 bridge" port and press <em>wifi</em>: it shows the address once connected.`, 'warn');
+          result(() => th('con.reopen_failed_html'), 'warn');
           return;
         }
         if (mode !== 'Hub') {
-          result('The S3 came back, but not in hub mode: run <code>mode</code> and <code>mode hub</code> in the terminal.', 'warn');
+          result(() => th('con.not_hub_html'), 'warn');
           return;
         }
       }
 
-      result(gateway ? 'Waiting for the network (a gateway starts Wi-Fi 10 s after Ethernet has no address)…'
-        : 'Waiting for the Wi-Fi connection…');
+      const waiting = gateway ? 'con.waiting_network' : 'con.waiting_wifi';
+      result(() => th(waiting));
       let ip = null, viaEth = false, last = '';
       for (let i = 0; i < 30 && !ip; i++) {
         await sleep(i ? 2000 : 500);
@@ -501,19 +503,16 @@
         [ip, viaEth] = wifiAddress(last, gateway) || [null, false];
       }
       if (!ip) {
-        result(`No Wi-Fi address yet: <code>${esc(last || 'no reply')}</code>. Check the SSID and password
-          (2.4 GHz), then press <em>wifi</em> again; to change them run the setup again.`, 'warn');
+        result(() => th('con.no_address_html', {reply: last || t('con.no_reply')}), 'warn');
         return;
       }
       const token = await readToken();
       const url = `http://${ip}/` + (token ? `#token=${encodeURIComponent(token)}` : '');
-      result(`Hub online at <strong>${esc(ip)}</strong>${viaEth ? ` (Ethernet; the Wi-Fi credentials are stored for when
-        Ethernet has no address)` : ''}.<br>Open the hub: <a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>
-        ${token ? '' : '<br>No API token yet (it is created at the first hub boot): press <em>Read token</em> later.'}
-        <br><span class="muted">The link carries the API token; the hub page keeps it in that browser. Home Assistant's
-        zigbee-rs-hub integration needs the same address and token.</span>`, 'ok');
+      result(() => `${th(viaEth ? 'con.online_eth_html' : 'con.online_html', {ip})}<br>${th('con.open_hub_html', {url})}
+        ${token ? '' : '<br>' + th('con.no_token_yet_html')}
+        <br><span class="muted">${th('con.link_token')}</span>`, 'ok');
     } catch (e) {
-      result(`Wi-Fi setup failed: ${esc(e.message)}`, 'danger-box');
+      result(() => th('con.wifi_failed', {error: e.message}), 'danger-box');
     } finally {
       $('password').value = '';
       expectReboot = false;
@@ -530,27 +529,25 @@
     else if (ev.key === 'ArrowDown' && history.length) { historyPos = Math.min(history.length, historyPos + 1); $('line').value = history[historyPos] ?? ''; ev.preventDefault(); }
   });
   for (const b of document.querySelectorAll('[data-cmd]')) {
-    b.addEventListener('click', () => { addHistory(b.dataset.cmd); command(b.dataset.cmd).catch((e) => setStatus(e.message, 'warn')); });
+    b.addEventListener('click', () => { addHistory(b.dataset.cmd); command(b.dataset.cmd).catch((e) => setStatus(() => th('con.error', {error: e.message}), 'warn')); });
   }
   $('token').addEventListener('click', async () => {
     const token = await readToken().catch(() => null);
-    setStatus(token ? `API token: ${token}` : 'No API token yet (generated at the first hub boot).');
+    setStatus(() => token ? th('con.token', {token}) : th('con.no_token'));
   });
   $('hub-mode').addEventListener('click', async () => {
-    if (!confirm('Switch to hub mode? The S3 stores the mode and reboots; the console comes back after the boot. (Wi-Fi needs credentials: use the form below.)')) return;
-    if (!(await switchToHub())) setStatus('The S3 rebooted; click Connect and pick the console port again.', 'warn');
+    if (!confirm(t('con.confirm_hub_mode'))) return;
+    if (!(await switchToHub())) setStatus(() => th('con.s3_rebooted'), 'warn');
   });
   $('reboot').addEventListener('click', async () => {
-    if (!confirm(gateway ? 'Reboot the hub? Its console comes back after the boot.'
-      : 'Reboot the S3? The console disconnects and comes back after the boot.')) return;
+    if (!confirm(t(gateway ? 'con.confirm_reboot_gw' : 'con.confirm_reboot_s3'))) return;
     const info = port.getInfo();
     expectReboot = true;
     await command(gateway ? 'restart' : 's3 reset', {timeout: 2000}).catch(() => {});
     await Promise.race([reading || Promise.resolve(), sleep(10000)]);
     const back = port ? await identify() : await reconnect(info);
     expectReboot = false;
-    if (!back) setStatus(gateway ? 'The hub rebooted; click Connect if its console does not answer.'
-      : 'The S3 rebooted; click Connect and pick the console port again.', 'warn');
+    if (!back) setStatus(() => th(gateway ? 'con.gw_rebooted' : 'con.s3_rebooted'), 'warn');
   });
   $('clear').addEventListener('click', () => { log = ''; $('term').textContent = ''; });
   $('download').addEventListener('click', () => {
@@ -563,6 +560,8 @@
   });
   $('wifi-setup').addEventListener('click', setupWifi);
   navigator.serial?.addEventListener('disconnect', (ev) => { if (ev.target === port) closePort(true); });
+  onLangChange(() => { $('reboot').textContent = t(gateway ? 'con.reboot' : 'con.reboot_s3'); });
+  $('reboot').textContent = t('con.reboot_s3');
   enable();
 </script>
 </body>
