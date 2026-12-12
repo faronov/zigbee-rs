@@ -41,8 +41,9 @@ scan, association, polling, CSMA-CA backoff and retries are the common
 implementation. The radio supplies raw TX, hardware auto-ACK with frame-pending
 control and a software Imm-Ack wait (`type Tx = AckWaitTx`; esp-radio has no
 usable CCA/retry engine), and 10 dBm through
-`RadioPhy::DEFAULT_TX_POWER_DBM`. This migration is build-, layout-, symbol-
-and host-tested only; the hardware evidence below predates it.
+`RadioPhy::DEFAULT_TX_POWER_DBM`. Hardware evidence below that names an
+image older than this migration predates it; the C5 and S31 results, the
+NCP results and the later C6/H2 runs are on `SoftMacCore`.
 
 ### Device identity (EUI-64)
 

@@ -242,7 +242,7 @@ application update never reaches them: J-Link with sector erase programs
 only the image's pages, UF2 writes only the file's blocks, and the
 PCA10059's stock open bootloader (nRF5 SDK, `NRF_DFU_SINGLE_BANK_APP_UPDATES`)
 erases only the pages of the new image and keeps the 12 KiB below itself
-(read from the SDK source; no PCA10059 run). The MDK dongle comes with
+(read from the SDK source; an update through the DFU has not been run on a PCA10059). The MDK dongle comes with
 either bootloader (below, "Which bootloader?"); its two images differ only
 in this map: the `mdk-dongle` journals (`0xCC000..0xF4000`) would lie over
 an Open Bootloader at `0xE0000`. The opening policy is the
@@ -305,8 +305,9 @@ VBUS detection, pid.codes test VID/PID `1209:0001`, the EUI-64 as serial
 number. Two executor tasks bridge the endpoints to 4 KiB pipes: OUT
 packets wait for room (USB NAK flow control, nothing dropped), IN data
 goes out in 64-byte packets with a zero-length packet after a full one.
-Reported as transport 1, baud 0. **Not run on hardware yet** (the DK's nRF
-USB port was not connected in the lab).
+Reported as transport 1, baud 0. **Lab-tested on the PCA10059**
+(2026-12-10, see [Validation](#validation)); not run on the DK's nRF USB
+port or the MDK and ProMicro dongles.
 
 ### Radio services
 

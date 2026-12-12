@@ -2889,8 +2889,8 @@ worst case: the boot composition (device assembly, 34 112 B) plus the log
 sink and every interrupt handler nested once leaves 20.6 KiB on the H2 USJ
 image, 17.8 KiB on the Thread BR image (both ≥ the 16 KiB gate) and
 205 KiB on the C6. Trust Center chains are ≤ 16 KiB (step) and ≤ 9.5 KiB
-(runtime/journal). This is a direct-call bound, not hardware evidence: the
-images have not been flashed or stack-painted yet. The same gate checks
+(runtime/journal). This is a direct-call bound, not a runtime measurement (the
+nRF52840 NCP's measured stack paint is in the nRF guide). The same gate checks
 the CC2652P7 image (`tools/cc26x2-ncp-stack-gate.args`, Cortex-M layout,
 with `dyn Future` polls resolved from vtables) and the nRF52840 images
 (`tools/nrf52840-ncp-stack-gate.args`); see the CC26x2 and nRF platform

@@ -306,8 +306,9 @@ Per platform, in short (details in the platform guides and the
   resume after restarts and re-plug, a sleepy ESP32-C5 joined, status
   LEDs ([nRF guide](../../docs/book/src/platform-guides/nrf.md#validation)).
 * EFR32MG24 BRD4187A (WSTK VCOM, 115 200): formation, a Router join with
-  unique TCLK, interview, ZCL, backup/restore, reset/resume; Dongle-M: a
-  partial first HIL; RF-BM-MG24B1: not run
+  unique TCLK, interview, ZCL, backup/restore, reset/resume; Dongle-M:
+  HIL runs reported by the hub (EmberZNet backup restored, a sleepy end
+  device rejoined and reported); RF-BM-MG24B1: not run
   ([EFR32 guide](../../docs/book/src/platform-guides/efr32.md#zrhp-ncp-on-the-brd4187a-wstk-vcom)).
 * ESP32-S31 Function CoreBoard 1 (USB-Serial-JTAG): formation, an
   EFR32MG24 Router admitted with unique TCLK and interviewed by the hub,
