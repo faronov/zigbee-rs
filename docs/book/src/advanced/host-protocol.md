@@ -7,11 +7,14 @@
 > The NCP (`apps/ncp-coordinator`, composed by the ESP32-H2/C6, ESP32-S31,
 > nRF52840, EFR32MG24 and CC2652P7 images) implements the subset listed in
 > [`apps/ncp-coordinator/README.md`](https://github.com/faronov/zigbee-rs/blob/master/apps/ncp-coordinator/README.md).
-> It is lab-tested on the ESP32-H2 (Thread BR board) and ESP32-C6, the
-> ESP32-S31, the nRF52840 DK and PCA10059 and the EFR32MG24 BRD4187A:
-> formation, device joins with unique TCLK, reset/resume with forward-only
-> frame counters and backup/restore; the CC2652P7 image is build-only. The
-> per-platform results are in that README and the platform guides. Parts of
+> It is lab-tested, with different depth per board; each formed a network
+> and resumed it with forward-only frame counters. Beyond that: ESP32-H2
+> (Thread BR board) a device join with unique TCLK and backup/restore;
+> ESP32-C6 the session only; nRF52840 DK a device join with unique TCLK, a
+> soak and the Linux hub; PCA10059 a sleepy end device's join; ESP32-S31 a
+> Router join with unique TCLK; EFR32MG24 BRD4187A a Router join with
+> unique TCLK and backup/restore. The CC2652P7 image is build-only. See the
+> README's [hardware status](https://github.com/faronov/zigbee-rs/blob/master/apps/ncp-coordinator/README.md#hardware-status) and the platform guides. Parts of
 > the hardware gates of 14.6 have been run; none is recorded as passed in
 > full. The zigpy library
 > ([`faronov/zigpy-zrhp`](https://github.com/faronov/zigpy-zrhp)) is tested

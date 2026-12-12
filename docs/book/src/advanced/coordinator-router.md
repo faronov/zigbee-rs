@@ -286,7 +286,7 @@ still require independent packet captures and HIL.
 |---|---|
 | nRF52840 always-on End Device | builds, layout/role-symbol gates pass on `SoftMacCore<NrfRadioPhy>`; complete HIL acceptance open |
 | TLSR8258 parent router | the physical `0x70000` application boundary and journals are protected; on `SoftMacCore`: ZHA join, interview, resume after reset and >18 min stable on one TB-04 (see the Telink guide); first-attempt child join/interview open |
-| coordinator / Trust Center (ZRHP NCP) | lab-tested on the nRF52840 DK and PCA10059, ESP32-H2 and ESP32-C6, ESP32-S31 and EFR32MG24 BRD4187A (formation, device joins with unique TCLK, reset/resume, backup/restore; see the [README](https://github.com/faronov/zigbee-rs#current-targets) and the platform guides); CC2652P7 build-only; multi-device and long-run HIL and certification open |
+| coordinator / Trust Center (ZRHP NCP) | lab-tested per board: formation and reset/resume on the nRF52840 DK and PCA10059, ESP32-H2, ESP32-C6, ESP32-S31 and EFR32MG24 BRD4187A; device joins with unique TCLK on the H2, the DK, the S31 and the BRD4187A, a sleepy end device's join on the PCA10059; backup/restore on the H2 and the BRD4187A (see the NCP README's [hardware status](https://github.com/faronov/zigbee-rs/blob/master/apps/ncp-coordinator/README.md#hardware-status)); CC2652P7 build-only; multi-device and long-run HIL and certification open |
 | coordinator without a host | finite formation/restart host-tested (`examples/mock-coordinator`); no production image |
 
 Do not call a non-parent backend a router, and do not call a host-tested
