@@ -69,8 +69,10 @@ jobs:
               run: mdbook build docs/book
 
             # The Russian book under /ru/ (docs/TRANSLATING.md); English URLs unchanged.
+            # site-refresh runs this workflow on the live revision, which may
+            # predate the Russian book.
             - name: Build Russian book
-              run: python3 tools/book_ru.py build
+              run: if [ -f tools/book_ru.py ]; then python3 tools/book_ru.py build; fi
 
             - name: Sensor firmware (this run)
               if: inputs.sensor_run_id == format('{0}', github.run_id) && inputs.esp32c6_result == 'success' && inputs.esp32h2_result == 'success' && inputs.bl702_result == 'success'
