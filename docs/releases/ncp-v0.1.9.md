@@ -16,10 +16,72 @@ for 0.1.8 keep working. What is new:
 ## Hardware validation
 
 Every probe access went through hwlab, with a full flash backup first.
-Each board was restored afterwards. The NCPs' network storage was kept
-as the new firmware had left it, so frame counters never went back.
+The NCPs' network storage was kept as the new firmware had left it, so
+frame counters never went back. Both ESP32-H2 boards keep this release
+installed.
 
-### Release candidate
+### Signed `FW_*` update (`ncp-v0.1.9-rc.1`)
+
+The release candidate's own files, downloaded from its GitHub release:
+the manifest signature and all 40 file statements verified with the
+committed release keys, and each `-fw-signed.bin` matched the manifest's
+SHA-256. `hubctl` (zigbee-rs-hub main) streamed them over `FW_*` through
+the board's S3 in bridge mode. The S3's hub then resumed the network on
+the trial image, and `FW_CONFIRM` went from its console (the hub confirms
+by itself only a trial it started). Network frame counters only went up
+across every step.
+
+- **ESP32-H2 v0.1 (Thread BR board, 921,600 with RTS/CTS)** and **ESP32-H2
+  v1.2 (ZBBridge-PR2, 2 MB, 2 Mbaud with RTS/CTS):**
+  - **Update.** The 779 KB envelope went into the inactive slot,
+    `FW_FINISH` verified it, and `FW_ACTIVATE` booted it on trial
+    (`reset_reason` 5). The hub resumed the network with its device, and
+    `FW_CONFIRM` made the slot the running one.
+  - **Rollback, trial window.** On the Thread BR board a second trial was
+    left unconfirmed: after the 10-minute window the NCP went back to the
+    confirmed slot and the hub resumed the network.
+  - **Rollback, reset.** On the PR2 a second trial was reset before
+    `FW_CONFIRM`: it booted the confirmed slot again.
+  - **Refused files (PR2).** An envelope with one byte of its signature
+    changed was refused at `FW_FINISH` (`ACCESS_DENIED`), one with a byte
+    of the image changed while it was written (`SECURITY_ERROR`). The
+    target slot was left empty and the NCP kept running.
+- **Upgrade from 0.1.8.** On the Thread BR board the candidate's signed
+  file also went over 0.1.8 through `FW_*` and was confirmed by the hub.
+- **Known issue.** `FW_FINISH` verifies the whole image from flash and
+  checks the signature in one step: about 18–20 s on the ESP32-H2, during
+  which the NCP does not answer its host. The host link times out and
+  resynchronises with the same cookie; the hub's library then gets the
+  answer and continues. A host that does not wait for the
+  resynchronisation loses `FW_FINISH`'s answer; the slot is verified all
+  the same (`FW_GET_SLOTS` shows it staged).
+
+### This release's source
+
+The images of the release pull request's dry run (unsigned), installed
+on both H2 boards through the hub's radio firmware update (ROM loader,
+network kept):
+
+- Four NCP resets each (two `SYS_RESET`, two EN pulses): four restarts
+  with a new cookie each, and the hub resumed the network every time.
+- Echo round trips as on the candidate (13.3–13.5 ms mean); on the PR2 a
+  30 s flood of 480-byte echoes at 2 Mbaud ran at 119/s with no lost or
+  corrupted frame and no UART overflow.
+- The PR2's joined router was interviewed again; the Thread BR board's
+  battery remote kept reporting.
+- **Not run on hardware with this source:** the EFR32MG24, CC2652P7 and
+  nRF52840 images. #91 changed every NCP's setup code; on hardware it ran
+  in the ESP32-S31 builds.
+
+### Soak
+
+- **ZBBridge-PR2, 0.1.9 candidate build:** about 71 h under the hub with a
+  joined router: no NCP restart, no bad frame, and no link retransmission
+  after the first 11 h.
+- **Thread BR board, `ncp-v0.1.9-rc.1`:** about 50 h with a battery
+  remote: no NCP restart, no retransmission, no bad frame.
+
+### Candidate build (before `-rc.1`)
 
 Builds from the release source, before the tag (version 0.1.9).
 zigbee-rs-hub came from its main branch (the hub that runs the
@@ -65,7 +127,6 @@ installed on each board.
   - **1 h flood at 2 Mbaud.** 423,871 echoes of 480 B, none lost or
     corrupted, 118/s throughout.
   - **Join.** A zigbee-rs EFR32MG24 router joined and was interviewed.
-  - **24 h soak.** See below.
 - **ESP32-H2 v0.1 (Espressif Thread Border Router board, 4 MB, 921,600
   with RTS/CTS).**
   - **Install.** 0.1.9 went over 0.1.7 through the hub's ROM-loader
@@ -83,8 +144,8 @@ installed on each board.
     resumed the network.
   - **After confirming.** An echo stress of 18,032 frames had no
     mismatch and no retransmission.
-  - The signed path, with this release's own envelopes, is tested on the
-    release candidate's assets.
+  - The signed path is in
+    [Signed `FW_*` update](#signed-fw_-update-ncp-v019-rc1).
 - **Not run:** CC2652P7 (no board in the lab), ESP32-C6, nRF52840.
 
 ## Host link in byte pools (#76, #77)
