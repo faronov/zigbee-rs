@@ -773,10 +773,11 @@ Not proven on hardware:
   carries the 39 MHz B220 die's runtime trims. See
   [SONOFF Dongle-M over the stock firmware](#sonoff-dongle-m-over-the-stock-firmware).
   An xG24 build that names no crystal keeps the radio `Unsupported`.
-- **NCP**: ran on the BRD4187A only, against `hubctl` over the WSTK VCOM
-  at 115 200 (formation, join, ZCL, backup/restore, reset/resume; see
-  [ZRHP NCP](#zrhp-ncp-on-the-brd4187a-wstk-vcom)). Not run on the
-  RF-BM-MG24B1 / ESP32-S3 link, at 460 800 or 921 600, or on an MP die.
+- **NCP**: ran in full on the BRD4187A, against `hubctl` over the WSTK
+  VCOM at 115 200 (formation, join, ZCL, backup/restore, reset/resume; see
+  [ZRHP NCP](#zrhp-ncp-on-the-brd4187a-wstk-vcom)), and partially on one
+  Dongle-M (above). Not run on the RF-BM-MG24B1 / ESP32-S3 link (460 800 or
+  921 600) or on an MP die.
 - **Power**: EM2 and the DC-DC converter are untested.
 
 ### Crates

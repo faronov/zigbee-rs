@@ -1588,7 +1588,7 @@ it. Expect one extra reboot from any SWD read of an idle MG22. Build with
 - Waveshare ESP32-H2-Zero on USB, reached through the hwlab `espusbjtag`
   probe. This is the first real-hardware use of that
   probe's H2 flash path; the H2 profile was listed as simulation-only.
-- Console: `/dev/cu.usbmodem141101`.
+- Console: the board's `/dev/cu.usbmodem*` port.
 - Secure boot and flash encryption are off.
 - Joined to the home ZHA network (its address unchanged by the
   campaign).
@@ -1793,7 +1793,7 @@ writer; they were not repeated on the C6.
 
 **Board.**
 - ESP32-C6 DevKit on USB, hwlab `espusbjtag` probe;
-  console `/dev/cu.usbmodem14601`. Secure boot and flash encryption are
+  console on its `/dev/cu.usbmodem*` port. Secure boot and flash encryption are
   off.
 - Initial state: unsigned `esp32c6-sensor` 0.1.0 (light sleep), not
   joined. The earlier 18.3% C6 transfer had been cancelled on purpose.

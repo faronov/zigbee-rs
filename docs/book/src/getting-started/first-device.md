@@ -11,9 +11,12 @@ application state machine.
   `ParentMacDriver`.
 - Router-owned distributed PAN: `router_app::DistributedRouterApp`, a real
   `ParentMacDriver`, and a provisioned certified distributed-security key.
-- Coordinator: `router_app::CoordinatorApp` and a real coordinator-capable
-  `ParentMacDriver`. The current repository has no such production backend;
-  coordinator and Trust-Center compositions are mock-only.
+- Coordinator: `router_app::CoordinatorApp` (or `TrustCenterCoordinatorApp`)
+  and a coordinator-capable `ParentMacDriver` (the `SoftMacCore` parent role
+  with the `zigbee-mac` feature `pan-coordinator`). In this repository the
+  coordinator ships only as the ZRHP network co-processor
+  (`apps/ncp-coordinator`), which a host drives; a coordinator without a
+  host is host-tested only.
 
 Do not select a router role for a battery sensor. Do not select a parent role
 for a MAC backend that lacks association responses, pending transactions, and
@@ -156,7 +159,8 @@ Use `ParentRouterApp` only after constructing a `ZigbeeDevice<_, Router>` from
 a `ParentMacDriver` and a separate child-table store. Use `CoordinatorApp`
 only when formation and persisted-PAN restart are the intended product
 behavior and the backend truthfully advertises coordinator capability. Today,
-that composition is host/mock-only.
+the only hardware coordinator is the ZRHP NCP; a coordinator without a host is
+host/mock-only.
 
 ## Persistence checklist
 

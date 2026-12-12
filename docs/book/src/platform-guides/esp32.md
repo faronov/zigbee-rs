@@ -2,8 +2,8 @@
 
 The ESP32-C5 joins later and differs in its HAL release train, board pins and
 missing sleep/temperature paths; see [ESP32-C5](#esp32-c5). The ESP32-S31
-follows the C5 pattern on a newer train and is build- and host-tested only;
-see [ESP32-S31](#esp32-s31-bring-up). Everything else on this page applies
+follows the C5 pattern on a newer train; its always-on End Device, Router
+and ZRHP NCP images are lab-tested; see [ESP32-S31](#esp32-s31-bring-up). Everything else on this page applies
 to all chips unless it names one. To run the stack inside an ESP-IDF
 application instead of on esp-hal, see
 [ESP-IDF radio backend](#esp-idf-radio-backend-esp-idf-radio).
@@ -1082,7 +1082,7 @@ USB-Serial-JTAG port:
 |---|---|
 | Host session | ZRHP session up at once. `SYS_GET_INFO`: fw 0.1.9, chip 13, the board string, 16 MiB flash. The session cookie came from the TRNG (a different value after every reset). |
 | Formation | Factory-new `zbnv` (erased): formed a network on an empty channel; the coordinator was at `0x0000` and the host owned the network. |
-| Reset → resume | `SYS_RESET`: the NCP came back with the same PAN, EPID and channel from its own journal. The NWK and APS frame counters started above the previous reservation (NWK 10,241 → 11,266; limit 13,313), so none was reused. |
+| Reset → resume | `SYS_RESET`: the NCP came back with the same PAN, EPID and channel from its own journal. The NWK and APS frame counters started above the previous reservation, so none was reused. |
 | Firmware update | `FW_GET_SLOTS` → `UNSUPPORTED_COMMAND`, as designed. |
 | Device join | An EFR32MG24 Router (EK2703A) joined through the S31 by association: `EVT_DEVICE_JOINED` (parent `0x0000`, capability `0x8E`, admitted), `EVT_DEVICE_AUTHORIZED` result 0 (network key used), then result 1 with link-key type 1: **unique TCLK verified**. |
 | Hub over the NCP | `hubctl serve` (the hub application) imported the device from the NCP's tables and interviewed it (`EK2703A-Router`, interview complete). Identify was confirmed by the device. The topology scan read both neighbour tables: the S31 lists the Router as its child, the Router lists the S31 as its parent. |

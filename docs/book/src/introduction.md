@@ -34,6 +34,13 @@ The stack supplies:
 - crash-safe security-state and child-table persistence;
 - reusable finite application lifecycles.
 
+Besides sensor, end-device and router images, the repository ships a
+network co-processor (NCP): the zigbee-rs coordinator and Trust Center
+behind the serial [ZRHP host protocol](advanced/host-protocol.md), for
+hosts such as `zigbee-rs-hub`, zigpy and zigbee-herdsman. See
+[Coordinator & Router](advanced/coordinator-router.md) and the
+[web flasher](getting-started/web-flasher.md).
+
 Sensor drivers are not part of this repository. They live in
 [`zigbee-rs-drivers`](https://github.com/faronov/zigbee-rs-drivers): the
 `zigbee-sensor` core crate (blocking and async `Sensor` traits, units, ZCL

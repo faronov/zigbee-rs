@@ -1,16 +1,19 @@
 # Host ↔ Coordinator Protocol (ZRHP v1, design draft)
 
-> **Status: design specification. The user's decisions of 2026-11-18 are
-> applied (section 16).** The shared crate `zigbee-zrhp` (step 1 of section
-> 15) implements the framing, the link layer and every message and record
-> codec, and passes all vectors; it is host-tested only. A first NCP
-> (`apps/ncp-coordinator`, `products/esp32-zigbee-ncp`, `examples/esp32-ncp`)
-> implements the SYSTEM, DIAG, NWK, DATA, SEC and LOG subset listed in
-> [`apps/ncp-coordinator/README.md`](https://github.com/faronov/zigbee-rs/blob/zrhp-ncp/apps/ncp-coordinator/README.md);
-> on an ESP32-C6 DevKit (lab variant, USB-Serial-JTAG) it completed the
-> session, formed a network (soft MAC `pan-coordinator` + `energy-detect`)
-> and resumed it after a reset. No device has joined it yet and none of the
-> hardware gates of 14.6 (H1–H8, H10–H12, PTA1) has passed. The zigpy library
+> **Status: v1 specification, partly implemented. The user's decisions of
+> 2026-11-18 are applied (section 16).** The shared crate `zigbee-zrhp`
+> (step 1 of section 15) implements the framing, the link layer and every
+> message and record codec, and passes all vectors (host-tested and fuzzed).
+> The NCP (`apps/ncp-coordinator`, composed by the ESP32-H2/C6, ESP32-S31,
+> nRF52840, EFR32MG24 and CC2652P7 images) implements the subset listed in
+> [`apps/ncp-coordinator/README.md`](https://github.com/faronov/zigbee-rs/blob/master/apps/ncp-coordinator/README.md).
+> It is lab-tested on the ESP32-H2 (Thread BR board) and ESP32-C6, the
+> ESP32-S31, the nRF52840 DK and PCA10059 and the EFR32MG24 BRD4187A:
+> formation, device joins with unique TCLK, reset/resume with forward-only
+> frame counters and backup/restore; the CC2652P7 image is build-only. The
+> per-platform results are in that README and the platform guides. Parts of
+> the hardware gates of 14.6 have been run; none is recorded as passed in
+> full. The zigpy library
 > ([`faronov/zigpy-zrhp`](https://github.com/faronov/zigpy-zrhp)) is tested
 > against the vectors, a Python NCP simulator and the Rust NCP on the host
 > (12.1.1) and on the Thread BR H2 NCP (2026-11-20: start on the existing
@@ -19,7 +22,9 @@
 > ([`faronov/zigbee-herdsman`](https://github.com/faronov/zigbee-herdsman/tree/zrhp),
 > branch `zrhp`) is tested against the vectors, a scriptable NCP, the Rust NCP
 > simulator and Zigbee2MQTT on that simulator (12.3.1), not yet on hardware.
-> The Go adapter and the embedded hub described here do not exist yet.
+> The embedded hub [`faronov/zigbee-rs-hub`](https://github.com/faronov/zigbee-rs-hub)
+> exists and documents its own status; the Go adapter (12.2) does not exist
+> yet.
 > Byte layouts are normative for v1. The golden vectors in
 > [`host-protocol-vectors/`](host-protocol-vectors/generate.py) are generated
 > from these layouts by a small Python script. The script is a vector
@@ -4228,6 +4233,9 @@ list against them at start. Adapter side still open.
 
 ### 12.4 Embedded hub (`faronov/zigbee-rs-hub`, ESP32-S3)
 
+This section is the hub's design as the protocol sees it. The hub's own
+repository documents what it implements today and on which hardware.
+
 **Placement and stack.**
 
 - The hub is a **standalone host**. It runs on the S3 of the Thread BR board
@@ -4483,7 +4491,16 @@ platform-independent, so the simulation plan is:
 
 This is simulation-level evidence, not hardware evidence.
 
-### 14.6 Hardware gates (none run yet)
+### 14.6 Hardware gates
+
+No gate is recorded as passed in full. Parts have been run in the lab (see
+[`apps/ncp-coordinator/README.md`](https://github.com/faronov/zigbee-rs/blob/master/apps/ncp-coordinator/README.md)
+and the platform guides): H4 in part (NCP resets with forward-only frame
+counters on the ESP32-H2, the nRF52840 and the EFR32MG24), H6 in part (an
+A/B update with trial, confirm and rollback on the Thread BR H2; signed
+images and the trial-window expiry not run), H8 in part (as noted in its row) and
+IK1 in part (a zigbee-rs router with the public example install code through
+an nRF52840 NCP; no commercial install-code device).
 
 | Gate | Evidence required |
 |---|---|
@@ -4520,9 +4537,9 @@ This is simulation-level evidence, not hardware evidence.
 | 11 | Noise bench (14.4), mcuemu scenario (14.5) | 1, 8 | Simulation |
 | 12 | Hardware gates H1–H8, H10–H12 and PTA1 (14.6) | 9, 10 | Lab, then production-path evidence |
 
-Nothing beyond step 1 should claim more than "host-tested" until gates H1–H4
-pass. The coordinator remains documented as host-tested in
-[Coordinator & Router](coordinator-router.md) until then.
+Nothing should claim more than "lab-tested" until gates H1–H4 pass.
+[Coordinator & Router](coordinator-router.md) lists the level of each
+coordinator image.
 
 ---
 
