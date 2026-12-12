@@ -2,6 +2,7 @@ name: Site
 
 # Builds the GitHub Pages site and, with `deploy`, publishes it:
 #   /                  the mdBook (docs/book)
+#   /ru/               the Russian book (tools/book_ru.py)
 #   /flasher/          the release web flasher: images of the newest tagged
 #                      releases of faronov/zigbee-rs (ncp-v*) and
 #                      faronov/zigbee-rs-hub (hub-v*) (tools/flasher_site.py),
@@ -66,6 +67,10 @@ jobs:
 
             - name: Build book
               run: mdbook build docs/book
+
+            # The Russian book under /ru/ (docs/TRANSLATING.md); English URLs unchanged.
+            - name: Build Russian book
+              run: python3 tools/book_ru.py build
 
             - name: Sensor firmware (this run)
               if: inputs.sensor_run_id == format('{0}', github.run_id) && inputs.esp32c6_result == 'success' && inputs.esp32h2_result == 'success' && inputs.bl702_result == 'success'

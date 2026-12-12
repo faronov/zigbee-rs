@@ -23,3 +23,6 @@ __pycache__/
 
 # ESP-IDF installs of the ESP-IDF lab tools (esp-idf-sys .embuild, ~3.5 GB).
 .embuild
+
+# Generated Russian book sources (tools/book_ru.py).
+/docs/book/ru/src/
