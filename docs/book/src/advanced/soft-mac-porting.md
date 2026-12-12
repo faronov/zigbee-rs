@@ -1,3 +1,5 @@
+**English** | [Русский](soft-mac-porting.ru.md)
+
 # Porting a Radio Backend to `SoftMacCore`
 
 Every MLME/MCPS procedure lives once, in

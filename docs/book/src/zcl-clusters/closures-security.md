@@ -1,3 +1,5 @@
+**English** | [Русский](closures-security.ru.md)
+
 # Closures & Security Clusters
 
 Clusters for physical access control (door locks, window coverings) and intrusion detection (IAS zones).

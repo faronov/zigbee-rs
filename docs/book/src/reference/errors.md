@@ -1,3 +1,5 @@
+**English** | [Русский](errors.ru.md)
+
 # Error & Status Types
 
 This chapter catalogues the public error and status enums in zigbee-rs, organised by

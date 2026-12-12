@@ -1,3 +1,5 @@
+**English** | [Русский](hardware-crypto.ru.md)
+
 # Hardware Crypto
 
 Zigbee security needs only the forward AES-128 block permutation: CCM\*

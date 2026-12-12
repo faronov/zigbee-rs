@@ -1,3 +1,5 @@
+**English** | [Русский](builder.ru.md)
+
 # The Device Builder
 
 `ZigbeeDevice::builder(mac)` constructs the protocol stack and fixes its

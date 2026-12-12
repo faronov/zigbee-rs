@@ -1,3 +1,5 @@
+**English** | [Русский](measurement.ru.md)
+
 # Measurement & Sensing Clusters
 
 Measurement clusters are **server-side, read-only** clusters used by sensors. They share a common pattern: a `MeasuredValue` attribute (reportable) plus `MinMeasuredValue` and `MaxMeasuredValue` bounds. The application updates the measured value via a setter method; the runtime handles attribute reads and reporting.

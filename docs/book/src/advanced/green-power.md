@@ -1,3 +1,5 @@
+**English** | [Русский](green-power.ru.md)
+
 # Zigbee Green Power (design draft)
 
 > **Status: Proxy Basic and the unidirectional GPD app (MG22 sensor and

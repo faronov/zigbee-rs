@@ -1,3 +1,5 @@
+**English** | [Русский](esp32.ru.md)
+
 # ESP32-C6 / ESP32-H2 / ESP32-C5 / ESP32-S31
 
 The ESP32-C5 joins later and differs in its HAL release train, board pins and

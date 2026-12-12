@@ -1,3 +1,5 @@
+**English** | [Русский](zdo.ru.md)
+
 # The ZDO Layer (Zigbee Device Objects)
 
 The **Zigbee Device Object (ZDO)** layer is your device's "identity card" and

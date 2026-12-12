@@ -1,3 +1,5 @@
+**English** | [Русский](architecture.ru.md)
+
 # Architecture
 
 The final application model separates portable behavior from the mechanisms

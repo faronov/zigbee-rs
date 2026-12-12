@@ -1,3 +1,5 @@
+**English** | [Русский](api.ru.md)
+
 # API Reference
 
 This page maps the public crates and the application-model entry points. Use

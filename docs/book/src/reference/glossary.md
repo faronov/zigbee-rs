@@ -1,3 +1,5 @@
+**English** | [Русский](glossary.ru.md)
+
 # Glossary
 
 Zigbee and IEEE 802.15.4 terminology used throughout zigbee-rs.

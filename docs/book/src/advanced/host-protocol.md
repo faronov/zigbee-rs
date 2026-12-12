@@ -1,3 +1,5 @@
+**English** | [Русский](host-protocol.ru.md)
+
 # Host ↔ Coordinator Protocol (ZRHP v1, design draft)
 
 > **Status: v1 specification, partly implemented. The user's decisions of

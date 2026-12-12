@@ -1,3 +1,5 @@
+**English** | [Русский](web-flasher.ru.md)
+
 # Web Flasher
 
 **<https://faronov.github.io/zigbee-rs/flasher/>** installs released firmware

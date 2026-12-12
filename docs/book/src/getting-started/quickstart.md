@@ -1,3 +1,5 @@
+**English** | [Русский](quickstart.ru.md)
+
 # Quick Start
 
 Start with a host example. It exercises the same finite application frontend

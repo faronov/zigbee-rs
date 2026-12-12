@@ -1,3 +1,5 @@
+**English** | [Русский](ota.ru.md)
+
 # OTA Updates
 
 OTA is split into independently owned concerns:
