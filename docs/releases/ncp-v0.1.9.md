@@ -153,9 +153,26 @@ resynchronisation.
 - **ESP registers through the chip PAC (#86).** The C6/H2 MAC's AES,
   eFuse MAC and SPI0 MMU accesses use the register blocks of the chip's
   PAC instead of fixed addresses. The generated code is equivalent.
-- **Not in this release:** the ESP32-S31 work (#82, #83, #85, #87–#89).
-  CI builds an S31 NCP image (`s31-usj`) with the same version, but it is
-  not part of the release set.
+- **Not in this release:** the ESP32-S31 work (#82, #83, #85, #87–#89,
+  #92). CI builds an S31 NCP image (`s31-usj`) with the same version, but
+  it is not part of the release set.
+
+## Since the release candidate (`ncp-v0.1.9-rc.1`)
+
+- **One NCP setup for every image (#91).** The composition and run loop
+  of the ESP32-H2/C6, EFR32MG24, CC2652P7 and nRF52840 NCPs moved into
+  `ncp-coordinator-app` (`setup`, `serve`). Same behaviour and wire
+  protocol; `.text` +190 to +440 B, no RAM change.
+- **nRF52840 USB images (#99).** The PCA10059, MDK Open Bootloader and
+  MDK UF2 images start their RAM after the MBR's 8 reserved bytes. Before
+  this fix their USB never enumerated behind the bootloader.
+- **NCP status LEDs (#100), opt-in.** The PCA10059 shows the host link,
+  the network, permit join and radio activity on its LEDs. The other
+  images leave it off.
+- **Web flasher (#93).** An image that no unit has run
+  (`hardware_tested: false`) installs only after a confirmation.
+- **`boards.json` (#94, #98)** carries the UART wiring of the Thread BR
+  and ZBBridge-PR2 H2 images, checked against the board crate.
 
 ## Validation
 
