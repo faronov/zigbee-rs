@@ -434,6 +434,13 @@ pub trait CoordinatorPort {
     }
     /// Forget every host endpoint (`NWK_LEAVE_RESET` without flags bit1).
     fn clear_endpoints(&mut self) {}
+    /// The manufacturer code of the NCP's node descriptor
+    /// (`NWK_SET_MANUFACTURER_CODE`): what its ZDO server answers a
+    /// `Node_Desc_req` with. Volatile: a reboot restores the image's.
+    fn set_manufacturer_code(&mut self, code: u16) -> Result<(), OpError> {
+        let _ = code;
+        Err(OpError::Unsupported)
+    }
     /// `NWK_CHANGE_CHANNEL` is implemented ([`Self::commit_channel`],
     /// [`Self::switch_channel`]).
     fn channel_change_supported(&self) -> bool {

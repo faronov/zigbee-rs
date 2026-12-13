@@ -1505,6 +1505,14 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         Ok(())
     }
 
+    fn set_manufacturer_code(&mut self, code: u16) -> Result<(), OpError> {
+        let zdo = self.app.device_mut().bdb_mut().zdo_mut();
+        let mut descriptor = *zdo.node_descriptor();
+        descriptor.manufacturer_code = code;
+        zdo.set_node_descriptor(descriptor);
+        Ok(())
+    }
+
     fn clear_endpoints(&mut self) {
         let device = self.app.device_mut();
         for endpoint in self.host_endpoints.iter() {

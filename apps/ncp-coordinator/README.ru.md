@@ -1,5 +1,5 @@
 [English](README.md) | **Русский**
-<!-- source: README.md sha256:b1fde2d56ada -->
+<!-- source: README.md sha256:cfaf26ccf518 -->
 
 # ncp-coordinator-app
 
@@ -242,6 +242,8 @@ loop {
   хоста; новую сеть можно сформировать или восстановить в той же сессии),
   `NWK_GET_INFO`, `NWK_PERMIT_JOIN` (бит 1 флагов: только install code, пока
   открыто это окно, бит возможностей 27), `NWK_ADD_ENDPOINT`,
+  `NWK_SET_MANUFACTURER_CODE` (код производителя в node descriptor NCP; не
+  сохраняется: после сброса NCP хост задаёт его снова),
   `NWK_GROUP_MEMBERSHIP`, `NWK_CHANGE_CHANNEL` (пока сеть работает; ответ
   приходит после широковещательной смены канала), `NWK_ENERGY_SCAN`
   (→ `EVT_ENERGY_SCAN_RESULT`) и `NWK_ACTIVE_SCAN` (на платформах, радио
@@ -313,8 +315,7 @@ ACK больше ~6 с для спящих получателей с более
 частично; хост повторяет восстановление), `table_epoch` как сохраняемый
 счётчик (сейчас это CRC сохранённой идентичности сети, поэтому
 восстановление той же сети сохраняет epoch), проверка `src_ep`,
-`EVT_ADDRESS_CHANGED`, `NWK_REMOVE_DEVICE`, `NWK_SET_MANUFACTURER_CODE`,
-`SEC_GET_LINK_KEY`, `SEC_REMOVE_LINK_KEY`, `SEC_SET_TC_POLICY` и
+`EVT_ADDRESS_CHANGED`, `NWK_REMOVE_DEVICE`, `SEC_GET_LINK_KEY`, `SEC_REMOVE_LINK_KEY`, `SEC_SET_TC_POLICY` и
 `SEC_ROTATE_NETWORK_KEY` (ответ `UNSUPPORTED_COMMAND`).
 
 ## Статус на железе
