@@ -164,7 +164,8 @@ The primary security cluster for intrusion/alarm sensors. Implements a state mac
 | `0x0028` | Fire Sensor |
 | `0x002A` | Water Sensor |
 | `0x002B` | CO Sensor |
-| `0x002D` | Personal Emergency |
+| `0x002C` | Personal Emergency |
+| `0x002D` | Vibration / Movement Sensor |
 | `0x010F` | Remote Control |
 | `0x0115` | Key Fob |
 | `0x021D` | Keypad |
