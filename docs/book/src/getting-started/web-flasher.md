@@ -9,6 +9,14 @@ flash. It uses [ESP Web Tools](https://esphome.github.io/esp-web-tools/),
 which checks the chip before writing anything, so an image for the wrong chip
 is refused.
 
+The flasher, its serial console and the CI sensor page are in English and
+Russian: the **EN | RU** switch at the top of each page changes the language
+and remembers the choice in the browser. A link can choose it with `?lang=en`
+or `?lang=ru` (for example `…/flasher/?lang=ru`); otherwise the page follows
+the browser's language. Only the page's own words change: release notes,
+install steps and hardware status come from the release as written, and the
+loader log stays in English for bug reports.
+
 Every image comes from a tagged GitHub release, never from a CI artifact:
 
 | Board | Firmware | Release tag | Notes |
