@@ -62,6 +62,27 @@ pub struct FwSlot {
     pub sha256: [u8; 32],
 }
 
+/// The outcome of a `FW_FINISH` or `FW_ACTIVATE` that may take a while:
+/// done at once, or carried out in bounded steps
+/// ([`NcpPlatform::fw_step`]) while the NCP keeps servicing its host link,
+/// the answer going out when the last step completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FwProgress<T> {
+    /// Done; the answer goes out now.
+    Done(T),
+    /// Started; [`NcpPlatform::fw_step`] continues it.
+    Working,
+}
+
+/// What the step of [`NcpPlatform::fw_step`] that completed the work did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FwDone {
+    /// A `FW_FINISH`: its `verify_result`, or the refusal.
+    Finish(Result<u8, PlatformError>),
+    /// A `FW_ACTIVATE`: the NCP reboots into the image next.
+    Activate(Result<(), PlatformError>),
+}
+
 /// `FwSlot::state` values.
 pub mod slot_state {
     pub const EMPTY: u8 = 0;
@@ -86,13 +107,22 @@ pub trait NcpPlatform {
         Err(PlatformError::Unsupported)
     }
     /// Verify length, SHA-256, image format and the signature policy.
-    /// `Ok(0)` = verified.
-    fn fw_finish(&mut self) -> Result<u8, PlatformError> {
+    /// `Ok(Done(0))` = verified; `Ok(Working)`: the verification continues
+    /// in [`Self::fw_step`] and its result answers the request.
+    fn fw_finish(&mut self) -> Result<FwProgress<u8>, PlatformError> {
         Err(PlatformError::Unsupported)
     }
     /// Mark the verified image as a trial boot; the NCP reboots afterwards.
-    fn fw_activate(&mut self) -> Result<(), PlatformError> {
+    /// `Ok(Working)`: the activation continues in [`Self::fw_step`].
+    fn fw_activate(&mut self) -> Result<FwProgress<()>, PlatformError> {
         Err(PlatformError::Unsupported)
+    }
+    /// One bounded step of a `FW_FINISH` or `FW_ACTIVATE` that answered
+    /// [`FwProgress::Working`] (called once per pass of the NCP loop, the
+    /// host link serviced between steps): `Some` when it completed, `None`
+    /// while it continues or when nothing runs. `FW_ABORT` stops it.
+    fn fw_step(&mut self) -> Option<FwDone> {
+        None
     }
     /// Confirm the running trial image (no-op when it is already confirmed).
     fn fw_confirm(&mut self) -> Result<(), PlatformError> {

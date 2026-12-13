@@ -246,50 +246,180 @@ struct Segment {
 /// `size`; lengths and the hash position come from parsed structure, never
 /// simply "the last 32 bytes". Standard espflash zero-address padding segments
 /// and IDF zero-length segments are supported.
+///
+/// [`ImageCheck`] runs to completion; a caller that must keep servicing
+/// something else (the NCP's host link) steps it instead.
 pub fn verify_image<E>(
     size: u32,
     partition_offset: u32,
     compatibility: ImageCompatibility,
     mut read: impl FnMut(u32, &mut [u8]) -> Result<(), E>,
 ) -> Result<[u8; DIGEST_SIZE], ImageReadError<E>> {
-    let (_, hash_end) = hashed_range(size)?;
-    partition_offset
-        .checked_add(size)
-        .ok_or(ImageError::ImageLength)?;
-    let mut raw_header = [0; HEADER_SIZE];
-    read(0, &mut raw_header).map_err(ImageReadError::Read)?;
-    let header = EspImageHeader::parse(&raw_header, compatibility.chip_id)?;
-    let Some(chip) = chip_map(header.chip_id) else {
-        return Err(ImageError::ChipMismatch {
-            found: header.chip_id,
+    let mut check = ImageCheck::new(size, partition_offset, compatibility)?;
+    loop {
+        if let Some(digest) = check.step(u32::MAX, &mut read)? {
+            return Ok(digest);
         }
-        .into());
-    };
-    if !revision_allowed(
-        compatibility.chip_revision,
-        header.min_chip_revision,
-        header.max_chip_revision,
-    ) {
-        return Err(ImageError::ChipRevision.into());
+    }
+}
+
+/// Where an [`ImageCheck`] is.
+#[derive(Clone, Copy)]
+enum Walk {
+    /// Nothing read yet.
+    Header,
+    /// Before the header of segment `index`.
+    SegmentHeader,
+    /// In the current segment's data, which ends at `end`.
+    SegmentData { end: u32 },
+    /// Finished: the image's digest.
+    Done([u8; DIGEST_SIZE]),
+}
+
+/// [`verify_image`] in steps of bounded work ([`ImageCheck::step`]): the
+/// same checks in the same order, on the same reads, for a caller that
+/// must not stop servicing its other duties for the whole image.
+pub struct ImageCheck {
+    partition_offset: u32,
+    hash_end: u32,
+    compatibility: ImageCompatibility,
+    walk: Walk,
+    header: Option<EspImageHeader>,
+    chip: Option<ChipMap>,
+    hasher: crate::sha256::Sha256,
+    checksum: u8,
+    cursor: u32,
+    index: usize,
+    page_size: u32,
+    segments: [Segment; MAX_SEGMENTS],
+    entry_found: bool,
+}
+
+impl ImageCheck {
+    /// A check of the `size` bytes at `partition_offset`.
+    pub fn new(
+        size: u32,
+        partition_offset: u32,
+        compatibility: ImageCompatibility,
+    ) -> Result<Self, ImageError> {
+        let (_, hash_end) = hashed_range(size)?;
+        partition_offset
+            .checked_add(size)
+            .ok_or(ImageError::ImageLength)?;
+        Ok(Self {
+            partition_offset,
+            hash_end,
+            compatibility,
+            walk: Walk::Header,
+            header: None,
+            chip: None,
+            hasher: crate::sha256::Sha256::new(),
+            checksum: 0xEF,
+            cursor: HEADER_SIZE as u32,
+            index: 0,
+            page_size: 0,
+            segments: [Segment::default(); MAX_SEGMENTS],
+            entry_found: false,
+        })
     }
 
-    let mut hasher = crate::sha256::Sha256::new();
-    hasher.update(&raw_header);
-    let mut checksum = 0xEF;
-    let mut cursor = HEADER_SIZE as u32;
-    let mut page_size = 0;
-    let mut segments = [Segment::default(); MAX_SEGMENTS];
-    let mut entry_found = false;
-    let mut buffer = [0; 256];
+    /// Image bytes hashed so far (progress).
+    pub fn position(&self) -> u32 {
+        self.cursor
+    }
 
-    for index in 0..header.segment_count as usize {
+    /// Continue for about `budget` bytes of segment data (headers and the
+    /// trailer do not count; at least one read per call): the image's
+    /// digest once the whole image verified, `None` while it continues.
+    /// After an error the check is over.
+    pub fn step<E>(
+        &mut self,
+        budget: u32,
+        read: &mut impl FnMut(u32, &mut [u8]) -> Result<(), E>,
+    ) -> Result<Option<[u8; DIGEST_SIZE]>, ImageReadError<E>> {
+        let mut left = budget;
+        loop {
+            match self.walk {
+                Walk::Done(digest) => return Ok(Some(digest)),
+                Walk::Header => self.read_header(read)?,
+                Walk::SegmentHeader => {
+                    let count = self.header.map_or(0, |h| h.segment_count) as usize;
+                    if self.index < count {
+                        self.read_segment_header(read)?;
+                    } else {
+                        let digest = self.finish(read)?;
+                        self.walk = Walk::Done(digest);
+                        return Ok(Some(digest));
+                    }
+                }
+                Walk::SegmentData { end } => {
+                    if self.cursor >= end {
+                        self.index += 1;
+                        self.walk = Walk::SegmentHeader;
+                        continue;
+                    }
+                    if left == 0 {
+                        return Ok(None);
+                    }
+                    let mut buffer = [0; 256];
+                    let take = (end - self.cursor).min(buffer.len() as u32).min(left) as usize;
+                    read(self.cursor, &mut buffer[..take]).map_err(ImageReadError::Read)?;
+                    for byte in &buffer[..take] {
+                        self.checksum ^= byte;
+                    }
+                    self.hasher.update(&buffer[..take]);
+                    self.cursor += take as u32;
+                    left -= take as u32;
+                }
+            }
+        }
+    }
+
+    fn read_header<E>(
+        &mut self,
+        read: &mut impl FnMut(u32, &mut [u8]) -> Result<(), E>,
+    ) -> Result<(), ImageReadError<E>> {
+        let mut raw_header = [0; HEADER_SIZE];
+        read(0, &mut raw_header).map_err(ImageReadError::Read)?;
+        let header = EspImageHeader::parse(&raw_header, self.compatibility.chip_id)?;
+        let Some(chip) = chip_map(header.chip_id) else {
+            return Err(ImageError::ChipMismatch {
+                found: header.chip_id,
+            }
+            .into());
+        };
+        if !revision_allowed(
+            self.compatibility.chip_revision,
+            header.min_chip_revision,
+            header.max_chip_revision,
+        ) {
+            return Err(ImageError::ChipRevision.into());
+        }
+        self.hasher.update(&raw_header);
+        self.header = Some(header);
+        self.chip = Some(chip);
+        self.walk = Walk::SegmentHeader;
+        Ok(())
+    }
+
+    fn read_segment_header<E>(
+        &mut self,
+        read: &mut impl FnMut(u32, &mut [u8]) -> Result<(), E>,
+    ) -> Result<(), ImageReadError<E>> {
+        let (Some(header), Some(chip)) = (self.header, self.chip) else {
+            return Err(ImageError::SegmentBounds.into());
+        };
+        let index = self.index;
+        let hash_end = self.hash_end;
+        let partition_offset = self.partition_offset;
+        let cursor = self.cursor;
         let data_offset = cursor
             .checked_add(SEGMENT_HEADER_SIZE as u32)
             .filter(|end| *end <= hash_end)
             .ok_or(ImageError::SegmentBounds)?;
         let mut raw = [0; SEGMENT_HEADER_SIZE];
         read(cursor, &mut raw).map_err(ImageReadError::Read)?;
-        hasher.update(&raw);
+        self.hasher.update(&raw);
         let load = u32_at(&raw, 0);
         let len = u32_at(&raw, 4);
         if !len.is_multiple_of(4) || len >= 0x100_0000 {
@@ -305,6 +435,7 @@ pub fn verify_image<E>(
             if len < APP_DESC_SIZE as u32 {
                 return Err(ImageError::AppDescriptor.into());
             }
+            let mut buffer = [0; 256];
             read(data_offset, &mut buffer).map_err(ImageReadError::Read)?;
             if u32_at(&buffer, 0) != APP_DESC_MAGIC {
                 return Err(ImageError::AppDescriptor.into());
@@ -320,13 +451,13 @@ pub fn verify_image<E>(
                 min_block_revision
             };
             if !revision_allowed(
-                compatibility.efuse_block_revision,
+                self.compatibility.efuse_block_revision,
                 min_block_revision,
                 u16_at(&buffer, 178),
             ) {
                 return Err(ImageError::EfuseBlockRevision.into());
             }
-            page_size = match buffer[180] {
+            self.page_size = match buffer[180] {
                 // Legacy descriptors use the bootloader's default 64 KiB.
                 0 | 16 => 65536,
                 15 => 32768,
@@ -335,6 +466,7 @@ pub fn verify_image<E>(
                 _ => return Err(ImageError::UnsupportedMmuPageSize.into()),
             };
         }
+        let page_size = self.page_size;
         let mapped = chip.mapped(load, page_size);
         if index == 0 && !mapped {
             return Err(ImageError::AppDescriptor.into());
@@ -356,7 +488,7 @@ pub fn verify_image<E>(
             {
                 return Err(ImageError::MappingAlignment.into());
             }
-            for previous in &segments[..index] {
+            for previous in &self.segments[..index] {
                 if previous.start == 0 || previous.start == previous.end {
                     continue;
                 }
@@ -376,49 +508,50 @@ pub fn verify_image<E>(
                 }
             }
             let executable_start = load + if index == 0 { APP_DESC_SIZE as u32 } else { 0 };
-            entry_found |= header.entry_addr >= executable_start
+            self.entry_found |= header.entry_addr >= executable_start
                 && header.entry_addr < load_end
                 && header.entry_addr % 2 == 0;
         }
-        segments[index] = Segment {
+        self.segments[index] = Segment {
             start: load,
             end: load_end,
             data_offset,
             mapped,
         };
-        cursor = data_offset;
-        while cursor < end {
-            let take = (end - cursor).min(buffer.len() as u32) as usize;
-            read(cursor, &mut buffer[..take]).map_err(ImageReadError::Read)?;
-            for byte in &buffer[..take] {
-                checksum ^= byte;
-            }
-            hasher.update(&buffer[..take]);
-            cursor += take as u32;
+        self.cursor = data_offset;
+        self.walk = Walk::SegmentData { end };
+        Ok(())
+    }
+
+    fn finish<E>(
+        &mut self,
+        read: &mut impl FnMut(u32, &mut [u8]) -> Result<(), E>,
+    ) -> Result<[u8; DIGEST_SIZE], ImageReadError<E>> {
+        if !self.entry_found {
+            return Err(ImageError::EntryAddress.into());
         }
+        let cursor = self.cursor;
+        // Checksum is the last byte of the next 16-byte block, including a whole
+        // block when the last segment already ends on a 16-byte boundary.
+        let digest_offset = cursor.checked_add(16).ok_or(ImageError::ImageLength)? & !15;
+        if digest_offset != self.hash_end {
+            return Err(ImageError::ImageLength.into());
+        }
+        let trailer_len = (digest_offset - cursor) as usize;
+        let mut buffer = [0; 16];
+        read(cursor, &mut buffer[..trailer_len]).map_err(ImageReadError::Read)?;
+        if buffer[trailer_len - 1] != self.checksum {
+            return Err(ImageError::Checksum.into());
+        }
+        self.hasher.update(&buffer[..trailer_len]);
+        let digest = core::mem::take(&mut self.hasher).finalize();
+        let mut stored = [0; DIGEST_SIZE];
+        read(digest_offset, &mut stored).map_err(ImageReadError::Read)?;
+        if digest != stored {
+            return Err(ImageError::Hash.into());
+        }
+        Ok(digest)
     }
-    if !entry_found {
-        return Err(ImageError::EntryAddress.into());
-    }
-    // Checksum is the last byte of the next 16-byte block, including a whole
-    // block when the last segment already ends on a 16-byte boundary.
-    let digest_offset = cursor.checked_add(16).ok_or(ImageError::ImageLength)? & !15;
-    if digest_offset != hash_end {
-        return Err(ImageError::ImageLength.into());
-    }
-    let trailer_len = (digest_offset - cursor) as usize;
-    read(cursor, &mut buffer[..trailer_len]).map_err(ImageReadError::Read)?;
-    if buffer[trailer_len - 1] != checksum {
-        return Err(ImageError::Checksum.into());
-    }
-    hasher.update(&buffer[..trailer_len]);
-    let digest = hasher.finalize();
-    let mut stored = [0; DIGEST_SIZE];
-    read(digest_offset, &mut stored).map_err(ImageReadError::Read)?;
-    if digest != stored {
-        return Err(ImageError::Hash.into());
-    }
-    Ok(digest)
 }
 
 #[cfg(test)]

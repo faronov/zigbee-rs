@@ -24,6 +24,28 @@ impl SettingsStore for Settings {
     }
 }
 
+fn finish_all<P: NcpPlatform>(platform: &mut P) -> Result<u8, PlatformError> {
+    match platform.fw_finish()? {
+        FwProgress::Done(result) => Ok(result),
+        FwProgress::Working => loop {
+            if let Some(FwDone::Finish(result)) = platform.fw_step() {
+                return result;
+            }
+        },
+    }
+}
+
+fn activate_all<P: NcpPlatform>(platform: &mut P) -> Result<(), PlatformError> {
+    match platform.fw_activate()? {
+        FwProgress::Done(()) => Ok(()),
+        FwProgress::Working => loop {
+            if let Some(FwDone::Activate(result)) = platform.fw_step() {
+                return result;
+            }
+        },
+    }
+}
+
 const WINDOW: u64 = TRIAL_WINDOW_MS;
 
 fn boot(
@@ -55,8 +77,8 @@ fn update(platform: &mut Platform<MockFlash, Settings>) -> Vec<u8> {
     for part in file.chunks(begin.max_chunk as usize) {
         offset = platform.fw_write(offset, part).unwrap();
     }
-    assert_eq!(platform.fw_finish(), Ok(0));
-    platform.fw_activate().unwrap();
+    assert_eq!(finish_all(platform), Ok(0));
+    activate_all(platform).unwrap();
     image
 }
 

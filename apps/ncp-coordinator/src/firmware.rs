@@ -6,6 +6,12 @@
 //! the H2's own (decision N6, amended 2026-11-18): an image activated with
 //! `FW_ACTIVATE` boots once as a trial; without `FW_CONFIRM` (window
 //! expired, crash, any reset) the bootloader returns to the previous slot.
+//!
+//! A product may verify (`FW_FINISH`) and activate (`FW_ACTIVATE`) in
+//! bounded steps ([`platform::FwProgress::Working`]): the request is then
+//! answered by [`poll_fw`] when the last step completed, and the NCP keeps
+//! servicing its host link (acknowledgements, keepalives, other requests)
+//! meanwhile instead of falling silent for the whole image.
 
 use zigbee_zrhp::codec::List;
 use zigbee_zrhp::msg::firmware::{
@@ -16,7 +22,7 @@ use zigbee_zrhp::queue::EndpointQueues;
 use zigbee_zrhp::types::{Endpoint, Status};
 
 use crate::ncp::QUEUE_BYTES;
-use crate::platform::{self, NcpPlatform, PlatformError};
+use crate::platform::{self, FwDone, FwProgress, NcpPlatform, PlatformError};
 use crate::port::{CoordinatorPort, NetworkState};
 
 /// Largest `FW_WRITE` data the NCP announces: a power of two that fits
@@ -52,8 +58,68 @@ pub(crate) fn status_of(error: PlatformError) -> Status {
     }
 }
 
+/// A `FW_FINISH` or `FW_ACTIVATE` the product carries out in steps: its
+/// answer goes out when [`poll_fw`] sees the last one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FwWait {
+    msg_id: u16,
+    tid: u16,
+    /// `FW_ACTIVATE.delay_ms`.
+    delay_ms: u16,
+    /// The request is of the current host session (a new session drops
+    /// owed answers; the work goes on).
+    answer: bool,
+}
+
+impl FwWait {
+    /// The host session of the request ended: no answer goes out.
+    pub(crate) fn orphan(&mut self) {
+        self.answer = false;
+    }
+}
+
+/// The next step of a `FW_FINISH`/`FW_ACTIVATE` under way, once per pass;
+/// its answer when it completed (a successful activation schedules the
+/// reboot).
+pub(crate) fn poll_fw<P: NcpPlatform>(
+    queues: &mut EndpointQueues<QUEUE_BYTES>,
+    platform: &mut P,
+    wait: &mut Option<FwWait>,
+    pending_reset: &mut Option<(u8, u64)>,
+    now_us: u64,
+) {
+    let Some(w) = *wait else { return };
+    let Some(done) = platform.fw_step() else {
+        return;
+    };
+    *wait = None;
+    if let FwDone::Activate(Ok(())) = done {
+        *pending_reset = Some((0, now_us + u64::from(w.delay_ms) * 1000));
+    }
+    if !w.answer {
+        return;
+    }
+    match done {
+        FwDone::Finish(Ok(verify_result)) => {
+            let _ = queues.response(w.tid, Status::Success, Some(&FwFinishRsp { verify_result }));
+        }
+        FwDone::Activate(Ok(())) => {
+            let _ = queues
+                .queue(Endpoint::Bulk)
+                .push_with(|q| q.response_status(w.msg_id, w.tid, Status::Success));
+        }
+        FwDone::Finish(Err(error)) | FwDone::Activate(Err(error)) => {
+            let _ = queues
+                .queue(Endpoint::Bulk)
+                .push_with(|q| q.response_status(w.msg_id, w.tid, status_of(error)));
+        }
+    }
+}
+
 /// Handle one FIRMWARE request. `FW_ACTIVATE` schedules the reboot into
-/// the trial image through `pending_reset` (mode 0 after `delay_ms`).
+/// the trial image through `pending_reset` (mode 0 after `delay_ms`); a
+/// `FW_FINISH`/`FW_ACTIVATE` the product carries out in steps leaves its
+/// answer to [`poll_fw`] (`wait`; a retried request takes it over).
 #[allow(clippy::too_many_arguments)]
 // Own frame: its buffers stay out of the root future's poll frame.
 #[inline(never)]
@@ -64,6 +130,7 @@ pub(crate) fn dispatch_fw<P: NcpPlatform, C: CoordinatorPort>(
     platform: &mut P,
     port: &C,
     pending_reset: &mut Option<(u8, u64)>,
+    wait: &mut Option<FwWait>,
     now_us: u64,
 ) {
     let id = message.header.msg_id;
@@ -121,17 +188,33 @@ pub(crate) fn dispatch_fw<P: NcpPlatform, C: CoordinatorPort>(
             }
         }
         ids::FW_FINISH => match platform.fw_finish() {
-            Ok(verify_result) => {
+            Ok(FwProgress::Done(verify_result)) => {
                 let _ = queues.response(tid, Status::Success, Some(&FwFinishRsp { verify_result }));
+            }
+            Ok(FwProgress::Working) => {
+                *wait = Some(FwWait {
+                    msg_id: id,
+                    tid,
+                    delay_ms: 0,
+                    answer: true,
+                })
             }
             Err(error) => status(queues, status_of(error)),
         },
         ids::FW_ACTIVATE => {
             let request = decode!(FwActivate);
             match platform.fw_activate() {
-                Ok(()) => {
+                Ok(FwProgress::Done(())) => {
                     status(queues, Status::Success);
                     *pending_reset = Some((0, now_us + u64::from(request.delay_ms) * 1000));
+                }
+                Ok(FwProgress::Working) => {
+                    *wait = Some(FwWait {
+                        msg_id: id,
+                        tid,
+                        delay_ms: request.delay_ms,
+                        answer: true,
+                    })
                 }
                 Err(error) => status(queues, status_of(error)),
             }
@@ -149,7 +232,16 @@ pub(crate) fn dispatch_fw<P: NcpPlatform, C: CoordinatorPort>(
             }
         }
         ids::FW_ABORT => match platform.fw_abort() {
-            Ok(()) => status(queues, Status::Success),
+            Ok(()) => {
+                // A verification or activation under way stops: its
+                // request is answered as refused.
+                if let Some(w) = wait.take() {
+                    let _ = queues
+                        .queue(endpoint)
+                        .push_with(|q| q.response_status(w.msg_id, w.tid, Status::InvalidState));
+                }
+                status(queues, Status::Success)
+            }
             Err(error) => status(queues, status_of(error)),
         },
         ids::FW_GET_SLOTS => {

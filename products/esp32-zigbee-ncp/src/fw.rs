@@ -30,9 +30,19 @@
 //!
 //! # Verification (`FW_FINISH`)
 //!
-//! Length, then the SHA-256 of the transferred file, then the staged ESP
-//! image read back from flash (structure, chip, revisions, checksum and its
-//! appended SHA-256), then the signature policy ([`FwPolicy`]):
+//! The NCP keeps servicing its host link while it verifies: what can be
+//! computed while the image arrives is (the SHA-256 of the transferred
+//! file, the SHA-256 the envelope's signature covers, the SHA-256 of the
+//! ESP image as received), and the read-back of the staged image runs in
+//! bounded steps ([`FwUpdate::step`], [`STEP_BYTES`] of flash a step) from
+//! the NCP loop; `FW_FINISH` is answered when the last step completed
+//! ([`FwProgress::Working`]).
+//!
+//! Length, then the SHA-256 of the transferred file, then the signature
+//! policy ([`FwPolicy`]) on the signed bytes as received, then the staged
+//! ESP image read back from flash (structure, chip, revisions, checksum
+//! and its appended SHA-256, which must be the one the signed bytes carry
+//! and the received image hashes to: what was signed is what is staged):
 //!
 //! * an envelope must verify with a trusted P-256 key (the devkit's
 //!   `signed-ota` keys from `boot/app-verify.conf`), its MCUboot version
@@ -49,7 +59,8 @@
 //!
 //! # Activation, trial and confirmation
 //!
-//! `FW_ACTIVATE` re-checks the staged image and programs one
+//! `FW_ACTIVATE` re-checks the staged image (read back again in steps:
+//! nothing may have changed it since `FW_FINISH`) and then programs one
 //! `ESP_OTA_IMG_NEW` `otadata` entry into the spare sector. The bundled
 //! ESP-IDF bootloader has no rollback support of its own, so rollback is
 //! application driven, exactly as in the devkit product (`ota.rs`,
@@ -62,10 +73,9 @@
 //! ([`crate::layout::is_fw_writable`]): never the bootloader, the partition
 //! table, the NV journals or the identity item.
 
-use embedded_storage::nor_flash::{ErrorType, NorFlashError, NorFlashErrorKind, ReadNorFlash};
 use esp32_zigbee_devkit_product::esp_image::{
-    APP_DESC_MAGIC, DIGEST_SIZE, EXPECTED_CHIP_ID, EspImageHeader, HEADER_SIZE, ImageReadError,
-    MIN_IMAGE_SIZE, SEGMENT_HEADER_SIZE, verify_image,
+    APP_DESC_MAGIC, DIGEST_SIZE, EXPECTED_CHIP_ID, EspImageHeader, HEADER_SIZE, ImageCheck,
+    ImageReadError, MIN_IMAGE_SIZE, SEGMENT_HEADER_SIZE,
 };
 use esp32_zigbee_devkit_product::ota::{BootCheck, BootCheckError, OtaFlash, RunningImageError};
 use esp32_zigbee_devkit_product::otadata::{
@@ -76,9 +86,11 @@ use esp32_zigbee_devkit_product::sha256::Sha256;
 use esp32_zigbee_devkit_product::signed_ota::image_version;
 use mcuboot_image::{
     ENVELOPE_HEADER_LEN, ImageError as EnvelopeError, ImageHeader, KeySet, parse_envelope_header,
-    validate_envelope,
+    validate_envelope_prehashed,
 };
-use ncp_coordinator_app::platform::{FwBegin, FwImage, FwSlot, PlatformError, slot_state};
+use ncp_coordinator_app::platform::{
+    FwBegin, FwDone, FwImage, FwProgress, FwSlot, PlatformError, slot_state,
+};
 use zigbee_runtime::firmware_writer::FirmwareError;
 
 use crate::layout::{
@@ -88,6 +100,10 @@ use crate::layout::{
 
 /// Largest `FW_WRITE` payload (`FW_BEGIN.max_chunk`).
 pub const MAX_CHUNK: u16 = 1024;
+/// Flash read back and hashed in one verification step ([`FwUpdate::step`],
+/// once per NCP loop pass): small enough for the host link's
+/// acknowledgements to keep their timing.
+pub const STEP_BYTES: u32 = 2048;
 /// RAM kept for an envelope's TLVs (as the devkit's `signed-ota`).
 pub const TRAILER_CAPACITY: usize = esp32_zigbee_devkit_product::signed_ota::TRAILER_CAPACITY;
 /// `FW_BEGIN.format` of an ESP application image, optionally in a signed
@@ -370,8 +386,12 @@ pub fn describe_slot<F: OtaFlash>(flash: &mut F, base: u32) -> Option<([u8; 32],
 enum Stage {
     Idle,
     Receiving,
+    /// `FW_FINISH` reads the staged image back in steps.
+    Verifying,
     /// `FW_FINISH` succeeded.
     Verified,
+    /// `FW_ACTIVATE` reads the staged image back again in steps.
+    Activating,
     /// `otadata` selects the staged slot; the NCP reboots next.
     Activated,
 }
@@ -382,8 +402,23 @@ enum Kind {
     Undecided,
     /// Plain ESP image: file offset = slot offset.
     Plain,
-    /// MCUboot envelope: the ESP image is file `32..32 + img_size`.
-    Envelope { img_size: u32 },
+    /// MCUboot envelope: the ESP image is file `32..32 + img_size`; the
+    /// signature covers file `0..signed_end` (header, image, protected
+    /// TLVs).
+    Envelope { img_size: u32, signed_end: u32 },
+}
+
+/// How long the last verification took ([`FwUpdate::timing`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FwTiming {
+    /// Steps taken.
+    pub steps: u32,
+    /// The longest step (µs).
+    pub longest_step_us: u32,
+    /// `FW_FINISH` (or `FW_ACTIVATE`) until its last step (µs).
+    pub total_us: u32,
+    /// The signature check (µs).
+    pub signature_us: u32,
 }
 
 /// One `FW_*` transaction over the inactive slot; see the module docs.
@@ -407,8 +442,25 @@ pub struct FwUpdate<F: OtaFlash> {
     /// Leading slot sectors erased by this transaction.
     sectors_erased: u32,
     hasher: Sha256,
+    /// The bytes an envelope's signature covers, hashed as they arrive.
+    signed: Sha256,
+    /// The ESP image as received but its appended digest, hashed as it
+    /// arrives.
+    body: Sha256,
+    /// The ESP image's appended digest as received.
+    received_digest: [u8; DIGEST_SIZE],
     /// ESP image digest of the verified image.
     staged_digest: [u8; DIGEST_SIZE],
+    /// The read-back under way (`Verifying`, `Activating`).
+    check: Option<ImageCheck>,
+    /// The monotonic clock (µs) the timings are taken with.
+    clock: fn() -> u64,
+    started_us: u64,
+    timing: FwTiming,
+}
+
+fn no_clock() -> u64 {
+    0
 }
 
 fn storage<E: core::fmt::Debug>(error: E) -> PlatformError {
@@ -451,8 +503,25 @@ impl<F: OtaFlash> FwUpdate<F> {
             tail_len: 0,
             sectors_erased: 0,
             hasher: Sha256::new(),
+            signed: Sha256::new(),
+            body: Sha256::new(),
+            received_digest: [0; DIGEST_SIZE],
             staged_digest: [0; DIGEST_SIZE],
+            check: None,
+            clock: no_clock,
+            started_us: 0,
+            timing: FwTiming::default(),
         })
+    }
+
+    /// The monotonic clock (µs) the verification's timings are logged with.
+    pub fn set_clock(&mut self, clock: fn() -> u64) {
+        self.clock = clock;
+    }
+
+    /// How long the last verification or activation took.
+    pub fn timing(&self) -> FwTiming {
+        self.timing
     }
 
     pub fn flash_mut(&mut self) -> &mut F {
@@ -491,7 +560,11 @@ impl<F: OtaFlash> FwUpdate<F> {
         self.tail_len = 0;
         self.sectors_erased = 0;
         self.hasher = Sha256::new();
+        self.signed = Sha256::new();
+        self.body = Sha256::new();
+        self.received_digest = [0; DIGEST_SIZE];
         self.staged_digest = [0; DIGEST_SIZE];
+        self.check = None;
     }
 
     /// Drop the transaction; if it wrote into the slot, erase the slot's
@@ -534,7 +607,7 @@ impl<F: OtaFlash> FwUpdate<F> {
     // ── FW_BEGIN ──
 
     pub fn begin(&mut self, image: &FwImage) -> Result<FwBegin, PlatformError> {
-        if self.stage == Stage::Activated {
+        if matches!(self.stage, Stage::Activating | Stage::Activated) {
             return Err(PlatformError::InvalidState);
         }
         if image.format != FORMAT_ESP_APP {
@@ -598,10 +671,21 @@ impl<F: OtaFlash> FwUpdate<F> {
         }
         let fresh = &data[stored..];
         if !fresh.is_empty() {
+            let at = self.next;
             if let Err(error) = self.append(fresh) {
                 return Err(self.refuse(error));
             }
             self.hasher.update(fresh);
+            if let Kind::Envelope { signed_end, .. } = self.kind {
+                // The prefix came in before the kind was known: hashed
+                // at classification, the rest here.
+                let from = at.max(PREFIX);
+                let to = self.next.min(signed_end);
+                if from < to {
+                    self.signed
+                        .update(&fresh[(from - at) as usize..(to - at) as usize]);
+                }
+            }
         }
         Ok(self.next)
     }
@@ -623,7 +707,7 @@ impl<F: OtaFlash> FwUpdate<F> {
                 let (base, body_len) = match self.kind {
                     Kind::Undecided => return Ok(false),
                     Kind::Plain => (0, self.image.image_size),
-                    Kind::Envelope { img_size } => (PREFIX, img_size),
+                    Kind::Envelope { img_size, .. } => (PREFIX, img_size),
                 };
                 let body_end = base + body_len;
                 if at < body_end {
@@ -680,11 +764,12 @@ impl<F: OtaFlash> FwUpdate<F> {
             let (base, body_len) = match self.kind {
                 Kind::Undecided => return Err(PlatformError::InvalidState),
                 Kind::Plain => (0, self.image.image_size),
-                Kind::Envelope { img_size } => (PREFIX, img_size),
+                Kind::Envelope { img_size, .. } => (PREFIX, img_size),
             };
             let body_end = base + body_len;
             let take = if self.next < body_end {
                 let take = ((body_end - self.next) as usize).min(rest.len());
+                self.receive_body(self.next - base, body_len, &rest[..take]);
                 self.write_body(&rest[..take])?;
                 take
             } else {
@@ -710,6 +795,7 @@ impl<F: OtaFlash> FwUpdate<F> {
             }
             self.kind = Kind::Plain;
             let prefix = self.prefix;
+            self.receive_body(0, size, &prefix);
             return self.write_body(&prefix);
         }
         let header = parse_envelope_header(&self.prefix).map_err(|error| {
@@ -727,10 +813,33 @@ impl<F: OtaFlash> FwUpdate<F> {
         if trailer as usize > TRAILER_CAPACITY {
             return Err(PlatformError::TooLarge);
         }
+        if u32::from(header.protect_tlv_size) > trailer {
+            return Err(PlatformError::VerifyFailed);
+        }
         self.kind = Kind::Envelope {
             img_size: header.img_size,
+            signed_end: PREFIX + header.img_size + u32::from(header.protect_tlv_size),
         };
+        let prefix = self.prefix;
+        self.signed.update(&prefix);
         Ok(())
+    }
+
+    /// ESP image bytes at image offset `offset` as received: hashed but
+    /// for the appended digest, which is kept.
+    fn receive_body(&mut self, offset: u32, body_len: u32, data: &[u8]) {
+        let digest_at = body_len.saturating_sub(DIGEST_SIZE as u32);
+        let end = offset + data.len() as u32;
+        if offset < digest_at {
+            let take = (digest_at.min(end) - offset) as usize;
+            self.body.update(&data[..take]);
+        }
+        let from = offset.max(digest_at);
+        if from < end {
+            let at = (from - digest_at) as usize;
+            let bytes = &data[(from - offset) as usize..];
+            self.received_digest[at..at + bytes.len()].copy_from_slice(bytes);
+        }
     }
 
     /// Append ESP image bytes: whole words are programmed, a sub-word rest
@@ -788,31 +897,117 @@ impl<F: OtaFlash> FwUpdate<F> {
 
     // ── FW_FINISH ──
 
-    pub fn finish(&mut self) -> Result<u8, PlatformError> {
+    /// `FW_FINISH`: the checks of what arrived at once, then the read-back
+    /// of the staged image in [`Self::step`]s ([`FwProgress::Working`]).
+    pub fn finish(&mut self) -> Result<FwProgress<u8>, PlatformError> {
         match self.stage {
             Stage::Receiving => {}
-            // A retried FW_FINISH after a lost response.
-            Stage::Verified => return Ok(0),
-            Stage::Idle | Stage::Activated => return Err(PlatformError::InvalidState),
+            // A retried FW_FINISH: still verifying, or after a lost response.
+            Stage::Verifying => return Ok(FwProgress::Working),
+            Stage::Verified => return Ok(FwProgress::Done(0)),
+            Stage::Idle | Stage::Activating | Stage::Activated => {
+                return Err(PlatformError::InvalidState);
+            }
         }
         if self.next != self.image.image_size {
             // Incomplete: the host may still send the missing chunks.
             return Err(PlatformError::VerifyFailed);
         }
-        match self.verify() {
+        self.started_us = (self.clock)();
+        self.timing = FwTiming::default();
+        match self.verify_received() {
             Ok(()) => {
-                self.stage = Stage::Verified;
-                log::info!("[FW] slot {} verified", self.target);
-                Ok(0)
+                self.check = Some(self.image_check()?);
+                self.stage = Stage::Verifying;
+                Ok(FwProgress::Working)
             }
             Err(error) => Err(self.refuse(error)),
         }
     }
 
-    fn verify(&mut self) -> Result<(), PlatformError> {
+    /// One bounded step of a `FW_FINISH` or `FW_ACTIVATE` under way:
+    /// [`STEP_BYTES`] of the staged image read back and hashed; `Some`
+    /// when it completed.
+    pub fn step(&mut self) -> Option<FwDone> {
+        let verifying = match self.stage {
+            Stage::Verifying => true,
+            Stage::Activating => false,
+            _ => return None,
+        };
+        let t0 = (self.clock)();
+        let result = self.step_check();
+        let took = (self.clock)().saturating_sub(t0) as u32;
+        self.timing.steps += 1;
+        self.timing.longest_step_us = self.timing.longest_step_us.max(took);
+        let digest = match result {
+            Ok(None) => return None,
+            Ok(Some(digest)) => digest,
+            Err(error) => {
+                let error = self.refuse(error);
+                return Some(if verifying {
+                    FwDone::Finish(Err(error))
+                } else {
+                    FwDone::Activate(Err(error))
+                });
+            }
+        };
+        self.timing.total_us = (self.clock)().saturating_sub(self.started_us) as u32;
+        if verifying {
+            Some(FwDone::Finish(self.verified(digest).map(|()| 0)))
+        } else {
+            Some(FwDone::Activate(self.select(digest)))
+        }
+    }
+
+    fn step_check(&mut self) -> Result<Option<[u8; DIGEST_SIZE]>, PlatformError> {
+        let base = self.slot_base();
+        let Some(check) = self.check.as_mut() else {
+            return Err(PlatformError::InvalidState);
+        };
+        let flash = &mut self.flash;
+        check
+            .step(STEP_BYTES, &mut |offset, buffer| {
+                flash.read(base + offset, buffer)
+            })
+            .map_err(|error| match error {
+                ImageReadError::Read(error) => storage(error),
+                ImageReadError::Image(error) => {
+                    log::warn!("[FW] staged ESP image rejected: {:?}", error);
+                    PlatformError::VerifyFailed
+                }
+            })
+    }
+
+    /// The staged image read back: it is what arrived.
+    fn verified(&mut self, digest: [u8; DIGEST_SIZE]) -> Result<(), PlatformError> {
+        self.check = None;
+        if digest != self.received_digest {
+            log::warn!("[FW] the staged image is not the one received");
+            return Err(self.refuse(PlatformError::VerifyFailed));
+        }
+        self.staged_digest = digest;
+        self.stage = Stage::Verified;
+        log::info!(
+            "[FW] slot {} verified in {} ms ({} steps, longest {} us, signature {} us)",
+            self.target,
+            self.timing.total_us / 1000,
+            self.timing.steps,
+            self.timing.longest_step_us,
+            self.timing.signature_us
+        );
+        Ok(())
+    }
+
+    /// What can be checked on the bytes as they arrived: the file's
+    /// SHA-256, the ESP image's own digest, the signature policy.
+    fn verify_received(&mut self) -> Result<(), PlatformError> {
         let digest = core::mem::take(&mut self.hasher).finalize();
         if digest != self.image.sha256 {
             log::warn!("[FW] SHA-256 of the transferred file differs");
+            return Err(PlatformError::VerifyFailed);
+        }
+        if core::mem::take(&mut self.body).finalize() != self.received_digest {
+            log::warn!("[FW] the ESP image's appended SHA-256 is not its own");
             return Err(PlatformError::VerifyFailed);
         }
         // Program the last partial word, padded with the erased value.
@@ -821,7 +1016,6 @@ impl<F: OtaFlash> FwUpdate<F> {
             self.program(&tail)?;
             self.tail_len = 0;
         }
-        self.staged_digest = self.verify_esp_image()?;
         match self.kind {
             Kind::Undecided => Err(PlatformError::VerifyFailed),
             Kind::Plain if self.policy.dev_build => {
@@ -832,49 +1026,36 @@ impl<F: OtaFlash> FwUpdate<F> {
                 log::warn!("[FW] unsigned image refused");
                 Err(PlatformError::AccessDenied)
             }
-            Kind::Envelope { img_size } => self.verify_envelope(img_size),
+            Kind::Envelope { .. } => self.verify_envelope(),
         }
     }
 
     fn body_len(&self) -> u32 {
         match self.kind {
-            Kind::Envelope { img_size } => img_size,
+            Kind::Envelope { img_size, .. } => img_size,
             _ => self.image.image_size,
         }
     }
 
-    /// Structure, chip, checksum and appended SHA-256 of the staged ESP
-    /// image, read back from flash.
-    fn verify_esp_image(&mut self) -> Result<[u8; DIGEST_SIZE], PlatformError> {
+    /// A read-back of the staged ESP image (structure, chip, checksum and
+    /// appended SHA-256), run by [`Self::step`].
+    fn image_check(&mut self) -> Result<ImageCheck, PlatformError> {
         let compatibility = self.flash.image_compatibility().map_err(storage)?;
-        let base = self.slot_base();
-        let size = self.body_len();
-        let flash = &mut self.flash;
-        verify_image(size, base, compatibility, |offset, buffer| {
-            flash.read(base + offset, buffer)
-        })
-        .map_err(|error| match error {
-            ImageReadError::Read(error) => storage(error),
-            ImageReadError::Image(error) => {
-                log::warn!("[FW] staged ESP image rejected: {:?}", error);
-                PlatformError::VerifyFailed
-            }
+        ImageCheck::new(self.body_len(), self.slot_base(), compatibility).map_err(|error| {
+            log::warn!("[FW] staged ESP image rejected: {:?}", error);
+            PlatformError::VerifyFailed
         })
     }
 
-    fn verify_envelope(&mut self, img_size: u32) -> Result<(), PlatformError> {
-        let base = self.slot_base();
-        let prefix = self.prefix;
-        let mut view = SlotView {
-            flash: &mut self.flash,
-            base,
-            len: img_size,
-        };
-        let valid = validate_envelope(
-            &prefix,
+    /// The signature over the bytes as received (header, ESP image,
+    /// protected TLVs: hashed while they arrived) with a trusted key.
+    fn verify_envelope(&mut self) -> Result<(), PlatformError> {
+        let digest = core::mem::take(&mut self.signed).finalize();
+        let t0 = (self.clock)();
+        let valid = validate_envelope_prehashed(
+            &self.prefix,
             &self.trailer[..self.trailer_len],
-            &mut view,
-            0,
+            &digest,
             &self.policy.keys,
         )
         .map_err(|error| {
@@ -888,6 +1069,7 @@ impl<F: OtaFlash> FwUpdate<F> {
                 | EnvelopeError::HashMismatch => PlatformError::VerifyFailed,
             }
         })?;
+        self.timing.signature_us = (self.clock)().saturating_sub(t0) as u32;
         self.check_envelope_version(&valid.header)
     }
 
@@ -913,17 +1095,34 @@ impl<F: OtaFlash> FwUpdate<F> {
 
     // ── FW_ACTIVATE ──
 
-    pub fn activate(&mut self) -> Result<(), PlatformError> {
+    /// `FW_ACTIVATE`: the staged image read back again in [`Self::step`]s
+    /// (nothing may have changed it since `FW_FINISH`), then `otadata`.
+    pub fn activate(&mut self) -> Result<FwProgress<()>, PlatformError> {
         match self.stage {
             Stage::Verified => {}
-            Stage::Activated => return Ok(()),
-            Stage::Idle | Stage::Receiving => return Err(PlatformError::InvalidState),
+            Stage::Activating => return Ok(FwProgress::Working),
+            Stage::Activated => return Ok(FwProgress::Done(())),
+            Stage::Idle | Stage::Receiving | Stage::Verifying => {
+                return Err(PlatformError::InvalidState);
+            }
         }
         self.check_running()?;
-        // Re-check what the bootloader will start (flash errors or
-        // corruption after FW_FINISH).
-        if self.verify_esp_image()? != self.staged_digest {
+        self.started_us = (self.clock)();
+        self.timing = FwTiming::default();
+        self.check = Some(self.image_check()?);
+        self.stage = Stage::Activating;
+        Ok(FwProgress::Working)
+    }
+
+    /// The re-check found `digest`: select the slot.
+    fn select(&mut self, digest: [u8; DIGEST_SIZE]) -> Result<(), PlatformError> {
+        self.check = None;
+        if digest != self.staged_digest {
             return Err(self.refuse(PlatformError::VerifyFailed));
+        }
+        if let Err(error) = self.check_running() {
+            self.stage = Stage::Verified;
+            return Err(error);
         }
         let data = read_otadata(&mut self.flash).map_err(storage)?;
         let activation = data.activation_for(self.target).map_err(storage)?;
@@ -938,9 +1137,10 @@ impl<F: OtaFlash> FwUpdate<F> {
             return Err(PlatformError::Storage);
         }
         log::info!(
-            "[FW] slot {} selected for a trial boot (otadata seq {})",
+            "[FW] slot {} selected for a trial boot (otadata seq {}; checked again in {} ms)",
             self.target,
-            activation.entry.seq
+            activation.entry.seq,
+            self.timing.total_us / 1000
         );
         Ok(())
     }
@@ -950,6 +1150,11 @@ impl<F: OtaFlash> FwUpdate<F> {
     /// Discard the transaction. After `FW_ACTIVATE` (before the reboot) the
     /// running slot is selected again first, so abort is always safe.
     pub fn abort(&mut self) -> Result<(), PlatformError> {
+        // A read-back under way stops; nothing of `otadata` was written.
+        if matches!(self.stage, Stage::Verifying | Stage::Activating) {
+            self.check = None;
+            self.stage = Stage::Verified;
+        }
         if self.stage == Stage::Activated {
             let data = read_otadata(&mut self.flash).map_err(storage)?;
             let mut reselect = data.activation_for(self.running).map_err(storage)?;
@@ -998,8 +1203,8 @@ impl<F: OtaFlash> FwUpdate<F> {
                 continue;
             }
             match self.stage {
-                Stage::Receiving => {}
-                Stage::Verified | Stage::Activated => {
+                Stage::Receiving | Stage::Verifying => {}
+                Stage::Verified | Stage::Activating | Stage::Activated => {
                     entry.state = slot_state::STAGED;
                     entry.version = self.image.version;
                     entry.sha256 = self.staged_digest;
@@ -1018,44 +1223,6 @@ impl<F: OtaFlash> FwUpdate<F> {
         let count = out.len().min(entries.len());
         out[..count].copy_from_slice(&entries[..count]);
         count
-    }
-}
-
-/// The staged ESP image as byte-readable flash for `validate_envelope`.
-struct SlotView<'a, F> {
-    flash: &'a mut F,
-    base: u32,
-    len: u32,
-}
-
-#[derive(Debug)]
-struct ViewFault;
-
-impl NorFlashError for ViewFault {
-    fn kind(&self) -> NorFlashErrorKind {
-        NorFlashErrorKind::OutOfBounds
-    }
-}
-
-impl<F> ErrorType for SlotView<'_, F> {
-    type Error = ViewFault;
-}
-
-impl<F: OtaFlash> ReadNorFlash for SlotView<'_, F> {
-    const READ_SIZE: usize = 1;
-
-    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), ViewFault> {
-        offset
-            .checked_add(bytes.len() as u32)
-            .filter(|end| *end <= self.len)
-            .ok_or(ViewFault)?;
-        self.flash
-            .read(self.base + offset, bytes)
-            .map_err(|_| ViewFault)
-    }
-
-    fn capacity(&self) -> usize {
-        self.len as usize
     }
 }
 

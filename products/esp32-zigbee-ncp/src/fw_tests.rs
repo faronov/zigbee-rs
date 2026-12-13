@@ -5,6 +5,41 @@ use esp32_zigbee_devkit_product::otadata::{OtaSelectEntry, STATE_ABORTED, STATE_
 use esp32_zigbee_devkit_product::sha256::sha256;
 use ncp_coordinator_app::platform::slot_state;
 
+/// `FW_FINISH` and `FW_ACTIVATE` run to completion as the NCP loop runs
+/// them: the request, then [`FwUpdate::step`] until it completed.
+trait RunToEnd {
+    fn finish_all(&mut self) -> Result<u8, PlatformError>;
+    fn activate_all(&mut self) -> Result<(), PlatformError>;
+}
+
+impl RunToEnd for FwUpdate<MockFlash> {
+    fn finish_all(&mut self) -> Result<u8, PlatformError> {
+        match self.finish()? {
+            FwProgress::Done(result) => Ok(result),
+            FwProgress::Working => loop {
+                match self.step() {
+                    None => {}
+                    Some(FwDone::Finish(result)) => return result,
+                    Some(other) => panic!("{other:?} for FW_FINISH"),
+                }
+            },
+        }
+    }
+
+    fn activate_all(&mut self) -> Result<(), PlatformError> {
+        match self.activate()? {
+            FwProgress::Done(()) => Ok(()),
+            FwProgress::Working => loop {
+                match self.step() {
+                    None => {}
+                    Some(FwDone::Activate(result)) => return result,
+                    Some(other) => panic!("{other:?} for FW_ACTIVATE"),
+                }
+            },
+        }
+    }
+}
+
 const NEWER: u32 = 0x0103_0000;
 const OLDER: u32 = 0x0101_0000;
 
@@ -42,7 +77,7 @@ fn send(fw: &mut FwUpdate<MockFlash>, file: &[u8], chunk: usize) -> Result<u32, 
 fn stage(fw: &mut FwUpdate<MockFlash>, file: &[u8], version: u32) -> Result<u8, PlatformError> {
     fw.begin(&request(file, version, 0))?;
     send(fw, file, MAX_CHUNK as usize)?;
-    fw.finish()
+    fw.finish_all()
 }
 
 fn header_invalidated(flash: &MockFlash, slot: u8) -> bool {
@@ -77,10 +112,10 @@ fn a_signed_envelope_is_staged_verified_and_activated_as_a_trial() {
     );
     // Ragged chunks: words, the 32-byte header and the TLVs are split.
     assert_eq!(send(&mut fw, &file, 1001), Ok(file.len() as u32));
-    assert_eq!(fw.finish(), Ok(0));
+    assert_eq!(fw.finish_all(), Ok(0));
     // Only the ESP image lands in the slot, at its start.
     assert_eq!(flash.bytes(ota_slot_offset(1), image.len()), image);
-    assert_eq!(fw.activate(), Ok(()));
+    assert_eq!(fw.activate_all(), Ok(()));
     let data = flash.otadata();
     assert_eq!(data.active_slot(), Some(1));
     assert_eq!(data.active_entry().unwrap().1.state, STATE_NEW);
@@ -127,7 +162,7 @@ fn writes_are_sequential() {
     for part in file[1100..].chunks(1024) {
         offset = fw.write(offset, part).unwrap();
     }
-    assert_eq!(fw.finish(), Ok(0));
+    assert_eq!(fw.finish_all(), Ok(0));
 }
 
 #[test]
@@ -174,7 +209,7 @@ fn identical_rewrites_succeed_without_writing() {
         Ok(file.len() as u32)
     );
     assert_eq!(flash.take_log(), (vec![], vec![]));
-    assert_eq!(fw.finish(), Ok(0));
+    assert_eq!(fw.finish_all(), Ok(0));
     assert_eq!(flash.bytes(ota_slot_offset(1), image.len()), image);
 }
 
@@ -205,7 +240,7 @@ fn different_bytes_below_next_offset_conflict() {
     for part in file[3001..].chunks(1000) {
         offset = fw.write(offset, part).unwrap();
     }
-    assert_eq!(fw.finish(), Ok(0));
+    assert_eq!(fw.finish_all(), Ok(0));
 }
 
 #[test]
@@ -231,7 +266,7 @@ fn each_write_programs_one_chunk_and_erases_at_most_one_sector() {
         .map(|sector| ota_slot_offset(1) + sector * SECTOR_SIZE)
         .collect();
     assert_eq!(erased, expected);
-    assert_eq!(fw.finish(), Ok(0));
+    assert_eq!(fw.finish_all(), Ok(0));
 }
 
 #[test]
@@ -284,10 +319,10 @@ fn a_wrong_file_hash_is_refused_and_the_slot_invalidated() {
     image.sha256[0] ^= 1;
     fw.begin(&image).unwrap();
     send(&mut fw, &file, 1024).unwrap();
-    assert_eq!(fw.finish(), Err(PlatformError::VerifyFailed));
+    assert_eq!(fw.finish_all(), Err(PlatformError::VerifyFailed));
     assert!(header_invalidated(&flash, 1));
     assert_eq!(fw.write(0, &file[..10]), Err(PlatformError::InvalidState));
-    assert_eq!(fw.activate(), Err(PlatformError::InvalidState));
+    assert_eq!(fw.activate_all(), Err(PlatformError::InvalidState));
     assert_eq!(flash.otadata().active_slot(), None);
 }
 
@@ -320,13 +355,13 @@ fn an_incomplete_transfer_is_a_length_failure_that_can_still_complete() {
     for part in file[..half].chunks(1024) {
         offset = fw.write(offset, part).unwrap();
     }
-    assert_eq!(fw.finish(), Err(PlatformError::VerifyFailed));
+    assert_eq!(fw.finish_all(), Err(PlatformError::VerifyFailed));
     for part in file[half..].chunks(1024) {
         offset = fw.write(offset, part).unwrap();
     }
-    assert_eq!(fw.finish(), Ok(0));
+    assert_eq!(fw.finish_all(), Ok(0));
     // A retried FW_FINISH (lost response) reports success again.
-    assert_eq!(fw.finish(), Ok(0));
+    assert_eq!(fw.finish_all(), Ok(0));
 }
 
 #[test]
@@ -343,7 +378,7 @@ fn unsigned_images_need_a_development_build() {
     let flash = MockFlash::new();
     let mut dev = engine(&flash, true);
     assert_eq!(stage(&mut dev, &plain, NEWER), Ok(0));
-    assert_eq!(dev.activate(), Ok(()));
+    assert_eq!(dev.activate_all(), Ok(()));
     assert_eq!(flash.otadata().active_slot(), Some(1));
 }
 
@@ -398,11 +433,11 @@ fn downgrades_need_the_flag_and_a_development_build() {
     dev.begin(&request(&older_signed, OLDER, FLAG_ALLOW_DOWNGRADE))
         .unwrap();
     send(&mut dev, &older_signed, 1024).unwrap();
-    assert_eq!(dev.finish(), Ok(0));
+    assert_eq!(dev.finish_all(), Ok(0));
     dev.begin(&request(&older_plain, OLDER, FLAG_ALLOW_DOWNGRADE))
         .unwrap();
     send(&mut dev, &older_plain, 1024).unwrap();
-    assert_eq!(dev.finish(), Ok(0));
+    assert_eq!(dev.finish_all(), Ok(0));
     // Same version (reinstall) is not a downgrade.
     let same = envelope(&esp_app(5000, "1.2.0"), (1, 2, 0), &signing_key(1));
     let mut release = engine(&MockFlash::new(), false);
@@ -448,7 +483,7 @@ fn abort_discards_and_invalidates_only_what_this_transfer_wrote() {
     assert_eq!(stage(&mut fw, &file, NEWER), Ok(0));
     assert_eq!(fw.abort(), Ok(()));
     assert!(header_invalidated(&flash, 1));
-    assert_eq!(fw.activate(), Err(PlatformError::InvalidState));
+    assert_eq!(fw.activate_all(), Err(PlatformError::InvalidState));
 }
 
 #[test]
@@ -457,7 +492,7 @@ fn abort_after_activation_reselects_the_running_slot() {
     let mut fw = engine(&flash, false);
     let (_, file) = signed_newer();
     assert_eq!(stage(&mut fw, &file, NEWER), Ok(0));
-    fw.activate().unwrap();
+    fw.activate_all().unwrap();
     assert_eq!(flash.otadata().active_slot(), Some(1));
     assert_eq!(fw.abort(), Ok(()));
     let data = flash.otadata();
@@ -496,7 +531,7 @@ fn trial_boot_confirm_and_rollback_transitions() {
     let mut fw = engine(&flash, false);
     let (_, file) = signed_newer();
     stage(&mut fw, &file, NEWER).unwrap();
-    fw.activate().unwrap();
+    fw.activate_all().unwrap();
 
     // Reboot into ota_1: first boot marks the attempt (trial).
     let mut boot = flash.clone();
@@ -589,7 +624,7 @@ fn staging_from_ota_1_targets_ota_0() {
     let begin = fw.begin(&request(&file, NEWER, 0)).unwrap();
     assert_eq!(begin.slot, 0);
     send(&mut fw, &file, 512).unwrap();
-    assert_eq!(fw.finish(), Ok(0));
+    assert_eq!(fw.finish_all(), Ok(0));
     assert_eq!(flash.bytes(ota_slot_offset(0), image.len()), image);
     assert!(FLASH_SIZE >= ota_slot_offset(1) + OTA_SLOT_SIZE);
 }
@@ -632,7 +667,7 @@ fn the_idf_rollback_bootloader_returns_to_the_previous_slot_without_fw_confirm()
     let (_, file) = signed_newer();
     let mut fw = engine(&flash, false);
     stage(&mut fw, &file, NEWER).unwrap();
-    fw.activate().unwrap();
+    fw.activate_all().unwrap();
     let activated = flash.data.borrow().clone();
 
     // 1. Trial boot, the host confirms: the new slot stays selected.
@@ -685,11 +720,109 @@ fn a_rollback_from_ota_1_returns_to_the_confirmed_ota_1_image() {
     let (_, file) = signed_newer();
     let mut fw = engine(&flash, false);
     stage(&mut fw, &file, NEWER).unwrap();
-    fw.activate().unwrap();
+    fw.activate_all().unwrap();
     assert_eq!(idf_rollback_bootloader(&flash), 0);
     assert_eq!(idf_rollback_bootloader(&flash), 1);
     let mut boot = flash.clone();
     boot.set_running(1);
     assert!(check_boot(&mut boot).is_ok());
     assert_eq!(idf_rollback_bootloader(&flash), 1);
+}
+
+/// `FW_FINISH` checks what arrived at once and reads the staged image back
+/// in steps of [`STEP_BYTES`]: a 20 KiB image takes several steps, none of
+/// them more than one step's worth of flash; the slot stays unselected.
+#[test]
+fn verification_runs_in_bounded_steps() {
+    let flash = MockFlash::new();
+    let mut fw = engine(&flash, false);
+    let (image, file) = signed_newer();
+    fw.begin(&request(&file, NEWER, 0)).unwrap();
+    send(&mut fw, &file, MAX_CHUNK as usize).unwrap();
+    assert_eq!(fw.finish(), Ok(FwProgress::Working));
+    // A retried FW_FINISH while it verifies: still working.
+    assert_eq!(fw.finish(), Ok(FwProgress::Working));
+    let mut steps = 0;
+    let result = loop {
+        steps += 1;
+        if let Some(done) = fw.step() {
+            break done;
+        }
+    };
+    assert_eq!(result, FwDone::Finish(Ok(0)));
+    let minimum = image.len() as u32 / STEP_BYTES;
+    assert!(steps >= minimum, "{steps} steps for {} B", image.len());
+    assert_eq!(fw.timing().steps, steps);
+    assert_eq!(fw.finish(), Ok(FwProgress::Done(0)));
+    assert_ne!(
+        flash.otadata().active_slot(),
+        Some(1),
+        "nothing selected yet"
+    );
+    // The activation reads it back again in steps too, then selects it.
+    assert_eq!(fw.activate(), Ok(FwProgress::Working));
+    assert_ne!(flash.otadata().active_slot(), Some(1));
+    let done = loop {
+        if let Some(done) = fw.step() {
+            break done;
+        }
+    };
+    assert_eq!(done, FwDone::Activate(Ok(())));
+    assert_eq!(flash.otadata().active_slot(), Some(1));
+    assert_eq!(fw.activate(), Ok(FwProgress::Done(())));
+}
+
+/// What is staged must be what was signed: a byte of the slot changed
+/// after it was written (while it is read back, or between `FW_FINISH`
+/// and `FW_ACTIVATE`) is refused, the slot invalidated and nothing
+/// selected.
+#[test]
+fn a_staged_image_changed_after_writing_is_refused() {
+    let (_, file) = signed_newer();
+    let base = ota_slot_offset(1);
+    // During the read-back of FW_FINISH.
+    let flash = MockFlash::new();
+    let mut fw = engine(&flash, false);
+    fw.begin(&request(&file, NEWER, 0)).unwrap();
+    send(&mut fw, &file, MAX_CHUNK as usize).unwrap();
+    assert_eq!(fw.finish(), Ok(FwProgress::Working));
+    let at = base + 12_000;
+    flash.put(at, &[flash.bytes(at, 1)[0] ^ 0x40]);
+    let done = loop {
+        if let Some(done) = fw.step() {
+            break done;
+        }
+    };
+    assert_eq!(done, FwDone::Finish(Err(PlatformError::VerifyFailed)));
+    assert!(header_invalidated(&flash, 1));
+    // Between FW_FINISH and FW_ACTIVATE.
+    let flash = MockFlash::new();
+    let mut fw = engine(&flash, false);
+    fw.begin(&request(&file, NEWER, 0)).unwrap();
+    send(&mut fw, &file, MAX_CHUNK as usize).unwrap();
+    assert_eq!(fw.finish_all(), Ok(0));
+    let at = base + 9_000;
+    flash.put(at, &[flash.bytes(at, 1)[0] ^ 0x01]);
+    assert_eq!(fw.activate_all(), Err(PlatformError::VerifyFailed));
+    assert_ne!(flash.otadata().active_slot(), Some(1));
+    assert!(header_invalidated(&flash, 1));
+}
+
+/// `FW_ABORT` while the image is read back: the work stops, the slot is
+/// invalidated, `otadata` untouched, and a new transaction may start.
+#[test]
+fn abort_stops_a_verification_under_way() {
+    let flash = MockFlash::new();
+    let mut fw = engine(&flash, false);
+    let (_, file) = signed_newer();
+    fw.begin(&request(&file, NEWER, 0)).unwrap();
+    send(&mut fw, &file, MAX_CHUNK as usize).unwrap();
+    assert_eq!(fw.finish(), Ok(FwProgress::Working));
+    assert_eq!(fw.step(), None);
+    fw.abort().unwrap();
+    assert_eq!(fw.step(), None, "nothing runs any more");
+    assert!(header_invalidated(&flash, 1));
+    assert_eq!(fw.finish(), Err(PlatformError::InvalidState));
+    assert_ne!(flash.otadata().active_slot(), Some(1));
+    assert_eq!(stage(&mut fw, &file, NEWER), Ok(0));
 }

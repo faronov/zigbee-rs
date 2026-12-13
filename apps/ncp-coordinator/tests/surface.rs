@@ -5,7 +5,8 @@
 use std::collections::VecDeque;
 
 use ncp_coordinator_app::platform::{
-    FwBegin, FwImage, FwSlot, NcpPlatform, PlatformError, StackUsage, slot_state,
+    FwBegin, FwDone, FwImage, FwProgress, FwSlot, NcpPlatform, PlatformError, StackUsage,
+    slot_state,
 };
 use ncp_coordinator_app::port::CoordinatorPort;
 use ncp_coordinator_app::tc::{TcApp, TcPort};
@@ -273,6 +274,12 @@ struct FakePlatform {
     /// PTA turned off by the platform itself (fail closed after a fault).
     pta_failed: bool,
     mac_tx: u32,
+    /// `FW_FINISH`/`FW_ACTIVATE` take this many steps (0: at once).
+    fw_steps: u32,
+    /// The work under way: `(activation, steps left)`.
+    fw_working: Option<(bool, u32)>,
+    /// Steps taken.
+    fw_stepped: u32,
 }
 
 impl NcpPlatform for FakePlatform {
@@ -300,20 +307,47 @@ impl NcpPlatform for FakePlatform {
         self.staged.extend_from_slice(data);
         Ok(self.staged.len() as u32)
     }
-    fn fw_finish(&mut self) -> Result<u8, PlatformError> {
+    fn fw_finish(&mut self) -> Result<FwProgress<u8>, PlatformError> {
         let image = self.image.ok_or(PlatformError::InvalidState)?;
         if self.staged.len() != image.image_size as usize {
             return Err(PlatformError::VerifyFailed);
         }
+        if self.fw_steps > 0 {
+            if self.fw_working.is_none() {
+                self.fw_working = Some((false, self.fw_steps));
+            }
+            return Ok(FwProgress::Working);
+        }
         self.finished = true;
-        Ok(0)
+        Ok(FwProgress::Done(0))
     }
-    fn fw_activate(&mut self) -> Result<(), PlatformError> {
+    fn fw_activate(&mut self) -> Result<FwProgress<()>, PlatformError> {
         if !self.finished {
             return Err(PlatformError::InvalidState);
         }
+        if self.fw_steps > 0 {
+            self.fw_working = Some((true, self.fw_steps));
+            return Ok(FwProgress::Working);
+        }
         self.activated = true;
-        Ok(())
+        Ok(FwProgress::Done(()))
+    }
+    fn fw_step(&mut self) -> Option<FwDone> {
+        let (activation, left) = self.fw_working.as_mut()?;
+        self.fw_stepped += 1;
+        *left -= 1;
+        if *left > 0 {
+            return None;
+        }
+        let activation = *activation;
+        self.fw_working = None;
+        if activation {
+            self.activated = true;
+            Some(FwDone::Activate(Ok(())))
+        } else {
+            self.finished = true;
+            Some(FwDone::Finish(Ok(0)))
+        }
     }
     fn fw_confirm(&mut self) -> Result<(), PlatformError> {
         self.confirmed = true;
@@ -322,6 +356,7 @@ impl NcpPlatform for FakePlatform {
     fn fw_abort(&mut self) -> Result<(), PlatformError> {
         self.image = None;
         self.staged.clear();
+        self.fw_working = None;
         Ok(())
     }
     fn fw_slots(&mut self, out: &mut [FwSlot]) -> Result<usize, PlatformError> {
@@ -1114,6 +1149,88 @@ fn resign(stream: &[u8]) -> Vec<u8> {
     let len = w.len();
     out.extend_from_slice(&end[..len]);
     out
+}
+
+/// A product that verifies and activates in steps (`FwProgress::Working`):
+/// the NCP keeps answering other requests meanwhile, answers `FW_FINISH`
+/// and `FW_ACTIVATE` when the last step completed, reboots only then, and
+/// `FW_ABORT` stops a verification under way (its request refused).
+#[test]
+fn stepped_verification_keeps_the_link_answering() {
+    setup!(ncp, host, port, platform, pipe, log, now, exchange);
+    platform.fw_steps = 25;
+    let image: Vec<u8> = (0..700u32).map(|i| i as u8).collect();
+    let stage = |host: &mut Host| {
+        host.request(&FwBeginReq {
+            image_size: image.len() as u32,
+            format: 1,
+            sha256: [0x22; 32],
+            version: 3,
+            flags: 0,
+        })
+    };
+    let begin = stage(&mut host);
+    exchange!();
+    host.response(begin);
+    let mut offset = 0;
+    for chunk in image.chunks(512) {
+        let write = host.request(&FwWrite {
+            offset,
+            data: Rest(chunk),
+        });
+        exchange!();
+        offset = host.response(write).body::<FwWriteRsp>().next_offset;
+    }
+    let finish = host.request_raw(ids::FW_FINISH, &[]);
+    let echo = host.request_raw(ids::SYS_ECHO, b"alive");
+    exchange!();
+    // Ten passes: the echo is answered, the verification is not done yet.
+    assert_eq!(host.responses(echo), 1);
+    assert_eq!(host.responses(finish), 0);
+    assert!(platform.fw_stepped > 0 && platform.fw_working.is_some());
+    exchange!();
+    exchange!();
+    assert_eq!(host.response(finish).body::<FwFinishRsp>().verify_result, 0);
+    assert!(platform.finished);
+    let activate = host.request(&FwActivate { delay_ms: 5 });
+    let early = exchange!();
+    assert!(
+        !early.contains(&PlatformRequest::Reset { mode: 0 }),
+        "no reboot before the activation completed"
+    );
+    assert_eq!(host.responses(activate), 0);
+    let mut later = exchange!();
+    later.extend(exchange!());
+    later.extend(exchange!());
+    assert_eq!(host.response(activate).status(), 0);
+    assert!(platform.activated);
+    assert!(
+        later.contains(&PlatformRequest::Reset { mode: 0 }),
+        "{later:?}"
+    );
+
+    // FW_ABORT stops a verification under way.
+    platform.finished = false;
+    platform.activated = false;
+    let begin = stage(&mut host);
+    exchange!();
+    host.response(begin);
+    let mut offset = 0;
+    for chunk in image.chunks(512) {
+        let write = host.request(&FwWrite {
+            offset,
+            data: Rest(chunk),
+        });
+        exchange!();
+        offset = host.response(write).body::<FwWriteRsp>().next_offset;
+    }
+    let finish = host.request_raw(ids::FW_FINISH, &[]);
+    exchange!();
+    let abort = host.request_raw(ids::FW_ABORT, &[]);
+    exchange!();
+    assert_eq!(host.response(finish).status(), Status::InvalidState.to_u8());
+    assert_eq!(host.response(abort).status(), 0);
+    assert!(!platform.finished && platform.fw_working.is_none());
 }
 
 #[test]

@@ -44,7 +44,9 @@ pub use boot::{
     BootConfig, BootError, BootEvent, Bootable, COPY_CHUNK, ERASE_STEP, Layout, Mode, Trial,
     TrialState, Update, boot, confirm, trial_log_area, trial_state,
 };
-pub use envelope::{ENVELOPE_HEADER_LEN, parse_envelope_header, validate_envelope};
+pub use envelope::{
+    ENVELOPE_HEADER_LEN, parse_envelope_header, validate_envelope, validate_envelope_prehashed,
+};
 #[cfg(feature = "firmware-writer")]
 pub use envelope::{EnvelopePolicy, EnvelopeWriter, StagedImage};
 pub use image::{

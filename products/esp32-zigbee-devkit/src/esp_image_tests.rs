@@ -460,3 +460,66 @@ fn python_preflight_corpus() {
     assert!(count > 0, "empty corpus");
     println!("{chip}: {count} Python/Rust preflight results agree");
 }
+
+/// [`ImageCheck`] in small steps reads the same bytes and reaches the same
+/// verdict as [`verify_image`] in one go: a valid image's digest, and the
+/// refusal of one whose digest or checksum is broken; no step reads more
+/// than its budget of segment data (plus one header or trailer).
+#[test]
+fn stepped_check_matches_the_one_shot_verification() {
+    let image = append_segment(application(EXPECTED_CHIP_ID, 9000), RAM, &[0x5A; 3000]);
+    let expected = validate(&image).unwrap();
+    for budget in [1, 64, 300, 4096, u32::MAX] {
+        let mut check = ImageCheck::new(image.len() as u32, OTA_1_OFFSET, compatibility()).unwrap();
+        let mut steps = 0;
+        let digest = loop {
+            let mut read_now = 0usize;
+            let r = check.step(budget, &mut |offset: u32,
+                                             out: &mut [u8]|
+             -> Result<(), ()> {
+                read_now += out.len();
+                out.copy_from_slice(&image[offset as usize..offset as usize + out.len()]);
+                Ok(())
+            });
+            // A step's data reads stay within the budget (at most one 256-byte
+            // buffer each), plus a header, a descriptor or the trailer.
+            assert!(
+                read_now as u64 <= u64::from(budget).min(1 << 20) + 256 + 24 + 32 + 16,
+                "{read_now} B for {budget}"
+            );
+            steps += 1;
+            if let Some(d) = r.unwrap() {
+                break d;
+            }
+            assert!(steps < 100_000);
+        };
+        assert_eq!(digest, expected, "budget {budget}");
+        // Done stays done.
+        assert_eq!(
+            check.step::<()>(1, &mut |_, _| Err(())).unwrap(),
+            Some(expected)
+        );
+    }
+    let mut broken = image.clone();
+    let at = broken.len() - DIGEST_SIZE - 40;
+    broken[at] ^= 1;
+    let mut check = ImageCheck::new(broken.len() as u32, OTA_1_OFFSET, compatibility()).unwrap();
+    let verdict = loop {
+        match check.step(128, &mut |offset: u32, out: &mut [u8]| -> Result<(), ()> {
+            out.copy_from_slice(&broken[offset as usize..offset as usize + out.len()]);
+            Ok(())
+        }) {
+            Ok(None) => continue,
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(
+            verdict,
+            Err(ImageReadError::Image(
+                ImageError::Checksum | ImageError::Hash
+            ))
+        ),
+        "{verdict:?}"
+    );
+}
