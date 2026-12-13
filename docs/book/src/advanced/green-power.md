@@ -1,7 +1,7 @@
 # Zigbee Green Power (design draft)
 
 > **Status: Proxy Basic and the unidirectional GPD app (MG22 sensor and
-> switch) are implemented on the `green-power` branch. The MG22 GPD
+> switch) are implemented on `master`. The MG22 GPD
 > sensor and switch are lab-tested on hardware directly against ZHA; the
 > Proxy Basic is lab-tested on the ESP32-H2-Zero router against ZHA
 > (2026-11-12, see §6.1). Since 2026-11-13 the Proxy Basic is on by
@@ -13,7 +13,8 @@
 > TempMaster (IKEA), not through our proxy. M4 hardware gate 2 was
 > accepted as partial on 2026-11-14 (gate 1 + gate 2b, §6.7, §6.9). The full proxy
 > is in progress (M5, opt-in). Combo/Sink (layer (c)) is implemented opt-in
-> behind `green-power-sink`; it is in no default image. On the ESP32-H2-Zero
+> behind `green-power-sink`; of the shipped images, only the ZRHP NCPs
+> enable it (the GP combo, spec 7.11 of the host protocol). On the ESP32-H2-Zero
 > combo light (`combo-light`) it is lab-tested on hardware: a GP switch and
 > a bidirectional MG22 sensor commission directly into the sink, the latter
 > with the combo as its own TempMaster (3 of 3 rounds, 2026-11-17; §3.7,

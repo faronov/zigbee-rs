@@ -70,16 +70,18 @@ Choose the frontend that matches the MAC backend:
 - `ParentRouterApp + PersistentChildren`: admits children; requires
   `ParentMacDriver`.
 - `CoordinatorApp + PersistentChildren`: forms or restarts a PAN; requires
-  `ParentMacDriver`.
+  a coordinator-capable `ParentMacDriver`. `TrustCenterCoordinatorApp`
+  adds the durable Trust Center; the ZRHP NCP images run it behind a host.
 
 `router-app` defaults to the End Device-only build. Relay, parent-router, and
 coordinator compositions explicitly enable its `router` feature.
 
-The nRF52840 always-on End Device example is deliberately the first case. Its
-MAC lacks `ParentMacDriver`, so it cannot advertise a Router descriptor.
-Only the shared `SoftMacCore<_, Parent<..>>` (the TLSR8258
-`TelinkRouterMac`) and host-only `MockMac` implement `ParentMacDriver`, and no production backend advertises coordinator
-capability.
+An always-on End Device bin (for example `nrf52840-ed`) is the first case:
+its end-device MAC lacks `ParentMacDriver`, so it cannot advertise a Router
+descriptor. The shared `SoftMacCore<_, Parent<..>>` (the router MAC of the
+router bins below), the STM32WB `Stm32wbMac` and host-only `MockMac`
+implement `ParentMacDriver`. Only the NCP images advertise coordinator
+capability (the `zigbee-mac` feature `pan-coordinator`).
 
 ## Host examples
 
@@ -87,7 +89,7 @@ capability.
 |---|---|
 | [`mock-sleepy-sensor`](mock-sleepy-sensor/) | explicit `SensorSedParts`; finite `initialize()` plus four `step()` calls |
 | [`mock-light`](mock-light/) | finite forwarding `RelayRouterApp` and ZCL light state |
-| [`mock-coordinator`](mock-coordinator/) | typed `CoordinatorApp`, formation, persisted-PAN restart, and finite steps |
+| [`mock-coordinator`](mock-coordinator/) | typed `TrustCenterCoordinatorApp`, formation, persisted-PAN restart, and finite steps |
 
 Run them from their directories with the pinned general toolchain:
 
@@ -115,7 +117,10 @@ git `rev`.
 | [`cc2340-sensor`](cc2340-sensor/) | LP-EM-CC2340R5 | `Idle` / `Retention` | fitted status, `NoOta` | HIL on one board: join, interview, auto-ACK, standby current; entropy fails closed, commissioning not claimed |
 | [`efr32mg1-sensor`](efr32mg1-sensor/) | TRÅDFRI / EFR32MG1P | `Active` / `Retention` | fitted LEDs, OTA | build/layout; prior path evidence; real OTA install open |
 | [`efr32mg21-sensor`](efr32mg21-sensor/) | BRD4181A / EFR32MG21 | `Idle` / `Idle` | PB0 LED, `NoOta` | compile/layout only |
-| [`telink-tlsr8258-sensor`](telink-tlsr8258-sensor/) | TB-04 / TLSR8258 | `Active` / `Idle` by default | RGB status, `NoOta` | `SoftMacCore` images build/layout-tested; prior SUSPEND primitive evidence (hand-written MAC); LOW32K HIL open |
+| [`efr32mg22-sensor`](efr32mg22-sensor/) | BRD4183A / EFR32MG22 | see the EFR32 guide | see the EFR32 guide | HIL on one board: ZHA join/interview, reporting, journal resume, EM2 slow polling |
+| [`esp32c5-sensor`](esp32c5-sensor/) | ESP32-C5 DevKitC-1 | no light sleep | see the ESP32 guide | sleepy image has no temperature source; the router bin is lab-tested (below) |
+| [`esp32s31-sensor`](esp32s31-sensor/) | ESP32-S31-Function-CoreBoard-1 | no light sleep | see the ESP32 guide | sleepy image not run on hardware; the ED and router bins are lab-tested (below) |
+| [`telink-tlsr8258-sensor`](telink-tlsr8258-sensor/) | TB-04 / TLSR8258 | `Active` / `Idle` by default | RGB status, `NoOta` | on `SoftMacCore`: ZHA join, interview, reporting and resume after resets on one TB-04; LOW32K HIL open |
 
 [`telink-tlsr8258-radio`](telink-tlsr8258-radio/) is the standalone TLSR8258
 radio bring-up harness (raw TX/RX, scan, association, `MacDriver` gates).
@@ -127,8 +132,28 @@ image sizes.
 
 | example | frontend | child support | commissioning after Leave | validation |
 |---|---|---|---|---|
-| [`nrf52840-router`](nrf52840-router/) | `AlwaysOnEndDeviceApp` | none | Button 1 short press | build/layout; HIL acceptance open |
-| [`telink-tlsr8258-router`](telink-tlsr8258-router/) | `ParentRouterApp` | persistent children, bindings, groups, optional durable application-key installation | power cycle (TB-04 has no button) | build/layout; prior join/restart/relay evidence; corrected child acceptance open |
+| [`nrf52840-router`](nrf52840-router/) | `AlwaysOnEndDeviceApp` (`nrf52840-ed`, default) and `ParentRouterApp` (`nrf52840-router`) | persistent children in the router bin | Button 1 short press | build/layout; HIL acceptance open (the nRF52833 router bin of `nrf52833-sensor` joined ZHA) |
+| [`telink-tlsr8258-router`](telink-tlsr8258-router/) | `ParentRouterApp` | persistent children, bindings, groups, optional durable application-key installation | power cycle (TB-04 has no button) | ZHA join, interview and resume on the shared core; no child has joined through it yet |
+| `esp32c6-sensor`, `esp32h2-sensor`, `esp32c5-sensor`, `esp32s31-sensor` (bins `*-ed`, `*-router`) | `AlwaysOnEndDeviceApp`, `ParentRouterApp` | persistent children in the router bins | see the ESP32 guide | C6 and C5 routers joined ZHA; S31 ED and router joined a zigbee-rs hub; children open |
+| [`efr32mg24-router`](efr32mg24-router/), [`efr32mg24-device-zoo`](efr32mg24-device-zoo/) | `ParentRouterApp` | persistent children | see the EFR32 guide | Router joined a test network and resumed from its journal on a BRD4187A and an EK2703A |
+| [`ha-connect-zbt1`](ha-connect-zbt1/) (bins `-ed`, `-router`, `-sed`) | `AlwaysOnEndDeviceApp`, `ParentRouterApp` | persistent children in the router bin | see the EFR32 guide | always-on ED lab-tested (ZHA join, interview, resume); Router open |
+| [`cc26x2-router`](cc26x2-router/) | `ParentRouterApp` | persistent children | see the CC26x2 guide | ZBDongle-P router joined and interviewed by ZHA, resume after reset; children open |
+| `stm32wb5mm-dk-router`, `nucleo-wb55-router`, `wb55-dongle-router` | `ParentRouterApp` over `Stm32wbMac` (`apps/stm32wb-router`) | persistent children | see the STM32WB guide | DK and Nucleo joined ZHA as Routers; the USB dongle's bring-up is pending |
+
+## NCP firmware
+
+The ZRHP network co-processors run the shared
+[`apps/ncp-coordinator`](../apps/ncp-coordinator/README.md) (coordinator,
+Trust Center and Green Power combo behind the
+[host protocol](../docs/book/src/advanced/host-protocol.md)):
+
+| example | chips/boards | validation |
+|---|---|---|
+| [`esp32-ncp`](esp32-ncp/) | ESP32-H2 (Thread BR board, ZBBridge-PR2), ESP32-C6 | lab-tested (see the NCP README) |
+| [`esp32s31-ncp`](esp32s31-ncp/) | ESP32-S31-Function-CoreBoard-1 | lab-tested; firmware update disabled |
+| [`nrf52840-ncp`](nrf52840-ncp/) | nRF52840 DK, PCA10059, MDK dongle, ProMicro | DK and PCA10059 lab-tested; the others build-only |
+| [`efr32mg24-ncp`](efr32mg24-ncp/) | RF-BM-MG24B1, SONOFF Dongle-M, BRD4187A | BRD4187A lab-tested; Dongle-M HIL runs reported by the hub |
+| [`cc26x2-ncp`](cc26x2-ncp/) | CC2652P7 dongle and gateways | build-only |
 
 ## Telink power variants
 

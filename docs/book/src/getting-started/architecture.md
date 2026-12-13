@@ -186,13 +186,17 @@ loop {
 ```
 
 `ParentMacDriver` is implemented by the shared
-`SoftMacCore<P, Parent<..>>` role (used by the TLSR8258 router image as
-`TelinkRouterMac`) and by host-only `MockMac`. Telink advertises router capability but not
-coordinator capability; no production backend advertises Coordinator or
-Trust-Center server support. The nRF52840 example is therefore an
-`AlwaysOnEndDeviceApp`, despite its historical directory name. The TLSR8258
-router has the parent primitives and uses `ParentRouterApp +
-PersistentChildren`; coordinator composition remains mock-only.
+`SoftMacCore<P, Parent<..>>` role (the router MAC of the soft-MAC router
+images, for example the nRF52 `NrfRouterMac` and the TLSR8258
+`TelinkRouterMac`), by the STM32WB `Stm32wbMac` and by host-only `MockMac`.
+The router images use `ParentRouterApp + PersistentChildren`; the
+`nrf52840-ed` bin of `examples/nrf52840-router` is an `AlwaysOnEndDeviceApp`
+despite the directory name. The parent role advertises coordinator
+capability only with the `zigbee-mac` feature `pan-coordinator`, which the
+ZRHP NCP images enable: `apps/ncp-coordinator` runs
+`TrustCenterCoordinatorApp` behind the
+[host protocol](../advanced/host-protocol.md). A coordinator without a host
+remains host-tested only.
 
 ## Orthogonal compile-time capacities
 

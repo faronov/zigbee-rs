@@ -37,15 +37,16 @@ Parent-only APIs are not exposed to an end device or relay. A backend without
 association responses, pending transactions, and indirect delivery cannot
 construct or advertise any Router descriptor.
 
-Only the shared `SoftMacCore<P, Parent<..>>` role and host-only `MockMac`
-implement the sealed `ParentMacDriver`. The parent role advertises router
-capability but explicitly reports `coordinator: false`. The TLSR8258 router
-(`TelinkRouterMac` = `SoftMacCore<TelinkRadioPhy, Parent<8, 8, 0>>`) is the
-only shipped image that instantiates it; that image is build- and
-layout-checked, not yet hardware-tested on the shared core. All other real
-backends are non-parent End Device
-backends. No production backend currently advertises Coordinator or
-Trust-Center server support.
+The sealed `ParentMacDriver` is implemented by the shared
+`SoftMacCore<P, Parent<..>>` role, by the STM32WB `Stm32wbMac` (ST's MAC on
+CPU2) and by host-only `MockMac`. The parent role is the router MAC of the
+soft-MAC router images (for example `NrfRouterMac`, `EspRouterMac`,
+`Cc26x2RouterMac`, `Efr32s2RouterMac`, `Bl702RouterMac` and the TLSR8258
+`TelinkRouterMac`; see [MAC Layer & Backends](../core-concepts/mac.md)).
+It advertises router capability, and coordinator capability only with the
+`zigbee-mac` feature `pan-coordinator` (MLME-START as PAN coordinator,
+short address `0x0000`). The ZRHP NCP images enable it; `Stm32wbMac` reports
+`coordinator: false`. End-device MACs use non-parent capability descriptors.
 
 ## Application frontends
 
@@ -163,7 +164,11 @@ Coordinator formation still requires a real entropy source and a
 `ParentMacDriver`. A platform must not return fake entropy or silently accept
 unsupported parent operations.
 
-The current coordinator and Trust-Center server validation is mock/host-only.
+On hardware, the coordinator and Trust Center run as a ZRHP network
+co-processor: `apps/ncp-coordinator` composes `TrustCenterCoordinatorApp`
+behind the [host protocol](host-protocol.md), and the host starts, forms or
+restores the network. A coordinator that forms a network on its own, without
+a host, has no production image; it is host-tested.
 
 `TrustCenterCoordinatorApp` adds the authoritative durable Trust Center. It
 restores all individual link keys and counter reservations, re-applies the
@@ -280,8 +285,9 @@ still require independent packet captures and HIL.
 | product | validation |
 |---|---|
 | nRF52840 always-on End Device | builds, layout/role-symbol gates pass on `SoftMacCore<NrfRadioPhy>`; complete HIL acceptance open |
-| TLSR8258 parent router | recorded 436,072 B snapshot (2026-09-10) exceeded the then-enforced 430,080 B regression budget by 5,992 B; that artificial budget is no longer enforced, but the physical `0x70000` application boundary and journals remain protected; prior join, silent restart, Link Status, and NWK relay evidence exists; corrected-image first-attempt child join/interview open |
-| coordinator | finite formation/restart host-tested; no production hardware coordinator path claimed |
+| TLSR8258 parent router | the physical `0x70000` application boundary and journals are protected; on `SoftMacCore`: ZHA join, interview, resume after reset and >18 min stable on one TB-04 (see the Telink guide); first-attempt child join/interview open |
+| coordinator / Trust Center (ZRHP NCP) | lab-tested per board: formation and reset/resume on the nRF52840 DK and PCA10059, ESP32-H2, ESP32-C6, ESP32-S31 and EFR32MG24 BRD4187A; device joins with unique TCLK on the H2, the DK, the S31 and the BRD4187A, a sleepy end device's join on the PCA10059; backup/restore on the H2 and the BRD4187A (see the NCP README's [hardware status](https://github.com/faronov/zigbee-rs/blob/master/apps/ncp-coordinator/README.md#hardware-status)); CC2652P7 build-only; multi-device and long-run HIL and certification open |
+| coordinator without a host | finite formation/restart host-tested (`examples/mock-coordinator`); no production image |
 
 Do not call a non-parent backend a router, and do not call a host-tested
 coordinator hardware-supported.

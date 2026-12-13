@@ -25,10 +25,13 @@ state machine.
 
 `TelinkRouterMac` (`SoftMacCore<TelinkRadioPhy, Parent<8, 8, 0>>`, the
 shared core's parent role) implements `ParentMacDriver`, so this product can
-construct a true parent router. The image builds and passes the layout and
-symbol gates on the shared core; parent ACK/Frame Pending timing and child
-joins have not yet been re-captured on hardware. The historically named `nrf52840-router` example is instead an
-always-on End Device composition and does not accept children.
+construct a true parent router. On the shared core, one TB-04 joined ZHA, was
+interviewed as a Router, resumed after a reset without a new association and
+ran for more than 18 minutes (see the Telink platform guide); parent
+ACK/Frame Pending timing and child joins have not yet been captured on
+hardware. The `nrf52840-router` example's default `nrf52840-ed` bin is an
+always-on End Device and does not accept children; its `nrf52840-router` bin
+is a parent router.
 
 ## Persistence
 

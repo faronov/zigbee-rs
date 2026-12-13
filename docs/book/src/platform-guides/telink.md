@@ -376,8 +376,8 @@ In steady state, losses fell to about 2 %. The router loop handles one frame
 per iteration plus a tick. The overflow counter does not say whether a dropped
 frame was addressed to the router.
 
-A lab build with per-class queue counters on the joined router (ZHA, channel
-15) then showed what filled the queue. About 87 % of the queued valid frames
+A lab build with per-class queue counters on the joined router (ZHA, on the lab
+network's channel) then showed what filled the queue. About 87 % of the queued valid frames
 could never reach a consumer: other nodes' MAC ACKs (the MAC consumes its own
 ACKs inside the transmit, never from this queue) and unicasts to other nodes or
 PANs (the MAC drops them on its destination check). The upper layers left the

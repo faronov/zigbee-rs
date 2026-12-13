@@ -410,8 +410,8 @@ let derived_key =
 CRC validation and AES-MMO derivation are implemented. The
 `trust_center_install_code_policy` and join policy attributes decide whether
 unknown/default-key joins remain admissible. This path is host-tested with
-`MockMac`; no production backend currently advertises Coordinator or
-Trust-Center server capability.
+`MockMac` and is reached on hardware through the ZRHP NCP's
+`SEC_ADD_INSTALL_CODE` (a durable install-code TCLK).
 
 A host that derives the key itself can instead hand the Trust Center a
 time-limited **admission key** (RAM only, at most

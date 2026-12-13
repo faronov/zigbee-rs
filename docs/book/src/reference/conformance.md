@@ -24,24 +24,24 @@ exact-image rerun of the freshly measured binaries.
 
 | role | software status | embedded evidence | remaining gate |
 |---|---|---|---|
-| sleepy End Device | steering, persisted resume/rejoin, ED timeout, polling, reporting, reset and OTA lifecycle are host-tested | all real backends currently compose as End Devices; current release images build/layout-test as listed in `BUILD.md` | exact-image security/power/interoperability acceptance per release |
-| receiver-on End Device | typed non-parent composition and continuous receive path are host-tested | nRF52840 release image builds | complete HIL acceptance |
+| sleepy End Device | steering, persisted resume/rejoin, ED timeout, polling, reporting, reset and OTA lifecycle are host-tested | every real backend composes an End Device; current release images build/layout-test as listed in `BUILD.md`; per-platform hardware evidence is in the platform guides | exact-image security/power/interoperability acceptance per release |
+| receiver-on End Device | typed non-parent composition and continuous receive path are host-tested | images on several platforms; the ZBT-1, ESP32-C6, ESP32-S31 and TLSR8258 images joined and resumed on hardware | complete HIL acceptance |
 | relay router | routing without child admission is compile-time separated and host-tested | no production image is currently composed; `MockMac` can host-test it | production backend/product composition and packet capture |
-| parent router | child admission, indirect delivery, timeout, reassignment, Leave cascade and durable DeviceLeft are host-tested | TLSR8258 `TelinkRouterMac` (the shared `SoftMacCore` parent role) is the only production parent MAC; its image builds and passes the layout and symbol gates; not yet hardware-tested on the shared core | corrected-image first-attempt child join plus power-cut lifecycle captures |
+| parent router | child admission, indirect delivery, timeout, reassignment, Leave cascade and durable DeviceLeft are host-tested | the shared `SoftMacCore` parent role on the router images and `Stm32wbMac`; routers joined and were interviewed on hardware on several platforms (see the platform guides); child admission and indirect delivery are lab-tested through the ZRHP NCP images | first-attempt child join through each router image plus power-cut lifecycle captures |
 | distributed router | distributed formation, provisioned-key checks and persisted PAN restart are host-tested | no production hardware image is claimed | product composition and HIL |
-| coordinator / Trust Center | formation/restart, admission, install-code keys, application keys, Remove-Device and Network-Key rotation are host-tested | mock-only; no production backend advertises coordinator capability | production backend/product composition, multi-device HIL and certification |
+| coordinator / Trust Center | formation/restart, admission, install-code keys, application keys, Remove-Device and Network-Key rotation are host-tested | the ZRHP NCP images (parent role with `pan-coordinator`, `TrustCenterCoordinatorApp`) are lab-tested per board: formation and reset/resume on the nRF52840, ESP32-H2/C6, ESP32-S31 and EFR32MG24; device joins with unique TCLK on the ESP32-H2, nRF52840 DK, ESP32-S31 and EFR32MG24; backup/restore on the ESP32-H2 and EFR32MG24 (see the NCP README's [hardware status](https://github.com/faronov/zigbee-rs/blob/master/apps/ncp-coordinator/README.md#hardware-status)); a coordinator without a host is host-tested only | multi-device and long-run HIL and certification |
 
 Unsupported role capabilities are absent at compile time. A backend that
 cannot provide association responses, pending transactions and indirect
 delivery cannot construct a parent router or coordinator.
 
-Only the shared `SoftMacCore<P, Parent<..>>` role (shipped as the TLSR8258
-`TelinkRouterMac`) and host `MockMac` implement the sealed
-`ParentMacDriver`. Both advertise `router: true` and
-`coordinator: false`; all other real backends use non-parent capability
-descriptors. The nRF52 `router` bins use the parent role as `NrfRouterMac`;
-the nRF52 `ed` bins are `AlwaysOnEndDeviceApp` on an end-device
-`SoftMacCore`, not Zigbee routers.
+The shared `SoftMacCore<P, Parent<..>>` role, the STM32WB `Stm32wbMac` and
+host `MockMac` implement the sealed `ParentMacDriver`. They advertise
+`router: true`; the parent role advertises `coordinator: true` only with the
+`zigbee-mac` feature `pan-coordinator` (the ZRHP NCP images). End-device
+MACs use non-parent capability descriptors. The nRF52 `router` bins use the
+parent role as `NrfRouterMac`; the nRF52 `ed` bins are
+`AlwaysOnEndDeviceApp` on an end-device `SoftMacCore`, not Zigbee routers.
 
 ## Core R22 coverage
 
@@ -54,7 +54,7 @@ the nRF52 `ed` bins are `AlwaysOnEndDeviceApp` on an end-device
 | parent lifecycle | child table restore, timeout, indirect queue, poll delivery, Remove-Device, Leave cascade and journal-gated DeviceLeft (Update-Device carries no APS ACK; remote completion means submission) | sleepy-child power-cut and first-attempt interview HIL remain open |
 | APS | APS security, ACK tracking, fragmentation, groups, bindings, application keys, durable table snapshots and replacement-key replay retirement | interoperability and flash-endurance qualification remain product gates |
 | ZDO | descriptors, discovery, binding, leave/rejoin and management services required by the compiled role | certification harness execution remains open |
-| Trust Center | install-code CRC/AES-MMO, admission, TCLK exchange, Request/Transport/Verify/Confirm-Key, Update/Remove-Device and Network-Key rotation | no production coordinator hardware claim yet |
+| Trust Center | install-code CRC/AES-MMO, admission, TCLK exchange, Request/Transport/Verify/Confirm-Key, Update/Remove-Device and Network-Key rotation | admission and the unique-TCLK exchange are lab-tested through the ZRHP NCP images; Network-Key rotation and Remove-Device on hardware remain open |
 
 Crash-safe receive ordering is:
 
@@ -92,7 +92,7 @@ only after profile assertions.
   traces;
 - multi-vendor packet captures for join, rejoin, key rotation, Remove-Device,
   child aging and PAN/address conflicts;
-- production Coordinator/Trust Center hardware composition;
+- multi-device and long-run Coordinator/Trust Center HIL (the ZRHP NCP);
 - repeated power-cut validation of every product's security, child and APS
   flash journals;
 - final physical Flash/RAM/OTA/stack and layout checks, with hardware acceptance

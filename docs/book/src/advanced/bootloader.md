@@ -34,11 +34,15 @@ The BL702 v2 loader passed a hardware run on one XT-ZB1 on 2026-11-08:
 OTA through ZHA, confirm-after-rejoin and 46 manual power cuts with no
 failure; see [BL702 hardware results](#results-2026-11-08). Every other
 chip shell, swap-move, Ed25519 and multi-key rotation remain
-**host-tested only**. Of the Phase 3 loaders, only the EFR32MG22 loader has
-run on hardware. It is **lab-tested on one BRD4183A** (2026-11-09): boot,
-two upgrades, trial expiry, downgrade and wrong-key refusal, and journal
-retention in ZHA; see [MG22 hardware results](#mg22-results-2026-11-09).
-The other Phase 3 loaders are **built only**.
+**host-tested only**. Of the Phase 3 loaders, the EFR32MG22 loader and the
+ZBT-1's EFR32MG21 loader have run on hardware. The MG22 loader is
+**lab-tested on one BRD4183A** (2026-11-09): boot, two upgrades, trial
+expiry, downgrade and wrong-key refusal, and journal retention in ZHA; see
+[MG22 hardware results](#mg22-results-2026-11-09). A ZHA OTA upgrade and a
+wrong-key refusal followed on 2026-11-10 ([MG22 ZHA OTA](#mg22-zha-ota-2026-11-10)).
+The ZBT-1 loader is **lab-tested on one board** (2026-11-11, without ZHA
+OTA; see [ZBT-1 results](#zbt-1-results-2026-11-11)). The other Phase 3
+loaders are **built only**.
 
 Anything marked *later phase* is a proposal. It is not an implemented or
 hardware-proven capability.
@@ -59,11 +63,11 @@ hardware-proven capability.
 | `bootloaders/efr32s2-boot` | EFR32MG22/MG21 loader; on MG21 chained above the Gecko Bootloader | Release-built and linted. The MG22 devkit build is **lab-tested on one BRD4183A** ([results](#mg22-results-2026-11-09)). The ZBT-1 build, chained above the Gecko Bootloader with the loader-linked router, is **lab-tested on one live ZBT-1 router** ([results](#zbt-1-results-2026-11-11)). The MG21 devkit and `gecko-recovery` builds are **not run on hardware** |
 | `efr32s2-hal::watchdog` | EFR32 Series 2 WDOG0 driver (period rounding, arm/kick/disarm) | Host-tested (period maths). On one MG22 it was seen armed while the loader ran and disarmed in the application. Its period and an actual expiry reset are **not measured** |
 | `bootloaders/phy62x2-boot` | PHY62x2 loader started by the boot ROM | Release-built, linted, ROM-boot image generated; **not run on hardware** |
-| `mcuboot-image::envelope` | Application-side verification of a signed MCUboot envelope (`EnvelopeWriter`) for chips whose ROM/SDK boot stays | Host-tested with imgtool vectors; ESP32 product tests; ESP32-H2 ZHA upgrade plus wrong-key and downgrade refusal on hardware ([results](#esp32-h2-signed-zha-ota-2026-11-10)); C6 and Telink not run on hardware |
+| `mcuboot-image::envelope` | Application-side verification of a signed MCUboot envelope (`EnvelopeWriter`) for chips whose ROM/SDK boot stays | Host-tested with imgtool vectors; ESP32 product tests; ESP32-H2 ZHA upgrade plus wrong-key and downgrade refusal on hardware ([results](#esp32-h2-signed-zha-ota-2026-11-10)); a C6 upgrade on hardware ([results](#esp32-c6-signed-zha-ota-2026-11-13)); Telink not run on hardware |
 | `mcuboot-image::staging` | Application side of a zigbee-rs loader: `LoaderChannel` (own / foreign / no loader), `shared_keys` (keys both the application and the installed loader trust) and `StagingFlash` (erase/write only in the secondary slot, write-only in the running image's trial log) | Host-tested |
 | `apps/sensor-sed` `ota_client` (feature `ota`) | `ImageOtaClient`: query schedule, Image Notify, offer gating on the loader channel, activation after the security checkpoint, reset, confirm through the writer | Host-tested (through the MG22 product tests) |
 | `tools/zrs_boot_ota.py` | Signs a loader-linked application from its product `.layout` and the ELF's `ZRS_OTA_IDENTITY`; writes the signed image and the Zigbee OTA file; `check`, `key-xy`, zigpy `index` | Python unit tests; real imgtool 2.4.0 signing of the MG22 build (local and CI with an ephemeral key) |
-| `products/efr32mg22-sensor` `ota` (`sed,zrs-boot`) | MG22 identity, flash split, `SlotWriter` over `StagingFlash`, OTA profile and client | Host-tested and release-built. Confirm-after-rejoin of an SWD-staged 0.2.0 is **lab-tested on one BRD4183A** ([results](#mg22-ota-confirm-results-2026-11-09)); delivery over ZHA OTA is **not yet run on hardware** |
+| `products/efr32mg22-sensor` `ota` (`sed,zrs-boot`) | MG22 identity, flash split, `SlotWriter` over `StagingFlash`, OTA profile and client | Host-tested and release-built. Confirm-after-rejoin of an SWD-staged 0.2.0 is **lab-tested on one BRD4183A** ([results](#mg22-ota-confirm-results-2026-11-09)); delivery over ZHA OTA is **lab-tested** (an upgrade and a wrong-key refusal, [results](#mg22-zha-ota-2026-11-10)) |
 
 ```text
 product loader binary   layout, BootConfig (keys, trial boots, mode), loader block, console/LEDs
@@ -827,10 +831,11 @@ python3 tools/zrs_boot_ota.py release \
 
 **Hardware.** On one BRD4183A, the confirm-after-rejoin of an SWD-staged
 TEST-ONLY 0.2.0 is lab-tested; see
-[MG22 OTA confirm results](#mg22-ota-confirm-results-2026-11-09). These
-are **not run on hardware**: ZHA OTA delivery into the secondary (the
-`StagingFlash` write path and the OTA-time signature check) and the
-stack headroom of the verify path.
+[MG22 OTA confirm results](#mg22-ota-confirm-results-2026-11-09). ZHA OTA
+delivery into the secondary (the `StagingFlash` write path and the OTA-time
+signature check) then passed on the same board, including a wrong-key
+refusal; see [MG22 ZHA OTA](#mg22-zha-ota-2026-11-10). The stack headroom
+of the verify path is not measured on hardware.
 
 ### Phase 3 blockers
 
@@ -1101,7 +1106,7 @@ does too. The plan below is kept as it was executed.
   - Only *fake* `PowerSource` devices are registered, and there is no
     PPK2. **Power cuts are manual.**
 - **Cabling.** The XT-ZB1 has two micro-USB connectors.
-  - The CH340 USB-UART (`cu.usbserial-1430` or `-14130`) is the **only**
+  - The CH340 USB-UART (a `cu.usbserial-*` port) is the **only**
     power path in normal operation. It also carries the loader and app
     UART (GPIO14 TX, GPIO15 RX, 2 Mbaud). A power cut therefore means
     unplugging the USB-UART, and the serial port disappears with it.
@@ -1588,7 +1593,7 @@ it. Expect one extra reboot from any SWD read of an idle MG22. Build with
 - Waveshare ESP32-H2-Zero on USB, reached through the hwlab `espusbjtag`
   probe. This is the first real-hardware use of that
   probe's H2 flash path; the H2 profile was listed as simulation-only.
-- Console: `/dev/cu.usbmodem141101`.
+- Console: the board's `/dev/cu.usbmodem*` port.
 - Secure boot and flash encryption are off.
 - Joined to the home ZHA network (its address unchanged by the
   campaign).
@@ -1793,7 +1798,7 @@ writer; they were not repeated on the C6.
 
 **Board.**
 - ESP32-C6 DevKit on USB, hwlab `espusbjtag` probe;
-  console `/dev/cu.usbmodem14601`. Secure boot and flash encryption are
+  console on its `/dev/cu.usbmodem*` port. Secure boot and flash encryption are
   off.
 - Initial state: unsigned `esp32c6-sensor` 0.1.0 (light sleep), not
   joined. The earlier 18.3% C6 transfer had been cancelled on purpose.

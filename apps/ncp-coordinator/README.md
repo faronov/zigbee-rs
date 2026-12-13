@@ -15,8 +15,8 @@ dependency.
 | Product: layout, NV stores, transport policy | `products/esp32-zigbee-ncp` |
 | Board (Thread BR, H2 side) | `boards/esp-thread-br-h2` |
 | Transports (USJ, UART + UHCI DMA) | `esp-serial-stream` |
-| Composition root (nRF52840 DK, dongles) | `examples/nrf52840-ncp` (product `products/nrf52840-ncp`) |
-| Composition root (EFR32MG24: RF-BM-MG24B1, Dongle-M; build-only) | `examples/efr32mg24-ncp` (product `products/efr32mg24`, Gecko/GBL update path) |
+| Composition root (nRF52840 DK, PCA10059, MDK dongle, ProMicro) | `examples/nrf52840-ncp` (product `products/nrf52840-ncp`) |
+| Composition root (EFR32MG24: RF-BM-MG24B1, Dongle-M, BRD4187A on a WSTK) | `examples/efr32mg24-ncp` (product `products/efr32mg24`, Gecko/GBL update path) |
 | Composition root (CC2652P7; build-only) | `examples/cc26x2-ncp` |
 | NCP dispatch, ports, composition, loop | this crate |
 | Lab host harness | `tools/zrhp-host` |
@@ -226,7 +226,11 @@ drop-counting stores (no leak, no double drop).
   (flags bit1 keeps host endpoints; a new network can be formed or restored
   in the same session), `NWK_GET_INFO`, `NWK_PERMIT_JOIN` (flags bit1:
   install codes only while this window is open, capability bit 27),
-  `NWK_ADD_ENDPOINT`, `EVT_NETWORK_STATE`, `EVT_DEVICE_JOINED`,
+  `NWK_ADD_ENDPOINT`, `NWK_GROUP_MEMBERSHIP`, `NWK_CHANGE_CHANNEL` (while
+  the network runs; answered after the channel-change broadcast),
+  `NWK_ENERGY_SCAN` (→ `EVT_ENERGY_SCAN_RESULT`) and `NWK_ACTIVE_SCAN` (on
+  platforms whose radio supports them), `NWK_SET_TX_POWER` (the product's
+  nearest supported step), `EVT_NETWORK_STATE`, `EVT_DEVICE_JOINED`,
   `EVT_DEVICE_AUTHORIZED` (network key used: first authenticated
   `Device_annce` or Request-Key / unique TCLK verified),
   `EVT_DEVICE_LEFT`, `EVT_CHILD_POLL` (capability bit 25, for a host that
@@ -238,7 +242,10 @@ drop-counting stores (no leak, no double drop).
   last-hop RSSI, APS security and key source.
 * SEC: `SEC_GET_NETWORK_KEY` (until `SEC_LOCK_KEY_EXPORT`),
   `SEC_GET_FRAME_COUNTERS`, `SEC_ADD_INSTALL_CODE` (durable install-code
-  TCLK), `SEC_SET_INSTALL_KEY` (capability bit 27: up to 8 RAM-only
+  TCLK), `SEC_ADD_LINK_KEY` (a unique TCLK, key type 1, before the device
+  joins), `SEC_DERIVE_EZSP_KEY` (the EmberZNet hashed TCLK of a restored
+  network, gated like the other key reads), `SEC_SET_INSTALL_KEY`
+  (capability bit 27: up to 8 RAM-only
   install-code admission keys with a lifetime of up to 24 h; a MAC
   association of that device gets the network key under its install key;
   dropped at its Verify-Key, expiry, removal, reset, wipe, formation or
@@ -283,11 +290,32 @@ before `NWK_INIT`), restore commit marker (a power cut during
 `BKP_RESTORE_COMMIT` leaves the previous network wiped or the new one
 partly written; the host repeats the restore), `table_epoch` as a persisted
 counter (it is a CRC of the stored network identity, so restoring the same
-network keeps the epoch), `src_ep` validation, `EVT_DEVICE_AUTHORIZED`,
-`EVT_ADDRESS_CHANGED`, `NWK_ENERGY_SCAN`, `NWK_CHANGE_CHANNEL`, network key
-rotation commands.
+network keeps the epoch), `src_ep` validation, `EVT_ADDRESS_CHANGED`,
+`NWK_REMOVE_DEVICE`, `NWK_SET_MANUFACTURER_CODE`, `SEC_GET_LINK_KEY`,
+`SEC_REMOVE_LINK_KEY`, `SEC_SET_TC_POLICY` and `SEC_ROTATE_NETWORK_KEY`
+(answered `UNSUPPORTED_COMMAND`).
 
 ## Hardware status
+
+Per platform, in short (details in the platform guides and the
+[README](../../README.md#current-targets)):
+
+* nRF52840 DK (VCOM, 1 Mbaud): sessions and floods, formation, permit
+  join, a joined end device, reset/resume, a 2 h soak and the Linux
+  zigbee-rs-hub; PCA10059 over USB CDC-ACM (2026-12-10): formation,
+  resume after restarts and re-plug, a sleepy ESP32-C5 joined, status
+  LEDs ([nRF guide](../../docs/book/src/platform-guides/nrf.md#validation)).
+* EFR32MG24 BRD4187A (WSTK VCOM, 115 200): formation, a Router join with
+  unique TCLK, interview, ZCL, backup/restore, reset/resume; Dongle-M:
+  HIL runs reported by the hub (EmberZNet backup restored, a sleepy end
+  device rejoined and reported); RF-BM-MG24B1: not run
+  ([EFR32 guide](../../docs/book/src/platform-guides/efr32.md#zrhp-ncp-on-the-brd4187a-wstk-vcom)).
+* ESP32-S31 Function CoreBoard 1 (USB-Serial-JTAG): formation, an
+  EFR32MG24 Router admitted with unique TCLK and interviewed by the hub,
+  resume after `SYS_RESET`
+  ([ESP32 guide](../../docs/book/src/platform-guides/esp32.md)).
+* CC2652P7: build-only.
+* ESP32-H2 and ESP32-C6, below.
 
 * ESP32-C6 DevKit, USB-Serial-JTAG (hwlab, 2026-11-18): link,
   negotiate/info/echo/status/LOG/DIAG, `NWK_FORM` (joining

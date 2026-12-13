@@ -3,8 +3,8 @@
 Shared Rust implementation of **ZRHP v1**, the zigbee-rs host ↔ Network
 Co-Processor protocol specified in
 [`docs/book/src/advanced/host-protocol.md`](../docs/book/src/advanced/host-protocol.md).
-It is used unchanged by the ESP32-H2 NCP firmware, the ESP32-S3 embedded hub
-(esp-idf-svc `std`) and desktop tooling.
+It is used unchanged by every ZRHP NCP image (through `apps/ncp-coordinator`),
+the embedded hub `zigbee-rs-hub` (esp-idf-svc `std`) and desktop tooling.
 
 * `#![no_std]`, no allocation, **no dependencies**, `#![deny(unsafe_code)]`.
 * Sans-IO and poll-style: the caller passes a monotonic time in
@@ -12,8 +12,10 @@ It is used unchanged by the ESP32-H2 NCP firmware, the ESP32-S3 embedded hub
 * Fixed memory selected with const generics.
 
 Validation level: **host-tested** (all JSON vectors byte-exact, normative ARQ
-traces, link property tests). Builds for `riscv32imac-unknown-none-elf`. No
-hardware gate has been run.
+traces, link property tests, fuzzing). Builds for the NCP targets. On
+hardware it runs inside the lab-tested NCP images (see
+[`apps/ncp-coordinator`](../apps/ncp-coordinator/README.md#hardware-status));
+no hardware gate of the spec has passed in full.
 
 ## Layers
 

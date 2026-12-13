@@ -242,7 +242,7 @@ application update never reaches them: J-Link with sector erase programs
 only the image's pages, UF2 writes only the file's blocks, and the
 PCA10059's stock open bootloader (nRF5 SDK, `NRF_DFU_SINGLE_BANK_APP_UPDATES`)
 erases only the pages of the new image and keeps the 12 KiB below itself
-(read from the SDK source; no PCA10059 run). The MDK dongle comes with
+(read from the SDK source; an update through the DFU has not been run on a PCA10059). The MDK dongle comes with
 either bootloader (below, "Which bootloader?"); its two images differ only
 in this map: the `mdk-dongle` journals (`0xCC000..0xF4000`) would lie over
 an Open Bootloader at `0xE0000`. The opening policy is the
@@ -305,8 +305,9 @@ VBUS detection, pid.codes test VID/PID `1209:0001`, the EUI-64 as serial
 number. Two executor tasks bridge the endpoints to 4 KiB pipes: OUT
 packets wait for room (USB NAK flow control, nothing dropped), IN data
 goes out in 64-byte packets with a zero-length packet after a full one.
-Reported as transport 1, baud 0. **Not run on hardware yet** (the DK's nRF
-USB port was not connected in the lab).
+Reported as transport 1, baud 0. **Lab-tested on the PCA10059**
+(2026-12-10, see [Validation](#validation)); not run on the DK's nRF USB
+port or the MDK and ProMicro dongles.
 
 ### Radio services
 
@@ -413,8 +414,8 @@ Lab: an nRF52840 DK (PCA10056, nRF52840 `AAD0`) on a Linux PC, every
 probe access through hwlab (`jlinknative`: flash backup read twice,
 programming through the NVMC registers, reset, memory reads). Level:
 **lab-tested** for the `dk` VCOM image (including a joined end device and
-a 2 h soak); the USB images, the FEM and every dongle are
-**build/layout-tested** only.
+a 2 h soak) and the `pca10059` image (below); the other USB images, the FEM
+and the MDK and ProMicro dongles are **build/layout-tested** only.
 
 | check | result |
 |---|---|
@@ -451,10 +452,21 @@ acknowledged by the NCP, but only 66 % of the NCP's frames by the device
 (that Zigbee channel shares the air with the lab's Wi-Fi channel); not attributed to
 either side without a reference coordinator.
 
-Open hardware gates: USB CDC-ACM on any board, the PCA10059 and MDK
-(Open Bootloader) DFU and the UF2 installs (journals kept), the ProMicro's
-S140 hand-over, the AT2401C front end, a watchdog and a fatal-record reset,
-an NCP firmware update with a joined device, and a channel change with a
+PCA10059 over USB CDC-ACM, 2026-12-10 (`pca10059` image, installed with
+`nrfutil nrf5sdk-tools dfu usb-serial` through the dongle's Open DFU
+bootloader): it enumerated as `nRF52840-Dongle-NCP` (1209:0001) and
+`hubctl probe` brought up a ZRHP session. As the USB-host NCP of a
+zigbee-rs-hub ESP32-S31 it formed a network, resumed after restarts and
+after an unplug/re-plug, and a sleepy ESP32-C5 joined through it; its LEDs
+showed the NCP status ([Status LEDs](#status-leds-pca10059)). Before the
+RAM-origin fix (application RAM after the MBR's 8 reserved bytes) the same
+image never enumerated.
+
+Open hardware gates: USB CDC-ACM on the DK's nRF USB port and the MDK
+dongles, the MDK (Open Bootloader) DFU and the UF2 installs, an update
+through the PCA10059's DFU that keeps the journals, the ProMicro's S140
+hand-over, the AT2401C front end, a watchdog and a fatal-record reset, an
+NCP firmware update with a joined device, and a channel change with a
 sleepy child joined.
 
 ### Build and install

@@ -55,5 +55,8 @@ mass storage once: J-Link Commander, `MSDDisable`, then power-cycle the DK
 
 Status: the `dk` image is lab-tested on a PCA10056 (ZRHP, formation,
 scans, reset/resume, the Linux hub, a CC2530 end device joined, interviewed
-and kept for a 2 h soak); the USB images and every dongle are
-build/layout-tested only.
+and kept for a 2 h soak). The `pca10059` image is lab-tested on a PCA10059
+(installed through its Open DFU bootloader; as the USB-host NCP of a
+zigbee-rs-hub ESP32-S31: formation, resume after restarts and re-plug, a
+sleepy ESP32-C5 joined, status LEDs). The other USB images (`dk-usb`, MDK
+dongles, ProMicro) are build/layout-tested only.

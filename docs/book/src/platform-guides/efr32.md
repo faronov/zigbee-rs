@@ -13,9 +13,11 @@ The repository supports these products:
   where the Router joined a test network; the NCP ran on the BRD4187A
   against `hubctl`. The Dongle-M (38.4 MHz) uses the PHY of its stock
   EmberZNet image and is packaged for its stock Gecko bootloader; the NCP
-  has run on one unit with a restored EmberZNet network and received at
-  38.4 MHz, while its transmission to devices is not yet proven (first
-  HIL, partial). The RF-BM-MG24B1 has no hardware run.
+  has run on one unit in four HIL runs reported by the hub, with a
+  restored EmberZNet network: reception and transmission at 38.4 MHz and a
+  sleepy end device's secured rejoin, interview and reports; its output
+  power and CTUNE offset are not yet measured. The RF-BM-MG24B1 has no
+  hardware run.
 
 All use the shared `SensorApp`; their boards, products, clocks, storage, and
 power behavior are intentionally separate. Series 2 chips share one HAL
@@ -765,18 +767,19 @@ Not proven on hardware:
 - **Dongle-M (38.4 MHz, 20 dBm PA)**: the radio is enabled
   (`hfxo-38m4hz`) with the stock Dongle-M EmberZNet image's PHY, which is
   GSDK's 38.4 MHz 802.15.4 configuration byte for byte, and RAIL's
-  per-channel words. **First HIL (one unit, partial)**: the NCP image,
-  uploaded through the stock bootloader, ran 22 minutes at 460 800 Bd with
-  the EmberZNet network restored onto it and decrypted the
-  NWK-secured rejoins of an end device; transmission to a device, the
-  output and the CTUNE offset are not yet measured, and the table still
-  carries the 39 MHz B220 die's runtime trims. See
+  per-channel words. **HIL on one unit (four runs, reported by the hub)**:
+  the NCP image, uploaded through the stock bootloader, ran at 460 800 Bd
+  with the EmberZNet network restored onto it; reception and transmission
+  work at 38.4 MHz, and a sleepy end device rejoined securely and was
+  interviewed. The output and the CTUNE offset are not yet measured, and
+  the table still carries the 39 MHz B220 die's runtime trims. See
   [SONOFF Dongle-M over the stock firmware](#sonoff-dongle-m-over-the-stock-firmware).
   An xG24 build that names no crystal keeps the radio `Unsupported`.
-- **NCP**: ran on the BRD4187A only, against `hubctl` over the WSTK VCOM
-  at 115 200 (formation, join, ZCL, backup/restore, reset/resume; see
-  [ZRHP NCP](#zrhp-ncp-on-the-brd4187a-wstk-vcom)). Not run on the
-  RF-BM-MG24B1 / ESP32-S3 link, at 460 800 or 921 600, or on an MP die.
+- **NCP**: ran in full on the BRD4187A, against `hubctl` over the WSTK
+  VCOM at 115 200 (formation, join, ZCL, backup/restore, reset/resume; see
+  [ZRHP NCP](#zrhp-ncp-on-the-brd4187a-wstk-vcom)), and on one Dongle-M
+  (above). Not run on the RF-BM-MG24B1 / ESP32-S3 link (460 800 or
+  921 600) or on an MP die.
 - **Power**: EM2 and the DC-DC converter are untested.
 
 ### Crates
@@ -934,10 +937,11 @@ which GSDK's `…_38M4Hz.c` differs from the 39 MHz file. Evidence for it:
   silicon exactly, and GSDK's channel-11 words at both crystals. The
   earlier proportional scaling was within one LSB.
 
-**It has not run on silicon**, and it carries the 39 MHz B220 die's
-runtime trims (below). The first run on a Dongle-M must compare raw TX/RX,
-ACKs, output and the CTUNE offset against the stock image, and capture
-RAIL's per-state values at 38.4 MHz to confirm the shared analog states.
+It has since run on one Dongle-M (see
+[SONOFF Dongle-M over the stock firmware](#sonoff-dongle-m-over-the-stock-firmware)):
+reception, transmission and ACKs work. It still carries the 39 MHz B220
+die's runtime trims (below); the output and the CTUNE offset against the
+stock image, and RAIL's per-state values at 38.4 MHz, are not yet captured.
 
 **Die-specific values.** RAIL computes some trims at run time:
 `SYNTH.LPFCTRL2RX/TX`, `RAC.IFADCTRIM0`, `LNAMIXTRIM4`, `SYTRIM1`,

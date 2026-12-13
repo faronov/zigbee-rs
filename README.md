@@ -141,12 +141,18 @@ let events = end_device.step().await?;
 `AlwaysOnEndDeviceApp` requires only `MacDriver`. Every frontend that
 advertises `DeviceType::Router` requires both the `router` feature and
 `ParentMacDriver`; a backend without parent-side association and
-indirect-delivery primitives cannot construct one. Of the in-tree MACs, only
-the shared `SoftMacCore<_, Parent<..>>` (shipped as the TLSR8258
-`TelinkRouterMac`) and host-only `MockMac` implement `ParentMacDriver`.
-Telink advertises router capability but not coordinator
-capability. No production backend advertises Coordinator or Trust-Center
-server support, so coordinator composition remains mock-only.
+indirect-delivery primitives cannot construct one. `ParentMacDriver` is
+implemented by the shared `SoftMacCore<_, Parent<..>>` role (the router MAC
+of the soft-MAC router images, for example the nRF52 `NrfRouterMac`, the ESP32
+`EspRouterMac` and the TLSR8258 `TelinkRouterMac`), by the STM32WB
+`Stm32wbMac` (ST's MAC on CPU2) and by the host-only `MockMac`. The parent
+role advertises coordinator capability only with the `zigbee-mac` feature
+`pan-coordinator`, which the ZRHP NCP images enable: they run
+`TrustCenterCoordinatorApp` behind the host protocol through
+[`apps/ncp-coordinator`](apps/ncp-coordinator) (nRF52840, ESP32-H2/C6,
+ESP32-S31 and EFR32MG24 lab-tested, CC2652P7 build-only; see the table
+below). A coordinator without a host has no production image;
+`examples/mock-coordinator` host-tests it.
 
 The nRF52 router bins (`nrf52840-router`, `nrf52833-router`) compose
 `ParentRouterApp` over `NrfRouterMac`, the shared parent role on the
@@ -253,7 +259,7 @@ path-level evidence unless the row names the current MAC or image.
 | nRF52840 DK | environmental sleepy End Device | yes | prior evidence (deleted `NrfMac`) covers commissioning, reporting, AES, persistence, and reset/resume; the current `SoftMacCore` image has no hardware run |
 | nRF52833 DK | environmental sleepy End Device | yes | prior evidence (deleted `NrfMac`) covers commissioning, reporting, AES, persistence, and reset/resume; the current `SoftMacCore` image has no hardware run |
 | nRF52840 DK | always-on End Device | yes | commissioning/resume and continuous-RX HIL remain open |
-| nRF52840 DK (PCA10056), PCA10059, MDK dongle, ProMicro | ZRHP NCP (coordinator, Trust Center, GP combo; full capacity) | yes | DK over the J-Link VCOM at 1 Mbaud: ZRHP sessions and floods (0 bad frames), formation with the new nRF energy scan, permit join, reset/resume with advancing frame counters, update keeping the network, and the Linux zigbee-rs-hub (adopt, backup, re-form, scans, TX power) on a Linux PC. PCA10059 over USB CDC-ACM: installed through its Open DFU bootloader, a ZRHP session from the host (`hubctl probe`). No device has joined through it yet; the other USB CDC-ACM images (DK nRF USB, MDK dongles), the UF2 installs and the AT2401C front end have not run |
+| nRF52840 DK (PCA10056), PCA10059, MDK dongle, ProMicro | ZRHP NCP (coordinator, Trust Center, GP combo; full capacity) | yes | DK over the J-Link VCOM at 1 Mbaud: ZRHP sessions and floods (0 bad frames), formation with the new nRF energy scan, permit join, reset/resume with advancing frame counters, update keeping the network, and the Linux zigbee-rs-hub (adopt, backup, re-form, scans, TX power) on a Linux PC. PCA10059 over USB CDC-ACM (2026-12-10): installed through its Open DFU bootloader, a ZRHP session from the host (`hubctl probe`); as the USB-host NCP of a zigbee-rs-hub ESP32-S31 it formed a network, resumed after restarts and unplug/re-plug, a sleepy ESP32-C5 joined through it, and its LEDs showed the NCP status. The other USB CDC-ACM images (DK nRF USB, MDK dongles), the UF2 installs and the AT2401C front end have not run |
 | ESP32-C6 | environmental sleepy End Device + OTA | yes | commissioning/reporting and reset/resume; a signed TEST-ONLY 0.2.0→0.2.1 ZHA OTA activated, confirmed and kept its network on one board; sleep current and power-loss recovery remain open |
 | ESP32-H2 | environmental sleepy End Device + OTA | yes | prior H2 evidence covers v1→v2 activation, reboot, and retained commissioned state |
 | ESP32-C5 DevKitC-1 | Router (GP proxy), always-on End Device, sleepy End Device (no light sleep, no temperature source) | yes | router joined the lab ZHA network as a Router (interview complete, `ESP32-C5-Router`), relayed broadcasts with 19–22 neighbours, and resumed from the journal after a reset without rejoining (same NWK address, coordinator saw it again); the join itself was not captured; children/Frame Pending, unicast relaying, GP TempMaster timing, OTA and sleep remain open |
@@ -267,9 +273,9 @@ path-level evidence unless the row names the current MAC or image.
 | EFR32MG22 BRD4183A | environmental sleepy End Device | yes | on `SoftMacCore<Efr32s2RadioPhy>`: ZHA join/interview, reporting, journal resume and EM2 slow polling (13.2 µA average) on one board; DC-DC, OTA and power-loss remain open |
 | EFR32MG21 BRD4181A | environmental sleepy End Device | yes | shares the MG22 backend and the xG21 radio tables proven on the ZBT-1; no BRD4181A hardware run (A010 PA and EM2 on xG21 unverified) |
 | Home Assistant Connect ZBT-1 (EFR32MG21) | always-on End Device (Basic + Identify) | yes | on `SoftMacCore<Efr32s2RadioPhy>`: ZHA join, interview, Identify and journal reset/resume on one dongle, keeping its Gecko Bootloader; Router role, OTA and long-duration runs remain open |
-| EFR32MG24 (BRD4187A on a WSTK, xG24 Explorer Kit EK2703A, RF-BM-MG24B1 dev board, SONOFF Dongle-M) | ZRHP NCP, Router | yes | xG24 radio tables captured from RAIL at 39 MHz: the 20 dBm PA on a BRD4187A (TX/RX, Imm-Ack timing and TX current match RAIL over the air) and the 10 dBm PA on an EK2703A (TX output matches RAIL from −30 to +10 dBm). On both boards the Router joined a test network and resumed from its journal; the EK2703A joined through the BRD4187A Router. The ZRHP NCP ran on the BRD4187A against zigbee-rs-hub `hubctl` over the WSTK VCOM at 115 200 baud: formation, a Router join with unique TCLK, interview, ZCL read/command, backup/restore and reset/resume with monotonic frame counters. The RF-BM-MG24B1 uses the 10 dBm tables without a hardware run. The Dongle-M (38.4 MHz) uses its stock EmberZNet image's PHY and is packaged for its stock Gecko bootloader, but has not run on a unit (first HIL pending). Not run on hardware: the NCP on the ESP32-S3 link (460 800 / 921 600), OTA/GBL upload and sleep. Images ship as raw + GBL for the kept Gecko bootloader (`tools/efr32-gbl`). |
-| TLSR8258 TB-04 | environmental sleepy End Device | yes | prior evidence (hand-written MAC) covers the SUSPEND primitive; the current `SoftMacCore` image and repeated application/network acceptance remain open |
-| TLSR8258 TB-04 | child-capable router | yes | prior evidence covers join/restart/Link Status/relay; corrected-image child acceptance remains open |
+| EFR32MG24 (BRD4187A on a WSTK, xG24 Explorer Kit EK2703A, RF-BM-MG24B1 dev board, SONOFF Dongle-M) | ZRHP NCP, Router | yes | xG24 radio tables captured from RAIL at 39 MHz: the 20 dBm PA on a BRD4187A (TX/RX, Imm-Ack timing and TX current match RAIL over the air) and the 10 dBm PA on an EK2703A (TX output matches RAIL from −30 to +10 dBm). On both boards the Router joined a test network and resumed from its journal; the EK2703A joined through the BRD4187A Router. The ZRHP NCP ran on the BRD4187A against zigbee-rs-hub `hubctl` over the WSTK VCOM at 115 200 baud: formation, a Router join with unique TCLK, interview, ZCL read/command, backup/restore and reset/resume with monotonic frame counters. The RF-BM-MG24B1 uses the 10 dBm tables without a hardware run. The Dongle-M (38.4 MHz) uses its stock EmberZNet image's PHY and is packaged for its stock Gecko bootloader; four HIL runs on one unit (reported by the hub's HIL runs) took an EmberZNet backup restore, received and transmitted at 38.4 MHz (Link Status, MAC ACKs) and let a sleepy end device rejoin securely, be interviewed and report; its output power and CTUNE offset are not yet measured. Not run on hardware: the NCP on the ESP32-S3 link (460 800 / 921 600), OTA/GBL upload and sleep. Images ship as raw + GBL for the kept Gecko bootloader (`tools/efr32-gbl`). |
+| TLSR8258 TB-04 | environmental sleepy End Device | yes | on `SoftMacCore`, one TB-04: ZHA join, interview, 30 s reports and resume after resets; the LOW32K retention images and repeated application/network acceptance remain open |
+| TLSR8258 TB-04 | child-capable router | yes | on `SoftMacCore`, one TB-04: ZHA join, interview, resume after reset without a new association, >18 min stable; no child has joined through it yet |
 | STM32WB5MM-DK (STM32WB55, ST 802.15.4 MAC on CPU2) | router | yes | on `Stm32wbMac` over IPCC: ZHA join/interview as Router, Link Status, broadcast relay, RREP and journal reset/resume on one board with a sniffer; default image adds RGB LED, OLED, touch key, STTS22H/ISM330DHCX/VL53L0X and PDM mic as ZCL endpoints 1–4 (ZHA interview verified; Analog Input needs the bundled quirk); beacon response, child association/indirect delivery, OTA and long-duration runs remain open |
 | Nucleo-WB55 (STM32WB55RG, P-NUCLEO-WB55) | router (Basic + Identify, GP proxy) | yes | shared STM32WB router kit with the DK; after FUS 0.5.3→1.2.0 and MAC 1.24.0 through HWLab, one board joined ZHA as a Router and passed the interview; LED/button UX by eye, beacon response, child association, OTA and long-duration runs remain open |
 | P-NUCLEO-WB55 USB dongle (STM32WB55CG) | router (Basic + Identify, GP proxy), USB CDC log | yes | same kit; programmed through ROM USB DFU, with the coprocessor serviced by an SRAM FUS helper (`tools/stm32wb-fus-shim`); hardware bring-up pending |
@@ -311,6 +317,8 @@ tools use Rust `1.94.1`.
 - [Power management](docs/book/src/advanced/power.md)
 - [OTA](docs/book/src/advanced/ota.md)
 - [Coordinator and router roles](docs/book/src/advanced/coordinator-router.md)
+- [ZRHP host protocol](docs/book/src/advanced/host-protocol.md) and the
+  [NCP application](apps/ncp-coordinator/README.md)
 
 ## License
 
