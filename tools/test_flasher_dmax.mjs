@@ -5,6 +5,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash, webcrypto} from 'node:crypto';
 import * as dmax from '../docs/flasher/dmax.js';
+import {setLang} from '../docs/flasher/i18n.js';
 
 globalThis.crypto ??= webcrypto;
 
@@ -303,4 +304,49 @@ test('writes outside an app slot or otadata sector 1 are refused', () => {
     {role: 'app', offset: 0x660000, length: 0x600001}, {role: 'app', offset: 0xC60000, length: 0x1000},
     {role: 'app', offset: 0x61000, length: 0x1000}, {role: 'app', offset: 0x60000, length: 0}];
   for (const w of bad) assert.throws(() => dmax.checkWrite(w), /refusing to write/, JSON.stringify(w));
+});
+
+// The words follow the page's language (docs/flasher/i18n.js); the decision must not. Every state above, planned in
+// English and in Russian: the same action, code, slot and writes, every text translated and filled.
+test('the same decisions in Russian, in Russian words', async () => {
+  const damaged = hub('0.6.0');
+  damaged[damaged.length - 40] ^= 0xFF;
+  const cases = [
+    [flash({})],
+    [flash({otadata: [dmax.otadataSector(1), RELEASE_OTADATA], ota1: hub('0.5.0')})],
+    [flash({otadata: [dmax.otadataSector(3, dmax.OTA_STATE.UNDEFINED), RELEASE_OTADATA], ota0: hub('0.5.0'), ota1: hub('0.4.4')})],
+    [flash({otadata: [dmax.otadataSector(1), RELEASE_OTADATA], ota1: damaged})],
+    [flash({otadata: [dmax.otadataSector(1), RELEASE_OTADATA], ota1: SONOFF_NEWER})],
+    [flash({otadata: [dmax.otadataSector(3), BLANK]})],
+    [flash({otadata: [BLANK, BLANK]})],
+    [flash({table: new Uint8Array(0xC00).fill(0xFF)})],
+    [flash({}), {tableSha256: '0'.repeat(64)}],
+    [flash({}), {chip: {...CHIP, name: 'ESP32-S3'}}],
+    [flash({}), {chip: {...CHIP, flashBytes: 0}}],
+    [flash({}), {chip: {...CHIP, revMajor: null}}],
+    [flash({}), {app: SONOFF}],
+    [flash({ota0: appImage({version: '2024.6.0', project: 'esphome'})})],
+  ];
+  const decision = (p) => ({action: p.action, code: p.code, device: p.device, slot: p.slot, downgrade: p.downgrade,
+    writes: p.writes.map((w) => [w.region, w.role, w.offset, w.length]), keeps: p.keeps.length, notes: p.notes.length});
+  const words = (p) => [p.title, p.detail, ...p.keeps, ...p.notes, ...p.writes.flatMap((w) => [w.what, w.label])];
+  try {
+    for (const [state, opts] of cases) {
+      setLang('en');
+      const en = await plan(state, opts);
+      const enReset = dmax.mayResetToApp({flash: await dmax.analyzeFlash(state)});
+      setLang('ru');
+      const ru = await plan(state, opts);
+      assert.deepEqual(decision(ru), decision(en), en.title);
+      assert.equal(dmax.mayResetToApp({flash: await dmax.analyzeFlash(state)}), enReset);
+      assert.notEqual(ru.title, en.title);
+      assert.match(ru.title, /[А-Яа-яЁё]/, ru.title);
+      for (const w of words(ru)) assert.doesNotMatch(w, /\{\w+\}/, `unfilled placeholder: ${w}`);
+    }
+    setLang('ru');
+    assert.throws(() => dmax.checkWrite({role: 'app', offset: 0x1000, length: 0x100}), /отклонена/);
+    assert.match(dmax.resetHazard({writeStarted: true}), /не завершена/);
+  } finally {
+    setLang('en');
+  }
 });

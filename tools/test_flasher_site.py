@@ -308,9 +308,11 @@ class FlasherSiteTests(unittest.TestCase):
         SITE.mark_size_groups(boards, "zigbee-rs hub")
         self.assertFalse(any("size_group" in b for b in boards))
         page = (ROOT / "docs/flasher/index.html").read_text()
-        self.assertIn("board.edition === 'matter'", page)
+        self.assertIn("board.edition === 'matter' ? `<dt>${th('info.edition')}</dt><dd>${th('info.matter_html')}</dd>`", page)
+        # The words: docs/flasher/strings.en.js (tools/test_flasher_i18n.mjs checks the Russian table has them).
+        strings = (ROOT / "docs/flasher/strings.en.js").read_text()
         for text in ("test certificates", "test-net DCL", "Google Home Developer", "Its own update channel"):
-            self.assertIn(text, page)
+            self.assertIn(text, strings)
 
     def test_the_dongle_max_flow_never_erases(self):
         page = (ROOT / "docs/flasher/index.html").read_text()
@@ -381,7 +383,8 @@ class FlasherSiteTests(unittest.TestCase):
         # The erase is forced for an erase-only board and its backup advice shown instead of keep/erase.
         self.assertIn("const eraseOnly = board.erase_only === true;", page)
         self.assertIn("const forced = !!layoutChange || eraseOnly;", page)
-        self.assertIn("Back up first: the install erases the whole chip.", page)
+        self.assertIn("th('erase_only.intro_html')", page)
+        self.assertIn("Back up first: the install erases the whole chip.", (ROOT / "docs/flasher/strings.en.js").read_text())
         console = (ROOT / "docs/flasher/console.html").read_text()
         # The port picker offers Espressif's ports and the common USB-serial bridges (CH340/CH9102, CP210x, FTDI).
         self.assertIn("const UART_BRIDGES = [0x1a86, 0x10c4, 0x0403];", console)
@@ -416,8 +419,9 @@ class FlasherSiteTests(unittest.TestCase):
         page = (ROOT / "docs/flasher/index.html").read_text()
         self.assertIn('id="untested-box"', page)
         self.assertIn('id="dmax-untested-box"', page)
-        self.assertIn("import {needsConfirmation, confirmationKey, confirmed} from './gate.js';", page)
-        self.assertIn("untested on hardware</span>", page)
+        self.assertIn("import {needsConfirmation, confirmationKey, confirmed, signatureBlock, installBlock} from './gate.js';", page)
+        self.assertIn("needsConfirmation(board) ? th('info.untested_html')", page)
+        self.assertIn("untested on hardware</span>", (ROOT / "docs/flasher/strings.en.js").read_text())
 
     def test_console_sets_up_a_gateway(self):
         console = (ROOT / "docs/flasher/console.html").read_text()
@@ -509,9 +513,11 @@ eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: connecting to \\"home\\"\\r\
         # A known failure of the release is shown first, in red.
         self.assertIn("return `${issues}<dl>", page)
         self.assertIn("k.this_release ? 'danger' : 'warn'", page)
+        self.assertIn("release.passport_error ? 'pp.unreadable' : release.passport ? 'pp.no_entry' : 'pp.none'", page)
+        strings = (ROOT / "docs/flasher/strings.en.js").read_text()
         for why in ("This release has no compatibility passport", "This image has no entry in the release",
                     "could not be read by this flasher"):
-            self.assertIn(why, page)
+            self.assertIn(why, strings)
 
     def test_tampered_asset_is_refused(self):
         with self.assertRaisesRegex(SITE.SiteError, "does not match"):

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>zigbee-rs web flasher</title>
+  <title data-i18n="idx.page_title">zigbee-rs web flasher</title>
   <style>
     :root {
       --bg: #0d1117; --surface: #161b22; --border: #30363d; --text: #e6edf3;
@@ -66,33 +66,37 @@
     .bad { color: var(--red); }
     .button:disabled { opacity: .45; cursor: not-allowed; }
     footer { color: var(--muted); font-size: .8rem; margin-top: 1.5rem; text-align: center; }
+    .lang-switch { align-self: flex-end; color: var(--muted); font-size: .85rem; margin: -1rem 0 .5rem; }
+    .lang-switch button { background: none; border: none; color: var(--muted); cursor: pointer; font: inherit; font-weight: 600; padding: .1rem .2rem; }
+    .lang-switch button[aria-pressed="true"] { color: var(--text); text-decoration: underline; }
   </style>
 </head>
 <body>
+<nav id="lang-switch" class="lang-switch" aria-label="Language"></nav>
 <main>
-  <h1>zigbee-rs web flasher</h1>
-  <p class="subtitle">Released firmware for the ZRHP NCP (zigbee-rs as a Zigbee coordinator for zigpy/ZHA,
+  <h1 data-i18n="idx.title">zigbee-rs web flasher</h1>
+  <p class="subtitle" data-i18n-html="idx.subtitle_html">Released firmware for the ZRHP NCP (zigbee-rs as a Zigbee coordinator for zigpy/ZHA,
     Zigbee2MQTT and the zigbee-rs hub) and for the hub itself. Every image comes from a tagged
     <a href="https://github.com/faronov/zigbee-rs/releases">GitHub release</a>.
     Needs Chrome or Edge on a desktop (Web Serial).</p>
 
-  <div id="unsupported" class="card danger hidden">
+  <div id="unsupported" class="card danger hidden" data-i18n-html="idx.unsupported_html">
     <strong>This browser has no Web Serial.</strong> Use Chrome or Edge (version 89 or later) on Windows, macOS or Linux.
     Firefox and Safari cannot flash. The images and esptool commands are on the release pages.
   </div>
 
-  <div id="loading" class="card">Loading releases…</div>
-  <div id="empty" class="card hidden">
+  <div id="loading" class="card" data-i18n="idx.loading">Loading releases…</div>
+  <div id="empty" class="card hidden" data-i18n-html="idx.empty_html">
     <strong>No releases yet.</strong> Firmware appears here once a release tagged
     <code>ncp-v*</code> (zigbee-rs) or <code>hub-v*</code> (zigbee-rs-hub) is published.
   </div>
 
   <div id="app" class="hidden">
     <section class="card">
-      <h2>1. Board</h2>
+      <h2 data-i18n="idx.board">1. Board</h2>
       <select id="board"></select>
       <div id="layout-box" class="hidden" style="margin-top:.8rem">
-        <label for="layout" class="muted" style="font-size:.9rem">Image (chosen from the detected flash and PSRAM, step 4)</label>
+        <label for="layout" class="muted" style="font-size:.9rem" data-i18n="idx.layout_label">Image (chosen from the detected flash and PSRAM, step 4)</label>
         <select id="layout" disabled></select>
         <p id="layout-note" class="muted" style="font-size:.85rem;margin:.4rem 0 0"></p>
       </div>
@@ -100,23 +104,23 @@
     </section>
 
     <section class="card">
-      <h2>2. Version</h2>
+      <h2 data-i18n="idx.version">2. Version</h2>
       <select id="version"></select>
       <dl id="version-info"></dl>
       <details style="margin-top:.8rem">
-        <summary>Images and SHA-256</summary>
+        <summary data-i18n="idx.files_summary">Images and SHA-256</summary>
         <table>
-          <thead><tr><th>Image</th><th>Offset</th><th>Size</th><th>SHA-256</th></tr></thead>
+          <thead><tr><th data-i18n="idx.files_image">Image</th><th data-i18n="idx.files_offset">Offset</th><th data-i18n="idx.files_size">Size</th><th>SHA-256</th></tr></thead>
           <tbody id="files"></tbody>
         </table>
-        <p class="muted" style="font-size:.85rem">The flasher writes the rows marked ●. Other files are for esptool and
-          for updates over ZRHP. Check downloads against <a id="sha256sums" href="#">SHA256SUMS</a>; every image is
-          described in <a id="release-manifest" href="#">release-manifest.json</a>.</p>
+        <p class="muted" style="font-size:.85rem"><span data-i18n="idx.files_note">The flasher writes the rows marked ●. Other files are for esptool and
+          for updates over ZRHP. Check downloads against</span> <a id="sha256sums" href="#">SHA256SUMS</a><span data-i18n="idx.files_note_manifest">; every image is
+          described in</span> <a id="release-manifest" href="#">release-manifest.json</a>.</p>
       </details>
     </section>
 
     <section class="card hidden" id="passport-card">
-      <h2>Before you install: compatibility and recovery</h2>
+      <h2 data-i18n="idx.passport_title">Before you install: compatibility and recovery</h2>
       <div id="passport"></div>
     </section>
 
@@ -124,8 +128,8 @@
          ESP Web Tools (its dialog offers "Erase device", which would wipe SONOFF's bootloader, table, nvs and
          factory data). Decisions: ./dmax.js. -->
     <section class="card hidden" id="dmax-card">
-      <h2>3. Install over USB from this page (no erase)</h2>
-      <div class="note" style="margin-top:0">
+      <h2 data-i18n="dmax.title">3. Install over USB from this page (no erase)</h2>
+      <div class="note" style="margin-top:0" data-i18n-html="dmax.intro_html">
         <strong>What this does, and what it never does.</strong>
         <ol>
           <li>It first reads the <strong>whole 16 MiB flash</strong> and checks every MiB against the MD5 the chip
@@ -156,9 +160,9 @@
       </div>
       <ol id="dmax-connect-steps"></ol>
 
-      <h3>a. Connect and back up</h3>
+      <h3 data-i18n="dmax.step_a">a. Connect and back up</h3>
       <button class="button" id="dmax-start">Connect and back up the whole flash (16 MiB)</button>
-      <button class="button secondary hidden" id="dmax-cancel">Cancel</button>
+      <button class="button secondary hidden" id="dmax-cancel" data-i18n="common.cancel">Cancel</button>
       <button class="button secondary hidden" id="dmax-disconnect">Disconnect and restart the dongle</button>
       <div id="dmax-status" class="muted" style="margin-top:.5rem"></div>
       <div id="dmax-progress-box" class="hidden" style="margin-top:.4rem">
@@ -166,46 +170,46 @@
         <div id="dmax-eta" class="muted" style="font-size:.85rem"></div>
       </div>
       <div id="dmax-save-box" class="hidden">
-        <div class="warn"><strong>Save the backup now.</strong> 16 MiB, the whole flash as it is. It contains the
+        <div class="warn" data-i18n-html="dmax.save_now_html"><strong>Save the backup now.</strong> 16 MiB, the whole flash as it is. It contains the
           dongle's credentials: keep it private, never share it.</div>
-        <p><button class="button secondary" id="dmax-save-file">Save the backup file…</button>
-          <a href="#" id="dmax-download" style="margin-left:.6rem">or download it</a></p>
+        <p><button class="button secondary" id="dmax-save-file" data-i18n="dmax.save_file">Save the backup file…</button>
+          <a href="#" id="dmax-download" style="margin-left:.6rem" data-i18n="dmax.download">or download it</a></p>
         <div class="hidden" id="dmax-saved-box"><label class="check"><input type="checkbox" id="dmax-saved-tick">
           <span id="dmax-saved-label">I have the downloaded file and it is 16 777 216 bytes</span></label></div>
         <div id="dmax-saved" class="muted" style="font-size:.9rem"></div>
       </div>
 
-      <h3>b. What is on the dongle, and what will be written</h3>
-      <div id="dmax-analysis"><p class="muted">Shown after the backup.</p></div>
+      <h3 data-i18n="dmax.step_b">b. What is on the dongle, and what will be written</h3>
+      <div id="dmax-analysis"><p class="muted" data-i18n="dmax.after_backup">Shown after the backup.</p></div>
       <div id="dmax-plan"></div>
       <!-- The untested-hardware confirmation of this flow (docs/flasher/gate.js); one confirmation with #untested-ok. -->
       <div id="dmax-untested-box" class="hidden danger" style="margin-top:.8rem">
-        <strong>Untested on hardware.</strong> This release does not record a unit of this board running this
+        <span data-i18n-html="gate.untested_html"><strong>Untested on hardware.</strong> This release does not record a unit of this board running this
         firmware: its pins may come from the vendor's firmware or a template, not from a unit. It may not boot, and the
-        way back is the backup the board's guide asks for. <label class="check" style="margin-top:.4rem"><input type="checkbox" id="dmax-untested-ok">
-        I have a backup and install an untested image at my own risk.</label>
+        way back is the backup the board's guide asks for.</span> <label class="check" style="margin-top:.4rem"><input type="checkbox" id="dmax-untested-ok">
+        <span data-i18n="gate.untested_ok">I have a backup and install an untested image at my own risk.</span></label>
       </div>
       <div class="hidden" id="dmax-confirm-box" style="margin-top:.8rem"><label class="check"><input type="checkbox" id="dmax-confirm">
         <span id="dmax-confirm-text"></span></label></div>
       <div class="install" style="margin-top:.8rem"><button class="button" id="dmax-install" disabled>Install</button></div>
       <div id="dmax-write" class="muted" style="margin-top:.5rem"></div>
 
-      <h3>c. First boot</h3>
-      <p class="muted" style="font-size:.9rem;margin-top:0">Resets the dongle (RTS, with GPIO0 released) and shows its
+      <h3 data-i18n="dmax.step_c">c. First boot</h3>
+      <p class="muted" style="font-size:.9rem;margin-top:0" data-i18n-html="dmax.first_boot_html">Resets the dongle (RTS, with GPIO0 released) and shows its
         console at 115 200 Bd. The hub's first boot claims SONOFF's <code>files</code> for its data (a few seconds),
         then prints <code>hub: started on its own thread, … B of its 12288 B stack used</code> (its <code>hub-start</code>
         thread); a unit that boot-looped on 0.5.0 no longer shows <code>stack overflow in task main</code>. Then the
         <a href="./console/">serial console</a> (Wi-Fi, the API token) on the same port, after <em>Stop</em>.</p>
-      <button class="button secondary" id="dmax-boot" disabled>Reset and watch the boot</button>
-      <button class="button secondary hidden" id="dmax-boot-stop">Stop</button>
+      <button class="button secondary" id="dmax-boot" disabled data-i18n="dmax.boot">Reset and watch the boot</button>
+      <button class="button secondary hidden" id="dmax-boot-stop" data-i18n="common.stop">Stop</button>
       <div id="dmax-boot-result"></div>
       <pre id="dmax-bootlog" class="hidden" style="max-height:22rem;overflow-y:auto"></pre>
-      <details style="margin-top:.8rem"><summary class="muted">Loader log</summary><pre id="dmax-log" style="max-height:16rem;overflow-y:auto"></pre></details>
+      <details style="margin-top:.8rem"><summary class="muted" data-i18n="dmax.loader_log">Loader log</summary><pre id="dmax-log" style="max-height:16rem;overflow-y:auto"></pre></details>
     </section>
 
     <section class="card" id="mode-card">
-      <h2>3. Keep or erase</h2>
-      <label class="check"><input type="checkbox" id="erase"> Erase the whole chip first (factory reset)</label>
+      <h2 data-i18n="idx.mode_title">3. Keep or erase</h2>
+      <label class="check"><input type="checkbox" id="erase"> <span data-i18n="idx.erase_label">Erase the whole chip first (factory reset)</span></label>
       <div id="layout-change"></div>
       <div id="mode-text"></div>
     </section>
@@ -215,14 +219,14 @@
       <ol id="connect-steps"></ol>
       <div id="manual-box" class="hidden"></div>
       <div id="s3-prepare" class="hidden note">
-        <p style="margin-top:0">If the S3 already runs tbr-hub or tbr-bridge, its USB port shows the bridge's two
+        <p style="margin-top:0" data-i18n-html="idx.s3_prepare_html">If the S3 already runs tbr-hub or tbr-bridge, its USB port shows the bridge's two
           serial ports instead of the S3's own USB-Serial-JTAG. Switch it over first: pick the <em>second</em>
           (console) port below. The bridge ports disappear and the USB-Serial-JTAG port appears within a second
           (console command <code>s3 usj</code> does the same). Use the new port in the next step.</p>
-        <button class="button secondary" id="s3-usj">Switch the S3 to USB-Serial-JTAG (1200 bps touch)</button>
+        <button class="button secondary" id="s3-usj" data-i18n="idx.s3_usj">Switch the S3 to USB-Serial-JTAG (1200 bps touch)</button>
         <span id="s3-usj-result" class="muted"></span>
       </div>
-      <div id="console-box" class="hidden note">
+      <div id="console-box" class="hidden note" data-i18n-html="idx.console_box_html">
         After the install: <a href="./console/"><strong>serial console and Wi-Fi setup</strong></a> in the browser
         (hub mode, Wi-Fi credentials, API token and the hub's address), on the hub's console port: the second of
         the S3's two USB serial ports, or a gateway's only one (its USB-serial bridge, 115 200 Bd). A gateway
@@ -230,27 +234,27 @@
         (<em>Connect to Wi-Fi</em>): the easier way.
       </div>
       <div id="detect-box" class="hidden note">
-        <p style="margin-top:0">This board comes with different flash sizes and PSRAM types: an image for a larger flash
+        <p style="margin-top:0" data-i18n="idx.detect_note">This board comes with different flash sizes and PSRAM types: an image for a larger flash
           does not boot at all, and a build for the other PSRAM type runs without PSRAM. The flasher first reads the
           chip's flash ID, embedded PSRAM (eFuse) and partition table, then offers only images that fit (the largest
           flash by default). Install then uses the same port.</p>
-        <button class="button secondary" id="detect">Connect and read flash and PSRAM</button>
+        <button class="button secondary" id="detect" data-i18n="idx.detect">Connect and read flash and PSRAM</button>
         <div id="detect-result" class="muted" style="font-size:.9rem;margin-top:.5rem"></div>
       </div>
       <div id="untested-box" class="hidden danger" style="margin-top:.8rem">
-        <strong>Untested on hardware.</strong> This release does not record a unit of this board running this
+        <span data-i18n-html="gate.untested_html"><strong>Untested on hardware.</strong> This release does not record a unit of this board running this
         firmware: its pins may come from the vendor's firmware or a template, not from a unit. It may not boot, and the
-        way back is the backup the board's guide asks for. <label class="check" style="margin-top:.4rem"><input type="checkbox" id="untested-ok">
-        I have a backup and install an untested image at my own risk.</label>
+        way back is the backup the board's guide asks for.</span> <label class="check" style="margin-top:.4rem"><input type="checkbox" id="untested-ok">
+        <span data-i18n="gate.untested_ok">I have a backup and install an untested image at my own risk.</span></label>
       </div>
       <div class="install" id="install-box" style="margin-top:1rem">
         <esp-web-install-button id="install">
           <button slot="activate" id="install-label">Install</button>
-          <span slot="unsupported">Web Serial is not available in this browser: use Chrome or Edge.</span>
-          <span slot="not-allowed">Web Serial needs HTTPS: open https://faronov.github.io/zigbee-rs/flasher/.</span>
+          <span slot="unsupported" data-i18n="idx.ewt_unsupported">Web Serial is not available in this browser: use Chrome or Edge.</span>
+          <span slot="not-allowed" data-i18n="idx.ewt_not_allowed">Web Serial needs HTTPS: open https://faronov.github.io/zigbee-rs/flasher/.</span>
         </esp-web-install-button>
       </div>
-      <p class="muted" id="install-help" style="font-size:.85rem">ESP Web Tools then asks for the serial port (not for boards with a
+      <p class="muted" id="install-help" style="font-size:.85rem" data-i18n="idx.install_help">ESP Web Tools then asks for the serial port (not for boards with a
         detected flash size: it uses the detected port), checks that the chip
         matches the board (a wrong chip is refused before anything is written), writes the images and resets the
         chip. Close any other program that holds the port (Zigbee2MQTT, Home Assistant, a serial monitor) first.
@@ -259,23 +263,24 @@
   </div>
 
   <footer>
-    <a href="https://faronov.github.io/zigbee-rs/getting-started/web-flasher.html">How the web flasher works</a> ·
-    <a href="./console/">Serial console and Wi-Fi setup</a> ·
-    <a href="./sensor/">CI sensor builds (not releases)</a> ·
-    <a href="https://github.com/faronov/zigbee-rs/releases">zigbee-rs releases</a> ·
-    <a href="https://github.com/faronov/zigbee-rs-hub/releases">hub releases</a><br>
-    Site revision <code>@REVISION@</code> (<a href="@RUN_URL@">CI</a>) · releases indexed <span id="generated"></span> ·
-    powered by <a href="https://esphome.github.io/esp-web-tools/">ESP Web Tools</a>
+    <a href="https://faronov.github.io/zigbee-rs/getting-started/web-flasher.html" data-i18n="idx.footer_docs">How the web flasher works</a> ·
+    <a href="./console/" data-i18n="idx.footer_console">Serial console and Wi-Fi setup</a> ·
+    <a href="./sensor/" data-i18n="idx.footer_sensor">CI sensor builds (not releases)</a> ·
+    <a href="https://github.com/faronov/zigbee-rs/releases" data-i18n="idx.footer_releases">zigbee-rs releases</a> ·
+    <a href="https://github.com/faronov/zigbee-rs-hub/releases" data-i18n="idx.footer_hub_releases">hub releases</a><br>
+    <span data-i18n="idx.footer_revision">Site revision</span> <code>@REVISION@</code> (<a href="@RUN_URL@">CI</a>) · <span data-i18n="idx.footer_indexed">releases indexed</span> <span id="generated"></span> ·
+    <span data-i18n="idx.footer_powered">powered by</span> <a href="https://esphome.github.io/esp-web-tools/">ESP Web Tools</a>
   </footer>
 </main>
 
 <script type="module" src="./vendor/esp-web-tools/install-button.js"></script>
 <script type="module">
-  import {needsConfirmation, confirmationKey, confirmed} from './gate.js';
+  import {needsConfirmation, confirmationKey, confirmed, signatureBlock, installBlock} from './gate.js';
+  import {t, th, raw, esc, num, live, initLang, onLangChange} from './i18n.js';
+  initLang();
   const $ = (id) => document.getElementById(id);
-  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const hex = (n) => '0x' + n.toString(16).toUpperCase();
-  const kib = (n) => n >= 1048576 ? (n / 1048576).toFixed(2) + ' MiB' : (n / 1024).toFixed(1) + ' KiB';
+  const kib = (n) => n >= 1048576 ? t('unit.mib', {n: num(n / 1048576, 2)}) : t('unit.kib', {n: num(n / 1024, 1)});
 
   // Release signatures (faronov/zigbee-rs-hub docs/release-signing.md). The site build verified every
   // release's manifest and statements against the keys committed to faronov/zigbee-rs; before an install
@@ -290,7 +295,7 @@
   async function browserCheck(release, board) {
     const sig = release.signature || {};
     const key = (index.trust?.release_keys || []).find((k) => k.id === sig.key_id);
-    if (!key) return {ok: false, text: 'its key is not one this site trusts'};
+    if (!key) return {ok: false, key: 'sig.untrusted_key'};
     const base = `releases/${release.tag}/`;
     let ed = null;
     try {
@@ -307,83 +312,53 @@
         fetch(base + 'release-manifest.json.sig', {cache: 'no-cache'}).then((r) => r.json()),
       ]);
       if (file.key_id !== sig.key_id || !await crypto.subtle.verify({name: 'Ed25519'}, ed, unb64(file.signature), raw)) {
-        return {ok: false, text: "the release manifest's signature does not verify"};
+        return {ok: false, key: 'sig.bad_signature'};
       }
       const m = JSON.parse(new TextDecoder().decode(raw));
       signed = m.tag === release.tag && (m.boards || []).find((b) => b.id === board.id);
-      if (!signed) return {ok: false, text: 'the signed manifest does not list this image'};
+      if (!signed) return {ok: false, key: 'sig.not_listed'};
     }
     for (const role of writtenRoles(board)) {
       const f = board.files.find((x) => x.role === role), s = signed ? (signed.files || {})[role] : f;
-      if (!f || !s || s.name !== f.name || s.sha256 !== f.sha256) return {ok: false, text: `${f ? f.name : role} is not the signed manifest's file`};
+      if (!f || !s || s.name !== f.name || s.sha256 !== f.sha256) return {ok: false, key: 'sig.not_signed_file', params: {file: f ? f.name : role}};
       const data = await fetch(base + f.name).then((r) => r.arrayBuffer());
-      if (hexOf(await crypto.subtle.digest('SHA-256', data)) !== s.sha256) return {ok: false, text: `${f.name}: its SHA-256 is not the signed one`};
+      if (hexOf(await crypto.subtle.digest('SHA-256', data)) !== s.sha256) return {ok: false, key: 'sig.bad_sha256', params: {file: f.name}};
     }
-    return {ok: true, text: ed ? `verified in this browser, key ${sig.key_id}`
-      : "this browser cannot check Ed25519 itself (the site build did); the files match the signed SHA-256s"};
+    return ed ? {ok: true, key: 'sig.verified_here', params: {key: sig.key_id}} : {ok: true, key: 'sig.no_ed25519'};
   }
   // Starts (once per release and board) the check above; render() runs again when it ends.
   function startCheck(release, board) {
     const k = `${release.tag}/${board.id}`;
     let c = checks.get(k);
     if (!c) {
-      const promise = browserCheck(release, board).catch((e) => ({ok: false, text: `the check failed: ${e.message || e}`}))
+      const promise = browserCheck(release, board).catch((e) => ({ok: false, key: 'sig.check_failed', params: {error: e.message || e}}))
         .then((result) => { checks.set(k, result); render(); return result; });
       checks.set(k, c = {pending: true, promise});
     }
     return c;
   }
+  // The browser check's outcome ({ok, key, params}: the words only, the decision is `ok`).
+  const checkText = (check) => t(check.key, check.params);
   function signatureText(release, check) {
     const st = release.signature?.state;
-    if (release.channel === 'dev') return '<span class="badge pre" style="margin-left:0">development build, unsigned</span> nothing vouches for these files: for testing only';
-    if (st === 'verified') return `<span class="badge ok">signed</span> release key <code>${esc(release.signature.key_id)}</code>` +
-      (check ? (check.pending ? ' · checking in this browser…' : ` · ${check.ok ? '' : '<strong style="color:var(--red)">'}${esc(check.text)}${check.ok ? '' : '</strong>'}`) : '');
-    if (st === 'unsigned') return '<span class="badge pre" style="margin-left:0">unsigned</span> released before signing: only the release\'s own SHA-256 list vouches for the files';
-    return 'not checked (this site has no release key yet)';
+    if (release.channel === 'dev') return th('sig.dev_html');
+    if (st === 'verified') return th('sig.signed_html', {key: release.signature.key_id}) +
+      (check ? (check.pending ? ` · ${esc(t('sig.checking'))}` : ` · ${check.ok ? '' : '<strong style="color:var(--red)">'}${esc(checkText(check))}${check.ok ? '' : '</strong>'}`) : '');
+    if (st === 'unsigned') return th('sig.unsigned_html');
+    return th('sig.no_key');
   }
 
   if (!('serial' in navigator)) $('unsupported').classList.remove('hidden');
 
   // What "keep" preserves and "erase" destroys, per product.
   const PRODUCT_TEXT = {
-    'zrhp-ncp': {
-      keep: `<div class="warn"><strong>Keeps the Zigbee network.</strong> Writes only the bootloader, the partition
-        table, a blank <code>otadata</code> and the application; the <code>zbnv</code> partition (network, Trust Center
-        keys and link keys of joined devices, NCP identity and IEEE override) stays. The blank <code>otadata</code>
-        makes the new application in <code>ota_0</code> boot even if an earlier over-ZRHP update had switched to
-        <code>ota_1</code>.
-        <ol>
-          <li>In the ESP Web Tools dialog, leave <em>Erase device</em> <strong>unticked</strong>.</li>
-          <li>Only for a chip that already runs the zigbee-rs NCP (same partition layout). Anything else on the chip
-            (stock or other firmware): erase.</li>
-          <li>A downgrade to a release older than the stored network format makes the NCP start factory-new;
-            the host (zigpy/ZHA, Zigbee2MQTT, the hub) then restores the network from its backup.</li>
-        </ol></div>`,
-      erase: `<div class="danger"><strong>Erases everything, including the Zigbee network.</strong> The NCP forgets the
-        network key, PAN ID, channel, Trust Center link keys and its frame counters. Unless the host restores its
-        network backup onto the NCP (zigpy/ZHA and Zigbee2MQTT can), every device has to be paired again.
-        Use it for a first install over other firmware or to start from scratch.</div>`,
-    },
-    'zigbee-rs-hub': {
-      keep: `<div class="warn"><strong>Keeps the hub's data.</strong> Writes only the bootloader, the partition table,
-        a blank <code>otadata</code> (8 MB layout) and the application; <code>nvs</code> (Wi-Fi credentials, boot mode,
-        API token) and <code>hubdata</code> (devices, settings, ZRHP host store with the network backup) stay.
-        <ol>
-          <li>In the ESP Web Tools dialog, leave <em>Erase device</em> <strong>unticked</strong>.</li>
-          <li>Only when the board already runs tbr-hub with the same layout. The first install over Espressif's
-            firmware or tbr-bridge on the stock layout must erase.</li>
-        </ol></div>`,
-      erase: `<div class="danger"><strong>Erases the hub.</strong> Wi-Fi credentials, the API token, the device registry
-        and the ZRHP host store (the hub's copy of the network) are gone. The H2 keeps its own network, so the hub
-        adopts it again, but device names and settings are lost. The H2 itself is not touched.</div>`,
-    },
+    'zrhp-ncp': {keep: 'prod.ncp_keep_html', erase: 'prod.ncp_erase_html'},
+    'zigbee-rs-hub': {keep: 'prod.hub_keep_html', erase: 'prod.hub_erase_html'},
   };
 
   // Switching between flash layouts of a size group (e.g. 4 MB dev -> 8 MB A/B) rewrites the partition table.
   const LAYOUT_CHANGE = {
-    'zigbee-rs-hub': `Back up first: the hub's network backup (web UI, or the <code>network/backup</code> API call).
-      Wi-Fi credentials, the API token, device names and settings in <code>hubdata</code> are lost; the H2 keeps its
-      network and the hub adopts it again.`,
+    'zigbee-rs-hub': 'layout.hub_change_html',
   };
 
   let index;
@@ -404,7 +379,7 @@
     for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return y[i] - x[i];
     return (b.release.published || '').localeCompare(a.release.published || '');
   }
-  const mb = (n) => `${n / 1048576} MB`;
+  const mb = (n) => t('unit.mb', {n: num(n / 1048576)});
 
   function fillBoards() {
     for (const product of index.products) {
@@ -436,9 +411,11 @@
     }
   }
 
-  function fillVersions() {
+  // `keep`: the same choice, new words (a language switch).
+  function fillVersions(keep = false) {
     const entry = entries.get($('board').value);
     const select = $('version');
+    const kept = select.value;
     select.innerHTML = '';
     // Recommended: the newest stable release, signed when any is.
     const signedStable = entry.releases.findIndex((r) => !r.release.prerelease && r.release.signature?.state === 'verified');
@@ -447,15 +424,16 @@
       const opt = document.createElement('option');
       opt.value = r.release.tag;
       const tags = [];
-      if (i === (stable < 0 ? 0 : stable)) tags.push('recommended');
-      if (r.release.channel === 'dev') tags.push('development build, unsigned');
-      else if (r.release.prerelease) tags.push('pre-release');
-      if (r.release.signature?.state === 'verified') tags.push('signed');
-      else if (r.release.signature?.state === 'unsigned' && r.release.channel !== 'dev') tags.push('unsigned');
+      if (i === (stable < 0 ? 0 : stable)) tags.push(t('ver.recommended'));
+      if (r.release.channel === 'dev') tags.push(t('ver.dev'));
+      else if (r.release.prerelease) tags.push(t('ver.prerelease'));
+      if (r.release.signature?.state === 'verified') tags.push(t('ver.signed'));
+      else if (r.release.signature?.state === 'unsigned' && r.release.channel !== 'dev') tags.push(t('ver.unsigned'));
       opt.textContent = `${r.release.version}  (${(r.release.date || '').slice(0, 10)})${tags.length ? '  ' + tags.join(', ') : ''}`;
       select.appendChild(opt);
     });
-    select.selectedIndex = stable < 0 ? 0 : stable;
+    if (keep) select.value = kept;
+    else select.selectedIndex = stable < 0 ? 0 : stable;
   }
 
   function partitionTableUrl(release, board) {
@@ -479,8 +457,8 @@
   // Images list the embedded PSRAM sizes they are for (`match.embedded_psram_mb`; absent: any).
   const psramFits = (b) => !b.match?.embedded_psram_mb || (detection.psramMb !== null && b.match.embedded_psram_mb.includes(detection.psramMb));
   // Hub images list optional parts (`features`: ["mqtt"] on 8 MB); the NCP's string is its build features.
-  const featureText = (b) => Array.isArray(b.features) ? (b.features.length ? `, with ${b.features.map((f) => f.toUpperCase()).join(', ')}` : ', no MQTT') : '';
-  const psramText = (n) => n === null ? 'unknown PSRAM' : n ? `${n} MB embedded PSRAM` : 'no embedded PSRAM';
+  const featureText = (b) => Array.isArray(b.features) ? (b.features.length ? t('layout.with', {features: b.features.map((f) => f.toUpperCase()).join(', ')}) : t('layout.no_mqtt')) : '';
+  const psramText = (n) => n === null ? t('psram.unknown') : n ? t('psram.embedded', {n}) : t('psram.none');
 
   function choose(entry, r) {
     if (!entry.group) return {board: r.boards[0]};
@@ -490,27 +468,27 @@
       const opt = document.createElement('option');
       opt.value = b.id;
       const why = !detection ? '' :
-        b.flash_bytes > detection.flashBytes ? `needs ${mb(b.flash_bytes)} flash, the chip has ${mb(detection.flashBytes)}` :
-        !psramFits(b) ? `for ${b.match.embedded_psram_mb.join('/')} MB PSRAM, the chip has ${psramText(detection.psramMb)}` : '';
-      opt.textContent = `${b.flash_size}: ${b.layout}${b.psram ? `, ${b.psram} PSRAM` : ''}${featureText(b)}` + (why ? `  (${why})` : '');
+        b.flash_bytes > detection.flashBytes ? t('layout.needs_flash', {need: mb(b.flash_bytes), have: mb(detection.flashBytes)}) :
+        !psramFits(b) ? t('layout.needs_psram', {need: b.match.embedded_psram_mb.join('/'), have: psramText(detection.psramMb)}) : '';
+      opt.textContent = `${b.flash_size}: ${b.layout}${b.psram ? t('layout.psram', {psram: b.psram}) : ''}${featureText(b)}` + (why ? `  (${why})` : '');
       opt.disabled = !!why;
       select.appendChild(opt);
     }
     select.disabled = !detection;
     if (!detection) {
-      $('layout-note').textContent = 'Read flash and PSRAM first (step 4); until then nothing can be installed.';
-      return {board: r.boards[0], blocked: 'Read flash and PSRAM first'};
+      $('layout-note').textContent = t('layout.read_first');
+      return {board: r.boards[0], blocked: 'blocked.read_flash_first'};
     }
-    const found = `Detected ${mb(detection.flashBytes)} flash, ${psramText(detection.psramMb)}`;
+    const found = t('layout.detected', {flash: mb(detection.flashBytes), psram: psramText(detection.psramMb)});
     const fitting = r.boards.filter((b) => b.flash_bytes <= detection.flashBytes && psramFits(b));
     if (!fitting.length) {
-      $('layout-note').textContent = `${found}: no image of this release fits this chip.`;
-      return {board: r.boards[r.boards.length - 1], blocked: 'No image fits this chip'};
+      $('layout-note').textContent = t('layout.none_fits', {found});
+      return {board: r.boards[r.boards.length - 1], blocked: 'blocked.none_fits'};
     }
     const board = fitting.find((b) => b.id === preferredLayout) || fitting[0];
     select.value = board.id;
-    $('layout-note').textContent = `${found}: ` + (board === fitting[0]
-      ? `selected the largest fitting image${board.psram ? ` (${board.psram} PSRAM build)` : ''}.` : 'a smaller image, chosen by hand.');
+    $('layout-note').textContent = board !== fitting[0] ? t('layout.by_hand', {found})
+      : board.psram ? t('layout.largest_psram', {found, psram: board.psram}) : t('layout.largest', {found});
     return {board};
   }
 
@@ -528,92 +506,81 @@
     const parts = board.flash.map((role) => board.files.find((f) => f.role === role));
     const erase = board.usb_erase === true;
     const guided = board.guided === 'dongle-max';
-    const lines = [`esptool --chip ${chip} --port <PORT> read-flash 0 ALL backup.bin   # first: keep it private`,
-      ...(erase ? [`esptool --chip ${chip} --port <PORT> erase-flash   # after the backup only`] : []),
+    const lines = [`esptool --chip ${chip} --port <PORT> read-flash 0 ALL backup.bin   # ${t('manual.cmt_backup')}`,
+      ...(erase ? [`esptool --chip ${chip} --port <PORT> erase-flash   # ${t('manual.cmt_erase')}`] : []),
       ...parts.map((f) => `esptool --chip ${chip} --port <PORT> write-flash ${hex(f.offset)} ${f.name}`)];
-    const kept = (board.preserved || []).map((p) => `<code>${esc(p.name)}</code> at ${hex(p.offset)} (${esc(p.what)})`).join('; ');
-    const why = erase
-      ? `The install erases the whole chip, the board's current firmware and settings with it: back the flash up
-        first, it is the only way back.`
-      : `ESP Web Tools can erase the whole chip, which destroys this board's stock firmware and factory data.`;
-    const intro = guided
-      ? `<div class="note"><strong>The same without this page:</strong> SONOFF's web console of the dongle, or esptool over
-          USB. The lines below are the first install over SONOFF's stock <code>otadata</code> only; check it first as the
-          steps say (step 3 does all of this itself, and picks the slot of an installed hub).</div>`
-      : `<div class="danger"><strong>Not installed from this page.</strong> ${why} Download the files (step 2)
-        and install them as below.</div>`;
+    const kept = keptHtml(board);
+    const intro = guided ? th('manual.dmax_intro_html')
+      : th('manual.not_here_html', {why: t(erase ? 'manual.why_erase' : 'manual.why_ewt')});
     return `${intro}
       <ol>${(board.install_steps || []).map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
-      <p class="muted" style="font-size:.85rem;margin-bottom:0">Over USB, one command ${erase ? 'per step' : 'per part'}, in this order:</p>
+      <p class="muted" style="font-size:.85rem;margin-bottom:0">${th(erase ? 'manual.per_step' : 'manual.per_part')}</p>
       <pre>${esc(lines.join('\n'))}</pre>
-      ${kept ? `<p class="muted" style="font-size:.85rem">Left untouched: ${kept}.</p>` : ''}`;
+      ${kept ? `<p class="muted" style="font-size:.85rem">${th('manual.untouched', {kept: raw(kept)})}</p>` : ''}`;
   }
+  // The data partitions a board's install keeps (`preserved`), as HTML.
+  const keptHtml = (board) => (board.preserved || []).map((p) => th('manual.kept_item_html', {name: p.name, offset: hex(p.offset), what: p.what})).join('; ');
 
   // Boards installed only with an erase (`erase_only`: the HMG-01 Plus lite images, the full image at 0x0): the
   // backup comes first, over USB, as the board's own USB steps say.
   function eraseOnlyText(board) {
     const chip = board.chip || board.chip_family.toLowerCase().replace('-', '');
     const steps = board.install_steps || [];
-    return `<div class="danger"><strong>Back up first: the install erases the whole chip.</strong> The board's current
-        firmware and its settings go with it; the backup is the only way back. Over USB, before you install: read
-        the flash twice and compare the two files (no output from <code>cmp</code>, "no differences encountered" from
-        <code>fc /b</code> on Windows); keep one, it holds the settings, so keep it private.
-        <pre>${esc([`esptool --chip ${chip} --port <PORT> read-flash 0 ALL backup-a.bin`,
-          `esptool --chip ${chip} --port <PORT> read-flash 0 ALL backup-b.bin`,
-          'cmp backup-a.bin backup-b.bin        # Windows: fc /b backup-a.bin backup-b.bin'].join('\n'))}</pre>
-        Then install below: the erase, then the full image at 0x0.</div>
-      ${steps.length ? `<details><summary>The same over USB, and what comes next</summary><ol>${steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol></details>` : ''}`;
+    const pre = [`esptool --chip ${chip} --port <PORT> read-flash 0 ALL backup-a.bin`,
+      `esptool --chip ${chip} --port <PORT> read-flash 0 ALL backup-b.bin`,
+      'cmp backup-a.bin backup-b.bin        # Windows: fc /b backup-a.bin backup-b.bin'].join('\n');
+    return `<div class="danger">${th('erase_only.intro_html')}
+        <pre>${esc(pre)}</pre>
+        ${th('erase_only.then')}</div>
+      ${steps.length ? `<details><summary>${th('erase_only.same_usb')}</summary><ol>${steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol></details>` : ''}`;
   }
 
   // The compatibility passport of a hub release (zigbee-rs-hub tools/passport.py, releases after 0.5.0): what has
   // run on this image with which radio firmware, what its updates are checked against and the ways back, shown
-  // before anything is written.
-  const LEVEL_NAME = {'built': 'built only', 'simulated': 'simulated', 'field-reported': 'field-reported',
-    'hil-qualified': 'HIL-qualified'};
+  // before anything is written. The release writes the evidence, levels and recovery texts: they stay in its words.
+  const LEVEL_KEY = {'built': 'pp.level_built', 'simulated': 'pp.level_simulated', 'field-reported': 'pp.level_field',
+    'hil-qualified': 'pp.level_hil'};
+  const levelName = (level) => LEVEL_KEY[level] ? t(LEVEL_KEY[level]) : level;
   const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
   function passportHtml(release, board) {
     const p = board.passport;
     if (!p) {
-      const why = release.passport_error ? 'This release\'s compatibility passport could not be read by this flasher'
-        : release.passport ? 'This image has no entry in the release\'s compatibility passport'
-        : 'This release has no compatibility passport (published before releases carried one)';
-      return `<div class="warn"><strong>${why}.</strong> What has run on this board, how its updates are checked and
-        the ways back: its <a href="${esc(release.url)}">release notes</a> and the hub's
-        <a href="https://github.com/faronov/zigbee-rs-hub/blob/main/docs/compatibility.md">compatibility page</a>.</div>`;
+      const why = release.passport_error ? 'pp.unreadable' : release.passport ? 'pp.no_entry' : 'pp.none';
+      return `<div class="warn"><strong>${th(why)}.</strong> ${th('pp.see_html', {url: release.url})}</div>`;
     }
     const rp = release.passport || {};
     const levels = rp.levels || {};
     const tested = p.backends.map((b) => {
       const ev = b.evidence;
-      return `<li><span class="badge lvl-${esc(ev.level)}" style="margin-left:0" title="${esc(levels[ev.level] || '')}">${esc(LEVEL_NAME[ev.level] || ev.level)}</span>${ev.as_of ? ` <span class="muted">as of ${esc(ev.as_of)}</span>` : ''}
-        <strong>${esc(b.name)}</strong> on ${esc(b.radio)}: ${esc(ev.detail)}</li>`;
+      return `<li><span class="badge lvl-${esc(ev.level)}" style="margin-left:0" title="${esc(levels[ev.level] || '')}">${esc(levelName(ev.level))}</span>${ev.as_of ? ` <span class="muted">${th('pp.as_of', {date: ev.as_of})}</span>` : ''}
+        ${th('pp.backend_html', {name: b.name, radio: b.radio, detail: ev.detail})}</li>`;
     }).join('');
     // Known failures of a backend on this image (`known_issue`): the release's own first, in red.
     const issues = p.backends.filter((b) => b.known_issue).map((b) => {
       const k = b.known_issue;
-      const when = k.this_release ? 'in this release' : `in ${(k.affects || []).map(esc).join(', ')}`;
-      const basis = k.basis === 'analysis' ? ' (found by analysis)' : '';
-      const fixed = k.fixed_in ? `fixed in ${esc(k.fixed_in)}` : 'the fix is not released yet';
-      return `<div class="${k.this_release ? 'danger' : 'warn'}"><strong>${esc(b.name)}: broken ${when}${basis}.</strong>
-        ${esc(cap(k.summary || ''))}. Fix: ${esc(k.fix || '')} (${fixed}). Way out: ${esc(k.recovery || '')}.</div>`;
+      const when = k.this_release ? t('pp.in_this_release') : t('pp.in_versions', {versions: (k.affects || []).join(', ')});
+      const basis = k.basis === 'analysis' ? t('pp.by_analysis') : '';
+      const fixed = k.fixed_in ? t('pp.fixed_in', {version: k.fixed_in}) : t('pp.not_fixed');
+      return `<div class="${k.this_release ? 'danger' : 'warn'}">${th('pp.issue_html', {name: b.name, when, basis,
+        summary: cap(k.summary || ''), fix: k.fix || '', fixed, recovery: k.recovery || ''})}</div>`;
     }).join('');
     const u = p.updater;
     const unsigned = rp.release_signature === 'unsigned';
     const unchecked = u.kind === 'none' || !u.release_key;
     const trust = `<div class="${unsigned || unchecked ? 'warn' : 'note'}">
-        ${unsigned ? '<strong>Unsigned release.</strong> Check downloads against SHA256SUMS. ' : ''}${esc(cap(u.trust))}.
+        ${unsigned ? th('pp.unsigned_html') + ' ' : ''}${esc(cap(u.trust))}.
         ${esc(u.installed || '')}</div>`;
     const back = (p.recovery || []).map((x) => x.path === 'note' ? `<li>⚠ ${esc(x.how)}</li>`
       : `<li>${x.available ? '✓' : '✗'} <strong>${esc(x.path)}</strong>: ${esc(x.how)}</li>`).join('');
     const gates = ((rp.release_gates || {}).gates || []).map((g) => `<li>${esc(g.name)}: <strong>${esc(g.state)}</strong>${g.detail ? `, ${esc(g.detail)}` : ''}</li>`).join('');
     return `${issues}<dl>
-        <dt>Tested</dt><dd><ul class="plain">${tested}</ul></dd>
-        <dt>Updates</dt><dd>${trust}</dd>
-        <dt>Ways back</dt><dd><ul class="plain">${back}</ul></dd>
-        ${gates ? `<dt>Release gates</dt><dd><ul class="plain">${gates}</ul></dd>` : ''}
+        <dt>${th('pp.tested')}</dt><dd><ul class="plain">${tested}</ul></dd>
+        <dt>${th('pp.updates')}</dt><dd>${trust}</dd>
+        <dt>${th('pp.ways_back')}</dt><dd><ul class="plain">${back}</ul></dd>
+        ${gates ? `<dt>${th('pp.gates')}</dt><dd><ul class="plain">${gates}</ul></dd>` : ''}
       </dl>
-      <p class="muted" style="font-size:.85rem;margin-bottom:0">Levels: ${Object.entries(levels).map(([k, v]) => `<em>${esc(LEVEL_NAME[k] || k)}</em>: ${esc(v)}`).join('; ')}.
-        ${rp.download ? `The whole <a href="${esc(rp.download)}">compat-passport.json</a> of this release.` : ''}</p>`;
+      <p class="muted" style="font-size:.85rem;margin-bottom:0">${th('pp.levels')} ${Object.entries(levels).map(([k, v]) => `<em>${esc(levelName(k))}</em>: ${esc(v)}`).join('; ')}.
+        ${rp.download ? th('pp.whole_html', {url: rp.download}) : ''}</p>`;
   }
 
   function render() {
@@ -622,27 +589,26 @@
     $('detect-box').classList.toggle('hidden', !entry.group);
     const chosen = choose(entry, r);
     const board = chosen.board;
-    let blocked = chosen.blocked;
     // A signed release is installed only once this browser checked it (or cannot: the site build did); the
     // SONOFF Dongle Max flow waits for the same check before it plans (dmaxPlanNow).
     let check = checks.get(`${release.tag}/${board.id}`);
-    if (!check && !blocked && release.signature?.state === 'verified'
+    if (!check && !chosen.blocked && release.signature?.state === 'verified'
         && (board.web_install !== false || board.guided === 'dongle-max')) {
       check = startCheck(release, board);
     }
-    if (!blocked && check?.pending) blocked = 'Checking the signature…';
-    else if (!blocked && check && !check.ok) blocked = 'Signature check failed: not installed';
+    // Blocks are string keys (./gate.js), shown with t(): the decision never reads translated words.
+    const sigBlocked = chosen.blocked || signatureBlock(check);
 
     // A different partition table on the chip than the chosen image's: erase is the only safe install.
     let layoutChange = '';
-    if (entry.group && detection && !blocked) {
+    if (entry.group && detection && !sigBlocked) {
       const mine = tableCache.get(partitionTableUrl(release, board));
       if (!sameBytes(detection.table, mine)) {
         const holder = r.boards.find((b) => sameBytes(detection.table, tableCache.get(partitionTableUrl(release, b))));
         const erased = detection.table.every((v) => v === 0xff);
-        const now = holder ? `the <code>${esc(holder.layout)}</code> layout` : erased ? 'no partition table (erased)' : 'another layout or firmware';
-        layoutChange = `<div class="danger"><strong>Layout change: erase required.</strong> The chip holds ${now};
-          the chosen image uses <code>${esc(board.layout)}</code>. ${erased ? '' : LAYOUT_CHANGE[product.product] || ''}</div>`;
+        const now = holder ? th('layout.holder_html', {layout: holder.layout}) : th(erased ? 'layout.erased' : 'layout.other');
+        const more = !erased && LAYOUT_CHANGE[product.product] ? th(LAYOUT_CHANGE[product.product]) : '';
+        layoutChange = `<div class="danger">${th('layout.change_html', {now: raw(now), layout: board.layout})} ${more}</div>`;
       }
     }
     $('layout-change').innerHTML = layoutChange;
@@ -657,31 +623,26 @@
     // Dongle Max: ESP Web Tools' "Erase device" would wipe its stock bootloader, table and factory data).
     const manual = board.web_install === false;
     $('board-info').innerHTML = `
-      ${board.edition === 'devtools' ? `<dt>Edition</dt><dd><span class="badge pre" style="margin-left:0">Developer edition</span>
-        developer tools always on, for developers; everyone else takes the standard entry</dd>` : ''}
-      ${board.edition === 'matter' ? `<dt>Edition</dt><dd><span class="badge pre" style="margin-left:0">Matter bridge, experimental</span>
-        Matter with test certificates: not certified. Home Assistant needs its Matter Server's test-net DCL option;
-        Apple Home warns about an uncertified accessory; Google Home needs the test vendor in a Google Home Developer
-        Console project. Its own update channel: the standard image and this one are never offered each other; switching
-        is an upload of the other image's app file in the hub's web UI</dd>` : ''}
-      ${board.experimental || board.hardware_status || needsConfirmation(board) ? `<dt>Status</dt><dd>${board.experimental ? '<span class="badge pre" style="margin-left:0">experimental</span> ' : ''}${needsConfirmation(board) ? '<span class="badge pre" style="margin-left:0">untested on hardware</span> ' : ''}${esc(board.hardware_status)}</dd>` : ''}
-      <dt>Chip</dt><dd>${esc(board.chip_family)}, ${esc(board.flash_size)} flash${entry.group ? ' (selected image)' : ''}</dd>
-      <dt>Layout</dt><dd><code>${esc(board.layout)}</code>${board.psram ? `, ${esc(board.psram)} PSRAM build` : ''}${esc(featureText(board))}${board.note ? ` · ${esc(board.note)}` : ''}</dd>
-      ${board.transport ? `<dt>Host link</dt><dd>${esc(board.transport)}</dd>` : ''}
-      <dt>Firmware</dt><dd>${esc(product.name)}</dd>`;
+      ${board.edition === 'devtools' ? `<dt>${th('info.edition')}</dt><dd>${th('info.devtools_html')}</dd>` : ''}
+      ${board.edition === 'matter' ? `<dt>${th('info.edition')}</dt><dd>${th('info.matter_html')}</dd>` : ''}
+      ${board.experimental || board.hardware_status || needsConfirmation(board) ? `<dt>${th('info.status')}</dt><dd>${board.experimental ? th('info.experimental_html') + ' ' : ''}${needsConfirmation(board) ? th('info.untested_html') + ' ' : ''}${esc(board.hardware_status)}</dd>` : ''}
+      <dt>${th('info.chip')}</dt><dd>${th(entry.group ? 'info.chip_flash_selected' : 'info.chip_flash', {chip: board.chip_family, flash: board.flash_size})}</dd>
+      <dt>${th('info.layout')}</dt><dd><code>${esc(board.layout)}</code>${board.psram ? th('info.psram_build', {psram: board.psram}) : ''}${esc(featureText(board))}${board.note ? ` · ${esc(board.note)}` : ''}</dd>
+      ${board.transport ? `<dt>${th('info.host_link')}</dt><dd>${esc(board.transport)}</dd>` : ''}
+      <dt>${th('info.firmware')}</dt><dd>${esc(product.name)}</dd>`;
     const fw = board.fw_update;
     $('version-info').innerHTML = `
-      <dt>Version</dt><dd>${esc(release.version)}${release.prerelease ? '<span class="badge pre">pre-release</span>' : ''}
-        (firmware reports <code>${esc(board.app_version)}</code>)</dd>
-      <dt>Released</dt><dd>${esc((release.date || '').replace('T', ' ').replace('Z', ' UTC'))}</dd>
-      <dt>Signature</dt><dd>${signatureText(release, check)}</dd>
-      <dt>Commit</dt><dd><a class="mono" href="${repo}/commit/${esc(release.commit)}">${esc(release.commit.slice(0, 12))}</a>
+      <dt>${th('info.version')}</dt><dd>${esc(release.version)}${release.prerelease ? th('info.prerelease_html') : ''}
+        ${th('info.reports_html', {version: board.app_version})}</dd>
+      <dt>${th('info.released')}</dt><dd>${esc((release.date || '').replace('T', ' ').replace('Z', ' UTC'))}</dd>
+      <dt>${th('info.signature')}</dt><dd>${signatureText(release, check)}</dd>
+      <dt>${th('info.commit')}</dt><dd><a class="mono" href="${repo}/commit/${esc(release.commit)}">${esc(release.commit.slice(0, 12))}</a>
         ${release.build_id ? `· build_id <code>${esc(release.build_id)}</code>` : ''}</dd>
-      ${release.zrhp ? `<dt>ZRHP</dt><dd>protocol ${esc(release.zrhp.protocol)}</dd>` : ''}
-      ${release.components ? `<dt>Components</dt><dd>${Object.entries(release.components).map(([k, v]) => `${esc(k)} ${esc(v)}`).join(', ')}</dd>` : ''}
-      <dt>Changes</dt><dd><a href="${esc(release.url)}">release notes and changelog</a></dd>
-      ${fw ? `<dt>FW_* update</dt><dd><a href="${esc(fw.download)}">${esc(fw.file.name)}</a>
-        ${fw.signed ? '(signed)' : '<span class="badge pre">unsigned</span> accepted only by development NCP builds; flash over USB instead'}</dd>` : ''}`;
+      ${release.zrhp ? `<dt>ZRHP</dt><dd>${th('info.protocol', {protocol: release.zrhp.protocol})}</dd>` : ''}
+      ${release.components ? `<dt>${th('info.components')}</dt><dd>${Object.entries(release.components).map(([k, v]) => `${esc(k)} ${esc(v)}`).join(', ')}</dd>` : ''}
+      <dt>${th('info.changes')}</dt><dd><a href="${esc(release.url)}">${th('info.release_notes')}</a></dd>
+      ${fw ? `<dt>${th('info.fw_update')}</dt><dd><a href="${esc(fw.download)}">${esc(fw.file.name)}</a>
+        ${fw.signed ? th('info.fw_signed') : th('info.fw_unsigned_html')}</dd>` : ''}`;
     const hub = product.product === 'zigbee-rs-hub';
     $('passport-card').classList.toggle('hidden', !hub);
     $('passport').innerHTML = hub ? passportHtml(release, board) : '';
@@ -697,12 +658,12 @@
     $('release-manifest').href = release.manifest_download || release.url;
 
     const text = PRODUCT_TEXT[product.product] || PRODUCT_TEXT['zrhp-ncp'];
-    const kept = (board.preserved || []).map((p) => `<code>${esc(p.name)}</code> at ${hex(p.offset)} (${esc(p.what)})`).join('; ');
+    const kept = keptHtml(board);
     $('mode-text').innerHTML = eraseOnly ? eraseOnlyText(board)
-      : (erase ? text.erase : text.keep) + (kept && !erase ? `<p class="muted" style="font-size:.85rem">Kept: ${kept}.</p>` : '');
+      : th(erase ? text.erase : text.keep) + (kept && !erase ? `<p class="muted" style="font-size:.85rem">${th('mode.kept', {kept: raw(kept)})}</p>` : '');
 
     $('connect-steps').innerHTML = [board.connect, ...(board.connect_steps || [])].filter(Boolean).map((s) => `<li>${esc(s)}</li>`).join('') +
-      (manual ? '' : '<li>If no port appears or the connection fails: hold BOOT, press and release RESET, release BOOT, then try again.</li>');
+      (manual ? '' : `<li>${th('steps.boot_retry')}</li>`);
     $('s3-prepare').classList.toggle('hidden', manual || board.chip_family !== 'ESP32-S3');
     $('console-box').classList.toggle('hidden', manual || product.product !== 'zigbee-rs-hub');
     $('mode-card').classList.toggle('hidden', manual);
@@ -714,8 +675,7 @@
     $('dmax-card').classList.toggle('hidden', !guided);
     if (guided) dmaxRender(board, release, entry);
     else if (D.session) dmaxEnd();
-    $('install-title').textContent = guided ? '4. Or by hand: SONOFF\'s web console or esptool'
-      : manual ? '3. Install (not from this page)' : '4. Connect and install';
+    $('install-title').textContent = t(guided ? 'install.title_by_hand' : manual ? 'install.title_manual' : 'install.title');
     $('manual-box').innerHTML = manual ? manualInstall(board) : '';
 
     const button = $('install');
@@ -730,7 +690,7 @@
     if (manual) {
       $('untested-box').classList.add('hidden');
       button.removeAttribute('manifest');
-      button.dataset.blocked = 'Not installable from this page';
+      button.dataset.blocked = 'blocked.not_here';
       $('install-label').disabled = true;
       const url = new URL(location.href);
       url.searchParams.set('board', board.id);
@@ -740,13 +700,13 @@
     }
     $('untested-box').classList.toggle('hidden', !untested);
     $('untested-ok').checked = untested && untestedOk === shownKey;
-    if (!blocked && !confirmed(release, board, untestedOk)) blocked = 'Confirm the untested board above to install';
+    const blocked = installBlock({release, board, check, before: chosen.blocked, untestedOk});
     button.setAttribute('manifest', board.manifests[erase ? 'erase' : 'update']);
     button.classList.toggle('erase', erase);
     button.dataset.blocked = blocked || '';
     $('install-label').disabled = !!blocked;
-    $('install-label').textContent = blocked ? blocked :
-      `${erase ? 'Erase and install' : 'Install'} ${release.version} (${board.flash_size}) on ${board.chip_family}`;
+    $('install-label').textContent = blocked ? t(blocked) :
+      t(erase ? 'install.erase_and_install' : 'install.install', {version: release.version, flash: board.flash_size, chip: board.chip_family});
 
     const url = new URL(location.href);
     url.searchParams.set('board', entry.group ? board.size_group : board.id);
@@ -762,12 +722,12 @@
     try {
       port = await navigator.serial.requestPort();
     } catch (e) {
-      out.textContent = `No port selected: ${e.message}`;
+      live(out, () => th('common.no_port', {error: e.message}));
       return;
     }
     detection = null;
     render();
-    out.textContent = 'Connecting to the ROM loader…';
+    live(out, () => th('detect.connecting'));
     const {ESPLoader, Transport} = await import('./vendor/esptool-js/bundle.js');
     const transport = new Transport(port, false);
     const terminal = {clean() {}, write() {}, writeLine(line) { out.textContent = line; }};
@@ -776,14 +736,13 @@
       await loader.main();
       const chipFamily = loader.chip.CHIP_NAME;
       if (chipFamily !== family) {
-        out.innerHTML = `<span style="color:var(--red)">This is an ${esc(chipFamily)}, the board needs an ${esc(family)}.</span>
-          On the Thread Border Router board the bridge's first port leads to the H2: switch the S3 to USB-Serial-JTAG first.`;
+        live(out, () => th('detect.wrong_chip_html', {chip: chipFamily, family}));
         return;
       }
       const flashId = await loader.readFlashId();
       const capacity = (flashId >> 16) & 0xff;
       if (flashId === 0 || flashId === 0xffffff || capacity < 0x12 || capacity > 0x1a) {
-        out.innerHTML = `<span style="color:var(--red)">Cannot read the flash size (flash ID ${hex(flashId)}): not installing.</span>`;
+        live(out, () => th('detect.no_flash_size_html', {id: hex(flashId)}));
         return;
       }
       // eFuse PSRAM_CAP as esptool words it: "Embedded PSRAM 8MB (AP_1v8)"; none listed = no embedded PSRAM.
@@ -794,10 +753,10 @@
       const table = await loader.readFlash(0x8000, 0xc00);
       await loadTables(release, r.boards);
       detection = {port, chipFamily, flashId, flashBytes: 2 ** capacity, psramMb, table};
-      out.innerHTML = `Connected: ${esc(chipFamily)}, flash ID <code>${hex(flashId)}</code>, <strong>${mb(detection.flashBytes)}</strong> flash,
-        <strong>${psramText(psramMb)}</strong>${psramFeature ? ` (<code>${esc(psramFeature)}</code>)` : ''}.`;
+      live(out, () => th('detect.connected_html', {chip: chipFamily, id: hex(flashId), flash: mb(detection.flashBytes),
+        psram: psramText(psramMb), feature: raw(psramFeature ? ` (<code>${esc(psramFeature)}</code>)` : '')}));
     } catch (e) {
-      out.innerHTML = `<span style="color:var(--red)">Detection failed: ${esc(e.message || e)}</span>. Hold BOOT, press and release RESET, release BOOT, then try again.`;
+      live(out, () => th('detect.failed_html', {error: e.message || e}));
     } finally {
       try { await transport.disconnect(); } catch { /* already closed */ }
       render();
@@ -816,12 +775,19 @@
   const D = {session: null, plan: null, planKey: null, token: 0, busy: false, cancel: false, done: false, boot: null,
     mod: null, parts: new Map(), verified: new Set()};
   class Cancelled extends Error {}
+  // A refusal's words: {title, detail}, or a function returning them in the current language (shown again on a switch).
   class Refusal extends Error {
-    constructor({title, detail}) { super(title); this.title = title; this.detail = detail; }
+    constructor(words) {
+      const fn = typeof words === 'function' ? words : () => words;
+      super(fn().title);
+      this.words = fn;
+    }
+    get title() { return this.words().title; }
+    get detail() { return this.words().detail; }
   }
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const bytesHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
-  const duration = (s) => s >= 90 ? `${Math.round(s / 60)} min` : `${Math.max(1, Math.round(s))} s`;
+  const duration = (s) => s >= 90 ? t('unit.min', {n: Math.round(s / 60)}) : t('unit.s', {n: Math.max(1, Math.round(s))});
   const padTo4 = (b) => b.length % 4 ? Uint8Array.from({length: b.length + 4 - b.length % 4}, (_, i) => i < b.length ? b[i] : 0xff) : b;
   const dmaxModule = async () => D.mod ??= await import('./dmax.js');
   // EN low through RTS with DTR (GPIO0) released, then both released: a boot from flash (esptool's hard reset).
@@ -833,15 +799,17 @@
     await port.setSignals({dataTerminalReady: false, requestToSend: false});
   }
 
+  // The loader log stays in English, like esptool-js's own lines in it: it is what a bug report quotes.
   function dlog(line) {
     const pre = $('dmax-log');
     pre.textContent = (pre.textContent + line + '\n').slice(-30000);
     pre.scrollTop = pre.scrollHeight;
   }
   const dterminal = {clean() {}, write: dlog, writeLine: dlog};
-  function dstatus(html, cls = 'muted') {
+  // `words`: a function returning the HTML (again on a language switch).
+  function dstatus(words, cls = 'muted') {
     $('dmax-status').className = cls;
-    $('dmax-status').innerHTML = html;
+    live($('dmax-status'), words);
   }
 
   function dmaxBusy(on, {cancel = false} = {}) {
@@ -864,20 +832,22 @@
     $('version').disabled = D.busy || locked;
     $('dmax-start').disabled = D.busy || !!D.boot || locked;
     $('dmax-disconnect').classList.toggle('hidden', !s?.transport || D.busy || !!D.boot);
-    $('dmax-disconnect').textContent = s?.transport && dmaxHazard(s) ? 'Disconnect, leaving the dongle in its ROM loader' : 'Disconnect and restart the dongle';
-    $('dmax-start').textContent = s?.backup ? 'Start again (new backup)' : 'Connect and back up the whole flash (16 MiB)';
+    $('dmax-disconnect').textContent = t(s?.transport && dmaxHazard(s) ? 'dmax.disconnect_loader' : 'dmax.disconnect');
+    $('dmax-start').textContent = t(s?.backup ? 'dmax.start_again' : 'dmax.start');
     $('dmax-confirm').disabled = !ready || D.busy;
     if ($('dmax-confirm').disabled) $('dmax-confirm').checked = false;
     // The untested-hardware confirmation of the planned board and release (./gate.js).
     const gate = !!D.plan && confirmed(D.plan.release, D.plan.board, untestedOk);
     $('dmax-install').disabled = !ready || D.busy || !gate || !$('dmax-confirm').checked;
     $('dmax-install').textContent = p && p.action !== 'refuse'
-      ? `${p.action === 'install' ? 'Install' : 'Update to'} ${D.plan.release.version}: write ${p.writes.map((w) => w.label).join(', then ')}`
-      : 'Install';
+      ? t(p.action === 'install' ? 'dmax.install_to' : 'dmax.update_to', {version: D.plan.release.version, writes: p.writes.map((w) => w.label).join(t('dmax.then'))})
+      : t('dmax.install');
     $('dmax-save-file').disabled = !s?.backup;
     $('dmax-boot').disabled = !(s && D.done) || D.busy || !!D.boot;
-    $('dmax-saved').innerHTML = s?.saved ? `<span class="ok">✓</span> ${s.saved}`
-      : s?.backup ? 'Not saved yet: <em>Install</em> stays disabled until the backup is saved.' : '';
+    // s.saved: {how: 'file' | 'download', name}: how the backup was saved (the words come from it, never the reverse).
+    $('dmax-saved').innerHTML = s?.saved ? `<span class="ok">✓</span> ${s.saved.how === 'file'
+      ? th('dmax.saved_file_html', {name: s.saved.name, md5: s.backupMd5}) : th('dmax.saved_download_html', {name: s.saved.name})}`
+      : s?.backup ? th('dmax.not_saved_html') : '';
   }
 
   async function dmaxConnect(s, index) {
@@ -889,7 +859,7 @@
       serialOptions: {bufferSize: 0x40000}});
     try {
       await loader.main();
-      if (!loader.IS_STUB) throw new Error('the flasher stub did not start; without it nothing is read or written');
+      if (!loader.IS_STUB) throw new Error(t('dmax.err_no_stub'));
     } catch (e) {
       try { await transport.disconnect(); } catch { /* already closed */ }
       throw e;
@@ -915,7 +885,7 @@
 
   async function dmaxReadChunk(s, addr, size) {
     const data = (await s.loader.readFlash(addr, size)).subarray(0, size);
-    if (data.length !== size) throw new Error(`short read at ${hex(addr)}`);
+    if (data.length !== size) throw new Error(t('dmax.err_short_read', {addr: hex(addr)}));
     // After the data the stub sends the MD5 of what it read; esptool-js 0.7.1's readFlash leaves it unread.
     if (s.stubDigest !== false) {
       let digest = null;
@@ -926,9 +896,9 @@
       }
       if (digest && digest.length === 16) {
         s.stubDigest = true;
-        if (bytesHex(digest) !== D.mod.md5(data)) throw new Error(`the chip's MD5 of ${hex(addr)}+${hex(size)} differs from the bytes received`);
+        if (bytesHex(digest) !== D.mod.md5(data)) throw new Error(t('dmax.err_digest', {range: `${hex(addr)}+${hex(size)}`}));
       } else if (s.stubDigest) {
-        throw new Error(`no read digest after ${hex(addr)}`);
+        throw new Error(t('dmax.err_no_digest', {addr: hex(addr)}));
       } else {
         s.stubDigest = false;
         dlog('no read digest from the stub: every MiB is still checked with SPI_FLASH_MD5');
@@ -952,7 +922,7 @@
             onProgress(block + off + n);
           }
           const chip = await dmaxMd5(s, addr + block, len);
-          if (chip !== D.mod.md5(out.subarray(block, block + len))) throw new Error(`the chip's MD5 of ${hex(addr + block)}+${hex(len)} differs from the bytes read`);
+          if (chip !== D.mod.md5(out.subarray(block, block + len))) throw new Error(t('dmax.err_md5_read', {range: `${hex(addr + block)}+${hex(len)}`}));
           break;
         } catch (e) {
           if (e instanceof Cancelled || attempt >= 4) throw e;
@@ -965,22 +935,23 @@
     return out;
   }
 
-  function dmaxProgress(done, total, t0, s, what = 'read') {
+  // `what`: 'dmax.progress_read' or 'dmax.progress_sent'.
+  function dmaxProgress(done, total, t0, s, what = 'dmax.progress_read') {
     $('dmax-progress').value = done / total;
     const rate = done / Math.max((performance.now() - t0) / 1000, 0.001);
-    $('dmax-eta').textContent = `${(done / MIB).toFixed(2)} of ${(total / MIB).toFixed(2)} MiB ${what} · ` +
-      `${Math.round(rate / 1024)} KiB/s at ${s.baud} Bd` + (done > 0x40000 && done < total ? ` · about ${duration((total - done) / rate)} left` : '');
+    $('dmax-eta').textContent = t(what, {done: num(done / MIB, 2), total: num(total / MIB, 2)}) + ' · ' +
+      t('dmax.progress_rate', {rate: Math.round(rate / 1024), baud: s.baud}) + (done > 0x40000 && done < total ? ' · ' + t('dmax.progress_left', {left: duration((total - done) / rate)}) : '');
   }
 
   // A release part from the site (tools/flasher_site.py copies the Dongle Max's two), checked against releases.json.
   async function dmaxPart(f) {
-    if (!f?.site) throw new Error('this release has no copy of the part on the site');
+    if (!f?.site) throw new Error(t('dmax.err_no_site_copy'));
     if (!D.parts.has(f.site)) {
       const rsp = await fetch(f.site);
       if (!rsp.ok) throw new Error(`${f.name}: HTTP ${rsp.status}`);
       const bytes = new Uint8Array(await rsp.arrayBuffer());
       const digest = bytesHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
-      if (bytes.length !== f.size || digest !== f.sha256) throw new Error(`${f.name} does not match the release's SHA-256`);
+      if (bytes.length !== f.size || digest !== f.sha256) throw new Error(t('dmax.err_part_sha256', {file: f.name}));
       D.parts.set(f.site, bytes);
     }
     return D.parts.get(f.site);
@@ -1020,18 +991,15 @@
   function dmaxStayText(hazard) {
     const p = D.plan?.plan;
     const region = D.session?.writing ? p?.writes.find((w) => !D.verified.has(w.offset))?.label : null;
-    return `The dongle was not restarted: ${esc(region ? `${region} may hold a partly written image` : hazard)}, so its
-      bootloader would start the other slot (SONOFF's application there reformats the hub's data in files). It stays in its
-      ROM loader: do not unplug it yet. <em>Start again</em> (a new backup) and <em>Install</em> write the slot; or restore
-      the saved backup with <code>esptool write-flash 0 ${esc(D.session?.fileName || '<backup>.bin')}</code>.`;
+    return th('dmax.stay_html', {why: region ? t('dmax.partly_written', {region}) : hazard, file: D.session?.fileName || '<backup>.bin'});
   }
 
   async function dmaxDisconnect() {
     if (D.busy || D.boot || !D.session?.transport) return;
     const hazard = dmaxHazard(D.session);
     const left = await dmaxEnd(true);
-    dstatus(left === 'loader' ? `<div class="danger"><strong>Disconnected.</strong> ${dmaxStayText(hazard)}</div>`
-      : 'Disconnected: the dongle restarted into its firmware. The backup and the plan stay on the page; a new install starts with a new backup.', '');
+    dstatus(() => left === 'loader' ? `<div class="danger">${th('dmax.disconnected_html', {stay: raw(dmaxStayText(hazard))})}</div>`
+      : th('dmax.disconnected_restarted'), '');
   }
 
   async function dmaxStart() {
@@ -1041,7 +1009,7 @@
     try {
       port = await navigator.serial.requestPort({filters: [{usbVendorId: CP210X}]});
     } catch (e) {
-      dstatus(`No port selected: ${esc(e.message)}`);
+      dstatus(() => th('common.no_port', {error: e.message}));
       return;
     }
     await dmaxEnd();
@@ -1050,7 +1018,7 @@
     $('dmax-log').textContent = '';
     dmaxBusy(true, {cancel: true});
     try {
-      dstatus('Connecting: DTR/RTS reset into the ROM loader, the flasher stub, then 921 600 Bd…');
+      dstatus(() => th('dmax.connecting'));
       await dmaxConnectBest(s, 0);
       const L = s.loader;
       const flashId = await L.readFlashId();
@@ -1058,14 +1026,13 @@
       s.chip = {name: L.chip.CHIP_NAME, flashId,
         flashBytes: flashId && flashId !== 0xffffff && capacity >= 0x12 && capacity <= 0x1a ? 2 ** capacity : 0,
         revMajor: L.chip.getChipRevision ? await L.chip.getChipRevision(L) : null, mac: await L.chip.readMac(L)};
-      const wrong = dm.checkChip(s.chip);
-      if (wrong) throw new Refusal(wrong);
-      const table = dm.checkStockTable(await dmaxRead(s, dm.TABLE.offset, dm.TABLE.length));
-      if (!table.ok) {
-        throw new Refusal({title: "The partition table at 0x8000 is not SONOFF's stock table.",
-          detail: `${table.problems.join('; ')}. This page installs only on SONOFF's unchanged table: nothing was written.`});
+      if (dm.checkChip(s.chip)) throw new Refusal(() => dm.checkChip(s.chip));
+      const tableBytes = await dmaxRead(s, dm.TABLE.offset, dm.TABLE.length);
+      if (!dm.checkStockTable(tableBytes).ok) {
+        throw new Refusal(() => ({title: t('dm.refuse_table'),
+          detail: t('dmax.table_detail', {problems: dm.checkStockTable(tableBytes).problems.join('; ')})}));
       }
-      dstatus(`Connected: ${esc(s.chip.name)} revision v${s.chip.revMajor}, 16 MiB flash, SONOFF's partition table, ${s.baud} Bd. Reading the whole flash…`);
+      dstatus(() => th('dmax.connected', {chip: s.chip.name, rev: s.chip.revMajor, baud: s.baud}));
       $('dmax-progress-box').classList.remove('hidden');
       const t0 = performance.now();
       const backup = await dmaxRead(s, 0, dm.FLASH_BYTES, (done) => dmaxProgress(done, dm.FLASH_BYTES, t0, s));
@@ -1073,18 +1040,16 @@
       Object.assign(s, {backup, backupMd5: dm.md5(backup), analysis: await dm.analyzeFlash(backup)});
       const stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '-');
       s.fileName = `dongle-max-backup-${s.chip.mac.replace(/:/g, '')}-${stamp}.bin`;
-      dstatus(`<span class="ok">✓</span> Backup read and verified in ${duration(seconds)} at ${s.baud} Bd: every MiB matches the MD5
-        the chip computed (${s.stubDigest ? 'and every 64 KiB the stub\'s read digest' : 'SPI_FLASH_MD5'}). MD5 of the
-        whole flash: <code>${s.backupMd5}</code>.`, '');
+      const how = s.stubDigest ? 'dmax.backup_how_digest' : 'dmax.backup_how_md5';
+      dstatus(() => th('dmax.backup_ok_html', {time: duration(seconds), baud: s.baud, how: t(how), md5: s.backupMd5}), '');
       $('dmax-save-box').classList.remove('hidden');
       $('dmax-saved-box').classList.add('hidden');
       D.planKey = null;
       render();
     } catch (e) {
-      if (e instanceof Refusal) dstatus(`<div class="danger"><strong>Nothing was written: ${esc(e.title)}</strong> ${esc(e.detail)}</div>`, '');
-      else if (e instanceof Cancelled) dstatus('Cancelled: nothing was written.');
-      else dstatus(`<span class="bad">Reading failed: ${esc(e.message || e)}.</span> Nothing was written. Close other programs on the
-        port (a serial monitor, the console page), unplug and plug the dongle in again, then start again.`, '');
+      if (e instanceof Refusal) dstatus(() => `<div class="danger">${th('dmax.nothing_written_html', {title: e.title, detail: e.detail})}</div>`, '');
+      else if (e instanceof Cancelled) dstatus(() => th('dmax.cancelled'));
+      else dstatus(() => th('dmax.read_failed_html', {error: e.message || e}), '');
       $('dmax-progress-box').classList.add('hidden');
       if (!s.backup) {
         await dmaxEnd(true);
@@ -1104,17 +1069,17 @@
     }
     try {
       const handle = await window.showSaveFilePicker({suggestedName: s.fileName,
-        types: [{description: 'Dongle Max flash backup', accept: {'application/octet-stream': ['.bin']}}]});
+        types: [{description: t('dmax.backup_type'), accept: {'application/octet-stream': ['.bin']}}]});
       const writable = await handle.createWritable();
       await writable.write(s.backup);
       await writable.close();
       const file = await handle.getFile();
       if (file.size !== s.backup.length || D.mod.md5(new Uint8Array(await file.arrayBuffer())) !== s.backupMd5) {
-        throw new Error('the saved file does not read back as the backup');
+        throw new Error(t('dmax.err_read_back'));
       }
-      s.saved = `Saved as <code>${esc(file.name)}</code> and read back from disk (MD5 <code>${s.backupMd5}</code>).`;
+      s.saved = {how: 'file', name: file.name};
     } catch (e) {
-      if (e.name !== 'AbortError') $('dmax-saved').innerHTML = `<span class="bad">Not saved: ${esc(e.message || e)}.</span> Try again, or download it.`;
+      if (e.name !== 'AbortError') live($('dmax-saved'), () => th('dmax.not_saved_err_html', {error: e.message || e}));
       return;
     }
     dmaxButtons();
@@ -1132,8 +1097,7 @@
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
     $('dmax-saved-box').classList.remove('hidden');
-    $('dmax-saved-label').innerHTML = `I have the downloaded file <code>${esc(s.fileName)}</code>, 16 777 216 bytes
-      (MD5 <code>${s.backupMd5}</code>)`;
+    live($('dmax-saved-label'), () => th('dmax.saved_label_html', {name: s.fileName, md5: s.backupMd5}));
   }
 
   // Known failures of a version, from any listed release's compatibility passport (`known_issue.affects`).
@@ -1156,61 +1120,60 @@
     const a = s.analysis, o = a.otadata;
     const slot = (img, i) => `<dt>${dm.SLOTS[i].label} <span class="muted">${hex(dm.SLOTS[i].offset)}</span></dt>
       <dd>${esc(dm.describeImage(img))}${img.appDesc ? ` <span class="muted">(ESP-IDF ${esc(img.appDesc.idf)})</span>` : ''}
-        ${o.active >= 0 && o.slot === i ? '<span class="badge">boots</span>' : ''}</dd>`;
+        ${o.active >= 0 && o.slot === i ? th('dmax.boots_html') : ''}</dd>`;
     return `<dl>
-      <dt>Chip</dt><dd>${esc(s.chip.name)} revision v${esc(s.chip.revMajor)}, 16 MiB flash (ID ${hex(s.chip.flashId)})</dd>
-      <dt>Partition table</dt><dd>${a.table.ok ? "SONOFF's stock layout" : `<span class="bad">${esc(a.table.problems.join('; '))}</span>`}
+      <dt>${th('info.chip')}</dt><dd>${th('dmax.an_chip', {chip: s.chip.name, rev: s.chip.revMajor, id: hex(s.chip.flashId)})}</dd>
+      <dt>${th('dmax.an_table')}</dt><dd>${a.table.ok ? th('dmax.an_stock') : `<span class="bad">${esc(a.table.problems.join('; '))}</span>`}
         <span class="muted">SHA-256 ${esc(a.table.sha256.slice(0, 16))}…</span></dd>
-      <dt>otadata <span class="muted">0x5C000</span></dt><dd>sector 0: ${esc(dm.describeEntry(o.sectors[0]))}<br>
-        sector 1: ${esc(dm.describeEntry(o.sectors[1]))}<br>
-        ${o.active >= 0 ? `the bootloader starts <strong>${dm.SLOTS[o.slot].label}</strong>` : '<span class="bad">no valid entry</span>'}</dd>
+      <dt>otadata <span class="muted">0x5C000</span></dt><dd>${th('dmax.an_sector', {n: 0, entry: dm.describeEntry(o.sectors[0])})}<br>
+        ${th('dmax.an_sector', {n: 1, entry: dm.describeEntry(o.sectors[1])})}<br>
+        ${o.active >= 0 ? th('dmax.an_starts_html', {slot: dm.SLOTS[o.slot].label}) : th('dmax.an_no_entry_html')}</dd>
       ${a.slots.map(slot).join('')}
     </dl>`;
   }
 
   function dmaxRenderPlan() {
     const s = D.session, P = D.plan, dm = D.mod;
-    $('dmax-analysis').innerHTML = s?.analysis ? dmaxAnalysisHtml(s, dm) : '<p class="muted">Shown after the backup.</p>';
+    $('dmax-analysis').innerHTML = s?.analysis ? dmaxAnalysisHtml(s, dm) : `<p class="muted">${th('dmax.after_backup')}</p>`;
     $('dmax-confirm').checked = false;
     if (!P) {
-      $('dmax-plan').innerHTML = s?.analysis ? '<p class="muted">Loading the release\'s parts…</p>' : '';
+      $('dmax-plan').innerHTML = s?.analysis ? `<p class="muted">${th('dmax.loading_parts')}</p>` : '';
       $('dmax-confirm-box').classList.add('hidden');
       dmaxButtons();
       return;
     }
     const p = P.plan;
     if (p.action === 'refuse') {
-      const port = p.left === 'app' ? ' The dongle was restarted into its firmware and its port released.'
+      const port = p.left === 'app' ? ' ' + th('dmax.refused_restarted')
         : p.left === 'loader' ? ` ${dmaxStayText(p.hazard)}`
-        : s?.transport ? ' The dongle waits in its ROM loader: pick another version, or <em>Disconnect</em> (step a).' : '';
-      $('dmax-plan').innerHTML = `<div class="danger"><strong>Nothing will be written: ${esc(p.title)}</strong> ${esc(p.detail)}
-        (<a href="${dm.DOCS}#slots-installation-and-the-way-back">docs/dongle-max.md</a>). The backup stays valid: keep it.${port}</div>`;
+        : s?.transport ? ' ' + th('dmax.refused_waits_html') : '';
+      $('dmax-plan').innerHTML = `<div class="danger">${th('dmax.refused_html', {title: p.title, detail: p.detail,
+        docs: `${dm.DOCS}#slots-installation-and-the-way-back`})}${port}</div>`;
       $('dmax-confirm-box').classList.add('hidden');
       dmaxButtons();
       return;
     }
     const {entry, release} = P;
-    const issues = knownIssues(entry, release.version).map((k) => `<div class="danger"><strong>${esc(k.backend)}: ${esc(release.version)}
-      has a known failure.</strong> ${esc(cap(k.summary || ''))}.${k.fixed_in ? ` Fixed in ${esc(k.fixed_in)}: pick that release (step 2).` : ''}</div>`);
+    const issues = knownIssues(entry, release.version).map((k) => `<div class="danger">${th('dmax.issue_html', {backend: k.backend,
+      version: release.version, summary: cap(k.summary || '')})}${k.fixed_in ? ' ' + th('dmax.issue_fixed', {version: k.fixed_in}) : ''}</div>`);
     const installed = dm.versionOf(p.installed || '');
     if (p.action === 'update' && installed && installed !== release.version) {
       for (const k of knownIssues(entry, installed)) {
         const fixed = k.fixed_in && dm.compareVersions(release.version, k.fixed_in) >= 0;
-        issues.push(`<div class="note"><strong>The installed ${esc(installed)} has a known failure</strong> (${esc(k.backend)}:
-          ${esc(k.summary || '')})${fixed ? `; ${esc(release.version)} has its fix, and this write is the way out` : ''}.</div>`);
+        issues.push(`<div class="note">${th(fixed ? 'dmax.installed_issue_fixed_html' : 'dmax.installed_issue_html',
+          {installed, backend: k.backend, summary: k.summary || '', version: release.version})}</div>`);
       }
     }
     $('dmax-plan').innerHTML = `<div class="note"><strong>${esc(p.title)}</strong> ${esc(p.detail)}</div>
       ${issues.join('')}
-      <p style="margin:.8rem 0 .2rem"><strong>Written</strong>, in this order, each checked against the chip's MD5 before the next:</p>
-      <ol>${p.writes.map((w) => `<li><code>${hex(w.offset)}</code> to <code>${hex(w.offset + w.length - 1)}</code> (${kib(w.length)}): ${esc(w.what)}</li>`).join('')}</ol>
-      <p style="margin:.6rem 0 .2rem"><strong>Kept</strong> (neither written nor erased):</p>
+      <p style="margin:.8rem 0 .2rem">${th('dmax.written_html')}</p>
+      <ol>${p.writes.map((w) => `<li>${th('dmax.write_item_html', {from: hex(w.offset), to: hex(w.offset + w.length - 1), size: kib(w.length), what: w.what})}</li>`).join('')}</ol>
+      <p style="margin:.6rem 0 .2rem">${th('dmax.kept_html')}</p>
       <ul>${p.keeps.map((k) => `<li>${esc(k)}</li>`).join('')}</ul>
       ${p.notes.map((n) => `<div class="warn">${esc(n)}</div>`).join('')}
-      ${s?.transport && dmaxHazard(s) ? `<div class="warn">Until it is written, the page does not restart the dongle
-        (${esc(dmaxHazard(s))}): leaving this board or <em>Disconnect</em> leave it in its ROM loader.</div>` : ''}`;
-    $('dmax-confirm-text').textContent = `I have saved the backup. Write ${p.writes.length === 1 ? 'this region' : `these ${p.writes.length} regions`}
-      now (${p.action === 'install' ? 'first install' : 'update'} to ${release.version}), nothing else.`;
+      ${s?.transport && dmaxHazard(s) ? `<div class="warn">${th('dmax.until_written_html', {hazard: dmaxHazard(s)})}</div>` : ''}`;
+    $('dmax-confirm-text').textContent = t(`dmax.confirm_${p.action === 'install' ? 'install' : 'update'}_${p.writes.length === 1 ? 'one' : 'many'}`,
+      {version: release.version, n: p.writes.length});
     $('dmax-confirm-box').classList.remove('hidden');
     dmaxButtons();
   }
@@ -1227,7 +1190,7 @@
       if (release.signature?.state === 'verified') {
         const c = startCheck(release, board);
         const result = c.pending ? await c.promise : c;
-        if (!result.ok) throw new Refusal({title: 'The release\'s signature check failed: nothing is written.', detail: result.text});
+        if (!result.ok) throw new Refusal(() => ({title: t('dmax.sig_failed'), detail: checkText(result)}));
       }
       const part = (role) => dmaxPart(board.files.find((f) => f.role === role));
       const [app, otadata] = await Promise.all([part('app'), part('otadata_ota1')]);
@@ -1235,12 +1198,11 @@
       const rel = await dm.analyzeRelease({app, otadata, tableSha256: board.stock_partition_table?.sha256});
       plan = dm.decide({chip: s.chip, flash: s.analysis, release: rel});
       if (plan.action !== 'refuse' && !(await dm.expectedAfter(s.backup, plan, data)).ok) {
-        plan = {action: 'refuse', title: 'After these writes the bootloader would not start the release\'s app (the page\'s own check).',
-          detail: 'Please report it with the analysis above (not the backup).', writes: [], keeps: [], notes: []};
+        plan = {action: 'refuse', title: t('dmax.after_check'), detail: t('dmax.after_check_detail'), writes: [], keeps: [], notes: []};
       }
     } catch (e) {
       plan = e instanceof Refusal ? {action: 'refuse', title: e.title, detail: e.detail, writes: [], keeps: [], notes: []}
-        : {action: 'refuse', title: 'The release\'s parts could not be loaded.', detail: String(e.message || e), writes: [], keeps: [], notes: []};
+        : {action: 'refuse', title: t('dmax.parts_failed'), detail: String(e.message || e), writes: [], keeps: [], notes: []};
     }
     if (token !== D.token) return;
     D.plan = {plan, data, release, board, entry};
@@ -1253,9 +1215,24 @@
     }
   }
 
+  // A language switch: the analysis and the plan again, in the new words, from the same backup (the same decision;
+  // the confirmation is asked again). Not while the page works, nor once a write started.
+  async function dmaxRelocalize() {
+    const s = D.session, P = D.plan;
+    if (!s?.analysis || !P || D.busy || D.done || s.writing) return;
+    const left = P.plan.left;
+    const analysis = await D.mod.analyzeFlash(s.backup);
+    if (D.session !== s || D.plan !== P || D.busy || s.writing) return;
+    s.analysis = analysis;
+    await dmaxPlanNow(P.board, P.release, P.entry);
+    if (left && D.session === s && D.plan?.plan.action === 'refuse' && !D.plan.plan.left) {
+      Object.assign(D.plan.plan, {left, hazard: dmaxHazard(s)});
+      dmaxRenderPlan();
+    }
+  }
+
   function dmaxRender(board, release, entry) {
-    $('dmax-connect-steps').innerHTML = [board.connect, 'Close every program that holds its port (a serial monitor, the console page).',
-      'Click the button below and pick the dongle\'s port ("CP2102N" / "SONOFF Dongle Max MG24"; only Silicon Labs CP210x ports are listed).']
+    $('dmax-connect-steps').innerHTML = [board.connect, t('dmax.step_close'), t('dmax.step_pick')]
       .filter(Boolean).map((x) => `<li>${esc(x)}</li>`).join('');
     // Another version (or the developer edition) re-plans on the same backup, until something was written.
     const key = `${release.tag}/${board.id}`;
@@ -1271,55 +1248,57 @@
     if (D.busy || !s?.loader || !s.saved || !P || P.plan.action === 'refuse' || !$('dmax-confirm').checked
       || !confirmed(P.release, P.board, untestedOk)) return;
     const p = P.plan;
-    const say = (html, cls = 'muted') => { $('dmax-write').className = cls; $('dmax-write').innerHTML = html; };
+    // `words`: a function returning the HTML (again on a language switch).
+    const say = (words, cls = 'muted') => { $('dmax-write').className = cls; live($('dmax-write'), words); };
     let verified = 0;
     D.verified = new Set();
     dmaxBusy(true);
     try {
       // A retry after a failed write starts from a fresh loader (a reset into the ROM loader, the stub again).
       if (s.writing) {
-        say('Reconnecting…');
+        say(() => th('dmax.reconnecting'));
         await dmaxConnectBest(s, s.baudIndex);
       }
       // Until the first write: the chip must still hold exactly the backup the plan was made from.
       if (!s.writing) {
-        say('Checking that the flash is still the backup (the chip\'s MD5 of all 16 MiB)…');
+        say(() => th('dmax.checking_backup'));
         if (await dmaxMd5(s, 0, dm.FLASH_BYTES) !== s.backupMd5) {
-          throw new Refusal({title: 'The flash is no longer the backup', detail: '(another dongle, or it ran since): nothing was written. Start again with a new backup.'});
+          throw new Refusal(() => ({title: t('dmax.not_backup'), detail: t('dmax.not_backup_detail')}));
         }
       }
       for (const w of p.writes) {
         dm.checkWrite(w);
-        if (!s.loader.IS_STUB) throw new Error('the flasher stub is not running: not writing');
+        if (!s.loader.IS_STUB) throw new Error(t('dmax.err_stub_gone'));
         const data = P.data[w.role];
-        if (data.length !== w.length) throw new Error(`${w.role}: ${data.length} B, the plan says ${w.length} B`);
-        say(`Writing ${esc(w.what)} at ${hex(w.offset)}…`);
+        if (data.length !== w.length) throw new Error(t('dmax.err_length', {role: w.role, size: data.length, plan: w.length}));
+        say(() => th('dmax.writing', {what: w.what, offset: hex(w.offset)}));
         $('dmax-progress-box').classList.remove('hidden');
         const t0 = performance.now();
         s.writing = true;
         await s.loader.writeFlash({fileArray: [{data, address: w.offset}], flashMode: 'keep', flashFreq: 'keep', flashSize: 'keep',
           eraseAll: false, compress: true, calculateMD5Hash: (image) => dm.md5(image),
-          reportProgress: (_file, sent, total) => dmaxProgress(sent, total, t0, s, 'sent (compressed)')});
+          reportProgress: (_file, sent, total) => dmaxProgress(sent, total, t0, s, 'dmax.progress_sent')});
         const want = dm.md5(padTo4(data));
         const got = await dmaxMd5(s, w.offset, padTo4(data).length);
-        if (got !== want) throw new Error(`${w.label} at ${hex(w.offset)} does not verify: the chip's MD5 is ${got}, expected ${want}`);
+        if (got !== want) throw new Error(t('dmax.err_verify', {label: w.label, offset: hex(w.offset), got, want}));
         verified++;
         D.verified.add(w.offset);
         dlog(`${w.label}: ${data.length} B written at ${hex(w.offset)} and verified (MD5 ${got})`);
       }
-      say('Reading otadata back…');
+      say(() => th('dmax.reading_otadata'));
       const o = dm.parseOtadata(await dmaxRead(s, dm.OTADATA.offset, dm.OTADATA.size));
-      if (o.active < 0 || o.slot !== p.slot) throw new Error(`otadata selects ${o.active < 0 ? 'nothing' : dm.SLOTS[o.slot].label}, expected ${dm.SLOTS[p.slot].label}`);
+      if (o.active < 0 || o.slot !== p.slot) throw new Error(t('dmax.err_otadata', {got: o.active < 0 ? t('dmax.nothing') : dm.SLOTS[o.slot].label, want: dm.SLOTS[p.slot].label}));
       D.done = true;
       $('dmax-progress-box').classList.add('hidden');
-      say(`<span class="ok">✓</span> <strong>Written and verified</strong>: ${p.writes.map((w) => `${esc(w.label)} at ${hex(w.offset)}`).join(', ')};
-        otadata selects ${dm.SLOTS[p.slot].label}, which holds ${esc(P.release.version)}. Next: reset and watch the first boot (c).`, '');
+      say(() => th('dmax.done_html', {writes: p.writes.map((w) => t('dmax.at', {label: w.label, offset: hex(w.offset)})).join(', '),
+        slot: dm.SLOTS[p.slot].label, version: P.release.version}), '');
     } catch (e) {
-      const where = e instanceof Refusal ? '' : verified === p.writes.length ? ' Every part was written and verified, but the check after it failed.'
-        : p.action === 'install' && verified === 0 ? ' otadata was not written: SONOFF\'s firmware still starts from ota_0.'
-        : ` ${esc(p.writes[verified].label)} may hold a partial image now: do not unplug or reset the dongle; press <em>${esc($('dmax-install').textContent)}</em> again (the plan is unchanged). Until a write completes, the page does not restart the dongle.`;
-      say(`<div class="danger"><strong>${e instanceof Refusal ? esc(e.title) : 'Install stopped'}:</strong> ${esc(e instanceof Refusal ? e.detail : e.message || e)}.${where}
-        If the port is gone: the saved backup is the way back (<code>esptool write-flash 0 ${esc(s.fileName)}</code>); this page needs a new backup.</div>`, '');
+      const failed = verified;
+      const where = () => e instanceof Refusal ? '' : failed === p.writes.length ? ' ' + th('dmax.where_after')
+        : p.action === 'install' && failed === 0 ? ' ' + th('dmax.where_no_otadata')
+        : ' ' + th('dmax.where_partial_html', {label: p.writes[failed].label, button: $('dmax-install').textContent});
+      say(() => `<div class="danger">${th('dmax.stopped_html', {title: e instanceof Refusal ? e.title : t('dmax.install_stopped'),
+        detail: e instanceof Refusal ? e.detail : e.message || e, where: raw(where()), file: s.fileName})}</div>`, '');
     } finally {
       dmaxBusy(false);
     }
@@ -1356,7 +1335,7 @@
         dmaxBootVerdict(log, result);
       }
     } catch (e) {
-      if (!boot.stopped) result.innerHTML = `<div class="warn">The console stopped: ${esc(e.message || e)}.</div>`;
+      if (!boot.stopped) live(result, () => `<div class="warn">${th('dmax.console_stopped', {error: e.message || e})}</div>`);
     } finally {
       clearTimeout(boot.timer);
       try { boot.reader?.releaseLock(); } catch { /* released */ }
@@ -1364,9 +1343,7 @@
       D.boot = null;
       $('dmax-boot-stop').classList.add('hidden');
       if (!/hub: started on its own thread|stack overflow in task main/.test(log)) {
-        result.insertAdjacentHTML('beforeend', `<p class="muted" style="font-size:.9rem">The console is closed. No
-          <code>hub: started</code> line yet: open the <a href="./console/">serial console</a> on the same port and type
-          <code>info</code>, or watch again.</p>`);
+        result.insertAdjacentHTML('beforeend', `<p class="muted" style="font-size:.9rem">${th('dmax.console_closed_html')}</p>`);
       }
       dmaxButtons();
     }
@@ -1382,16 +1359,11 @@
   function dmaxBootVerdict(log, el) {
     const running = /running (ota_[01])/.exec(log);
     if (/stack overflow in task main/.test(log)) {
-      el.innerHTML = `<div class="danger"><strong>The hub restarts at every boot</strong> (<code>stack overflow in task main</code>,
-        the 0.5.0 failure on SONOFF's EmberZNet NCP). Check the version written; 0.6.0 and later start the hub on a thread of
-        its own.</div>`;
+      el.innerHTML = `<div class="danger">${th('dmax.boot_loop_html')}</div>`;
     } else if (/hub: started on its own thread/.test(log)) {
-      el.innerHTML = `<div class="note"><span class="ok">✓</span> <strong>The hub started</strong>${running ? ` from ${running[1]}` : ''}
-        (<code>hub: started on its own thread</code>). Next: <em>Stop</em>, then the <a href="./console/">serial console</a>:
-        <code>token</code> prints the API token, <code>net</code> the address (Ethernet, or <code>wifi set &lt;ssid&gt;
-        &lt;password&gt;</code>); the web UI is at <code>http://&lt;address&gt;/</code>.</div>`;
+      el.innerHTML = `<div class="note">${th(running ? 'dmax.hub_started_from_html' : 'dmax.hub_started_html', {slot: running?.[1]})}</div>`;
     } else if (/Guru Meditation|abort\(\) was called|\*\*\*ERROR\*\*\*/.test(log)) {
-      el.innerHTML = '<div class="warn"><strong>The log shows a crash.</strong> Copy the log for a report; the backup is the way back.</div>';
+      el.innerHTML = `<div class="warn">${th('dmax.crash_html')}</div>`;
     }
   }
 
@@ -1402,7 +1374,7 @@
   $('dmax-download').addEventListener('click', dmaxDownload);
   $('dmax-saved-tick').addEventListener('change', () => {
     const s = D.session;
-    if (s?.backup && !s.saved?.startsWith('Saved as')) s.saved = $('dmax-saved-tick').checked ? `Downloaded as <code>${esc(s.fileName)}</code> (not read back: check its size).` : null;
+    if (s?.backup && s.saved?.how !== 'file') s.saved = $('dmax-saved-tick').checked ? {how: 'download', name: s.fileName} : null;
     dmaxButtons();
   });
   $('dmax-confirm').addEventListener('change', dmaxButtons);
@@ -1414,11 +1386,8 @@
     if (!s || ev.target !== s.port || (!s.loader && !D.boot)) return;
     const incomplete = dmaxLocked();
     s.loader = s.transport = null;
-    dstatus(incomplete
-      ? `<div class="danger"><strong>The dongle's port went away during an incomplete write.</strong> If it was unplugged, the
-        bootloader may start the other slot. The saved backup is the way back (<code>esptool write-flash 0
-        ${esc(s.fileName)}</code>); <em>Start again</em> takes a new backup and writes the release again.</div>`
-      : `The dongle's port went away (unplugged, or it reset).${s.backup ? ' The backup on this page stays (save it if you have not); a new install starts with a new backup.' : ''}`,
+    dstatus(() => incomplete ? `<div class="danger">${th('dmax.port_gone_write_html', {file: s.fileName})}</div>`
+      : th('dmax.port_gone') + (s.backup ? ' ' + th('dmax.port_gone_backup') : ''),
       incomplete ? '' : 'warn');
     dmaxButtons();
   });
@@ -1451,7 +1420,7 @@
   navigator.serial?.addEventListener('disconnect', (ev) => {
     if (detection && ev.target === detection.port) {
       detection = null;
-      $('detect-result').textContent = 'The port went away (the chip rebooted or was unplugged): read the flash size again before the next install.';
+      live($('detect-result'), () => th('detect.port_gone'));
       render();
     }
   });
@@ -1465,17 +1434,25 @@
       const port = await navigator.serial.requestPort({filters: [{usbVendorId: 0x303a}]});
       await port.open({baudRate: 1200});
       await port.close();
-      out.textContent = 'Done: continue with the new USB JTAG/serial port.';
+      live(out, () => th('s3.done'));
     } catch (e) {
-      out.textContent = `Not switched: ${e.message}`;
+      live(out, () => th('s3.failed', {error: e.message}));
     }
+  });
+
+  onLangChange(() => {
+    if (!entries.size) return;
+    fillVersions(true);
+    render();
+    dmaxRelocalize();
   });
 
   try {
     const response = await fetch('./releases.json', {cache: 'no-cache'});
     index = await response.json();
   } catch (e) {
-    $('loading').textContent = `Cannot load releases.json: ${e.message}`;
+    $('loading').removeAttribute('data-i18n');
+    live($('loading'), () => th('idx.load_failed', {error: e.message}));
     throw e;
   }
   $('loading').classList.add('hidden');
@@ -1514,7 +1491,7 @@
         new Uint8Array(0xc00).fill(params.get('table') === 'erased' ? 0xff : 0x42);
       const psramMb = params.has('psram') ? Number(params.get('psram')) : 0;
       detection = {port: null, chipFamily: r.boards[0].chip_family, flashId: 0, flashBytes: Number(params.get('selftest')) << 20, psramMb, table, selftest: true};
-      $('detect-result').textContent = `Self-test: simulated ${params.get('selftest')} MB flash, ${psramMb} MB PSRAM, table ${params.get('table')}.`;
+      live($('detect-result'), () => th('detect.selftest', {flash: params.get('selftest'), psram: psramMb, table: params.get('table')}));
     }
     render();
   }

@@ -1,6 +1,7 @@
 // SONOFF Dongle Max (Dongle-M; release board `sonoff-dongle-max`, firmware `zrh-donglem`): what its flash holds and
-// what the web flasher may write there. Pure functions over flash bytes, no I/O and no dependencies: index.html reads
-// the chip with esptool-js and asks this module; tools/test_flasher_dmax.mjs feeds it images built from ESP-IDF's
+// what the web flasher may write there. Pure functions over flash bytes, no I/O; the only import is ./i18n.js for the
+// words of plans and refusals (English or Russian; codes, actions, slots and writes never depend on them). index.html
+// reads the chip with esptool-js and asks this module; tools/test_flasher_dmax.mjs feeds it images built from ESP-IDF's
 // definitions. The rules are zigbee-rs-hub's docs/dongle-max.md ("Slots, installation and the way back", "No trial
 // boot", "0.5.0 on SONOFF's EmberZNet NCP: boot loop").
 //
@@ -14,6 +15,8 @@
 //   app image        esp_image_header_t (24 B), segments {u32 load_addr; u32 data_len; data}, a checksum byte
 //                    (0xEF ^ every data byte) ending the next 16-byte boundary, then the SHA-256 of all of it when
 //                    hash_appended (esp_image_format.c); esp_app_desc_t at the start of segment 0 (image offset 0x20)
+
+import {t, num} from './i18n.js';
 
 export const FLASH_BYTES = 0x1000000;
 export const SECTOR = 0x1000;
@@ -49,7 +52,7 @@ const cstr = (b, o, n) => {
   const end = s.indexOf(0);
   return new TextDecoder('latin1').decode(end < 0 ? s : s.subarray(0, end));
 };
-export const mib = (n) => `${(n / 1048576).toFixed(n % 1048576 ? 2 : 0)} MiB`;
+export const mib = (n) => t('unit.mib', {n: num(n / 1048576, n % 1048576 ? 2 : 0)});
 
 // --- checksums ---------------------------------------------------------------------------------------------------
 
@@ -134,13 +137,13 @@ export function parsePartitionTable(bytes) {
     } else if (magic === 0xFFFF) {
       break;
     } else {
-      problems.push(`unknown entry ${hex(magic)} at table offset ${hex(off)}`);
+      problems.push(t('dm.unknown_entry', {magic: hex(magic), offset: hex(off)}));
       break;
     }
   }
-  if (!md5Entry) problems.push('no MD5 entry');
-  else if (md5Entry.stored !== md5Entry.computed || !md5Entry.padOk) problems.push('its MD5 does not match its entries');
-  if (!allFF(bytes.subarray(off, TABLE.length))) problems.push('data after the last entry');
+  if (!md5Entry) problems.push(t('dm.no_md5'));
+  else if (md5Entry.stored !== md5Entry.computed || !md5Entry.padOk) problems.push(t('dm.md5_mismatch'));
+  if (!allFF(bytes.subarray(off, TABLE.length))) problems.push(t('dm.data_after_last'));
   return {entries, md5: md5Entry, problems};
 }
 
@@ -148,16 +151,16 @@ export function parsePartitionTable(bytes) {
 export function checkStockTable(bytes) {
   const table = parsePartitionTable(bytes);
   const problems = [...table.problems];
-  const describe = (e) => `${e.label} (type ${hex(e.type)}/${hex(e.subtype)}) at ${hex(e.offset)}, ${hex(e.size)} B`;
+  const describe = (e) => t('dm.partition', {label: e.label, type: `${hex(e.type)}/${hex(e.subtype)}`, offset: hex(e.offset), size: hex(e.size)});
   if (table.entries.length !== STOCK_LAYOUT.length) {
-    problems.push(`${table.entries.length} partitions, SONOFF's table has ${STOCK_LAYOUT.length}`);
+    problems.push(t('dm.partition_count', {n: table.entries.length, stock: STOCK_LAYOUT.length}));
   }
   STOCK_LAYOUT.forEach((want, i) => {
     const got = table.entries[i];
     if (!got) return;
     if (got.label !== want.label || got.type !== want.type || got.subtype !== want.subtype || got.offset !== want.offset ||
         got.size !== want.size || got.flags !== 0) {
-      problems.push(`partition ${i + 1} is ${describe(got)}${got.flags ? ` with flags ${hex(got.flags)}` : ''}, expected ${describe(want)}`);
+      problems.push(t(got.flags ? 'dm.partition_wrong_flags' : 'dm.partition_wrong', {i: i + 1, got: describe(got), flags: hex(got.flags), want: describe(want)}));
     }
   });
   return {ok: problems.length === 0, entries: table.entries, problems};
@@ -215,11 +218,11 @@ export function parseOtadata(bytes) {
 // The release's otadata-ota1 part: one 4 KiB sector with a valid seq 2 entry (selects ota_1), nothing else.
 export function checkReleaseOtadata(bytes) {
   const problems = [];
-  if (!bytes || bytes.length !== SECTOR) return {ok: false, problems: [`${bytes ? bytes.length : 0} B, expected one 4 KiB sector`]};
+  if (!bytes || bytes.length !== SECTOR) return {ok: false, problems: [t('dm.otadata_size', {size: bytes ? bytes.length : 0})]};
   const e = parseOtaEntry(bytes);
-  if (!e.valid) problems.push('its entry is not valid (CRC or state)');
-  if (e.seq !== 2) problems.push(`its seq is ${e.seq}, expected 2`);
-  if (!allFF(bytes.subarray(32))) problems.push('data after the entry');
+  if (!e.valid) problems.push(t('dm.entry_invalid'));
+  if (e.seq !== 2) problems.push(t('dm.seq_not_2', {seq: e.seq}));
+  if (!allFF(bytes.subarray(32))) problems.push(t('dm.data_after_entry'));
   return {ok: problems.length === 0, entry: e, problems};
 }
 
@@ -234,7 +237,7 @@ export function parseAppDesc(b) {
 // esp_image_header_t, the segments, the checksum byte and the appended SHA-256's place (not yet checked: verifyImage).
 export function parseImage(bytes, maxLength = bytes.length) {
   if (bytes.length >= 32 && allFF(bytes.subarray(0, 32))) return {blank: true, problems: []};
-  if (bytes.length < 24 || bytes[0] !== IMAGE_MAGIC) return {blank: false, problems: ['no ESP image (magic byte)']};
+  if (bytes.length < 24 || bytes[0] !== IMAGE_MAGIC) return {blank: false, problems: [t('dm.no_image')]};
   const header = {segments: bytes[1], spiMode: bytes[2], spiSpeed: bytes[3] & 0xF, spiSize: bytes[3] >> 4,
     entry: u32(bytes, 4), chipId: u16(bytes, 12), minRev: bytes[14], minRevFull: u16(bytes, 15),
     maxRevFull: u16(bytes, 17), hashAppended: bytes[23] === 1};
@@ -242,17 +245,17 @@ export function parseImage(bytes, maxLength = bytes.length) {
   // esp_app_desc_t opens segment 0 (the DROM segment), right after the two headers.
   if (bytes.length >= 32 + 256 && u32(bytes, 28) >= 256) image.appDesc = parseAppDesc(bytes.subarray(32, 32 + 256));
   if (header.segments === 0 || header.segments > 16) {
-    image.problems.push(`${header.segments} segments`);
+    image.problems.push(t('dm.segments', {n: header.segments}));
     return image;
   }
   const limit = Math.min(bytes.length, maxLength);
   let pos = 24, checksum = 0xEF;
   for (let i = 0; i < header.segments; i++) {
-    if (pos + 8 > limit) { image.problems.push('truncated (segment header)'); return image; }
+    if (pos + 8 > limit) { image.problems.push(t('dm.truncated_header')); return image; }
     const loadAddr = u32(bytes, pos), length = u32(bytes, pos + 4);
     pos += 8;
     if (length % 4 || pos + length > limit) {
-      image.problems.push(length % 4 ? `segment ${i} length ${hex(length)} not word-aligned` : 'truncated (segment data)');
+      image.problems.push(length % 4 ? t('dm.unaligned', {i, length: hex(length)}) : t('dm.truncated_data'));
       return image;
     }
     for (let k = pos; k < pos + length; k++) checksum ^= bytes[k];
@@ -261,9 +264,9 @@ export function parseImage(bytes, maxLength = bytes.length) {
   }
   const checksumEnd = (pos + 1 + 15) & ~15;
   image.length = checksumEnd + (header.hashAppended ? 32 : 0);
-  if (image.length > limit) { image.problems.push(`${image.length} B, more than the ${limit} B it may take`); return image; }
+  if (image.length > limit) { image.problems.push(t('dm.too_long', {size: image.length, limit})); return image; }
   image.checksumOk = bytes[checksumEnd - 1] === checksum;
-  if (!image.checksumOk) image.problems.push('checksum mismatch');
+  if (!image.checksumOk) image.problems.push(t('dm.checksum'));
   image.hashedLength = checksumEnd;
   return image;
 }
@@ -275,9 +278,9 @@ export async function verifyImage(bytes, maxLength = bytes.length) {
   if (image.header.hashAppended) {
     const digest = await sha256(bytes.subarray(0, image.hashedLength));
     image.hashOk = toHex(digest) === toHex(bytes.subarray(image.hashedLength, image.hashedLength + 32));
-    if (!image.hashOk) image.problems.push('SHA-256 mismatch');
+    if (!image.hashOk) image.problems.push(t('dm.sha256'));
   }
-  if (image.header.chipId !== ESP32_CHIP_ID) image.problems.push(`for chip id ${image.header.chipId}, not the ESP32`);
+  if (image.header.chipId !== ESP32_CHIP_ID) image.problems.push(t('dm.chip_id', {id: image.header.chipId}));
   return {...image, valid: image.problems.length === 0};
 }
 
@@ -323,7 +326,7 @@ export async function analyzeSlot(flash, slot) {
 
 // Everything the decision needs, from a whole-flash read (the verified backup).
 export async function analyzeFlash(flash) {
-  if (!(flash instanceof Uint8Array) || flash.length !== FLASH_BYTES) throw new Error(`expected the whole 16 MiB flash, got ${flash?.length} B`);
+  if (!(flash instanceof Uint8Array) || flash.length !== FLASH_BYTES) throw new Error(t('dm.not_whole_flash', {size: flash?.length}));
   const tableBytes = flash.subarray(TABLE.offset, TABLE.offset + TABLE.length);
   const table = {...checkStockTable(tableBytes), sha256: toHex(await sha256(tableBytes))};
   const otadata = parseOtadata(flash.subarray(OTADATA.offset, OTADATA.offset + OTADATA.size));
@@ -337,41 +340,40 @@ export async function analyzeRelease({app, otadata, tableSha256 = null}) {
   const image = await verifyImage(app, SLOTS[1].size);
   const kind = kindOf(image);
   const problems = [...image.problems];
-  if (kind !== 'hub') problems.push(`its version is ${JSON.stringify(image.appDesc?.version ?? null)}, not ${HUB_PREFIX}…`);
-  if (app.length > SLOTS[1].size) problems.push('larger than an app slot');
+  if (kind !== 'hub') problems.push(t('dm.not_hub_version', {version: JSON.stringify(image.appDesc?.version ?? null), prefix: HUB_PREFIX}));
+  if (app.length > SLOTS[1].size) problems.push(t('dm.larger_than_slot'));
   return {app, image, kind, ok: problems.length === 0, problems, otadata: otadata ?? null,
-    otadataCheck: otadata ? checkReleaseOtadata(otadata) : {ok: false, problems: ['missing']}, tableSha256};
+    otadataCheck: otadata ? checkReleaseOtadata(otadata) : {ok: false, problems: [t('dm.missing')]}, tableSha256};
 }
 
 const slotName = (i) => SLOTS[i].label;
-const describeImage = (img) => img.blank ? 'empty' : img.appDesc
-  ? `${img.kind === 'sonoff' ? "SONOFF's application" : img.kind === 'hub' ? 'the hub' : 'another application'} ` +
-    `${img.appDesc.project} ${img.appDesc.version}${img.valid ? '' : ' (damaged: ' + img.problems.join(', ') + ')'}`
-  : `no application (${img.problems.join(', ')})`;
+const describeImage = (img) => img.blank ? t('dm.empty') : img.appDesc
+  ? t(img.valid ? 'dm.image' : 'dm.image_damaged', {what: t(img.kind === 'sonoff' ? 'dm.kind_sonoff' : img.kind === 'hub' ? 'dm.kind_hub' : 'dm.kind_other'),
+    project: img.appDesc.project, version: img.appDesc.version, problems: img.problems.join(', ')})
+  : t('dm.no_application', {problems: img.problems.join(', ')});
 export {describeImage};
 
 const KEPT = (writes) => {
   const written = new Set(writes.map((w) => w.region));
   return [
-    `bootloader at ${hex(BOOTLOADER.offset)} (SONOFF's ESP-IDF v5.2.1 second stage)`,
-    `partition table at ${hex(TABLE.offset)}`,
-    `nvs at ${hex(STOCK_LAYOUT[0].offset)} (SONOFF's settings and credentials, the hub's namespace zrh)`,
-    ...[0, 1].filter((i) => !written.has(`otadata${i}`)).map((i) => `otadata sector ${i} at ${hex(OTADATA.offset + i * SECTOR)}`),
-    `phy_init at ${hex(STOCK_LAYOUT[2].offset)}`,
-    ...[0, 1].filter((i) => !written.has(slotName(i))).map((i) => `${slotName(i)} at ${hex(SLOTS[i].offset)}`),
-    `files at ${hex(STOCK_LAYOUT[5].offset)} (SONOFF's LittleFS, or the hub's data once claimed)`,
+    t('dm.kept_bootloader', {offset: hex(BOOTLOADER.offset)}),
+    t('dm.kept_table', {offset: hex(TABLE.offset)}),
+    t('dm.kept_nvs', {offset: hex(STOCK_LAYOUT[0].offset)}),
+    ...[0, 1].filter((i) => !written.has(`otadata${i}`)).map((i) => t('dm.kept_otadata', {i, offset: hex(OTADATA.offset + i * SECTOR)})),
+    t('dm.kept_phy', {offset: hex(STOCK_LAYOUT[2].offset)}),
+    ...[0, 1].filter((i) => !written.has(slotName(i))).map((i) => t('dm.kept_slot', {slot: slotName(i), offset: hex(SLOTS[i].offset)})),
+    t('dm.kept_files', {offset: hex(STOCK_LAYOUT[5].offset)}),
   ];
 };
 
 // The chip itself, before anything is read: an ESP32 with 16 MiB flash (esptool-js CHIP_NAME, the flash ID's size).
 export function checkChip(chip) {
   if (chip.name !== 'ESP32') {
-    return {code: 'chip', title: `This is an ${chip.name}, not the Dongle Max's ESP32.`,
-      detail: 'Pick the dongle\'s port (CP2102N, "SONOFF Dongle Max MG24"): nothing is written.'};
+    return {code: 'chip', title: t('dm.wrong_chip', {chip: chip.name}), detail: t('dm.wrong_chip_detail')};
   }
   if (chip.flashBytes !== FLASH_BYTES) {
-    return {code: 'flash-size', title: `The chip reports ${chip.flashBytes ? mib(chip.flashBytes) : 'an unreadable'} flash, the Dongle Max has 16 MiB.`,
-      detail: 'This is not a SONOFF Dongle Max, or its flash cannot be read reliably: nothing is written.'};
+    return {code: 'flash-size', title: chip.flashBytes ? t('dm.wrong_flash', {size: mib(chip.flashBytes)}) : t('dm.unreadable_flash'),
+      detail: t('dm.wrong_flash_detail')};
   }
   return null;
 }
@@ -386,11 +388,11 @@ export const DEVICE_REFUSALS = new Set(['chip', 'flash-size', 'partition-table',
 // valid image or otadata selects none (`flash`: analyzeFlash() of the backup; unknown before the backup).
 export function resetHazard({writeStarted = false, writeCompleted = false, flash = null} = {}) {
   if (writeCompleted) return null;
-  if (writeStarted) return 'a write the page started has not completed: its region may hold a partly written image';
+  if (writeStarted) return t('dm.hazard_write');
   if (!flash) return null;
-  if (flash.otadata.active < 0) return 'otadata selects no slot';
+  if (flash.otadata.active < 0) return t('dm.hazard_no_slot');
   const image = flash.slots[flash.otadata.slot];
-  return image.valid ? null : `${slotName(flash.otadata.slot)}, the slot otadata selects, holds ${describeImage(image)}`;
+  return image.valid ? null : t('dm.selected_holds', {slot: slotName(flash.otadata.slot), image: describeImage(image)});
 }
 
 export const mayResetToApp = (state) => resetHazard(state) === null;
@@ -406,28 +408,23 @@ export function decide({chip, flash, release}) {
   const wrongChip = checkChip(chip);
   if (wrongChip) return refuse(wrongChip.code, wrongChip.title, wrongChip.detail);
   if (!flash.table.ok) {
-    return refuse('partition-table', "The partition table at 0x8000 is not SONOFF's stock table.",
-      `${flash.table.problems.join('; ')}. The hub only installs on SONOFF's unchanged table (nvs 0x1C000, otadata 0x5C000, ` +
-      'phy_init 0x5E000, ota_0 0x60000, ota_1 0x660000, files 0xC60000): nothing is written.');
+    return refuse('partition-table', t('dm.refuse_table'), t('dm.refuse_table_detail', {problems: flash.table.problems.join('; ')}));
   }
   if (release.tableSha256 && flash.table.sha256 !== release.tableSha256) {
-    return refuse('partition-table', "The partition table at 0x8000 is not byte-identical to SONOFF's stock table.",
-      `Its SHA-256 is ${flash.table.sha256}, the release expects ${release.tableSha256}: nothing is written.`);
+    return refuse('partition-table', t('dm.refuse_table_bytes'), t('dm.refuse_table_bytes_detail', {got: flash.table.sha256, want: release.tableSha256}));
   }
-  if (!release.ok) return refuse('release', 'The release\'s app image cannot be installed.', release.problems.join('; '));
+  if (!release.ok) return refuse('release', t('dm.refuse_release'), release.problems.join('; '));
   const fits = chipRevisionFits(release.image.header, chip.revMajor);
   if (fits !== true) {
     const rev = (n) => `v${Math.floor(n / 100)}.${n % 100}`;
     const {minRevFull, maxRevFull} = release.image.header;
-    const range = `${rev(minRevFull)}${maxRevFull && maxRevFull !== 0xFFFF ? ` to ${rev(maxRevFull)}` : ' or later'}`;
-    return refuse('chip-revision', `The image needs ESP32 revision ${range}; the chip is revision v${chip.revMajor ?? '?'}${fits === null ? '.x (minor revision unknown)' : ''}.`,
-      'SONOFF\'s bootloader would refuse the image and start the other slot: nothing is written.');
+    const range = maxRevFull && maxRevFull !== 0xFFFF ? t('dm.rev_range', {min: rev(minRevFull), max: rev(maxRevFull)}) : t('dm.rev_or_later', {min: rev(minRevFull)});
+    return refuse('chip-revision', t(fits === null ? 'dm.refuse_rev_minor' : 'dm.refuse_rev', {range, rev: chip.revMajor ?? '?'}),
+      t('dm.refuse_rev_detail'));
   }
   const o = flash.otadata;
   if (o.active < 0) {
-    return refuse('otadata', 'otadata (0x5C000) holds no valid entry.',
-      `Sector 0: ${describeEntry(o.sectors[0])}; sector 1: ${describeEntry(o.sectors[1])}. The bootloader then tries ota_0 and ota_1 in turn; ` +
-      'neither install route of docs/dongle-max.md is made for this state: nothing is written.');
+    return refuse('otadata', t('dm.refuse_otadata'), t('dm.refuse_otadata_detail', {s0: describeEntry(o.sectors[0]), s1: describeEntry(o.sectors[1])}));
   }
   const slot = o.slot;
   const image = flash.slots[slot];
@@ -436,54 +433,47 @@ export function decide({chip, flash, release}) {
   const base = {slot, bootSlot: slotName(slot), installed, releaseVersion: release.image.appDesc.version};
   if (image.kind === 'hub') {
     const writes = [{region: slotName(slot), label: slotName(slot), role: 'app', offset: SLOTS[slot].offset, length: release.app.length,
-      what: `the release's app (${release.image.appDesc.version}) into ${slotName(slot)}, the slot that boots, replacing ${installed}`}];
+      what: t('dm.write_update', {version: release.image.appDesc.version, slot: slotName(slot), installed})}];
     const notes = [];
-    if (!image.valid) notes.push(`The image in ${slotName(slot)} is damaged (${image.problems.join(', ')}): the bootloader starts ${slotName(1 - slot)} instead (${describeImage(other)}). Writing the release's app into ${slotName(slot)} makes it boot again.`);
+    if (!image.valid) notes.push(t('dm.note_damaged', {slot: slotName(slot), problems: image.problems.join(', '), other: slotName(1 - slot), image: describeImage(other)}));
     const cmp = compareVersions(versionOf(installed), versionOf(release.image.appDesc.version));
     if (cmp === 1) {
-      notes.push(`Downgrade: ${installed} → ${release.image.appDesc.version}.` +
-        (compareVersions(versionOf(release.image.appDesc.version), '0.5.0') < 0
-          ? ' Downgrading to 0.4.x after the store\'s journal has extended (hub/system store.journal_extended) requires erasing the store.' : ''));
+      notes.push(t('dm.note_downgrade', {from: installed, to: release.image.appDesc.version}) +
+        (compareVersions(versionOf(release.image.appDesc.version), '0.5.0') < 0 ? ' ' + t('dm.note_downgrade_04') : ''));
     }
-    if (other.kind === 'sonoff') {
-      notes.push(`${slotName(1 - slot)} still holds SONOFF's application. If this write is interrupted, the bootloader starts it, and SONOFF's firmware reformats the hub's data in files: then do not unplug, install again (the backup holds files as it is now).`);
-    }
+    if (other.kind === 'sonoff') notes.push(t('dm.note_sonoff_other', {slot: slotName(1 - slot)}));
     return {...base, action: 'update', code: 'hub-slot', writes, keeps: KEPT(writes), notes, downgrade: cmp === 1,
-      title: `Update: the hub runs from ${slotName(slot)}; the release's app goes into that slot, otadata stays as it is.`,
-      detail: `otadata selects ${slotName(slot)} (sector ${o.active}, seq ${o.sectors[o.active].seq}), which holds ${describeImage(image)}. ` +
-        'The same write recovers a hub that restarts at every boot (0.5.0 on SONOFF\'s EmberZNet NCP: "stack overflow in task main").'};
+      title: t('dm.update_title', {slot: slotName(slot)}),
+      detail: t('dm.update_detail', {slot: slotName(slot), sector: o.active, seq: o.sectors[o.active].seq, image: describeImage(image)})};
   }
   if (image.kind === 'sonoff' && image.valid) {
     if (slot === 0 && o.stock) {
-      if (!release.otadataCheck.ok) return refuse('release', 'The release\'s otadata-ota1 part cannot be used.', release.otadataCheck.problems.join('; '));
+      if (!release.otadataCheck.ok) return refuse('release', t('dm.refuse_release_otadata'), release.otadataCheck.problems.join('; '));
       const writes = [
         {region: 'ota_1', label: 'ota_1', role: 'app', offset: SLOTS[1].offset, length: release.app.length,
-          what: `the release's app (${release.image.appDesc.version}) into ota_1 (now ${describeImage(other)}), verified before the next step`},
-        {region: 'otadata1', label: 'otadata sector 1', role: 'otadata_ota1', offset: OTADATA.offset + SECTOR, length: SECTOR,
-          what: "the release's otadata sector 1 (seq 2, VALID): the bootloader then starts ota_1"},
+          what: t('dm.write_app_ota1', {version: release.image.appDesc.version, image: describeImage(other)})},
+        {region: 'otadata1', label: t('dm.label_otadata1'), role: 'otadata_ota1', offset: OTADATA.offset + SECTOR, length: SECTOR,
+          what: t('dm.write_otadata1')},
       ];
       return {...base, slot: 1, action: 'install', code: 'first-install', writes, keeps: KEPT(writes),
-        notes: ["SONOFF's application stays in ota_0. Back to it: the console command stock confirm, or this backup's otadata sector 1 (0x5D000, 4 KiB) written back.",
-          'No trial boot: an image that starts and then fails is not reverted; the way back is USB (this page, or the backup).'],
-        title: "First install: SONOFF's firmware runs from ota_0 with the stock otadata; the hub goes into ota_1.",
-        detail: `otadata sector 0 holds SONOFF's seq 1 (ota_0: ${describeImage(image)}), sector 1 is blank. ` +
-          'The app is written and verified first; only then the otadata sector that selects it.'};
+        notes: [t('dm.note_stock_stays'), t('dm.note_no_trial')],
+        title: t('dm.install_title'),
+        detail: t('dm.install_detail', {image: describeImage(image)})};
     }
-    return refuse('sonoff-state', `SONOFF's application runs from ${slotName(slot)}, but otadata is not the stock state the install is made for.`,
-      `otadata: sector 0 ${describeEntry(o.sectors[0])}, sector 1 ${describeEntry(o.sectors[1])}; ${slotName(slot)} holds ${describeImage(image)}, ` +
-      `${slotName(1 - slot)} holds ${describeImage(other)}. After SONOFF's own updater moved its application to ota_1, a write to ota_1 ` +
-      'would overwrite the running application; after stock confirm or a hub self-update (seq 3 and up) the release\'s seq 2 sector is never ' +
-      'booted. docs/dongle-max.md: flash nothing; go back to the stock slots first (SONOFF Dongle Flasher, or the backup\'s otadata).');
+    return refuse('sonoff-state', t('dm.refuse_sonoff_state', {slot: slotName(slot)}),
+      t('dm.refuse_sonoff_state_detail', {s0: describeEntry(o.sectors[0]), s1: describeEntry(o.sectors[1]), slot: slotName(slot),
+        image: describeImage(image), other: slotName(1 - slot), otherImage: describeImage(other)}));
   }
-  return refuse('unrecognised', `${slotName(slot)}, the slot otadata selects, holds ${describeImage(image)}.`,
-    `Neither the hub (${HUB_PREFIX}…) nor SONOFF's application (project ${SONOFF_PROJECT}) in a state this page knows: nothing is written.`);
+  return refuse('unrecognised', t('dm.selected_holds', {slot: slotName(slot), image: describeImage(image)}) + '.',
+    t('dm.refuse_unknown_detail', {prefix: HUB_PREFIX, project: SONOFF_PROJECT}));
 }
 
 export function describeEntry(e) {
-  if (e.sectorBlank) return 'blank';
-  if (e.blank) return 'no entry (other data in the sector)';
+  if (e.sectorBlank) return t('dm.entry_blank');
+  if (e.blank) return t('dm.entry_other');
   const states = {0: 'NEW', 1: 'PENDING_VERIFY', 2: 'VALID', 3: 'INVALID', 4: 'ABORTED', 4294967295: 'UNDEFINED'};
-  return `seq ${e.seq} (${states[e.state] ?? hex(e.state)}, CRC ${e.crcOk ? 'ok' : 'wrong'}${e.valid ? `, selects ${slotName(((e.seq - 1) >>> 0) % 2)}` : ', not valid'})`;
+  return t(e.valid ? 'dm.entry_valid' : 'dm.entry_invalid_seq', {seq: e.seq, state: states[e.state] ?? hex(e.state),
+    crc: t(e.crcOk ? 'dm.crc_ok' : 'dm.crc_wrong'), slot: slotName(((e.seq - 1) >>> 0) % 2)});
 }
 
 // The only regions a write may touch: a whole app slot, or otadata sector 1 (the first install). A write is
@@ -494,7 +484,7 @@ export function checkWrite(write) {
   const ok = write.length > 0 && (
     (write.role === 'app' && SLOTS.some(inside)) ||
     (write.role === 'otadata_ota1' && write.length === SECTOR && write.offset === OTADATA.offset + SECTOR));
-  if (!ok) throw new Error(`refusing to write ${write.length} B at ${hex(write.offset)} (${write.role}): outside an app slot and otadata sector 1`);
+  if (!ok) throw new Error(t('dm.refuse_write', {size: write.length, offset: hex(write.offset), role: write.role}));
   return true;
 }
 

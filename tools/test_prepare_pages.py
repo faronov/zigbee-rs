@@ -58,6 +58,11 @@ class PagesTests(unittest.TestCase):
                 self.assertIn(REVISION, (site / "index.html").read_text())
                 self.assertEqual((site / "dmax.js").read_text(), (self.template / "dmax.js").read_text())
                 self.assertEqual((site / "gate.js").read_text(), (self.template / "gate.js").read_text())
+                # The English/Russian strings, which the console and sensor pages import from ../.
+                for module in ("i18n.js", "strings.en.js", "strings.ru.js"):
+                    self.assertEqual((site / module).read_text(), (self.template / module).read_text())
+                self.assertIn('data-i18n="sen.revision"', html)
+                self.assertIn('data-i18n="sen.passed"' if available else 'data-i18n="sen.unavailable"', html)
                 self.assertIn("Set up Wi-Fi", (site / "console/index.html").read_text())
                 self.assertEqual((site / "releases/ncp-v0.1.0/app.bin").read_bytes(), b"release")
                 self.assertTrue((site / "vendor/esp-web-tools/install-button.js").is_file())

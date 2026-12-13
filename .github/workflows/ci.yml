@@ -59,9 +59,12 @@ jobs:
       # docs/flasher/dmax.js: the SONOFF Dongle Max flow's decisions (the runner's preinstalled Node).
       - name: Test the web flasher's SONOFF Dongle Max decisions
         run: node --version && node --test tools/test_flasher_dmax.mjs
-      # docs/flasher/gate.js: the untested-hardware gate, on both install paths of the page.
+      # docs/flasher/gate.js: the untested-hardware gate, on both install paths of the page, in English and Russian.
       - name: Test the web flasher's untested-hardware gate
         run: node --test tools/test_flasher_gate.mjs
+      # docs/flasher/i18n.js, strings.en.js, strings.ru.js: every key in both languages, the pages' static text.
+      - name: Test the web flasher's English/Russian strings
+        run: node --test tools/test_flasher_i18n.mjs
       - name: Release signing tool (tools/ncp-release/sign_manifest.py, throwaway keys)
         env:
           ZRH_REQUIRE_ED25519: "1"
