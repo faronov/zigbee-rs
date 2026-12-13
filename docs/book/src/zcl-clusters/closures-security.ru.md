@@ -1,5 +1,5 @@
 [English](closures-security.md) | **Русский**
-<!-- source: closures-security.md sha256:6d3dd72a7a4e -->
+<!-- source: closures-security.md sha256:93d24284226b -->
 
 # Кластеры запирающих устройств и безопасности
 
