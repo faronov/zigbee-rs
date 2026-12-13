@@ -1,3 +1,5 @@
+**English** | [Русский](bootloader.ru.md)
+
 # Bootloader Core
 
 zigbee-rs uses one pure-Rust bootloader design on every platform. Every

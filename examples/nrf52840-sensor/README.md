@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # nRF52840 Zigbee sensor
 
 `no_std` environmental sleepy end device for the nRF52840-DK (PCA10056).

@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # ESP32-H2 Zigbee sensor
 
 `no_std` environmental sleepy-end-device profile for ESP32-H2. The product

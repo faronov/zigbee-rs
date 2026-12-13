@@ -1,3 +1,5 @@
+**English** | [Русский](coordinator-router.ru.md)
+
 # Coordinator and Router Applications
 
 Logical role and hardware parent capability are compile-time types.

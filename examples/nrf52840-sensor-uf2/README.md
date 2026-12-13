@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # nRF52840 Zigbee Sensor — UF2 Deployments
 
 This is a thin nRF52840 composition of the shared `sensor-sed-app`.

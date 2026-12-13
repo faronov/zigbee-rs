@@ -1,3 +1,5 @@
+**English** | [Русский](efr32.ru.md)
+
 # Silicon Labs EFR32
 
 The repository supports these products:

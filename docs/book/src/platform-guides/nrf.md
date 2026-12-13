@@ -1,3 +1,5 @@
+**English** | [Русский](nrf.ru.md)
+
 # Nordic nRF52840 / nRF52833
 
 Nordic sensor products use Embassy's chip HAL, the shared software MAC

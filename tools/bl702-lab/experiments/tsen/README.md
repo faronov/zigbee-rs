@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # BL702 TSEN experiment
 
 ## Status

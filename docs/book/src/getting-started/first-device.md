@@ -1,3 +1,5 @@
+**English** | [Русский](first-device.ru.md)
+
 # Building Your First Device
 
 This chapter shows how to add a product without creating another platform

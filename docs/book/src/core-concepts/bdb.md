@@ -1,3 +1,5 @@
+**English** | [Русский](bdb.ru.md)
+
 # BDB Commissioning
 
 **Base Device Behavior (BDB)** is the Zigbee 3.0 specification that

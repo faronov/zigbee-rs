@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # ncp-coordinator-app
 
 Platform-independent ZRHP v1 network co-processor

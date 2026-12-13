@@ -1,3 +1,5 @@
+**English** | [Русский](foundation.ru.md)
+
 # ZCL Foundation Commands
 
 Foundation commands are the **global command set shared by every ZCL cluster**. They handle attribute reading, writing, reporting, discovery, and default responses. In zigbee-rs, the runtime processes these automatically — your cluster code rarely needs to touch them directly.

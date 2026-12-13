@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # nRF52840 Dongle radio lab (sniffer + raw transmitter)
 
 Lab firmware for the Nordic nRF52840 Dongle (PCA10059). It replaces

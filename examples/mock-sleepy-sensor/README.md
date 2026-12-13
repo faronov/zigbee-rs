@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # Finite mock sleepy sensor
 
 Host demonstration of the same `sensor_sed_app::SensorApp` used by embedded

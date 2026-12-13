@@ -1,3 +1,5 @@
+**English** | [Русский](stm32wb.ru.md)
+
 # STM32WB (STM32WB5MM-DK, P-NUCLEO-WB55)
 
 Three STM32WB55 boards run zigbee-rs as a **Zigbee router**:

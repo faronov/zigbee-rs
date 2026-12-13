@@ -1,3 +1,5 @@
+**English** | [Русский](nwk.ru.md)
+
 # Network Layer
 
 The NWK (Network) layer sits between the MAC and APS layers and is responsible

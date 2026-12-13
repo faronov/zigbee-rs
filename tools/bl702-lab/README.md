@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # BL702 lab
 
 This directory holds BL702 experiments that are not part of the supported

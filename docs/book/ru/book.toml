@@ -1,0 +1,21 @@
+# The Russian book. Its src/ is generated from docs/book/src (each X.ru.md
+# as X.md, SUMMARY.md mapped from the English one) by tools/book_ru.py,
+# which also builds it into docs/book/book/ru after the English book:
+#
+#     mdbook build docs/book && python3 tools/book_ru.py build
+[book]
+authors = ["zigbee-rs contributors"]
+language = "ru"
+src = "src"
+title = "Книга zigbee-rs"
+description = "Zigbee PRO на Rust для встраиваемых устройств: подробное руководство"
+
+[build]
+build-dir = "../book/ru"
+create-missing = false
+
+[output.html]
+default-theme = "rust"
+preferred-dark-theme = "ayu"
+git-repository-url = "https://github.com/faronov/zigbee-rs"
+site-url = "/zigbee-rs/ru/"

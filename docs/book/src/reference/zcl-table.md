@@ -1,3 +1,5 @@
+**English** | [Русский](zcl-table.ru.md)
+
 # ZCL Cluster Table
 
 Complete reference of all ZCL clusters implemented in `zigbee-zcl`. Sorted by cluster ID and grouped by category.
@@ -137,7 +139,8 @@ Common `ZoneType` values for the IAS Zone cluster (0x0500):
 | `0x0028` | Fire Sensor | Smoke detector |
 | `0x002A` | Water Sensor | Leak detector |
 | `0x002B` | CO Sensor | Carbon monoxide detector |
-| `0x002D` | Personal Emergency | Panic button |
+| `0x002C` | Personal Emergency | Panic button |
+| `0x002D` | Vibration / Movement Sensor | Vibration sensor |
 | `0x010F` | Remote Control | Keyfob |
 | `0x0115` | Key Fob | Key fob |
 | `0x021D` | Keypad | Security keypad |

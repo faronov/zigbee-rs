@@ -1,3 +1,5 @@
+**English** | [Русский](security.ru.md)
+
 # Security
 
 Zigbee uses a layered security model to protect data in transit. zigbee-rs

@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # STM32WB5MM-DK peripheral lab
 
 Standalone diagnostics for the fitted parts of the ST STM32WB5MM-DK

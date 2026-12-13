@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # TLSR8258 parent router
 
 Pure-Rust always-on TB-04 router using `router_app::ParentRouterApp`,

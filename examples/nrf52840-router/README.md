@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # nRF52840-DK always-on End Device and Router
 
 This `no_std` nRF52840-DK crate has one bin per role. The role features are

@@ -1,3 +1,5 @@
+**English** | [Русский](README.ru.md)
+
 # PHY62x2 sleepy end-device example
 
 This `no_std` example is the application shell for the pure-Rust PHY62x2 MAC.

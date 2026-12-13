@@ -51,6 +51,12 @@ jobs:
         run: python3 -m unittest discover -s products/esp32-zigbee-devkit/partitions -p 'test_esp_app_image.py' -v
       - name: Test fail-closed Pages firmware publication
         run: python3 -m unittest discover -s tools -p 'test_prepare_pages.py' -v
+      # docs/TRANSLATING.md: English/Russian pairs, header lines, links;
+      # stale translations are warnings.
+      - name: Check the bilingual docs (pairs, links, stale translations)
+        run: python3 tools/docs_i18n_check.py
+      - name: Test the bilingual docs tooling
+        run: python3 -m unittest discover -s tools -p 'test_docs_i18n.py' -v
       - name: Test the release web flasher site
         # The signature tests must run here, never be skipped (ZRH_REQUIRE_ED25519).
         env:

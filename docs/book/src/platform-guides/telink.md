@@ -1,3 +1,5 @@
+**English** | [Русский](telink.ru.md)
+
 # Telink TLSR8258
 
 TLSR8258 uses the custom `tc32-1.98.1-20261003-31a272` Rust toolchain

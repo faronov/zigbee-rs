@@ -1,3 +1,5 @@
+**English** | [Русский](pib.ru.md)
+
 # PIB Attributes Reference
 
 The **PAN Information Base (PIB)** is the MAC-layer configuration interface defined by IEEE 802.15.4. The `zigbee-mac` crate exposes PIB attributes through the `MacDriver` trait's `mlme_get()` and `mlme_set()` methods (both return `Result<_, MacError>`). Types live in `zigbee-mac/src/pib.rs`.

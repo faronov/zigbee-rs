@@ -1,3 +1,5 @@
+**English** | [Русский](nv-storage.ru.md)
+
 # NV Storage
 
 Persistence separates physical flash, product layout, and Zigbee durability

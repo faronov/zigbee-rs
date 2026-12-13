@@ -1,3 +1,5 @@
+**English** | [Русский](power.ru.md)
+
 # Power Management
 
 Sleep is part of the product/application contract, not a hidden MAC default.

@@ -1,3 +1,5 @@
+**English** | [Русский](firmware-size.ru.md)
+
 # Firmware Size
 
 Embedded size is measured from the final release artifact produced by the

@@ -1,3 +1,5 @@
+**English** | [Русский](event-loop.ru.md)
+
 # The Application Lifecycle
 
 Platform examples should use the shared finite application frontends rather

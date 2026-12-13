@@ -1,3 +1,5 @@
+**English** | [Русский](conformance.ru.md)
+
 # R22 and BDB 3.0.1 Status
 
 The production target is Zigbee Core R22 (`05-3474-22`) with BDB 3.0.1
