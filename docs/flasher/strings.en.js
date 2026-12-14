@@ -459,6 +459,7 @@ export default {
   "sen.unavailable_button": "Prebuilt firmware unavailable",
   "sen.unsupported_html": "Web Serial API is required. Please use <strong>Chrome 89+</strong> or <strong>Edge 89+</strong> on desktop.",
   "sen.unsupported_title": "Browser Not Supported",
+  "sig.bad_full_manifest": "{file} is not the full manifest the signed one names",
   "sig.bad_sha256": "{file}: its SHA-256 is not the signed one",
   "sig.bad_signature": "the release manifest's signature does not verify",
   "sig.check_failed": "the check failed: {error}",

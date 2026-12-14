@@ -406,6 +406,7 @@ not boot; the release notes list the commands for that release.
 | `efr32mg24-nv-clear.gbl` (NCP, 0.1.3 on) | erases the NCP's NV window `0x08158000..0x08180000` (no application record): installed before the stock EmberZNet GBL on the way back |
 | `zrhp-ncp-cc2652p7-rf-bm-2652p4i-<version>.bin` / `.hex` (NCP, 0.1.7 on) | ZRHP NCP for the CC2652P7 radio (RF-star RF-BM-2652P4I) of HamGeek HMG-01 Plus, ZigStar UZG-01 v0.2+ and similar gateways, for the TI ROM bootloader: the full 704 KiB flash image from `0x0` (NV erased, CCFG at the end) and the Intel HEX (application + CCFG); not on this page ([flashing](../platform-guides/cc26x2.md#rf-bm-2652p4i-gateways-hamgeek-hmg-01-plus-zigstar-uzg-01)) |
 | `release-manifest.json` | machine-readable description (below) |
+| `release-manifest-full.json` (hub, 0.7.1 on) | the full description; `release-manifest.json` names it by its SHA-256 (below) |
 | `release-manifest.json.sig` | Ed25519 signature of the manifest's bytes with the release key (production releases) |
 | `image-signatures.json` | one signed statement per file, for the hub's updaters that take uploads (production releases) |
 | `SHA256SUMS` | SHA-256 of every asset |
@@ -527,6 +528,16 @@ recommended version is the newest signed stable release.
   }]
 }
 ```
+
+**Two manifests (zigbee-rs-hub from 0.7.1).** The hub's updaters read
+the signed `release-manifest.json` whole, and the classic ESP32's could not
+hold hub 0.7.0's 84 KB one. So a hub release keeps that one small (the
+release, each board's id, versions and app file; within 32 KiB) and puts
+everything above into `release-manifest-full.json`. The signed manifest
+names the full one in `extra_files` (role `full release manifest`, its size
+and SHA-256), so the signature covers it. The site build and this page
+read the boards from the full manifest after checking it against that
+entry; the statements cover the files of both.
 
 `flash` lists the parts the flasher writes, in order; their offsets must not
 overlap. `gecko_images` lists EFR32 GBL files (plain, unsigned GBL v3). A

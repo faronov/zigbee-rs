@@ -314,7 +314,19 @@
       if (file.key_id !== sig.key_id || !await crypto.subtle.verify({name: 'Ed25519'}, ed, unb64(file.signature), raw)) {
         return {ok: false, key: 'sig.bad_signature'};
       }
-      const m = JSON.parse(new TextDecoder().decode(raw));
+      let m = JSON.parse(new TextDecoder().decode(raw));
+      // A signed manifest that names the full one (zigbee-rs-hub from 0.7.1: the updaters read the signed one
+      // whole, so it keeps the app files and names the full one by its SHA-256): the boards' parts come from it.
+      const full = (m.extra_files || []).find((f) => f.role === 'full release manifest');
+      if (full) {
+        const fraw = await fetch(base + full.name, {cache: 'no-cache'}).then((r) => r.arrayBuffer());
+        if (fraw.byteLength !== full.size || hexOf(await crypto.subtle.digest('SHA-256', fraw)) !== full.sha256) {
+          return {ok: false, key: 'sig.bad_full_manifest', params: {file: full.name}};
+        }
+        const fm = JSON.parse(new TextDecoder().decode(fraw));
+        if (fm.tag !== m.tag) return {ok: false, key: 'sig.bad_full_manifest', params: {file: full.name}};
+        m = fm;
+      }
       signed = m.tag === release.tag && (m.boards || []).find((b) => b.id === board.id);
       if (!signed) return {ok: false, key: 'sig.not_listed'};
     }
