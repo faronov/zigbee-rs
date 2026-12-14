@@ -370,6 +370,8 @@ pub struct Ncp<const LOG_N: usize> {
     child_polls: PollLimiter,
     /// `EVT_ROUTE_RECORD` opt-in and global budget.
     route_records: RouteRecordLimiter,
+    /// A `FW_FINISH`/`FW_ACTIVATE` the platform carries out in steps.
+    fw_wait: Option<crate::firmware::FwWait>,
 }
 
 impl<const LOG_N: usize> Ncp<LOG_N> {
@@ -421,6 +423,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             tx_power: None,
             child_polls: PollLimiter::new(),
             route_records: RouteRecordLimiter::new(),
+            fw_wait: None,
         }
     }
 
@@ -457,6 +460,10 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         if self.tx_len != 0 {
             fold(self.tx_progress_us + TX_STALL_DISCARD_US);
         }
+        if self.fw_wait.is_some() {
+            // The next verification step is due now.
+            fold(0);
+        }
         next
     }
 
@@ -484,6 +491,14 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         log: &LogRing<LOG_N>,
     ) -> Option<PlatformRequest> {
         self.receive(now_us, transport, port, platform, log);
+        // One bounded step of a verification or activation under way.
+        crate::firmware::poll_fw(
+            &mut self.queues,
+            platform,
+            &mut self.fw_wait,
+            &mut self.pending_reset,
+            now_us,
+        );
         self.service_uart_switch(now_us, transport);
         self.flush_deferred();
         if self.host_ready() {
@@ -772,6 +787,11 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     // responses belong to the old one.
                     self.held_credits = [0; Endpoint::COUNT];
                     self.deferred.clear();
+                    // A verification under way goes on; its answer belongs
+                    // to the old session (a retried request gets it).
+                    if let Some(w) = self.fw_wait.as_mut() {
+                        w.orphan();
+                    }
                     let ready = ncp_ready(
                         cookie,
                         &self.identity,
@@ -816,6 +836,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                                 data_inflight: &mut self.data_inflight,
                                 key_export_locked: &mut self.key_export_locked,
                                 pending_reset: &mut self.pending_reset,
+                                fw_wait: &mut self.fw_wait,
                                 uart_switch: &mut self.uart_switch,
                                 pending_diag: &mut self.pending_diag,
                                 counters: &mut self.counters,
@@ -1817,6 +1838,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 platform,
                 port,
                 state.pending_reset,
+                state.fw_wait,
                 now_us,
             ),
             _ if crate::tables::is_tables_request(id) => crate::tables::dispatch_tables(
@@ -2802,6 +2824,7 @@ struct DispatchState<'s> {
     data_inflight: &'s mut usize,
     key_export_locked: &'s mut bool,
     pending_reset: &'s mut Option<(u8, u64)>,
+    fw_wait: &'s mut Option<crate::firmware::FwWait>,
     uart_switch: &'s mut Option<UartSwitch>,
     counters: &'s mut QueueCounters,
     identity: &'s NcpIdentity,
@@ -2950,6 +2973,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 tx_power: _,
                 child_polls: _,
                 route_records: _,
+                fw_wait: _,
             } = ncp;
         };
         let reason = match identity.reset_reason {
@@ -3002,6 +3026,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             addr_of_mut!((*slot).tx_power).write(None);
             addr_of_mut!((*slot).child_polls).write(PollLimiter::new());
             addr_of_mut!((*slot).route_records).write(RouteRecordLimiter::new());
+            addr_of_mut!((*slot).fw_wait).write(None);
             let ncp = &mut *slot;
             ncp.link.open(now_us, reason);
             ncp

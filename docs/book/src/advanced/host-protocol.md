@@ -2057,7 +2057,7 @@ These commands update the NCP's own firmware.
 
 | ID | Name | Request payload | Response after `status` | Map |
 |---|---|---|---|---|
-| `0x0801` | `FW_BEGIN` | `u32 image_size, u8 format (1 ESP app image + MCUboot TLVs, 2 MCUboot), [32] sha256, u32 version, u8 flags (bit0 allow downgrade, dev builds only)` | `u16 max_chunk, u8 slot` | E (`products/esp32-zigbee-ncp` A/B slots, signed policy, IDF rollback bootloader; host-tested, not yet on hardware) |
+| `0x0801` | `FW_BEGIN` | `u32 image_size, u8 format (1 ESP app image + MCUboot TLVs, 2 MCUboot), [32] sha256, u32 version, u8 flags (bit0 allow downgrade, dev builds only)` | `u16 max_chunk, u8 slot` | E (`products/esp32-zigbee-ncp` A/B slots, signed policy, application-driven rollback; on hardware on the ESP32-H2 boards) |
 | `0x0802` | `FW_WRITE` | `u32 offset, data[]` | `u32 next_offset` | E |
 | `0x0803` | `FW_FINISH` | — | `u8 verify_result` | E |
 | `0x0804` | `FW_ACTIVATE` | `u16 delay_ms` | — (then reboot) | E |
@@ -2074,6 +2074,30 @@ Rules:
 - **Verification.** `FW_FINISH` verifies the length, the SHA-256 and the
   product's signature policy. Unsigned images are `ACCESS_DENIED` unless the
   NCP is a development build.
+- **Long answers.** The NCP keeps servicing its link while it verifies or
+  activates: it acknowledges frames, sends keepalives and answers other
+  requests, and sends the `FW_FINISH` (or `FW_ACTIVATE`) response when the
+  work is done. The ESP32-H2 NCP from 0.1.10 hashes the transferred file,
+  the bytes the signature covers and the received ESP image while they
+  arrive, checks the signature at `FW_FINISH`, and reads the staged image
+  back in steps of 2 KiB, as many in one loop pass as fit about 16 ms.
+  For a 780 KB image, `FW_FINISH` takes about 2.6 s and `FW_ACTIVATE`
+  about 2.3 s (about 5 steps a pass, the longest pass 19 ms), and the link
+  stays quiet for at most one keepalive interval (500 ms). Older NCPs
+  verified in one step and did not service
+  the link meanwhile: about 3.4 s for `FW_FINISH` and 1.5 s for
+  `FW_ACTIVATE` on both ESP32-H2 boards, long enough for the host's link to
+  time out and resynchronise. A host gives `FW_FINISH` and `FW_ACTIVATE` a
+  timeout of a minute or more. A repeated `FW_FINISH` during the
+  verification takes over the answer. A new host session gets no answer
+  for the old one, and the work continues. `FW_ABORT` stops it, and so
+  does a new `FW_BEGIN`: the waiting request of the current session is
+  answered `INVALID_STATE`. A request of an earlier session is not
+  answered. Work that ends without a result is also answered
+  `INVALID_STATE`. What `FW_FINISH` verified is
+  what `FW_ACTIVATE` selects: the staged image must carry the digest the
+  signed bytes carry, and `FW_ACTIVATE` reads it back again before it
+  writes `otadata`.
 - **Activation and confirmation.** `FW_ACTIVATE` marks a **trial** boot.
   After the reboot, the new image must establish a session, resume the
   network (`NWK_INIT` succeeds) and receive `FW_CONFIRM` from the host

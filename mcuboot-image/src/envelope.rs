@@ -26,7 +26,9 @@
 
 use embedded_storage::nor_flash::{ErrorType, NorFlashError, NorFlashErrorKind, ReadNorFlash};
 
-use crate::image::{IMAGE_HEADER_LEN, ImageError, ImageHeader, KeySet, ValidImage, validate_by};
+use crate::image::{
+    IMAGE_HEADER_LEN, ImageError, ImageHeader, KeySet, ValidImage, validate_by, validate_by_digest,
+};
 
 /// Bytes of MCUboot header in front of the native image.
 pub const ENVELOPE_HEADER_LEN: usize = IMAGE_HEADER_LEN;
@@ -80,6 +82,57 @@ pub fn validate_envelope<F: ReadNorFlash>(
         return Err(ImageError::Malformed);
     }
     Ok(image)
+}
+
+/// [`validate_envelope`] for a caller that hashed the signed bytes itself
+/// while they arrived (`digest`: SHA-256 of the envelope header, the
+/// native image and the protected TLVs, exactly the bytes MCUboot signs):
+/// the TLVs in `trailer` are checked against `digest` and a trusted key;
+/// nothing of the native image is read. The caller owns the guarantee
+/// that the staged native image is the one it hashed (the ESP NCP checks
+/// the staged image's own appended SHA-256, which the signed bytes carry).
+pub fn validate_envelope_prehashed(
+    header: &[u8; ENVELOPE_HEADER_LEN],
+    trailer: &[u8],
+    digest: &[u8; 32],
+    keys: &KeySet,
+) -> Result<ValidImage, ImageError> {
+    let parsed = parse_envelope_header(header)?;
+    let total = (ENVELOPE_HEADER_LEN as u32)
+        .checked_add(parsed.img_size)
+        .and_then(|end| end.checked_add(u32::try_from(trailer.len()).ok()?))
+        .ok_or(ImageError::Malformed)?;
+    let mut view = View {
+        header,
+        payload: &mut NoPayload,
+        payload_at: 0,
+        img_size: parsed.img_size,
+        trailer,
+    };
+    let image = validate_by_digest(&mut view, 0, total, keys.iter(), Some(*digest))?;
+    if image.end != total {
+        return Err(ImageError::Malformed);
+    }
+    Ok(image)
+}
+
+/// The native image of a prehashed envelope: never read.
+struct NoPayload;
+
+impl ErrorType for NoPayload {
+    type Error = ViewError;
+}
+
+impl ReadNorFlash for NoPayload {
+    const READ_SIZE: usize = 1;
+
+    fn read(&mut self, _offset: u32, _bytes: &mut [u8]) -> Result<(), ViewError> {
+        Err(ViewError)
+    }
+
+    fn capacity(&self) -> usize {
+        0
+    }
 }
 
 /// The envelope as one contiguous image for [`validate_by`].

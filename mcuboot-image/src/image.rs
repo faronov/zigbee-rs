@@ -315,6 +315,19 @@ pub(crate) fn validate_by<'k, F: ReadNorFlash>(
     max_len: u32,
     keys: impl Iterator<Item = &'k TrustedKey> + Clone,
 ) -> Result<ValidImage, ImageError> {
+    validate_by_digest(flash, slot, max_len, keys, None)
+}
+
+/// [`validate_by`] with the image's SHA-256 (header, image and protected
+/// TLVs) already computed by the caller (`prehashed`): nothing of the image
+/// itself is read, only its header and TLVs.
+pub(crate) fn validate_by_digest<'k, F: ReadNorFlash>(
+    flash: &mut F,
+    slot: u32,
+    max_len: u32,
+    keys: impl Iterator<Item = &'k TrustedKey> + Clone,
+    prehashed: Option<[u8; 32]>,
+) -> Result<ValidImage, ImageError> {
     let header = ImageHeader::read(flash, slot)?.ok_or(ImageError::NoImage)?;
     if header.flags != 0 {
         return Err(ImageError::Unsupported);
@@ -345,7 +358,10 @@ pub(crate) fn validate_by<'k, F: ReadNorFlash>(
         }
     }
 
-    let digest = hash_range(flash, slot, hashed_len)?;
+    let digest = match prehashed {
+        Some(digest) => digest,
+        None => hash_range(flash, slot, hashed_len)?,
+    };
     let mut hash_ok = false;
     // The trusted key named by the last KEYHASH TLV; consumed by the next
     // signature TLV.

@@ -111,6 +111,19 @@ def ncp_release_with_host_install(tag, version, *, published):
     return tag, (m, assets, pre, published)
 
 
+def with_fw_update(rel):
+    """`rel` with an in-band update file (`fw_update`) for each of its boards."""
+    tag, (m, assets, pre, published) = rel
+    for board in m["boards"]:
+        data = b"\x3d\xb8\xf3\x96" + board["id"].encode()
+        name = f"zrhp-ncp-{board['id']}-fw-signed.bin"
+        board["fw_update"] = {"signed": True, "version_word": "0x00010009",
+                              "file": {"name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}}
+        assets[name] = data
+    assets["release-manifest.json"] = json.dumps(m).encode()
+    return tag, (m, assets, pre, published)
+
+
 def hub_release_with_lite(tag, version, *, published, web_install=False, improv=None):
     """A hub release with the HMG-01 Plus lite image: the full image at 0x0 after an erase (`usb_erase`); 0.5.0's
     manifest says `web_install: false` (from before erase-only installs)."""
@@ -297,6 +310,25 @@ class FlasherSiteTests(unittest.TestCase):
         # The page marks no file of it as written: only its Dongle Max flow writes site copies itself.
         page = (ROOT / "docs/flasher/index.html").read_text()
         self.assertIn("board.files.filter((f) => f.site && board.guided)", page)
+
+    def test_the_fw_update_file_a_host_installs_goes_onto_the_site(self):
+        # A hub without TLS installs the NCP's in-band update file through the browser: from the site.
+        rel = with_fw_update(ncp_release_with_host_install("ncp-v0.1.9", "0.1.9", published="2026-12-06T10:00:00Z"))
+        out, index = self.fetch([rel])
+        for board in index["products"][0]["releases"][0]["boards"]:
+            with self.subTest(board=board["id"]):
+                fw = board["fw_update"]
+                self.assertEqual(fw["site"], f"releases/ncp-v0.1.9/{fw['file']['name']}")
+                self.assertEqual(hashlib.sha256((out / fw["site"]).read_bytes()).hexdigest(), fw["file"]["sha256"])
+        SITE.cmd_check(mock.Mock(dir=str(out)))
+        fw = index["products"][0]["releases"][0]["boards"][1]["fw_update"]
+        (out / fw["site"]).write_bytes(b"tampered")
+        with self.assertRaisesRegex(SITE.SiteError, "SHA-256 mismatch"):
+            SITE.cmd_check(mock.Mock(dir=str(out)))
+        # A board no host installs keeps its fw_update off the site.
+        out, index = self.fetch([with_fw_update(release("ncp-v0.1.8", "0.1.8", published="2026-12-01T10:00:00Z"))])
+        self.assertNotIn("site", index["products"][0]["releases"][0]["boards"][0]["fw_update"])
+        SITE.cmd_check(mock.Mock(dir=str(out)))
 
     def test_the_matter_edition_is_its_own_labelled_entry(self):
         # zigbee-rs-hub's zrh-pr2-matter: another firmware than zrh-pr2, so never in its group; the page says

@@ -3,7 +3,7 @@
 
 use embedded_storage::nor_flash::{ErrorType, NorFlashError, NorFlashErrorKind, ReadNorFlash};
 
-use crate::envelope::{ENVELOPE_HEADER_LEN, validate_envelope};
+use crate::envelope::{ENVELOPE_HEADER_LEN, validate_envelope, validate_envelope_prehashed};
 use crate::image::{ImageError, ImageHeader, ImageVersion, KeySet, TrustedKey};
 
 const TEST_KEY: [u8; 64] = *include_bytes!("../tests/vectors/test-key.xy");
@@ -82,6 +82,66 @@ fn envelopes_verify() {
         check(ENV_V1_PROTECTED, TEST_KEY),
         Ok(ImageVersion::new(1, 2, 3, 4))
     );
+}
+
+/// SHA-256 of what an envelope's signature covers: header, native image,
+/// protected TLVs.
+fn signed_digest(envelope: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let header = ImageHeader::parse(envelope[..ENVELOPE_HEADER_LEN].try_into().unwrap()).unwrap();
+    let end = ENVELOPE_HEADER_LEN + header.img_size as usize + header.protect_tlv_size as usize;
+    Sha256::digest(&envelope[..end]).into()
+}
+
+/// A digest computed while the envelope arrived verifies as the read-back
+/// one does, and every tampering the read-back check finds changes it.
+#[test]
+fn prehashed_envelopes_verify_and_tampering_is_detected() {
+    for (envelope, version) in [
+        (ENV_V2, ImageVersion::new(2, 0, 0, 0)),
+        (ENV_V1_PROTECTED, ImageVersion::new(1, 2, 3, 4)),
+    ] {
+        let (header, payload, trailer) = split(envelope);
+        let digest = signed_digest(envelope);
+        let valid =
+            validate_envelope_prehashed(&header, &trailer, &digest, &keys(TEST_KEY)).unwrap();
+        assert_eq!((valid.header.version, valid.digest), (version, digest));
+        // An untrusted key.
+        assert_eq!(
+            validate_envelope_prehashed(&header, &trailer, &digest, &keys(KEY_B)),
+            Err(ImageError::BadSignature)
+        );
+        // A native-image byte: another digest.
+        let mut bad = envelope.to_vec();
+        bad[ENVELOPE_HEADER_LEN + 1234] ^= 1;
+        assert_eq!(
+            validate_envelope_prehashed(&header, &trailer, &signed_digest(&bad), &keys(TEST_KEY)),
+            Err(ImageError::HashMismatch)
+        );
+        // The header (the version) under the true digest.
+        let mut bad_header = header;
+        bad_header[20] ^= 1;
+        let mut flash = Bytes {
+            data: payload.clone(),
+        };
+        assert_eq!(
+            validate_envelope(&bad_header, &trailer, &mut flash, 0, &keys(TEST_KEY)),
+            Err(ImageError::HashMismatch)
+        );
+        // The last signature byte.
+        let mut bad_trailer = trailer.clone();
+        *bad_trailer.last_mut().unwrap() ^= 1;
+        assert!(
+            validate_envelope_prehashed(&header, &bad_trailer, &digest, &keys(TEST_KEY)).is_err()
+        );
+        // Bytes after the TLV area.
+        let mut long = trailer.clone();
+        long.push(0);
+        assert_eq!(
+            validate_envelope_prehashed(&header, &long, &digest, &keys(TEST_KEY)),
+            Err(ImageError::Malformed)
+        );
+    }
 }
 
 #[test]

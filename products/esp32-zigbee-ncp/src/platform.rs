@@ -37,7 +37,9 @@
 //! (no secure boot), so UART/ROM-bootloader flashing bypasses it.
 
 use esp32_zigbee_devkit_product::ota::{BootCheck, BootCheckError, OtaFlash};
-use ncp_coordinator_app::platform::{FwBegin, FwImage, FwSlot, NcpPlatform, PlatformError};
+use ncp_coordinator_app::platform::{
+    FwBegin, FwImage, FwProgress, FwSlot, FwStep, NcpPlatform, PlatformError,
+};
 use zigbee_runtime::settings_journal::SettingsStore;
 
 use crate::fw::{self, FwPolicy, FwUpdate};
@@ -326,12 +328,21 @@ impl<F: OtaFlash, S: SettingsStore> NcpPlatform for Platform<F, S> {
         self.fw()?.write(offset, data)
     }
 
-    fn fw_finish(&mut self) -> Result<u8, PlatformError> {
+    fn fw_finish(&mut self) -> Result<FwProgress<u8>, PlatformError> {
         self.fw()?.finish()
     }
 
-    fn fw_activate(&mut self) -> Result<(), PlatformError> {
+    fn fw_activate(&mut self) -> Result<FwProgress<()>, PlatformError> {
         self.fw()?.activate()
+    }
+
+    fn fw_step(&mut self) -> FwStep {
+        match self.fw.as_mut() {
+            Some(fw) if fw.busy() => fw
+                .step_for(fw::PASS_BUDGET_US)
+                .map_or(FwStep::Working, FwStep::Done),
+            _ => FwStep::Idle,
+        }
     }
 
     fn fw_confirm(&mut self) -> Result<(), PlatformError> {
@@ -474,13 +485,22 @@ pub fn boot(running_version: u32, now_ms: u64) -> (EspPlatform, BootOutcome) {
     if let Some(reason) = FW_DISABLED {
         return Platform::boot_without_fw(crate::stores::identity_store(), reason);
     }
-    Platform::boot(
+    let (mut platform, outcome) = Platform::boot(
         crate::fw_flash::NcpOtaFlash::new(),
         crate::stores::identity_store(),
         product_policy(running_version),
         TRIAL_WINDOW_MS,
         now_ms,
-    )
+    );
+    if let Some(fw) = platform.fw_mut() {
+        // The verification's timings in the NCP log.
+        fw.set_clock(|| {
+            esp_hal::time::Instant::now()
+                .duration_since_epoch()
+                .as_micros()
+        });
+    }
+    (platform, outcome)
 }
 
 #[cfg(test)]

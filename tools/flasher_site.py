@@ -104,7 +104,10 @@ DONGLE_MAX_LAYOUT = "sonoff-dongle-m-stock"
 DONGLE_MAX_PARTS = {"app": 0x660000, "otadata_ota1": 0x5D000}
 # Per `host_install`, the parts that host downloads from this site
 # (zigbee-rs-hub's web UI: `releases/<tag>/<app>`, Settings › Zigbee radio
-# firmware).
+# firmware). Such a board's in-band update file (`fw_update.file`, ZRHP
+# `FW_*`) goes onto the site too, with its statement (`fw_update.site`,
+# `statement`, `statement_signature`): the hub's web UI hands it to a hub
+# without TLS.
 HOST_INSTALL_PARTS = {"zigbee-rs-hub": ("app",)}
 ROOT = Path(__file__).resolve().parent.parent
 # The release keys (slot 0 current, slot 1 next), as in faronov/zigbee-rs-hub keys/.
@@ -629,13 +632,23 @@ def cmd_fetch(args: argparse.Namespace) -> None:
                     entry["statement_signature"] = stmt["signature"]
                 files.append(entry)
             fw = board.get("fw_update")
+            fw_entry = fw and {**fw, "download": downloads.get(fw["file"]["name"])}
+            if fw_entry and host_parts(board):
+                # The host also installs it over the NCP's own link (ZRHP `FW_*`): a hub without TLS gets it
+                # through the browser, from the site, with its statement.
+                copy_image(release, fw["file"], directory)
+                fw_entry["site"] = f"releases/{tag}/{fw['file']['name']}"
+                stmt = statements.get((board["id"], "fw_update"))
+                if stmt is not None:
+                    fw_entry["statement"] = stmt["statement"]
+                    fw_entry["statement_signature"] = stmt["signature"]
             boards.append({
                 **{k: v for k, v in board.items() if k not in ("files", "fw_update")},
                 "web_install": web_install(board),
                 "erase_only": erase_only(board),
                 "guided": "dongle-max" if guided else None,
                 "files": files,
-                "fw_update": fw and {**fw, "download": downloads.get(fw["file"]["name"])},
+                "fw_update": fw_entry,
                 "manifests": manifests,
                 "passport": passports.get(board["id"]),
             })
@@ -706,6 +719,15 @@ def cmd_check(args: argparse.Namespace) -> None:
                         raise SiteError(f"{where}: {f['name']} is not the release's {role}")
                     if hashlib.sha256((root / f["site"]).read_bytes()).hexdigest() != f["sha256"]:
                         raise SiteError(f"{where}: {f['name']} SHA-256 mismatch")
+                fw = board.get("fw_update")
+                if host and fw:
+                    # The in-band update file a host installs: on the site as the release has it.
+                    if fw.get("site") != f"releases/{release['tag']}/{fw['file']['name']}":
+                        raise SiteError(f"{where}: fw_update not on the site for its host")
+                    if hashlib.sha256((root / fw["site"]).read_bytes()).hexdigest() != fw["file"]["sha256"]:
+                        raise SiteError(f"{where}: {fw['file']['name']} SHA-256 mismatch")
+                elif fw and fw.get("site"):
+                    raise SiteError(f"{where}: fw_update on the site without a host that installs it")
                 guided += dongle
                 hosted += bool(host)
                 if board.get("web_install") is False:
