@@ -2081,9 +2081,10 @@ Rules:
   the bytes the signature covers and the received ESP image while they
   arrive, checks the signature at `FW_FINISH`, and reads the staged image
   back in steps of 2 KiB, as many in one loop pass as fit about 16 ms.
-  With one step per pass, both answers took about 6 s for a 780 KB image,
-  and the link stayed quiet for at most one keepalive interval (500 ms).
-  Older NCPs verified in one step and did not service
+  For a 780 KB image, `FW_FINISH` takes about 2.6 s and `FW_ACTIVATE`
+  about 2.3 s (about 5 steps a pass, the longest pass 19 ms), and the link
+  stays quiet for at most one keepalive interval (500 ms). Older NCPs
+  verified in one step and did not service
   the link meanwhile: about 3.4 s for `FW_FINISH` and 1.5 s for
   `FW_ACTIVATE` on both ESP32-H2 boards, long enough for the host's link to
   time out and resynchronise. A host gives `FW_FINISH` and `FW_ACTIVATE` a
