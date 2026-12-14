@@ -1,5 +1,5 @@
 [English](host-protocol.md) | **Русский**
-<!-- source: host-protocol.md sha256:e91814893d2c -->
+<!-- source: host-protocol.md sha256:2ca70cef05e1 -->
 
 > Сокращённый перевод; нормативный текст — английская версия: [host-protocol.md](host-protocol.md).
 
@@ -554,7 +554,7 @@ FIRMWARE `0x08xx` → 4 `BULK`; LOG `0x09xx` → 5 `LOG`; эксперимент
 | `0x0109` | `NWK_CONCENTRATOR` | Режим many-to-one концентратора |
 | `0x010A` | `NWK_ACTIVE_SCAN` | Активное сканирование (синхронно) |
 | `0x010B` | `NWK_ADD_ENDPOINT` | Endpoint хоста в ZDO (до 8) |
-| `0x010C` | `NWK_SET_MANUFACTURER_CODE` | Код производителя |
+| `0x010C` | `NWK_SET_MANUFACTURER_CODE` | Код производителя в node descriptor NCP (ответ на `Node_Desc_req`); не сохраняется, после сброса NCP — код образа (`0x0000`) |
 | `0x010D` | `NWK_GROUP_MEMBERSHIP` | Группы APS endpoint’ов NCP |
 | `0x010E` | `NWK_REMOVE_DEVICE` | Удалить устройство |
 | `0x0180` | `EVT_NETWORK_STATE` | Состояние сети |

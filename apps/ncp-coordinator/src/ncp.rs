@@ -14,7 +14,7 @@
 //! |---|---|
 //! | SYSTEM | `SYS_NEGOTIATE`, `SYS_GET_INFO`, `SYS_RESET`, `SYS_GET_STATUS`, `SYS_SET_CONFIG`/`SYS_GET_CONFIG` (`log_level`, `child_poll_interval_ms`, `tc_require_key_exchange`, `concentrator`), `SYS_ECHO`, `SYS_SET_UART` |
 //! | DIAG | `DIAG_GET_COUNTERS`/`DIAG_RESET_COUNTERS` (link and queue groups) |
-//! | NETWORK | `NWK_INIT`, `NWK_FORM` (NCP-chosen identity), `NWK_LEAVE_RESET`, `NWK_GET_INFO`, `NWK_PERMIT_JOIN` (NCP or all routers; flags bit1 install codes only), `NWK_ADD_ENDPOINT`, `NWK_CONCENTRATOR` ([`crate::concentrator`]); `EVT_DEVICE_JOINED`, `EVT_DEVICE_AUTHORIZED`, `EVT_DEVICE_LEFT`, `EVT_CHILD_POLL` (host opt-in, [`crate::child_poll`]) |
+//! | NETWORK | `NWK_INIT`, `NWK_FORM` (NCP-chosen identity), `NWK_LEAVE_RESET`, `NWK_GET_INFO`, `NWK_PERMIT_JOIN` (NCP or all routers; flags bit1 install codes only), `NWK_ADD_ENDPOINT`, `NWK_SET_MANUFACTURER_CODE`, `NWK_CONCENTRATOR` ([`crate::concentrator`]); `EVT_DEVICE_JOINED`, `EVT_DEVICE_AUTHORIZED`, `EVT_DEVICE_LEFT`, `EVT_CHILD_POLL` (host opt-in, [`crate::child_poll`]) |
 //! | DATA | `APS_DATA_REQUEST` → `EVT_APS_DATA_CONFIRM` (after the APS ACK outcome with `ack_request`); `EVT_APS_DATA_INDICATION` |
 //! | SECURITY | `SEC_GET_NETWORK_KEY`, `SEC_GET_FRAME_COUNTERS`, `SEC_ADD_INSTALL_CODE`, `SEC_ADD_LINK_KEY`, `SEC_DERIVE_EZSP_KEY`, `SEC_LOCK_KEY_EXPORT`, `SEC_SET_INSTALL_KEY`; `EVT_FC_CHECKPOINT` |
 //! | LOG | `LOG_CONFIG`; `EVT_LOG_RECORD`, `EVT_LOG_DROPPED` |
@@ -33,7 +33,7 @@ use zigbee_zrhp::msg::network::{
     EvtEnergyScanResult, EvtNetworkState, EvtPermitJoinState, EvtRouteRecord, EvtScanProgress,
     NwkActiveScan, NwkActiveScanRsp, NwkAddEndpoint, NwkChangeChannel, NwkEnergyScan, NwkForm,
     NwkGetInfoRsp, NwkGroupMembership, NwkInit, NwkInitRsp, NwkLeaveReset, NwkPermitJoin,
-    NwkSetTxPower, NwkSetTxPowerRsp, leave_reset_flags, permit_join_flags,
+    NwkSetManufacturerCode, NwkSetTxPower, NwkSetTxPowerRsp, leave_reset_flags, permit_join_flags,
 };
 use zigbee_zrhp::msg::security::{
     EvtFcCheckpoint, SecAddInstallCode, SecAddInstallCodeRsp, SecAddLinkKey, SecDeriveEzspKey,
@@ -1518,6 +1518,10 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     None => Status::InvalidParameter,
                 };
                 status_only(queues, status);
+            }
+            ids::NWK_SET_MANUFACTURER_CODE => {
+                let request = decode!(NwkSetManufacturerCode);
+                status_only(queues, op_status(port.set_manufacturer_code(request.code)));
             }
             ids::NWK_CHANGE_CHANNEL => {
                 let request = decode!(NwkChangeChannel);

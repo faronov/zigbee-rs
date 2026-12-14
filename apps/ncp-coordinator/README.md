@@ -228,7 +228,9 @@ drop-counting stores (no leak, no double drop).
   (flags bit1 keeps host endpoints; a new network can be formed or restored
   in the same session), `NWK_GET_INFO`, `NWK_PERMIT_JOIN` (flags bit1:
   install codes only while this window is open, capability bit 27),
-  `NWK_ADD_ENDPOINT`, `NWK_GROUP_MEMBERSHIP`, `NWK_CHANGE_CHANNEL` (while
+  `NWK_ADD_ENDPOINT`, `NWK_SET_MANUFACTURER_CODE` (the manufacturer code
+  of the NCP's node descriptor, volatile: the host sets it again after an
+  NCP reset), `NWK_GROUP_MEMBERSHIP`, `NWK_CHANGE_CHANNEL` (while
   the network runs; answered after the channel-change broadcast),
   `NWK_ENERGY_SCAN` (→ `EVT_ENERGY_SCAN_RESULT`) and `NWK_ACTIVE_SCAN` (on
   platforms whose radio supports them), `NWK_SET_TX_POWER` (the product's
@@ -293,8 +295,8 @@ before `NWK_INIT`), restore commit marker (a power cut during
 partly written; the host repeats the restore), `table_epoch` as a persisted
 counter (it is a CRC of the stored network identity, so restoring the same
 network keeps the epoch), `src_ep` validation, `EVT_ADDRESS_CHANGED`,
-`NWK_REMOVE_DEVICE`, `NWK_SET_MANUFACTURER_CODE`, `SEC_GET_LINK_KEY`,
-`SEC_REMOVE_LINK_KEY`, `SEC_SET_TC_POLICY` and `SEC_ROTATE_NETWORK_KEY`
+`NWK_REMOVE_DEVICE`, `SEC_GET_LINK_KEY`, `SEC_REMOVE_LINK_KEY`,
+`SEC_SET_TC_POLICY` and `SEC_ROTATE_NETWORK_KEY`
 (answered `UNSUPPORTED_COMMAND`).
 
 ## Hardware status

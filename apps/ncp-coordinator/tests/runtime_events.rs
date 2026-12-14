@@ -52,7 +52,7 @@ use zigbee_zrhp::msg::diag::{
 };
 use zigbee_zrhp::msg::network::{
     AckFramePending, EvtChildPoll, EvtDeviceJoined, EvtPermitJoinState, EvtRouteRecord,
-    NwkAddEndpoint, NwkConcentrator, NwkLeaveReset, NwkPermitJoin,
+    NwkAddEndpoint, NwkConcentrator, NwkLeaveReset, NwkPermitJoin, NwkSetManufacturerCode,
 };
 use zigbee_zrhp::msg::security::SecSetInstallKey;
 use zigbee_zrhp::msg::system::{
@@ -1330,6 +1330,49 @@ fn host_endpoints_are_registered_with_the_zdo_server_and_cleared() {
     session.exchange(&mut port);
     assert_eq!(session.host.status(clear), Status::Success.to_u8());
     assert!(zdo_endpoints(&port).is_empty());
+}
+
+fn manufacturer_code<A: TcApp>(port: &TcPort<A>) -> u16 {
+    port.app()
+        .device()
+        .bdb()
+        .zdo()
+        .node_descriptor()
+        .manufacturer_code
+}
+
+/// `NWK_SET_MANUFACTURER_CODE` sets the code the NCP's ZDO server answers
+/// a `Node_Desc_req` with (LUMI devices check it while they join); it is
+/// volatile and survives `NWK_LEAVE_RESET`.
+#[test]
+fn the_manufacturer_code_is_the_node_descriptor_s() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let mut session = Session::negotiated(&mut port);
+    assert_eq!(manufacturer_code(&port), 0x0000, "the image's");
+
+    let lumi = session
+        .host
+        .request(&NwkSetManufacturerCode { code: 0x115F });
+    session.exchange(&mut port);
+    assert_eq!(session.host.status(lumi), Status::Success.to_u8());
+    assert_eq!(manufacturer_code(&port), 0x115F);
+    let descriptor = *port.app().device().bdb().zdo().node_descriptor();
+    let mut wire = [0u8; 13];
+    descriptor.serialize(&mut wire).unwrap();
+    assert_eq!(wire[3..5], [0x5F, 0x11], "Node_Desc_rsp carries it");
+
+    let keep = session.host.request(&NwkLeaveReset { flags: 0x02 });
+    session.exchange(&mut port);
+    assert_eq!(session.host.status(keep), Status::Success.to_u8());
+    assert_eq!(manufacturer_code(&port), 0x115F);
+
+    let back = session
+        .host
+        .request(&NwkSetManufacturerCode { code: 0x0000 });
+    session.exchange(&mut port);
+    assert_eq!(session.host.status(back), Status::Success.to_u8());
+    assert_eq!(manufacturer_code(&port), 0x0000);
 }
 
 #[test]
