@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use ncp_coordinator_app::platform::{
-    FwBegin, FwDone, FwImage, FwProgress, FwSlot, NcpPlatform, PlatformError, StackUsage,
+    FwBegin, FwDone, FwImage, FwProgress, FwSlot, FwStep, NcpPlatform, PlatformError, StackUsage,
     slot_state,
 };
 use ncp_coordinator_app::port::CoordinatorPort;
@@ -290,6 +290,8 @@ impl NcpPlatform for FakePlatform {
         self.image = Some(*image);
         self.staged.clear();
         self.finished = false;
+        // A new transaction ends a verification under way.
+        self.fw_working = None;
         // The product engine's chunk (1 KiB) exceeds a frame.
         Ok(FwBegin {
             max_chunk: 1024,
@@ -332,21 +334,23 @@ impl NcpPlatform for FakePlatform {
         self.activated = true;
         Ok(FwProgress::Done(()))
     }
-    fn fw_step(&mut self) -> Option<FwDone> {
-        let (activation, left) = self.fw_working.as_mut()?;
+    fn fw_step(&mut self) -> FwStep {
+        let Some((activation, left)) = self.fw_working.as_mut() else {
+            return FwStep::Idle;
+        };
         self.fw_stepped += 1;
         *left -= 1;
         if *left > 0 {
-            return None;
+            return FwStep::Working;
         }
         let activation = *activation;
         self.fw_working = None;
         if activation {
             self.activated = true;
-            Some(FwDone::Activate(Ok(())))
+            FwStep::Done(FwDone::Activate(Ok(())))
         } else {
             self.finished = true;
-            Some(FwDone::Finish(Ok(0)))
+            FwStep::Done(FwDone::Finish(Ok(0)))
         }
     }
     fn fw_confirm(&mut self) -> Result<(), PlatformError> {
@@ -1231,6 +1235,87 @@ fn stepped_verification_keeps_the_link_answering() {
     assert_eq!(host.response(finish).status(), Status::InvalidState.to_u8());
     assert_eq!(host.response(abort).status(), 0);
     assert!(!platform.finished && platform.fw_working.is_none());
+    assert_ne!(ncp.next_deadline(), Some(0), "no step owed after FW_ABORT");
+
+    // A new FW_BEGIN while it verifies: the verification ends with it, its
+    // request is refused, and the loop stops polling for steps.
+    let begin = stage(&mut host);
+    exchange!();
+    host.response(begin);
+    let mut offset = 0;
+    for chunk in image.chunks(512) {
+        let write = host.request(&FwWrite {
+            offset,
+            data: Rest(chunk),
+        });
+        exchange!();
+        offset = host.response(write).body::<FwWriteRsp>().next_offset;
+    }
+    let finish = host.request_raw(ids::FW_FINISH, &[]);
+    exchange!();
+    assert_eq!(host.responses(finish), 0);
+    let again = stage(&mut host);
+    exchange!();
+    assert_eq!(host.response(finish).status(), Status::InvalidState.to_u8());
+    assert_eq!(host.response(again).status(), 0);
+    assert_eq!(platform.fw_working, None);
+    assert_ne!(ncp.next_deadline(), Some(0), "no step owed after FW_BEGIN");
+
+    // The product drops the work itself (a failed step without an answer):
+    // the owed request is refused once, nothing more is polled.
+    let mut offset = 0;
+    for chunk in image.chunks(512) {
+        let write = host.request(&FwWrite {
+            offset,
+            data: Rest(chunk),
+        });
+        exchange!();
+        offset = host.response(write).body::<FwWriteRsp>().next_offset;
+    }
+    let finish = host.request_raw(ids::FW_FINISH, &[]);
+    exchange!();
+    assert_eq!(host.responses(finish), 0);
+    platform.fw_working = None;
+    exchange!();
+    assert_eq!(host.response(finish).status(), Status::InvalidState.to_u8());
+    assert_ne!(ncp.next_deadline(), Some(0), "no step owed once idle");
+    exchange!();
+    assert_eq!(host.responses(finish), 0, "answered once");
+
+    // A new host session while it verifies: the old session's FW_FINISH is
+    // owed nothing, and FW_ABORT of the new one answers only itself.
+    let begin = stage(&mut host);
+    exchange!();
+    host.response(begin);
+    let mut offset = 0;
+    for chunk in image.chunks(512) {
+        let write = host.request(&FwWrite {
+            offset,
+            data: Rest(chunk),
+        });
+        exchange!();
+        offset = host.response(write).body::<FwWriteRsp>().next_offset;
+    }
+    let finish = host.request_raw(ids::FW_FINISH, &[]);
+    exchange!();
+    assert!(platform.fw_working.is_some());
+    host = Host::new(now);
+    exchange!();
+    let negotiate = host.request(&SysNegotiateReq {
+        major_min: 1,
+        major_max: 1,
+        host_caps: 0,
+        name: Bytes8(b"surface"),
+    });
+    exchange!();
+    host.response(negotiate);
+    let abort = host.request_raw(ids::FW_ABORT, &[]);
+    exchange!();
+    // Its TID may be the old FW_FINISH's: one response to it, none other.
+    assert_eq!(host.responses(abort), 1);
+    assert_eq!(host.responses(finish), usize::from(finish == abort));
+    assert_eq!(host.response(abort).status(), 0);
+    assert_eq!(platform.fw_working, None);
 }
 
 #[test]

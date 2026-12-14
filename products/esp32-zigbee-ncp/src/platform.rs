@@ -38,7 +38,7 @@
 
 use esp32_zigbee_devkit_product::ota::{BootCheck, BootCheckError, OtaFlash};
 use ncp_coordinator_app::platform::{
-    FwBegin, FwDone, FwImage, FwProgress, FwSlot, NcpPlatform, PlatformError,
+    FwBegin, FwImage, FwProgress, FwSlot, FwStep, NcpPlatform, PlatformError,
 };
 use zigbee_runtime::settings_journal::SettingsStore;
 
@@ -336,8 +336,13 @@ impl<F: OtaFlash, S: SettingsStore> NcpPlatform for Platform<F, S> {
         self.fw()?.activate()
     }
 
-    fn fw_step(&mut self) -> Option<FwDone> {
-        self.fw.as_mut()?.step()
+    fn fw_step(&mut self) -> FwStep {
+        match self.fw.as_mut() {
+            Some(fw) if fw.busy() => fw
+                .step_for(fw::PASS_BUDGET_US)
+                .map_or(FwStep::Working, FwStep::Done),
+            _ => FwStep::Idle,
+        }
     }
 
     fn fw_confirm(&mut self) -> Result<(), PlatformError> {

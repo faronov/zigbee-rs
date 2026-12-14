@@ -35,8 +35,9 @@
 //! file, the SHA-256 the envelope's signature covers, the SHA-256 of the
 //! ESP image as received), and the read-back of the staged image runs in
 //! bounded steps ([`FwUpdate::step`], [`STEP_BYTES`] of flash a step) from
-//! the NCP loop; `FW_FINISH` is answered when the last step completed
-//! ([`FwProgress::Working`]).
+//! the NCP loop, as many in one loop pass as fit [`PASS_BUDGET_US`]
+//! ([`FwUpdate::step_for`]); `FW_FINISH` is answered when the last step
+//! completed ([`FwProgress::Working`]).
 //!
 //! Length, then the SHA-256 of the transferred file, then the signature
 //! policy ([`FwPolicy`]) on the signed bytes as received, then the staged
@@ -104,6 +105,14 @@ pub const MAX_CHUNK: u16 = 1024;
 /// once per NCP loop pass): small enough for the host link's
 /// acknowledgements to keep their timing.
 pub const STEP_BYTES: u32 = 2048;
+/// Time one NCP loop pass spends on steps ([`FwUpdate::step_for`]): a few
+/// steps a pass rather than one, so that the passes' own time does not
+/// dominate the verification, while the host link still goes no longer
+/// than this (and one step) unserviced.
+pub const PASS_BUDGET_US: u32 = 16_000;
+/// Steps in one pass at most, whatever the clock reads (an engine without
+/// a clock would otherwise take them all in one pass).
+pub const PASS_MAX_STEPS: u32 = 16;
 /// RAM kept for an envelope's TLVs (as the devkit's `signed-ota`).
 pub const TRAILER_CAPACITY: usize = esp32_zigbee_devkit_product::signed_ota::TRAILER_CAPACITY;
 /// `FW_BEGIN.format` of an ESP application image, optionally in a signed
@@ -415,6 +424,11 @@ pub struct FwTiming {
     pub steps: u32,
     /// The longest step (µs).
     pub longest_step_us: u32,
+    /// NCP loop passes that took steps ([`FwUpdate::step_for`]).
+    pub passes: u32,
+    /// The longest of them (µs): the longest the host link went
+    /// unserviced for the verification.
+    pub longest_pass_us: u32,
     /// `FW_FINISH` (or `FW_ACTIVATE`) until its last step (µs).
     pub total_us: u32,
     /// The signature check (µs).
@@ -925,6 +939,32 @@ impl<F: OtaFlash> FwUpdate<F> {
         }
     }
 
+    /// A `FW_FINISH` or `FW_ACTIVATE` is under way ([`Self::step`]).
+    pub fn busy(&self) -> bool {
+        matches!(self.stage, Stage::Verifying | Stage::Activating)
+    }
+
+    /// The steps of one NCP loop pass: at least one, then more while
+    /// `budget_us` lasts (at most [`PASS_MAX_STEPS`]); `Some` when the work
+    /// completed.
+    pub fn step_for(&mut self, budget_us: u32) -> Option<FwDone> {
+        let t0 = (self.clock)();
+        let mut done = None;
+        for _ in 0..PASS_MAX_STEPS {
+            done = self.step();
+            if done.is_some()
+                || !self.busy()
+                || (self.clock)().saturating_sub(t0) >= u64::from(budget_us)
+            {
+                break;
+            }
+        }
+        let took = (self.clock)().saturating_sub(t0) as u32;
+        self.timing.passes += 1;
+        self.timing.longest_pass_us = self.timing.longest_pass_us.max(took);
+        done
+    }
+
     /// One bounded step of a `FW_FINISH` or `FW_ACTIVATE` under way:
     /// [`STEP_BYTES`] of the staged image read back and hashed; `Some`
     /// when it completed.
@@ -988,11 +1028,13 @@ impl<F: OtaFlash> FwUpdate<F> {
         self.staged_digest = digest;
         self.stage = Stage::Verified;
         log::info!(
-            "[FW] slot {} verified in {} ms ({} steps, longest {} us, signature {} us)",
+            "[FW] slot {} verified in {} ms ({} steps in {} passes, longest step {} us, pass {} us, signature {} us)",
             self.target,
             self.timing.total_us / 1000,
             self.timing.steps,
+            self.timing.passes,
             self.timing.longest_step_us,
+            self.timing.longest_pass_us,
             self.timing.signature_us
         );
         Ok(())
@@ -1137,10 +1179,12 @@ impl<F: OtaFlash> FwUpdate<F> {
             return Err(PlatformError::Storage);
         }
         log::info!(
-            "[FW] slot {} selected for a trial boot (otadata seq {}; checked again in {} ms)",
+            "[FW] slot {} selected for a trial boot (otadata seq {}; checked again in {} ms, {} passes, longest {} us)",
             self.target,
             activation.entry.seq,
-            self.timing.total_us / 1000
+            self.timing.total_us / 1000,
+            self.timing.passes,
+            self.timing.longest_pass_us
         );
         Ok(())
     }

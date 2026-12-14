@@ -83,6 +83,17 @@ pub enum FwDone {
     Activate(Result<(), PlatformError>),
 }
 
+/// What [`NcpPlatform::fw_step`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FwStep {
+    /// Nothing runs (none started, or it ended: aborted, a new `FW_BEGIN`).
+    Idle,
+    /// A step was taken; more follow.
+    Working,
+    /// The last step: the work completed.
+    Done(FwDone),
+}
+
 /// `FwSlot::state` values.
 pub mod slot_state {
     pub const EMPTY: u8 = 0;
@@ -119,10 +130,11 @@ pub trait NcpPlatform {
     }
     /// One bounded step of a `FW_FINISH` or `FW_ACTIVATE` that answered
     /// [`FwProgress::Working`] (called once per pass of the NCP loop, the
-    /// host link serviced between steps): `Some` when it completed, `None`
-    /// while it continues or when nothing runs. `FW_ABORT` stops it.
-    fn fw_step(&mut self) -> Option<FwDone> {
-        None
+    /// host link serviced between steps): [`FwStep::Done`] when it
+    /// completed, [`FwStep::Idle`] when nothing runs (an owed answer is then
+    /// dropped). `FW_ABORT` and `FW_BEGIN` stop it.
+    fn fw_step(&mut self) -> FwStep {
+        FwStep::Idle
     }
     /// Confirm the running trial image (no-op when it is already confirmed).
     fn fw_confirm(&mut self) -> Result<(), PlatformError> {

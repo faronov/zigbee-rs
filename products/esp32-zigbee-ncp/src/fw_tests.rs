@@ -772,6 +772,58 @@ fn verification_runs_in_bounded_steps() {
     assert_eq!(fw.activate(), Ok(FwProgress::Done(())));
 }
 
+/// One NCP loop pass takes steps while its time budget lasts: with a clock
+/// advancing 1 ms a reading, a 5 ms budget takes a few steps a pass; without
+/// a clock (every step "free") a pass stops at [`PASS_MAX_STEPS`]. Either
+/// way the result is the one-step-a-pass result.
+#[test]
+fn a_pass_takes_steps_within_its_budget() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    fn ticking() -> u64 {
+        NOW.fetch_add(1_000, Ordering::Relaxed)
+    }
+    let (image, file) = signed_newer();
+    let minimum = image.len() as u32 / STEP_BYTES;
+    for (clock, budget) in [
+        (Some(ticking as fn() -> u64), 5_000),
+        (None, PASS_BUDGET_US),
+    ] {
+        let flash = MockFlash::new();
+        let mut fw = engine(&flash, false);
+        if let Some(clock) = clock {
+            fw.set_clock(clock);
+        }
+        fw.begin(&request(&file, NEWER, 0)).unwrap();
+        send(&mut fw, &file, MAX_CHUNK as usize).unwrap();
+        assert_eq!(fw.finish(), Ok(FwProgress::Working));
+        let mut passes = 0;
+        let done = loop {
+            passes += 1;
+            let before = fw.timing().steps;
+            let done = fw.step_for(budget);
+            let took = fw.timing().steps - before;
+            assert!(
+                (1..=PASS_MAX_STEPS).contains(&took),
+                "{took} steps in a pass"
+            );
+            if clock.is_some() && done.is_none() {
+                // Clock readings 1 ms apart: the budget ends the pass.
+                assert!(took <= 5, "{took} steps in a 5 ms pass");
+            }
+            if let Some(done) = done {
+                break done;
+            }
+        };
+        assert_eq!(done, FwDone::Finish(Ok(0)));
+        assert!(fw.timing().steps >= minimum);
+        assert_eq!(fw.timing().passes, passes);
+        assert!(passes < fw.timing().steps, "several steps a pass");
+        assert!(!fw.busy());
+        assert_eq!(fw.step_for(budget), None, "nothing runs");
+    }
+}
+
 /// What is staged must be what was signed: a byte of the slot changed
 /// after it was written (while it is read back, or between `FW_FINISH`
 /// and `FW_ACTIVATE`) is refused, the slot invalidated and nothing

@@ -22,7 +22,7 @@ use zigbee_zrhp::queue::EndpointQueues;
 use zigbee_zrhp::types::{Endpoint, Status};
 
 use crate::ncp::QUEUE_BYTES;
-use crate::platform::{self, FwDone, FwProgress, NcpPlatform, PlatformError};
+use crate::platform::{self, FwDone, FwProgress, FwStep, NcpPlatform, PlatformError};
 use crate::port::{CoordinatorPort, NetworkState};
 
 /// Largest `FW_WRITE` data the NCP announces: a power of two that fits
@@ -89,8 +89,20 @@ pub(crate) fn poll_fw<P: NcpPlatform>(
     now_us: u64,
 ) {
     let Some(w) = *wait else { return };
-    let Some(done) = platform.fw_step() else {
-        return;
+    let done = match platform.fw_step() {
+        FwStep::Working => return,
+        FwStep::Done(done) => done,
+        FwStep::Idle => {
+            // Nothing runs any more (it failed, or the product dropped it):
+            // the owed answer is a refusal, and the loop stops polling.
+            *wait = None;
+            if w.answer {
+                let _ = queues
+                    .queue(Endpoint::Bulk)
+                    .push_with(|q| q.response_status(w.msg_id, w.tid, Status::InvalidState));
+            }
+            return;
+        }
     };
     *wait = None;
     if let FwDone::Activate(Ok(())) = done {
@@ -113,6 +125,17 @@ pub(crate) fn poll_fw<P: NcpPlatform>(
                 .queue(Endpoint::Bulk)
                 .push_with(|q| q.response_status(w.msg_id, w.tid, status_of(error)));
         }
+    }
+}
+
+/// The request a verification or activation owed an answer to is refused
+/// (`INVALID_STATE`), unless it belongs to an earlier host session; the
+/// wait ends.
+fn refuse_waiting(queues: &mut EndpointQueues<QUEUE_BYTES>, wait: &mut Option<FwWait>) {
+    if let Some(w) = wait.take().filter(|w| w.answer) {
+        let _ = queues
+            .queue(Endpoint::Bulk)
+            .push_with(|q| q.response_status(w.msg_id, w.tid, Status::InvalidState));
     }
 }
 
@@ -167,6 +190,9 @@ pub(crate) fn dispatch_fw<P: NcpPlatform, C: CoordinatorPort>(
             };
             match platform.fw_begin(&image) {
                 Ok(begin) => {
+                    // A new transaction: a verification or activation that
+                    // was under way ended with it; its request is refused.
+                    refuse_waiting(queues, wait);
                     let response = FwBeginRsp {
                         // A FW_WRITE (u32 offset + data) must fit one frame.
                         max_chunk: begin.max_chunk.min(MAX_WRITE_DATA),
@@ -235,11 +261,7 @@ pub(crate) fn dispatch_fw<P: NcpPlatform, C: CoordinatorPort>(
             Ok(()) => {
                 // A verification or activation under way stops: its
                 // request is answered as refused.
-                if let Some(w) = wait.take() {
-                    let _ = queues
-                        .queue(endpoint)
-                        .push_with(|q| q.response_status(w.msg_id, w.tid, Status::InvalidState));
-                }
+                refuse_waiting(queues, wait);
                 status(queues, Status::Success)
             }
             Err(error) => status(queues, status_of(error)),

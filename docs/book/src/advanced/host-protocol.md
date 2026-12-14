@@ -2080,16 +2080,20 @@ Rules:
   work is done. The ESP32-H2 NCP from 0.1.10 hashes the transferred file,
   the bytes the signature covers and the received ESP image while they
   arrive, checks the signature at `FW_FINISH`, and reads the staged image
-  back in steps of 2 KiB, one per loop pass. Both answers take about 6 s
-  for a 780 KB image, and the link stays quiet for at most one keepalive
-  interval (500 ms). Older NCPs verified in one step and did not service
+  back in steps of 2 KiB, as many in one loop pass as fit about 16 ms.
+  With one step per pass, both answers took about 6 s for a 780 KB image,
+  and the link stayed quiet for at most one keepalive interval (500 ms).
+  Older NCPs verified in one step and did not service
   the link meanwhile: about 3.4 s for `FW_FINISH` and 1.5 s for
   `FW_ACTIVATE` on both ESP32-H2 boards, long enough for the host's link to
   time out and resynchronise. A host gives `FW_FINISH` and `FW_ACTIVATE` a
   timeout of a minute or more. A repeated `FW_FINISH` during the
-  verification takes over the answer; a new host session gets no answer
-  for the old one, and the work continues; `FW_ABORT` stops it, and the
-  waiting request is answered `INVALID_STATE`. What `FW_FINISH` verified is
+  verification takes over the answer. A new host session gets no answer
+  for the old one, and the work continues. `FW_ABORT` stops it, and so
+  does a new `FW_BEGIN`: the waiting request of the current session is
+  answered `INVALID_STATE`. A request of an earlier session is not
+  answered. Work that ends without a result is also answered
+  `INVALID_STATE`. What `FW_FINISH` verified is
   what `FW_ACTIVATE` selects: the staged image must carry the digest the
   signed bytes carry, and `FW_ACTIVATE` reads it back again before it
   writes `otadata`.

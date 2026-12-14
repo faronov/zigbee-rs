@@ -9,13 +9,18 @@ Changes since `ncp-v0.1.9` so far. ZRHP stays at protocol 1.0.
   time out and resynchronise. The NCP now hashes the transferred file, the
   bytes the signature covers and the received ESP image while they arrive,
   checks the signature when `FW_FINISH` comes, and reads the staged image
-  back in 2 KiB steps between passes of its loop. The answer goes out when
+  back in 2 KiB steps between passes of its loop, as many in one pass as
+  fit about 16 ms. The answer goes out when
   the last step is done; meanwhile the NCP acknowledges frames, sends
   keepalives and answers other requests. Each request takes about 6 s, and
   the link is never quiet for more than one keepalive interval (500 ms).
   The checks are unchanged: the signature covers the whole image, and
   `FW_ACTIVATE` reads the staged image back again before it selects it.
   The staged image must also carry the digest the signed bytes carry.
+- **A verification under way ends cleanly.** A new `FW_BEGIN` ends it
+  like `FW_ABORT`. The waiting request is answered `INVALID_STATE` only
+  if it belongs to the current host session. Work that stops without a
+  result releases the loop instead of keeping it polling.
 - **Web flasher site:** for the boards zigbee-rs-hub installs, the release
   index also carries the in-band update file (`fw_update`) with its signed
   statement. A hub without TLS can then install it through the browser.
