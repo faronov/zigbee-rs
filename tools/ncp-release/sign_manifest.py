@@ -28,7 +28,10 @@ The release key (docs/release-signing.md) signs two things:
   Files of `boards[].files.<role>` (`fw_update.file`: role `fw_update`),
   `<list>[].file` (role `file`: `gecko_images`), `<list>[].files.<role>`
   (`ti_images`, `nrf_images`) and `extra_files[]` (board `-`, role
-  `extra`).
+  `extra`); when the manifest names a full manifest (`extra_files` role
+  `full release manifest`: the hub's releases from 0.7.1 on,
+  tools/release-images.py), also every file that one lists, after its
+  size and SHA-256 are checked against the entry.
 
 With `--sums` the new files' lines go into SHA256SUMS. `--verify` checks
 the signature with the trusted public keys (`--pubkey`, repeatable: the
@@ -195,20 +198,53 @@ def statements(manifest: dict) -> list[dict]:
     return out
 
 
-def sign_images(key: Path, manifest: Path) -> dict:
+# The full manifest a signed one names (tools/release-images.py FULL_MANIFEST): its files get statements too.
+FULL_ROLE = "full release manifest"
+
+
+def full_manifest(manifest: Path, m: dict) -> dict | None:
+    """The full manifest `m` (read from `manifest`) names in `extra_files`, checked against its size and SHA-256
+    there; `None` when it names none (a release from before the split)."""
+    entry = next((f for f in m.get("extra_files") or [] if isinstance(f, dict) and f.get("role") == FULL_ROLE), None)
+    if entry is None:
+        return None
+    path = manifest.with_name(str(entry.get("name")))
+    if not path.is_file():
+        raise SignError(f"{manifest}: names {entry.get('name')}, which is not there")
+    data = path.read_bytes()
+    if len(data) != entry.get("size") or hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+        raise SignError(f"{path}: not the file {manifest.name} names (size or SHA-256)")
+    full = json.loads(data)
+    if full.get("tag") != m.get("tag") or full.get("repository") != m.get("repository"):
+        raise SignError(f"{path}: another release than {manifest.name}'s")
+    return full
+
+
+def release_statements(manifest: Path) -> tuple[dict, list[dict]]:
+    """The signed manifest and the statements of every file it and its full manifest list."""
     m = json.loads(manifest.read_text())
+    out = statements(m)
+    full = full_manifest(manifest, m)
+    if full is not None:
+        seen = {s["statement"] for s in out}
+        out += [s for s in statements(full) if s["statement"] not in seen]
+    return m, out
+
+
+def sign_images(key: Path, manifest: Path) -> dict:
+    m, todo = release_statements(manifest)
     kid = key_id(raw_public_key(key))
-    images = [{**s, "signature": sign_bytes(key, s["statement"].encode(), kid)} for s in statements(m)]
+    images = [{**s, "signature": sign_bytes(key, s["statement"].encode(), kid)} for s in todo]
     return {"format": 1, "repository": m.get("repository"), "tag": m.get("tag"), "images": images}
 
 
 def verify_images(pubkeys: list[Path], manifest: Path, images: Path) -> tuple[int, set[str]]:
     """Every statement signed by a trusted key, exactly the manifest's files: (count, key ids)."""
-    m = json.loads(manifest.read_text())
+    m, todo = release_statements(manifest)
     doc = json.loads(images.read_text())
     if doc.get("format") != 1 or doc.get("tag") != m.get("tag") or doc.get("repository") != m.get("repository"):
         raise SignError(f"{images}: not the statements of {m.get('repository')} {m.get('tag')}")
-    want = {s["statement"] for s in statements(m)}
+    want = {s["statement"] for s in todo}
     got, ids = set(), set()
     for i, entry in enumerate(doc.get("images") or []):
         text = entry.get("statement")

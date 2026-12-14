@@ -71,6 +71,41 @@ class StatementTextTest(unittest.TestCase):
             ("cc2652p7-rf-bm-2652p4i-ncp", "bin", "ti.bin"), ("cc2652p7-rf-bm-2652p4i-ncp", "hex", "ti.hex"),
             ("-", "extra", "extra.tar.zst")})
 
+    def test_the_files_of_the_full_manifest_it_names_get_statements_too(self):
+        d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        full = {**MANIFEST, "extra_files": [{"role": "Linux x86_64 static binary", **f("linux-x86_64")}]}
+        (d / "release-manifest-full.json").write_text(json.dumps(full))
+        data = (d / "release-manifest-full.json").read_bytes()
+        entry = {"role": sm.FULL_ROLE, "name": "release-manifest-full.json", "size": len(data),
+                 "sha256": hashlib.sha256(data).hexdigest()}
+        lean = {"schema": 1, "repository": MANIFEST["repository"], "tag": MANIFEST["tag"], "extra_files": [entry],
+                "boards": [{"id": "thread-br-h2-ncp", "files": {"app": f("h2-app.bin")}}]}
+        manifest = d / "release-manifest.json"
+        manifest.write_text(json.dumps(lean))
+        _, todo = sm.release_statements(manifest)
+        got = {(s["board"], s["role"], s["name"]) for s in todo}
+        self.assertIn(("-", "extra", "release-manifest-full.json"), got)
+        self.assertIn(("-", "extra", "linux-x86_64"), got)
+        self.assertIn(("cc2652p7-rf-bm-2652p4i-ncp", "hex", "ti.hex"), got)
+        # The app file once, though both manifests name it.
+        self.assertEqual(len(todo), len({s["statement"] for s in todo}))
+        # The full manifest's six board files and its Linux binary, and the full manifest itself.
+        self.assertEqual(len(todo), 6 + 1 + 1)
+        # A full manifest that is not the one named (changed, absent, another release) is refused.
+        (d / "release-manifest-full.json").write_text(json.dumps(full) + " ")
+        with self.assertRaisesRegex(sm.SignError, "size or SHA-256"):
+            sm.release_statements(manifest)
+        (d / "release-manifest-full.json").unlink()
+        with self.assertRaisesRegex(sm.SignError, "not there"):
+            sm.release_statements(manifest)
+        other = json.dumps({**full, "tag": "ncp-v0.0.1"}).encode()
+        (d / "release-manifest-full.json").write_bytes(other)
+        manifest.write_text(json.dumps({**lean, "extra_files": [
+            {**entry, "size": len(other), "sha256": hashlib.sha256(other).hexdigest()}]}))
+        with self.assertRaisesRegex(sm.SignError, "another release"):
+            sm.release_statements(manifest)
+
 
 @unittest.skipUnless(REQUIRED or openssl_has_ed25519(), "OpenSSL with Ed25519 (3.x) needed")
 class SignManifestTest(unittest.TestCase):

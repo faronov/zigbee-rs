@@ -50,6 +50,13 @@ left out, the release stays, `passport_error` says why); each board gets its ima
 whether the site must be rebuilt (the release set changed) and on which base
 (the revision and CI run of the live site); `live` prints the live base.
 
+**Two manifests** (zigbee-rs-hub from 0.7.1): a signed `release-manifest.json`
+that names `release-manifest-full.json` in `extra_files` (role `full release
+manifest`, its size and SHA-256) keeps only what the hub's updaters read whole;
+the site reads the boards from the full one once it matches that entry (else
+the build fails), mirrors both, and the page checks the full one against the
+signed entry again.
+
 **Signatures** (faronov/zigbee-rs-hub docs/release-signing.md): `fetch`
 checks each release's `release-manifest.json.sig` and `image-signatures.json`
 against the release keys committed here (`keys/release-manifest-ed25519.pub.pem`,
@@ -118,6 +125,11 @@ SIG_ASSET = "release-manifest.json.sig"
 # repository, is refused (someone who can publish releases but has no key).
 UNSIGNED_UNTIL = {"ncp-v": "0.1.8", "hub-v": "0.6.0"}
 IMAGES_ASSET = "image-signatures.json"
+# The full manifest a signed one names (faronov/zigbee-rs-hub releases from 0.7.1 on, tools/release-images.py
+# FULL_MANIFEST): `release-manifest.json` keeps what the hub's updaters can hold (they read it whole: 0.7.0's
+# 84 KB restarted the classic ESP32's) and names `release-manifest-full.json` by its size and SHA-256 in an
+# `extra_files` entry of this role; the full one has the boards' files, offsets, steps and notes.
+FULL_ROLE = "full release manifest"
 
 
 class SiteError(Exception):
@@ -436,9 +448,34 @@ def fingerprint(entries: list[tuple[str, str, str]]) -> str:
     return hashlib.sha256(json.dumps(sorted(entries)).encode()).hexdigest()
 
 
+def fetch_full(release: dict, signed: dict) -> bytes | None:
+    """The full manifest the signed one names (FULL_ROLE), checked against that entry's size and SHA-256 (so the
+    signature covers it) and against the signed one's tag and repository; None when it names none."""
+    tag = release["tag_name"]
+    entry = next((f for f in signed.get("extra_files") or [] if isinstance(f, dict) and f.get("role") == FULL_ROLE),
+                 None)
+    if entry is None:
+        return None
+    name = str(entry.get("name", ""))
+    if not SAFE_NAME.match(name):
+        raise SiteError(f"{tag}: bad full manifest name {name!r}")
+    item = asset(release, name)
+    if item is None:
+        raise SiteError(f"{tag}: release-manifest.json names {name}, which the release does not have")
+    data = http_get(item["browser_download_url"])
+    if len(data) != entry.get("size") or hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+        raise SiteError(f"{tag}: {name} does not match release-manifest.json")
+    full = json.loads(data)
+    if full.get("tag") != signed.get("tag") or full.get("repository") != signed.get("repository"):
+        raise SiteError(f"{tag}: {name} is another release's")
+    return data
+
+
 def collect(repos: list[str], keep: int, signatures: bool = False) -> list[tuple]:
-    """(repo, release, manifest, its bytes, signature bytes, statements bytes) per release; the last two
-    only with `signatures` and when the release has them."""
+    """(repo, release, manifest, its bytes, full manifest bytes, signature bytes, statements bytes) per release.
+    `manifest` is what the site reads: the full manifest when the signed one names one (FULL_ROLE), else the
+    signed one; `its bytes` are always the signed manifest's (the signature's and the fingerprint's). The last
+    two only with `signatures` and when the release has them."""
     out = []
     for spec in repos:
         repo, prefix = parse_repo(spec)
@@ -446,6 +483,9 @@ def collect(repos: list[str], keep: int, signatures: bool = False) -> list[tuple
             item = asset(release, "release-manifest.json")
             raw = http_get(item["browser_download_url"]) if item else None
             manifest = json.loads(raw) if raw else None
+            full_raw = fetch_full(release, manifest) if manifest is not None else None
+            if full_raw is not None:
+                manifest = json.loads(full_raw)
             if manifest is not None:
                 validate_manifest(manifest, release["tag_name"])
             extra = [None, None]
@@ -453,7 +493,7 @@ def collect(repos: list[str], keep: int, signatures: bool = False) -> list[tuple
                 for i, name in enumerate((SIG_ASSET, IMAGES_ASSET)):
                     a = asset(release, name)
                     extra[i] = http_get(a["browser_download_url"]) if a else None
-            out.append((repo, release, manifest, raw, *extra))
+            out.append((repo, release, manifest, raw, full_raw, *extra))
     return out
 
 
@@ -490,9 +530,11 @@ def channel(tag: str, prerelease: bool) -> str:
 
 
 def check_signature(tag: str, manifest: dict, raw: bytes, sig_raw: bytes | None, images_raw: bytes | None,
-                    keys: list[Path], prerelease: bool = False) -> tuple[dict, dict]:
+                    keys: list[Path], prerelease: bool = False, full_raw: bytes | None = None) -> tuple[dict, dict]:
     """The release's signature for releases.json and its file statements by (board, role). With committed
-    keys a signature or a statement that does not verify is an error (nothing of the release is published)."""
+    keys a signature or a statement that does not verify is an error (nothing of the release is published).
+    `raw` is the signed manifest's bytes, `full_raw` the full manifest's it names (statements cover the files of
+    both)."""
     sm = signing_tool()
     info = {"state": "unsigned" if sig_raw is None else "unchecked", "channel": channel(tag, prerelease)}
     statements = {}
@@ -500,6 +542,8 @@ def check_signature(tag: str, manifest: dict, raw: bytes, sig_raw: bytes | None,
         try:
             doc = json.loads(images_raw)
             wanted = {s["statement"] for s in sm.statements(manifest)}
+            if full_raw is not None:
+                wanted |= {s["statement"] for s in sm.statements(json.loads(raw))}
             statements = {(e["board"], e["role"]): e for e in doc.get("images", [])
                           if isinstance(e, dict) and e.get("statement") in wanted}
         except (ValueError, KeyError, TypeError, sm.SignError) as error:
@@ -513,6 +557,10 @@ def check_signature(tag: str, manifest: dict, raw: bytes, sig_raw: bytes | None,
     with tempfile.TemporaryDirectory() as d:
         mpath = Path(d, "release-manifest.json")
         mpath.write_bytes(raw)
+        if full_raw is not None:
+            # Beside it, as in the release: the statements' check reads it (sign_manifest.full_manifest).
+            entry = next(f for f in json.loads(raw)["extra_files"] if f.get("role") == FULL_ROLE)
+            Path(d, entry["name"]).write_bytes(full_raw)
         try:
             info["key_id"] = sm.verify_bytes(keys, raw, json.loads(sig_raw), f"{tag}: {SIG_ASSET}")
             if images_raw is not None:
@@ -562,20 +610,20 @@ def cmd_fetch(args: argparse.Namespace) -> None:
     keys = release_keys(Path(keys_dir) if isinstance(keys_dir, str) else ROOT)
     checked = []
     newest_signed: dict[str, tuple] = {}
-    for repo, release, manifest, raw, sig_raw, images_raw in collect(args.repo, args.keep, signatures=True):
+    for repo, release, manifest, raw, full_raw, sig_raw, images_raw in collect(args.repo, args.keep, signatures=True):
         tag = release["tag_name"]
         if manifest is None:
             print(f"skip {repo} {tag}: no release-manifest.json", file=sys.stderr)
             continue
         signature, statements = check_signature(tag, manifest, raw, sig_raw, images_raw, keys,
-                                                prerelease=bool(release["prerelease"]))
+                                                prerelease=bool(release["prerelease"]), full_raw=full_raw)
         print(f"{repo} {tag}: signature {signature['state']}{' ' + signature.get('key_id', '') if 'key_id' in signature else ''}, "
               f"{len(statements)} statement(s)", file=sys.stderr)
         version = version_key(tag_version(tag))
         if signature["state"] == "verified" and version is not None:
             newest_signed[repo] = max(version, newest_signed.get(repo, version))
-        checked.append((repo, release, manifest, raw, sig_raw, signature, statements))
-    for repo, release, manifest, raw, sig_raw, signature, statements in checked:
+        checked.append((repo, release, manifest, raw, full_raw, sig_raw, signature, statements))
+    for repo, release, manifest, raw, full_raw, sig_raw, signature, statements in checked:
         tag = release["tag_name"]
         check_unsigned(repo, tag, manifest, signature, newest_signed.get(repo), keys)
         passport, passport_error = None, None
@@ -596,6 +644,11 @@ def cmd_fetch(args: argparse.Namespace) -> None:
         (directory / "release-manifest.json").write_bytes(raw)
         if sig_raw is not None:
             (directory / SIG_ASSET).write_bytes(sig_raw)
+        full_name = None
+        if full_raw is not None:
+            # The full manifest the signed one names by its SHA-256: the page checks it against that entry.
+            full_name = next(f["name"] for f in json.loads(raw)["extra_files"] if f.get("role") == FULL_ROLE)
+            (directory / full_name).write_bytes(full_raw)
         boards = []
         downloads = {a["name"]: a["browser_download_url"] for a in release["assets"]}
         for board in manifest["boards"]:
@@ -669,6 +722,7 @@ def cmd_fetch(args: argparse.Namespace) -> None:
             "components": manifest.get("components"),
             "url": release["html_url"],
             "manifest_download": downloads.get("release-manifest.json"),
+            "full_manifest_download": downloads.get(full_name) if full_name else None,
             "signature_download": downloads.get(SIG_ASSET),
             "sha256sums_download": downloads.get("SHA256SUMS"),
             # Release-wide parts of the passport; None: the release has none.

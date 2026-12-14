@@ -803,3 +803,55 @@ class SignatureTests(unittest.TestCase):
         _, index = self.fetch([self.signed(self.current)])
         self.assertEqual(index["products"][0]["releases"][0]["signature"]["state"], "unchecked")
         self.assertEqual(index["trust"]["release_keys"], [])
+
+    def split(self, key, tag="ncp-v0.7.1", tamper=None):
+        """A release with two manifests (zigbee-rs-hub from 0.7.1 on): the signed one keeps each board's id and
+        app file and names the full one by its size and SHA-256; the full one has everything."""
+        tag, (full, assets, pre, published) = release(tag, tag[5:], published="2026-12-15T10:00:00Z")
+        full["repository"] = "o/r"
+        full["boards"][0]["install_steps"] = ["Hold BOOT, then plug it in."]
+        full["extra_files"] = []
+        full_raw = json.dumps(full).encode()
+        assets["release-manifest-full.json"] = full_raw
+        signed = {k: full[k] for k in ("schema", "product", "name", "repository", "tag", "version", "commit")}
+        signed["extra_files"] = [{"role": SITE.FULL_ROLE, "name": "release-manifest-full.json",
+                                  "size": len(full_raw), "sha256": hashlib.sha256(full_raw).hexdigest()}]
+        signed["boards"] = [{"id": b["id"], "app_version": b["app_version"], "files": {"app": b["files"]["app"]}}
+                            for b in full["boards"]]
+        raw = json.dumps(signed).encode()
+        assets["release-manifest.json"] = raw
+        d = self.root / f"sign-{len(list(self.root.iterdir()))}"
+        d.mkdir()
+        (d / "release-manifest.json").write_bytes(raw)
+        (d / "release-manifest-full.json").write_bytes(full_raw)
+        assets[SITE.SIG_ASSET] = json.dumps(SM.sign(key, d / "release-manifest.json")).encode()
+        assets[SITE.IMAGES_ASSET] = json.dumps(SM.sign_images(key, d / "release-manifest.json")).encode()
+        if tamper == "full":
+            assets["release-manifest-full.json"] = full_raw.replace(b"Hold BOOT", b"Hold RST!")
+        return tag, (full, assets, pre, published)
+
+    def test_a_release_with_two_manifests_is_read_from_the_full_one_the_signed_one_names(self):
+        self.commit(*SITE.KEY_FILES)
+        out, index = self.fetch([self.split(self.current)])
+        rel = index["products"][0]["releases"][0]
+        self.assertEqual(rel["signature"]["state"], "verified")
+        board = rel["boards"][0]
+        # The boards come from the full manifest: every part, the flash roles, the steps; each with its statement.
+        self.assertEqual(board["install_steps"], ["Hold BOOT, then plug it in."])
+        self.assertEqual(sorted(f["role"] for f in board["files"]), sorted(PARTS))
+        self.assertTrue(all("role " + f["role"] + "\n" in f["statement"] for f in board["files"]))
+        self.assertEqual(rel["full_manifest_download"], "https://dl/ncp-v0.7.1/release-manifest-full.json")
+        # Both mirrored for the page's own check (the signed one, then the full one against its entry).
+        site = out / "releases/ncp-v0.7.1"
+        self.assertEqual(hashlib.sha256((site / "release-manifest-full.json").read_bytes()).hexdigest(),
+                         json.loads((site / "release-manifest.json").read_text())["extra_files"][0]["sha256"])
+        SITE.cmd_check(mock.Mock(dir=str(out)))
+        # A full manifest that is not the one the signature covers fails the build.
+        with self.assertRaisesRegex(SITE.SiteError, "does not match release-manifest.json"):
+            self.fetch([self.split(self.current, tamper="full")])
+        # Without committed keys it is read the same way, `unchecked`.
+        self.commit()
+        _, index = self.fetch([self.split(self.current)])
+        rel = index["products"][0]["releases"][0]
+        self.assertEqual((rel["signature"]["state"], rel["boards"][0]["install_steps"]),
+                         ("unchecked", ["Hold BOOT, then plug it in."]))

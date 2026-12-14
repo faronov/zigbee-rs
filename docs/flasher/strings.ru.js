@@ -460,6 +460,7 @@ export default {
   "sen.unavailable_button": "Готовая прошивка недоступна",
   "sen.unsupported_html": "Нужен Web Serial API. Используйте <strong>Chrome 89+</strong> или <strong>Edge 89+</strong> на компьютере.",
   "sen.unsupported_title": "Браузер не поддерживается",
+  "sig.bad_full_manifest": "{file} — не тот полный манифест, что назван в подписанном",
   "sig.bad_sha256": "{file}: SHA-256 не совпадает с подписанным",
   "sig.bad_signature": "подпись манифеста релиза не проходит проверку",
   "sig.check_failed": "проверка не удалась: {error}",
