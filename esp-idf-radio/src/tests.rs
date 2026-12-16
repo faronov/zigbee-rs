@@ -792,3 +792,152 @@ fn monotonic_time_is_esp_timer() {
     block_on(phy.delay_micros(1_000));
     assert!(fake::now() >= 124_456);
 }
+
+// ── event-driven waiting ───────────────────────────────────────────────
+//
+// `fake::block_on` polls a future again only after it was woken, so a
+// missing wake-up fails these tests (at the deadline, or as a panic).
+
+#[test]
+fn an_idle_receive_parks_until_its_deadline_without_polling() {
+    let _env = fake::Env::new();
+    let mut phy = phy();
+    let started = fake::now();
+    assert!(receive(&mut phy, 10_000).is_none());
+    assert_eq!(fake::now() - started, 10_000);
+    // The first poll and the one its deadline woke: no 200 µs polling.
+    assert_eq!(fake::last_polls(), 2);
+    assert_eq!(fake::wake_timer_starts(), 0);
+}
+
+#[test]
+fn a_frame_wakes_a_parked_receive_at_once_through_the_wake_timer() {
+    let _env = fake::Env::new();
+    let mut phy = phy();
+    let started = fake::now();
+    // Delivered by the fake "interrupt" once the receive has parked.
+    fake::receive_frame(&data_frame(3), -45, false);
+    let frame = receive(&mut phy, 100_000).unwrap();
+    assert_eq!(frame.as_slice(), data_frame(3));
+    assert_eq!(fake::now(), started, "woken by the callback, not a timer");
+    assert_eq!(fake::last_polls(), 2);
+    assert_eq!(fake::wake_timer_starts(), 1);
+    assert_eq!(radio_stats().wakes, 1);
+    assert_eq!(radio_stats().wake_errors, 0);
+}
+
+#[test]
+fn frames_received_while_nobody_waits_start_no_wake_up() {
+    let _env = fake::Env::new();
+    let mut phy = phy();
+    for sequence in 0..4 {
+        fake::receive_frame(&data_frame(sequence), -45, false);
+    }
+    fake::deliver_events();
+    assert_eq!(fake::wake_timer_starts(), 0);
+    for sequence in 0..4 {
+        assert_eq!(
+            receive(&mut phy, 0).unwrap().as_slice(),
+            data_frame(sequence)
+        );
+    }
+    assert_eq!(fake::wake_timer_starts(), 0);
+}
+
+#[test]
+fn a_burst_while_parked_starts_one_wake_up_and_keeps_its_order() {
+    let _env = fake::Env::new();
+    let mut phy = phy();
+    for sequence in 0..5 {
+        fake::receive_frame(&data_frame(sequence), -45, false);
+    }
+    assert_eq!(receive(&mut phy, 50_000).unwrap().as_slice(), data_frame(0));
+    // The first frame cleared the waiter's bit: the others started nothing.
+    assert_eq!(fake::wake_timer_starts(), 1);
+    for sequence in 1..5 {
+        assert_eq!(
+            receive(&mut phy, 50_000).unwrap().as_slice(),
+            data_frame(sequence)
+        );
+    }
+    assert_eq!(fake::wake_timer_starts(), 1);
+    let stats = radio_stats();
+    assert_eq!((stats.rx_frames, stats.rx_ring_full), (5, 0));
+}
+
+#[test]
+fn an_event_between_the_check_and_the_arming_is_not_lost() {
+    use crate::radio::EventWait;
+    use crate::shared::{EVENT_RX, SHARED};
+
+    let _env = fake::Env::new();
+    let _phy = phy();
+    let started = fake::now();
+    let deadline = embassy_time::Instant::from_micros(started + 100_000);
+    let mut first = true;
+    let wait = EventWait::new(EVENT_RX, deadline, || {
+        if first {
+            // The "interrupt" runs right after the PHY found the ring
+            // empty and before it set its bit: no wake-up is started.
+            first = false;
+            fake::receive_frame(&data_frame(1), -45, false);
+            fake::deliver_events();
+            return false;
+        }
+        SHARED.rx_pending()
+    });
+    assert!(block_on(wait));
+    assert_eq!(fake::now(), started, "the re-check found it, no timer");
+    assert_eq!(fake::wake_timer_starts(), 0);
+}
+
+#[test]
+fn a_dropped_receive_leaves_no_waiter_behind() {
+    let _env = fake::Env::new();
+    let mut phy = phy();
+    let mut frame = PhyRxFrame::EMPTY;
+    fake::poll_once_and_drop(phy.receive(100_000, &mut frame));
+    fake::receive_frame(&data_frame(2), -45, false);
+    fake::deliver_events();
+    assert_eq!(fake::wake_timer_starts(), 0);
+    assert_eq!(receive(&mut phy, 0).unwrap().as_slice(), data_frame(2));
+}
+
+#[test]
+fn a_tx_result_wakes_the_parked_transmission_at_once() {
+    let _env = fake::Env::new();
+    let mut phy = phy();
+    let started = fake::now();
+    fake::script_tx(TxScript::Done(Some(ack(4, true))));
+    assert_eq!(
+        block_on(phy.try_transmit_acknowledged(&acked_frame(4))),
+        Ok(Some(AckResult {
+            frame_pending: true
+        }))
+    );
+    assert_eq!(fake::now(), started);
+    assert_eq!(fake::last_polls(), 2);
+    assert_eq!(fake::wake_timer_starts(), 1);
+    // A failure from the interrupt wakes it the same way.
+    fake::script_tx(TxScript::Fail(sys::TX_ERR_CCA_BUSY));
+    assert_eq!(
+        block_on(phy.try_transmit(&data_frame(5))),
+        Err(PhyError::ChannelBusy)
+    );
+    assert_eq!(fake::now(), started);
+    assert_eq!(fake::wake_timer_starts(), 2);
+}
+
+#[test]
+fn an_ed_result_wakes_the_parked_measurement_before_its_margin() {
+    let _env = fake::Env::new();
+    let mut phy = phy();
+    let started = fake::now();
+    fake::script_ed(Some(-70));
+    assert_eq!(
+        block_on(phy.energy_detect(1_600)),
+        Ok(zigbee_mac::lqi::ed_from_dbm(-70))
+    );
+    assert_eq!(fake::now(), started);
+    assert_eq!(fake::wake_timer_starts(), 1);
+}

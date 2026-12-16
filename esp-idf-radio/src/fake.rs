@@ -14,8 +14,9 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::task::{Context, Poll, Wake, Waker};
 
 use crate::sys::{self, EspErr, EventCallbacks, FrameInfo, TxError};
 
@@ -85,9 +86,18 @@ enum Event {
     EdDone(i8),
 }
 
+/// The handle `esp_timer_create` returns for the time driver's timer.
+const TIME_DRIVER_TIMER: usize = 1;
+/// The handle it returns for the PHY's wake timer (`"zrs-radio"`).
+const WAKE_TIMER: usize = 2;
+
 struct State {
     time: u64,
     timer_armed_at: Option<u64>,
+    /// The wake timer was started (`esp_timer_start_once(.., 0)`): its
+    /// callback is due in the `esp_timer` task.
+    wake_timer_armed: bool,
+    wake_timer_starts: usize,
     callbacks: Option<EventCallbacks>,
     enabled: bool,
     register_result: EspErr,
@@ -116,6 +126,8 @@ impl State {
         Self {
             time: 0,
             timer_armed_at: None,
+            wake_timer_armed: false,
+            wake_timer_starts: 0,
             callbacks: None,
             enabled: false,
             register_result: sys::ESP_OK,
@@ -297,6 +309,22 @@ pub fn timer_armed_at() -> Option<u64> {
     state().timer_armed_at
 }
 
+/// How often a callback started the wake timer since [`Env::new`].
+pub fn wake_timer_starts() -> usize {
+    state().wake_timer_starts
+}
+
+/// Run the wake timer's callback as the `esp_timer` task would; false when
+/// it was not started.
+pub fn fire_wake_timer() -> bool {
+    if !std::mem::take(&mut state().wake_timer_armed) {
+        return false;
+    }
+    // SAFETY: the callback ignores its argument.
+    unsafe { crate::shared::on_wake_timer(core::ptr::null_mut()) };
+    true
+}
+
 /// Let time pass to the armed `esp_timer` alarm and run its callback.
 pub fn advance_to_alarm() {
     let at = {
@@ -473,16 +501,58 @@ pub fn deliver_events() -> bool {
     }
 }
 
-/// Run `future` to completion: deliver radio events while it waits, and
-/// let time pass to the next `esp_timer` alarm when nothing else happens.
+/// A waker that records that it was woken.
+#[derive(Default)]
+pub struct Flag(AtomicBool);
+
+impl Flag {
+    pub fn take(&self) -> bool {
+        self.0.swap(false, Ordering::SeqCst)
+    }
+}
+
+impl Wake for Flag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Polls of the last [`block_on`] (the first one included).
+static POLLS: Mutex<usize> = Mutex::new(0);
+
+pub fn last_polls() -> usize {
+    *POLLS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Run `future` to completion as an executor that parks: poll it, then let
+/// the world run until it is **woken** — "interrupt" events first (the
+/// callbacks), then the wake timer's callback (`esp_timer` task), then time
+/// passing to the next `esp_timer` alarm — and only then poll it again. A
+/// pending future that nothing wakes is a lost wake-up and panics.
 pub fn block_on<F: Future>(future: F) -> F::Output {
+    let flag = Arc::new(Flag::default());
+    let waker = Waker::from(flag.clone());
     let mut future = pin!(future);
-    let mut context = Context::from_waker(Waker::noop());
-    for _ in 0..1_000_000 {
+    let mut context = Context::from_waker(&waker);
+    for polls in 1..1_000_000 {
+        *POLLS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = polls;
         if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
             return output;
         }
-        if !deliver_events() {
+        while !flag.take() {
+            if deliver_events() || fire_wake_timer() {
+                continue;
+            }
+            if timer_armed_at().is_none() {
+                panic!("future pending and nothing can wake it (lost wake-up)");
+            }
             advance_to_alarm();
         }
     }
@@ -912,15 +982,29 @@ fake!(
         unsafe {
             assert_eq!((*create_args).dispatch_method, sys::ESP_TIMER_TASK);
             assert!((*create_args).callback.is_some());
-            *out_handle = core::ptr::NonNull::<core::ffi::c_void>::dangling().as_ptr();
+            let name = core::ffi::CStr::from_ptr((*create_args).name);
+            let handle = if name == c"zrs-radio" {
+                WAKE_TIMER
+            } else {
+                TIME_DRIVER_TIMER
+            };
+            *out_handle = handle as *mut core::ffi::c_void;
         }
         sys::ESP_OK
     }
 );
 fake!(
     fn esp_timer_start_once(timer: sys::EspTimerHandle, timeout_us: u64) -> EspErr {
-        let _ = timer;
         let mut state = state();
+        if timer as usize == WAKE_TIMER {
+            assert_eq!(timeout_us, 0, "the wake timer fires at once");
+            if state.wake_timer_armed {
+                return sys::ESP_ERR_INVALID_STATE;
+            }
+            state.wake_timer_armed = true;
+            state.wake_timer_starts += 1;
+            return sys::ESP_OK;
+        }
         if state.timer_armed_at.is_some() {
             return sys::ESP_ERR_INVALID_STATE;
         }
@@ -930,7 +1014,10 @@ fake!(
 );
 fake!(
     fn esp_timer_stop(timer: sys::EspTimerHandle) -> EspErr {
-        let _ = timer;
+        assert_eq!(
+            timer as usize, TIME_DRIVER_TIMER,
+            "the wake timer is never stopped"
+        );
         match state().timer_armed_at.take() {
             Some(_) => sys::ESP_OK,
             None => sys::ESP_ERR_INVALID_STATE,

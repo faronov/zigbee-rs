@@ -1,7 +1,10 @@
 //! [`IdfRadioPhy`]: zigbee-mac's [`RadioPhy`] over ESP-IDF's 802.15.4 driver.
 
+use core::future::Future;
 use core::num::NonZeroU32;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Poll};
 
 use embassy_time::{Duration, Instant, Timer};
 use zigbee_mac::esp_shared::{Entropy, EntropyFailure};
@@ -14,20 +17,15 @@ use zigbee_types::{IeeeAddress, MacAddress};
 
 use crate::aes::{IdfAes128, IdfAesEngine, IdfAesError};
 use crate::pending::PendingSources;
-use crate::shared::{CALLBACKS, SHARED, TX_FRAME, TxOutcome};
+use crate::shared::{
+    CALLBACKS, EVENT_ED, EVENT_RX, EVENT_TX, SHARED, TX_FRAME, TxOutcome, on_wake_timer,
+};
 use crate::sys;
 
 /// `phyTransmitPower` after construction and MLME-RESET (dBm), as the
 /// esp-hal ESP backend; clamped into the PHY library's table
 /// ([`RadioPhy::default_tx_power_dbm`]).
 pub const DEFAULT_TX_POWER_DBM: i8 = 10;
-
-/// Sleep between ring checks in [`RadioPhy::receive`] (the esp-hal
-/// backend's receive poll interval).
-const RX_POLL_INTERVAL_US: u64 = 200;
-
-/// Sleep between TX-result checks.
-const TX_POLL_INTERVAL_US: u64 = 100;
 
 /// Bound on one transmission: CCA (128 µs) + a 133-octet PPDU (4256 µs) +
 /// the hardware ACK wait (`esp_ieee802154_get_ack_timeout`, default
@@ -78,6 +76,9 @@ pub enum IdfRadioError {
     Aes(IdfAesError),
     /// `esp_read_mac(ESP_MAC_IEEE802154)` failed.
     ReadMac(sys::EspErr),
+    /// `esp_timer_create` failed for the wake timer (the callbacks' way to
+    /// wake a parked PHY future).
+    WakeTimer(sys::EspErr),
 }
 
 /// Free-running counters since [`IdfRadioPhy::new`] (wrap at `u32::MAX`).
@@ -101,6 +102,12 @@ pub struct RadioStats {
     pub tx_timeouts: u32,
     /// Energy measurements without a result, abandoned.
     pub ed_timeouts: u32,
+    /// Wake-ups of a parked PHY future started by a callback (the wake
+    /// `esp_timer`), one per event the PHY was waiting for.
+    pub wakes: u32,
+    /// Wake-ups a callback could not start (should stay 0; the waiter then
+    /// resumes at its deadline).
+    pub wake_errors: u32,
 }
 
 /// Snapshot of [`RadioStats`].
@@ -117,6 +124,8 @@ pub fn radio_stats() -> RadioStats {
         tx_failed: load(&c.tx_failed),
         tx_timeouts: load(&c.tx_timeouts),
         ed_timeouts: load(&c.ed_timeouts),
+        wakes: load(&c.wakes),
+        wake_errors: load(&c.wake_errors),
     }
 }
 
@@ -174,6 +183,84 @@ fn random_word() -> u32 {
     // SAFETY: a 4-byte buffer.
     unsafe { sys::esp_fill_random(word.as_mut_ptr().cast(), word.len()) };
     u32::from_le_bytes(word)
+}
+
+/// Create the wake `esp_timer` once (task context); it lives for the
+/// program, like the callbacks that start it.
+fn ensure_wake_timer() -> Result<(), sys::EspErr> {
+    if !SHARED.wake_timer().is_null() {
+        return Ok(());
+    }
+    let args = sys::EspTimerCreateArgs {
+        callback: Some(on_wake_timer),
+        arg: core::ptr::null_mut(),
+        dispatch_method: sys::ESP_TIMER_TASK,
+        name: c"zrs-radio".as_ptr(),
+        skip_unhandled_events: false,
+    };
+    let mut handle: sys::EspTimerHandle = core::ptr::null_mut();
+    // SAFETY: valid arguments; ESP-IDF copies them (the name is static).
+    let result = unsafe { sys::esp_timer_create(&args, &mut handle) };
+    if result != sys::ESP_OK || handle.is_null() {
+        return Err(if result == sys::ESP_OK {
+            sys::ESP_FAIL
+        } else {
+            result
+        });
+    }
+    // Only the `TAKEN` owner gets here: no concurrent creation.
+    SHARED.set_wake_timer(handle);
+    Ok(())
+}
+
+/// Park until `ready()` holds (a callback for `event` wakes the future, see
+/// `shared`'s module documentation) or `deadline` passes. `true`: ready.
+/// No polling: between wake-ups the future is idle.
+pub(crate) struct EventWait<F> {
+    event: u32,
+    ready: F,
+    timer: Timer,
+}
+
+impl<F: FnMut() -> bool> EventWait<F> {
+    pub(crate) fn new(event: u32, deadline: Instant, ready: F) -> Self {
+        Self {
+            event,
+            ready,
+            timer: Timer::at(deadline),
+        }
+    }
+}
+
+impl<F: FnMut() -> bool + Unpin> Future for EventWait<F> {
+    type Output = bool;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+        let event = self.event;
+        if (self.ready)() {
+            SHARED.disarm_wait(event);
+            return Poll::Ready(true);
+        }
+        SHARED.waker.register(cx.waker());
+        SHARED.arm_wait(event);
+        // Re-check after arming: an event published before the bit was set
+        // started no wake-up.
+        if (self.ready)() {
+            SHARED.disarm_wait(event);
+            return Poll::Ready(true);
+        }
+        if Pin::new(&mut self.timer).poll(cx).is_ready() {
+            SHARED.disarm_wait(event);
+            return Poll::Ready(false);
+        }
+        Poll::Pending
+    }
+}
+
+impl<F> Drop for EventWait<F> {
+    fn drop(&mut self) {
+        SHARED.disarm_wait(self.event);
+    }
 }
 
 /// Undoes a half-finished [`IdfRadioPhy::new`].
@@ -263,6 +350,7 @@ impl IdfRadioPhy {
             registered: false,
         };
         let aes = IdfAesEngine::new().map_err(IdfRadioError::Aes)?;
+        ensure_wake_timer().map_err(IdfRadioError::WakeTimer)?;
         SHARED.reset();
         // SAFETY: the callbacks and the statics they use live for the
         // program; the radio is disabled (checked by the driver).
@@ -448,7 +536,7 @@ impl IdfRadioPhy {
                 // Retried by CSMA-CA, as the esp-hal backend's TX timeout.
                 return Err(PhyError::ChannelBusy);
             }
-            Timer::after_micros(TX_POLL_INTERVAL_US).await;
+            EventWait::new(EVENT_TX, deadline, || SHARED.tx_outcome().is_some()).await;
         }
     }
 
@@ -479,7 +567,7 @@ impl IdfRadioPhy {
                 let _ = unsafe { sys::esp_ieee802154_receive() };
                 return Err(PhyError::Hardware);
             }
-            Timer::after_micros(RX_POLL_INTERVAL_US).await;
+            EventWait::new(EVENT_ED, deadline, || SHARED.ed_result().is_some()).await;
         }
     }
 }
@@ -577,7 +665,7 @@ impl RadioPhy for IdfRadioPhy {
             if Instant::now() >= deadline {
                 return Ok(false);
             }
-            Timer::after_micros(RX_POLL_INTERVAL_US).await;
+            EventWait::new(EVENT_RX, deadline, || SHARED.rx_pending()).await;
         }
     }
 
