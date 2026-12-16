@@ -13,6 +13,20 @@ for 0.1.9 keep working. What is new:
     image's 0x0000. The host replays it after a reset (spec 12.4).
   - No new capability bit: images up to 0.1.9 answer
     `UNSUPPORTED_COMMAND`, which a host treats as unsupported.
+- **`NWK_REMOVE_DEVICE` removes a child of the coordinator (#113).** Until
+  now the NCP answered it `UNSUPPORTED_COMMAND`, so a device removed by
+  the host stayed in the durable child table when its own Leave was not
+  heard (a sleepy device's unacknowledged broadcast). After every NCP
+  boot it was restored, announced and imported by the host again
+  (zigbee-rs-hub #303).
+  - For a current child (flags bit0 and bit1 clear), the NCP asks it to
+    leave (NWK Leave request, no rejoin) and evicts it from the live and
+    durable child table, also when it never answers. A removal already
+    under way answers `SUCCESS` again.
+  - Not a current child: `NOT_FOUND`. Bit0 (rejoin) or bit1 (remove its
+    children): `INVALID_PARAMETER`.
+  - Hosts that already send the request (zigbee-rs-hub's removal) need
+    no change: they take `NOT_FOUND` and `UNSUPPORTED_COMMAND` alike.
 - **`FW_FINISH` and `FW_ACTIVATE` keep the host link up (#107)** (the
   ESP32 NCPs; measured on the ESP32-H2). Until now the NCP verified an image in
   one step without servicing its link: about 3.4 s for `FW_FINISH` and
@@ -49,6 +63,10 @@ for 0.1.9 keep working. What is new:
   (#102). The NCP images do not change.
 - **ZCL constant (#105):** IAS Zone type Personal Emergency is 0x002C
   (0x002D is Vibration/Movement). No NCP code uses it.
+- **Examples (#112):** the ESP32-C5, C6 and S31 sleepy sensor examples
+  declare a battery power source. Not an NCP image.
+- **ZRHP proposal 0001 (#96):** device migration between hubs, a
+  non-normative draft (docs only).
 
 ## Hardware validation
 
@@ -105,6 +123,30 @@ the same source, and an nRF52840 sniffer recorded the air traffic.
     receive overflow.
 - **CC2652P7:** not run (no unit in the lab); build-only.
 
+### `NWK_REMOVE_DEVICE` (#113)
+
+The BRD4187A NCP and the EK2703A Router built from master with #113 (the
+release source), zigbee-rs-hub as above, the sniffer on the network's
+channel:
+
+- **Session and join.** The NCP kept the stored NV, the hub formed a new
+  network, and the Router joined and was interviewed. With the code set
+  to 0x115F, both of the Router's joins got a `Node_Desc_rsp` with
+  **Manufacturer Code 0x115F** in the capture.
+- **Reset.** A target reset: a new cookie, resumed in 275 ms, "Restored
+  1 children", the manufacturer code sent again.
+- **Removal of a child that answers.** `devices/remove` (forced): the
+  capture shows the coordinator's NWK Leave command to the Router with
+  request set and rejoin clear; the Router left. After an NCP reset:
+  "Restored 0 children", and the hub imported nothing.
+- **Removal of a child that does not answer.** The Router was paired
+  again, then its application was erased, so it went silent (as a
+  sleepy device that never polls again). After the forced
+  `devices/remove`, the coordinator sent the Leave command until it gave
+  up, and evicted the child. After an NCP reset: "Restored 0 children",
+  and the hub imported nothing.
+- Both boards were restored from their backups afterwards.
+
 ### `FW_FINISH` and `FW_ACTIVATE` (#107, before merge)
 
 A development build of this source (`0.1.10-dev`, `dev-unsigned-fw`, a
@@ -136,6 +178,8 @@ release in both slots.
 
 - **Host-tested:** `NWK_SET_MANUFACTURER_CODE` (set, the serialised
   `Node_Desc_rsp` bytes, kept across `NWK_LEAVE_RESET`, set back; #106);
+  `NWK_REMOVE_DEVICE` of a child, of a device that is not a child, and
+  with bit0 or bit1 set (#113);
   the incremental verification, its steps and its ending by `FW_BEGIN`
   or `FW_ABORT` (#107); the web flasher's full-manifest checks (#109).
 - **Lab-tested on hardware:** see [Hardware validation](#hardware-validation).
@@ -146,8 +190,9 @@ release in both slots.
 
 ## Images
 
-The release workflow's dry run of this source (#110) against the files
-of the `ncp-v0.1.9` release:
+The release workflow's dry run of #110 against the files of the
+`ncp-v0.1.9` release. #113 came after it and adds 64 B to the EFR32MG24
+BRD4187 image (a local build); the published files carry it.
 
 | Image | 0.1.9 | 0.1.10 | Change |
 |---|---|---|---|
@@ -173,6 +218,8 @@ of the `ncp-v0.1.9` release:
 - **Hosts.** No change is needed. A host that wants the coordinator to
   answer with another manufacturer code sends `NWK_SET_MANUFACTURER_CODE`
   in every new NCP session; an older NCP answers `UNSUPPORTED_COMMAND`.
+  A host's `NWK_REMOVE_DEVICE` of a child now removes it (#113); one
+  that is not a child answers `NOT_FOUND`.
 - **Signed `FW_*` files.** Signed with the same key as 0.1.9, so they
   install over `FW_*` on 0.1.8 and 0.1.9.
 - **Going back to 0.1.9.** No stored data format changed. On the
