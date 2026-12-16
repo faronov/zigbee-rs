@@ -97,6 +97,10 @@ pub trait TcApp {
     fn provision_install_code(&mut self, ieee: [u8; 8], code: &[u8]) -> Result<[u8; 16], OpError>;
     /// Durably drop a device's record and key; `false` when unknown.
     fn forget_device(&mut self, ieee: [u8; 8]) -> Result<bool, OpError>;
+    /// Stage the durable parent-side removal of the current child `ieee`
+    /// (`NWK_REMOVE_DEVICE`); `false` when nothing was staged (already
+    /// staged, or not a current child).
+    fn stage_child_removal(&mut self, ieee: [u8; 8]) -> Result<bool, OpError>;
     /// Add, replace or (`ttl_s` 0) remove the Trust Center's install-code
     /// admission key of `ieee` (RAM only, `SEC_SET_INSTALL_KEY`).
     fn set_install_key(&mut self, ieee: [u8; 8], key: [u8; 16], ttl_s: u32) -> Result<(), OpError>;
@@ -289,6 +293,10 @@ where
         trust_center
             .forget_device(device, ieee)
             .map_err(|_| OpError::Storage)
+    }
+
+    fn stage_child_removal(&mut self, ieee: [u8; 8]) -> Result<bool, OpError> {
+        TrustCenterCoordinatorApp::stage_child_removal(self, &ieee).map_err(|_| OpError::Storage)
     }
 
     fn set_install_key(&mut self, ieee: [u8; 8], key: [u8; 16], ttl_s: u32) -> Result<(), OpError> {
@@ -1953,6 +1961,24 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         self.app.forget_device(ieee)
     }
 
+    fn remove_child(&mut self, ieee: [u8; 8]) -> Result<bool, OpError> {
+        if !self.running {
+            return Err(OpError::InvalidState);
+        }
+        if self
+            .app
+            .device()
+            .aps()
+            .nwk()
+            .known_child_by_ieee(&ieee)
+            .is_none()
+        {
+            return Ok(false);
+        }
+        // Staged now, or already (a removal or departure in progress).
+        self.app.stage_child_removal(ieee).map(|_| true)
+    }
+
     fn install_key_capacity(&self) -> usize {
         zigbee_bdb::trust_center::MAX_INSTALL_KEYS
     }
@@ -2251,6 +2277,10 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
 
     fn forget_device(&mut self, ieee: [u8; 8]) -> Result<bool, OpError> {
         (**self).forget_device(ieee)
+    }
+
+    fn stage_child_removal(&mut self, ieee: [u8; 8]) -> Result<bool, OpError> {
+        (**self).stage_child_removal(ieee)
     }
 
     fn set_install_key(&mut self, ieee: [u8; 8], key: [u8; 16], ttl_s: u32) -> Result<(), OpError> {

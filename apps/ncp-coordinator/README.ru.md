@@ -1,5 +1,5 @@
 [English](README.md) | **Русский**
-<!-- source: README.md sha256:cfaf26ccf518 -->
+<!-- source: README.md sha256:1b76a7979c9c -->
 
 # ncp-coordinator-app
 
@@ -280,6 +280,13 @@ loop {
   (загрузка уникальных TCLK), `TBL_INVALIDATE` (удаление устройства),
   `TBL_SYNC`; `EVT_TBL_EPOCH_CHANGED` после очистки (причина 1) и
   восстановления (причина 2).
+* `NWK_REMOVE_DEVICE` для текущего дочернего устройства (биты 0 и 1 флагов
+  сброшены): надёжное удаление на стороне родителя через журнал дочерних
+  устройств просит его покинуть сеть (NWK Leave request, без повторного
+  входа) и удаляет его из живой и надёжной таблицы дочерних устройств,
+  даже если оно не отвечает (уже ушло: после ограниченного числа
+  попыток). Не текущее дочернее устройство: `NOT_FOUND` (Remove-Device
+  через другого родителя не отправляется); бит 0 или 1: `INVALID_PARAMETER`.
 * BACKUP: экспорт (`NODE`, `NETWORK`, ключи, записи `DEVICE`, записи
   `APS_GROUP` с битом 3 флагов, `RS_PARAMS`, `END` с CRC-32C, генерируется
   при каждом чтении) и восстановление (записи проверяются по правилу 2 из
@@ -315,7 +322,7 @@ ACK больше ~6 с для спящих получателей с более
 частично; хост повторяет восстановление), `table_epoch` как сохраняемый
 счётчик (сейчас это CRC сохранённой идентичности сети, поэтому
 восстановление той же сети сохраняет epoch), проверка `src_ep`,
-`EVT_ADDRESS_CHANGED`, `NWK_REMOVE_DEVICE`, `SEC_GET_LINK_KEY`, `SEC_REMOVE_LINK_KEY`, `SEC_SET_TC_POLICY` и
+`EVT_ADDRESS_CHANGED`, `NWK_REMOVE_DEVICE` сверх собственных дочерних устройств NCP, `SEC_GET_LINK_KEY`, `SEC_REMOVE_LINK_KEY`, `SEC_SET_TC_POLICY` и
 `SEC_ROTATE_NETWORK_KEY` (ответ `UNSUPPORTED_COMMAND`).
 
 ## Статус на железе

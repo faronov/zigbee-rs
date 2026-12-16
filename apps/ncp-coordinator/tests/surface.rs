@@ -3822,6 +3822,114 @@ fn a_reloaded_child_ages_out_at_its_persisted_timeout() {
     );
 }
 
+/// The host removes a child (`NWK_REMOVE_DEVICE`, flags bit2 as the hub
+/// sends it) that never polls again (it left already): the NCP asks it to
+/// leave and, once the bounded Leave attempts are spent, evicts it from
+/// the live and the durable child table, so the next boot does not restore
+/// it. A device that is not a child is `NOT_FOUND`; a rejoin is not offered.
+#[test]
+fn a_removed_child_leaves_the_durable_child_table() {
+    use zigbee_runtime::child_store::ChildTableStore as _;
+    use zigbee_zrhp::msg::network::NwkRemoveDevice;
+    let mut security = RamSecurityStateStore::new();
+    let mut children = RamChildTableStore::new();
+    let mut trust_center = RamTrustCenterDeviceStore::new();
+    reboot!(
+        security,
+        children,
+        trust_center,
+        |ncp, host, port, platform, pipe, log, now| {
+            let form = host.request(&form_request(0x5EA7, 1 << 15));
+            exchange(
+                &mut ncp,
+                &mut host,
+                &mut port,
+                &mut platform,
+                &mut pipe,
+                &log,
+                &mut now,
+            );
+            assert_eq!(host.response(form).status(), 0);
+            let stream = export_stream(
+                &mut ncp,
+                &mut host,
+                &mut port,
+                &mut platform,
+                &mut pipe,
+                &log,
+                &mut now,
+            );
+            let commit = restore_stream(
+                &mut ncp,
+                &mut host,
+                &mut port,
+                &mut platform,
+                &mut pipe,
+                &log,
+                &mut now,
+                &stream,
+                &[
+                    child_tlv(DEVICE_IEEE, 0x4C21, 0xFF),
+                    child_tlv(OTHER_CHILD, 0x4C22, 0xFF),
+                ],
+            );
+            assert_eq!(commit.children, 2);
+        }
+    );
+    reboot!(
+        security,
+        children,
+        trust_center,
+        |ncp, host, port, platform, pipe, log, now| {
+            let init = host.request(&zigbee_zrhp::msg::network::NwkInit {
+                nwk_fc_floor: 0,
+                aps_fc_floor: 0,
+            });
+            exchange(
+                &mut ncp,
+                &mut host,
+                &mut port,
+                &mut platform,
+                &mut pipe,
+                &log,
+                &mut now,
+            );
+            assert_eq!(host.response(init).status(), 0);
+            assert!(in_child_table(&port, DEVICE_IEEE));
+            let mut remove = |ieee: [u8; 8], nwk: u16, flags: u8| {
+                let request = host.request(&NwkRemoveDevice {
+                    nwk,
+                    ieee: Ieee(ieee),
+                    flags,
+                });
+                exchange(
+                    &mut ncp,
+                    &mut host,
+                    &mut port,
+                    &mut platform,
+                    &mut pipe,
+                    &log,
+                    &mut now,
+                );
+                host.response(request).status()
+            };
+            assert_eq!(
+                remove(DEVICE_IEEE, 0x4C21, 0x05),
+                Status::InvalidParameter.to_u8(),
+                "no rejoin"
+            );
+            assert_eq!(remove([0xEE; 8], 0x4C29, 0x04), Status::NotFound.to_u8());
+            assert_eq!(remove(DEVICE_IEEE, 0x4C21, 0x04), Status::Success.to_u8());
+            run_for(&mut port, 5 * 60);
+            assert!(!in_child_table(&port, DEVICE_IEEE), "evicted");
+            assert!(in_child_table(&port, OTHER_CHILD), "the other child stays");
+        }
+    );
+    let stored = children.load().unwrap().expect("a durable child table");
+    let left: Vec<[u8; 8]> = stored.children().map(|child| child.ieee_address).collect();
+    assert_eq!(left, [OTHER_CHILD], "the next boot does not restore it");
+}
+
 /// The `LinkBlock` of `ieee`'s `DEVICE` record in an export stream.
 fn exported_link(stream: &[u8], ieee: [u8; 8]) -> Option<(Vec<u8>, u8, u8)> {
     RawRecords::new(stream).find_map(|item| {
