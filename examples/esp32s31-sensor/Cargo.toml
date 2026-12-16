@@ -100,8 +100,8 @@ router-core = [
     "esp32-zigbee-devkit-product/roles",
     "status-led",
 ]
-# Addressable RGB status LED on GPIO60 (RMT; colour order GRB assumed, not
-# yet checked on a board) for the mains roles: always on in the
+# Addressable RGB status LED on GPIO60 (RMT; colour order GRB, verified on
+# the board) for the mains roles: always on in the
 # router, opt-in for the ED (`--features ed,status-led`).
 status-led = ["esp32-zigbee-devkit-product/status-led"]
 # Default for the sensor: Identify (ZCL Identify time / Trigger Effect)
