@@ -30,12 +30,19 @@
 //! synchronously inside driver calls). They do bounded work only: copy each
 //! received frame into a fixed [`RX_RING_DEPTH`]-frame ring, return the
 //! driver's buffer at once (`esp_ieee802154_receive_handle_done`), and
-//! publish TX/ED results through atomics that the async PHY methods poll; no
-//! logging, allocation, waker or lock. They live in `.iram1.*` sections and
-//! their data in `.dram1.*` (internal RAM, never PSRAM or flash). ESP-IDF
-//! v6.1.1 allocates the 802.15.4 interrupt without `ESP_INTR_FLAG_IRAM`, so
-//! it is held off while the flash cache is disabled; what a flash erase costs
-//! the radio is still to be measured on hardware.
+//! publish TX/ED results through atomics; no logging, allocation, waker or
+//! lock. They live in `.iram1.*` sections and their data in `.dram1.*`
+//! (internal RAM, never PSRAM or flash). ESP-IDF v6.1.1 allocates the
+//! 802.15.4 interrupt without `ESP_INTR_FLAG_IRAM`, so it is held off while
+//! the flash cache is disabled.
+//!
+//! The async PHY methods do not poll. A method that waits (receive, a TX
+//! or ED result) parks its future until its deadline; a callback that
+//! publishes the event the future waits for starts a zero-delay
+//! `esp_timer` (ISR-safe), and that timer's callback wakes the future's
+//! waker in the `esp_timer` task. An idle receiver costs one wake-up per
+//! receive deadline instead of one every 200 µs ([`RadioStats::wakes`]
+//! counts the event wake-ups).
 //!
 //! # ESP-IDF configuration (sdkconfig) the application must provide
 //!
@@ -59,7 +66,9 @@
 //!   `CONFIG_MBEDTLS_AES_HW_SMALL_DATA_LEN_OPTIM=y` (defaults): single AES
 //!   blocks in the engine's block mode without DMA bounce buffers.
 //! - `CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD` is not needed (the
-//!   `time-driver` uses task dispatch).
+//!   `time-driver` and the wake timer use task dispatch).
+//! - `CONFIG_ESP_TIMER_IN_IRAM=y` (default): `esp_timer_start_once`, which
+//!   the callbacks call to wake a parked PHY, in IRAM.
 //! - No other owner of the radio: OpenThread (`CONFIG_OPENTHREAD_ENABLED`)
 //!   or ESP-IDF's Zigbee SDK must not enable 802.15.4.
 //!

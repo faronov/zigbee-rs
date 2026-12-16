@@ -4,9 +4,11 @@
 # check its object code:
 #   - every callback is in its own `.iram1.zrs_idf_*` section;
 #   - `SHARED` and `TX_FRAME` are in `.dram1.zrs_idf_*` sections;
-#   - the callbacks reference nothing but those statics and
-#     `esp_ieee802154_receive_handle_done` (no memcpy, no panic path, no
-#     other Rust code that could land in flash).
+#   - the callbacks reference nothing but those statics,
+#     `esp_ieee802154_receive_handle_done` and `esp_timer_start_once` (the
+#     wake-up of a parked PHY future; ESP-IDF places it in IRAM with the
+#     default CONFIG_ESP_TIMER_IN_IRAM): no memcpy, no panic path, no other
+#     Rust code that could land in flash.
 # Needs the target's rust-std and the llvm-tools component.
 # usage: tools/check-idf-radio-iram.sh [cargo toolchain, e.g. +nightly-2026-08-01]
 set -euo pipefail
@@ -39,7 +41,7 @@ for features in "" "time-driver,rx-rssi"; do
     while read -r symbol; do
       [ -z "$symbol" ] && continue
       case "$symbol" in
-        *6shared6SHARED | *6shared8TX_FRAME | esp_ieee802154_receive_handle_done | .L*) ;;
+        *6shared6SHARED | *6shared8TX_FRAME | esp_ieee802154_receive_handle_done | esp_timer_start_once | .L*) ;;
         *)
           echo "callback $callback references $symbol (not IRAM/DRAM-safe)" >&2
           status=1

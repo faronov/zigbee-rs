@@ -1175,7 +1175,7 @@ ESP-IDF v6.1.1 C API: esp_ieee802154_*, esp_aes_*, esp_fill_random, esp_timer
 | Sleep | `esp_ieee802154_sleep` / `receive` | vetoed while `macRxOnWhenIdle` or promiscuous |
 | AES | `esp_aes_setkey` + `esp_aes_crypt_ecb` | start-up KATs as the esp-hal backend (fail closed); the driver takes the AES lock per block (shared with mbedTLS/TLS), task context only |
 | Entropy | `esp_fill_random` | through zigbee-mac's RNG health test (start-up + repetition count), refused after a failure |
-| Time | `esp_timer_get_time`; optional `embassy-time` driver over an `esp_timer` one-shot (feature `time-driver`) | the PHY polls with `embassy_time::Timer`; zigbee-runtime itself needs no embassy-time |
+| Time | `esp_timer_get_time`; optional `embassy-time` driver over an `esp_timer` one-shot (feature `time-driver`) | the PHY's deadlines are `embassy_time::Timer`s; radio events wake it through a second `esp_timer` (below); zigbee-runtime itself needs no embassy-time |
 | Identity | `esp_read_mac(ESP_MAC_IEEE802154)` reversed | same EUI-64 as the esp-hal backend |
 
 Not supported (explicit): timed transmission (`timed-tx`'s `transmit_at`
@@ -1194,11 +1194,24 @@ TX failure, abort by `receive`, buffer return, source-match table.
 The driver calls the callbacks from its 802.15.4 interrupt, and sometimes
 synchronously inside its own calls under its spinlock. They do bounded work
 only: copy the frame into the ring and return the driver buffer, or publish
-a TX/ED result in an atomic. No logging, allocation, waker or lock. The
-async PHY methods poll those atomics (TX every 100 µs, receive every 200 µs,
-as the esp-hal backend's receive). The radio DMA reads the TX frame from a
-static buffer; a dropped transmit future aborts the transmission
-(`esp_ieee802154_receive`) before the buffer can be reused.
+a TX/ED result in an atomic. No logging, allocation, waker or lock. The radio
+DMA reads the TX frame from a static buffer; a dropped transmit future
+aborts the transmission (`esp_ieee802154_receive`) before the buffer can be
+reused.
+
+The async PHY methods do not poll. A method that waits (a received frame,
+a TX result, an ED result) parks its future until its deadline, after
+setting its event bit and checking once more. A callback that publishes an
+event someone waits for clears the bit and starts the PHY's wake
+`esp_timer` with a zero timeout (`esp_timer_start_once`: ISR-safe, in IRAM
+with the default `CONFIG_ESP_TIMER_IN_IRAM`). That timer's callback runs in
+the `esp_timer` task and wakes the future's waker there, never in the
+interrupt (a waker may unpark a thread or take a lock). Two `SeqCst` fences
+exclude a lost wake-up between the PHY's check and its arming. An idle
+receiver costs one wake-up per receive deadline instead of one every
+200 µs; `RadioStats::wakes` counts the event wake-ups and
+`RadioStats::wake_errors` the ones that could not be started (the waiter
+then resumes at its deadline). The esp-hal backend still polls.
 
 Placement rules (checked in CI by `tools/check-idf-radio-iram.sh` on the
 S31 target's object code):
@@ -1207,8 +1220,9 @@ S31 target's object code):
   `IRAM_ATTR` input section);
 - the ring, the TX/ED state and the TX frame are in `.dram1.zrs_idf_*`
   (`DRAM_ATTR`): internal RAM, never PSRAM or flash (about 4.2 KiB);
-- the callbacks reference nothing but those statics and
-  `esp_ieee802154_receive_handle_done`: no `memcpy`, no panic path.
+- the callbacks reference nothing but those statics,
+  `esp_ieee802154_receive_handle_done` and `esp_timer_start_once`: no
+  `memcpy`, no panic path.
 
 ESP-IDF v6.1.1 allocates the 802.15.4 interrupt without
 `ESP_INTR_FLAG_IRAM`, so it is held off while the flash cache is disabled

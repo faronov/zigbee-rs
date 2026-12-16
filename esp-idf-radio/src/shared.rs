@@ -17,7 +17,26 @@
 //! no waker, no lock. A received frame is copied into a fixed single-producer
 //! single-consumer ring and handed straight back to the driver with
 //! `esp_ieee802154_receive_handle_done`; TX and ED results are published
-//! through atomics that the PHY's async methods poll.
+//! through atomics.
+//!
+//! # Waking the PHY
+//!
+//! A PHY method that waits (receive, TX result, ED result) parks its future
+//! instead of polling: it registers its waker in [`Shared::waker`], sets its
+//! event bit in `waiting` and checks its condition once more. A callback
+//! that publishes an event whose bit is set clears the bit and starts the
+//! wake `esp_timer` with a zero timeout (`esp_timer_start_once` is ISR-safe:
+//! `portENTER_CRITICAL_SAFE`, and in IRAM with the default
+//! `CONFIG_ESP_TIMER_IN_IRAM=y`). Its callback ([`on_wake_timer`]) runs in
+//! the `esp_timer` task, task context, and wakes the waker there. A waker is
+//! never called from the interrupt: a `Waker` may do anything (unpark a
+//! thread, take a mutex), which an ISR must not.
+//!
+//! Lost wake-ups are excluded by two `SeqCst` fences: the callback
+//! publishes, fences, then reads `waiting`; the PHY sets its bit, fences,
+//! then re-checks its condition. Either the callback sees the bit, or the
+//! PHY sees the event. A wake for a waiter that is already gone (its future
+//! dropped or completed) only re-polls it.
 //!
 //! # IRAM / internal RAM
 //!
@@ -25,7 +44,9 @@
 //! `.dram1.*` sections (ESP-IDF's `IRAM_ATTR`/`DRAM_ATTR` input sections,
 //! which its linker fragments map to internal IRAM/DRAM, never to flash or
 //! PSRAM). Helpers they use are `#[inline(always)]` and panic-free; atomics
-//! are native on the RISC-V `A` extension.
+//! and fences are native on the RISC-V `A` extension. Besides their state
+//! they call `esp_ieee802154_receive_handle_done` and, for a waiter,
+//! `esp_timer_start_once`.
 //!
 //! ESP-IDF v6.1.1 allocates the 802.15.4 interrupt without
 //! `ESP_INTR_FLAG_IRAM` (`ieee802154_mac_init`: `esp_intr_alloc(.., 0, ..)`),
@@ -35,12 +56,14 @@
 //! component's `linker.lf` `noflash` list). The IRAM placement removes
 //! cache-miss latency from the interrupt path and keeps the callbacks valid
 //! if a later ESP-IDF makes the interrupt IRAM-safe; that change would also
-//! require `receive_handle_done` in IRAM. Whether a flash erase (interrupt
-//! held off for its duration) costs received frames or ACKs is an open
-//! hardware question (hosted-hub step H4).
+//! require `receive_handle_done` in IRAM (`esp_timer_start_once` already is,
+//! with `CONFIG_ESP_TIMER_IN_IRAM`). The wake timer's own callback runs in
+//! the `esp_timer` task, which does not run while the cache is off either.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
+use core::task::Waker;
 
 use zigbee_mac::MAX_PHY_FRAME_LEN;
 
@@ -90,6 +113,11 @@ pub(crate) const ED_IDLE: u32 = 0;
 pub(crate) const ED_PENDING: u32 = 1;
 pub(crate) const ED_DONE: u32 = 2;
 
+/// Event bits of `Shared::waiting`: what the parked PHY future waits for.
+pub(crate) const EVENT_RX: u32 = 1 << 0;
+pub(crate) const EVENT_TX: u32 = 1 << 1;
+pub(crate) const EVENT_ED: u32 = 1 << 2;
+
 /// Free-running counters (wrap at `u32::MAX`), see [`crate::RadioStats`].
 pub(crate) struct Counters {
     pub rx_frames: AtomicU32,
@@ -101,6 +129,8 @@ pub(crate) struct Counters {
     pub tx_failed: AtomicU32,
     pub tx_timeouts: AtomicU32,
     pub ed_timeouts: AtomicU32,
+    pub wakes: AtomicU32,
+    pub wake_errors: AtomicU32,
 }
 
 impl Counters {
@@ -115,6 +145,8 @@ impl Counters {
             tx_failed: AtomicU32::new(0),
             tx_timeouts: AtomicU32::new(0),
             ed_timeouts: AtomicU32::new(0),
+            wakes: AtomicU32::new(0),
+            wake_errors: AtomicU32::new(0),
         }
     }
 
@@ -129,8 +161,94 @@ impl Counters {
             &self.tx_failed,
             &self.tx_timeouts,
             &self.ed_timeouts,
+            &self.wakes,
+            &self.wake_errors,
         ] {
             counter.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// One waker slot, registered by the PHY owner and woken from the
+/// `esp_timer` task (never from the interrupt). Lock-free: the
+/// `futures`/`atomic-waker` algorithm (states `IDLE`, `REGISTERING`,
+/// `WAKING`), so it needs no `critical-section` implementation.
+pub(crate) struct AtomicWaker {
+    state: AtomicU32,
+    waker: UnsafeCell<Option<Waker>>,
+}
+
+const WAKER_IDLE: u32 = 0;
+const WAKER_REGISTERING: u32 = 1;
+const WAKER_WAKING: u32 = 2;
+
+// SAFETY: `waker` is only accessed by the side that moved `state` from
+// `WAKER_IDLE` (registering or waking), which excludes the other side.
+unsafe impl Sync for AtomicWaker {}
+
+impl AtomicWaker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: AtomicU32::new(WAKER_IDLE),
+            waker: UnsafeCell::new(None),
+        }
+    }
+
+    /// Store `waker` for the next [`Self::wake`] (replacing an older one).
+    pub(crate) fn register(&self, waker: &Waker) {
+        match self.state.compare_exchange(
+            WAKER_IDLE,
+            WAKER_REGISTERING,
+            Ordering::Acquire,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // SAFETY: `REGISTERING` is held: no waking side touches the slot.
+                let slot = unsafe { &mut *self.waker.get() };
+                if !slot.as_ref().is_some_and(|old| old.will_wake(waker)) {
+                    *slot = Some(waker.clone());
+                }
+                if self
+                    .state
+                    .compare_exchange(
+                        WAKER_REGISTERING,
+                        WAKER_IDLE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    // A wake came in while registering (state is now
+                    // `REGISTERING | WAKING`): it could not take the waker,
+                    // so wake it here.
+                    let woken = slot.take();
+                    self.state.swap(WAKER_IDLE, Ordering::AcqRel);
+                    if let Some(woken) = woken {
+                        woken.wake();
+                    }
+                }
+            }
+            // A wake is running right now: it may have taken the old waker
+            // before this one arrived, so this poll must happen again.
+            Err(WAKER_WAKING) => waker.wake_by_ref(),
+            // `REGISTERING`: impossible with one registering owner (`&mut`
+            // PHY); nothing to do.
+            Err(_) => {}
+        }
+    }
+
+    /// Wake (and forget) the registered waker, if any.
+    pub(crate) fn wake(&self) {
+        // Registering: `register` sees `WAKING` and wakes itself. Waking
+        // already: that wake covers this one.
+        if self.state.fetch_or(WAKER_WAKING, Ordering::AcqRel) == WAKER_IDLE {
+            // SAFETY: `WAKING` is held: the registering side does not touch
+            // the slot.
+            let woken = unsafe { (*self.waker.get()).take() };
+            self.state.fetch_and(!WAKER_WAKING, Ordering::Release);
+            if let Some(woken) = woken {
+                woken.wake();
+            }
         }
     }
 }
@@ -145,6 +263,13 @@ pub(crate) struct Shared {
     pub tx_state: AtomicU32,
     pub tx_ack: AtomicU32,
     pub ed_state: AtomicU32,
+    /// `EVENT_*` bits a parked PHY future waits for (module documentation).
+    waiting: AtomicU32,
+    /// The wake `esp_timer` (created once by the PHY, never deleted).
+    wake_timer: AtomicPtr<c_void>,
+    /// The parked PHY future's waker (task context only: the PHY owner
+    /// registers it, the wake timer's callback wakes it).
+    pub waker: AtomicWaker,
     pub counters: Counters,
 }
 
@@ -215,6 +340,9 @@ impl Shared {
             tx_state: AtomicU32::new(TX_IDLE),
             tx_ack: AtomicU32::new(0),
             ed_state: AtomicU32::new(ED_IDLE),
+            waiting: AtomicU32::new(0),
+            wake_timer: AtomicPtr::new(core::ptr::null_mut()),
+            waker: AtomicWaker::new(),
             counters: Counters::new(),
         }
     }
@@ -226,7 +354,17 @@ impl Shared {
         self.tx_state.store(TX_IDLE, Ordering::Release);
         self.tx_ack.store(0, Ordering::Relaxed);
         self.ed_state.store(ED_IDLE, Ordering::Release);
+        self.waiting.store(0, Ordering::Release);
         self.counters.reset();
+    }
+
+    /// The wake `esp_timer`, null before [`Self::set_wake_timer`].
+    pub(crate) fn wake_timer(&self) -> sys::EspTimerHandle {
+        self.wake_timer.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_wake_timer(&self, timer: sys::EspTimerHandle) {
+        self.wake_timer.store(timer, Ordering::Release);
     }
 
     // ── producer side (callbacks) ──────────────────────────────────────
@@ -301,15 +439,67 @@ impl Shared {
         }
         self.rx_tail.store(tail.wrapping_add(1), Ordering::Release);
         self.counters.rx_frames.fetch_add(1, Ordering::Relaxed);
+        self.notify(EVENT_RX);
     }
 
     #[inline(always)]
     fn complete_tx(&self, word: u32) {
         // Only the transmission the PHY is waiting for completes; a stale
         // or foreign event finds no pending transmission and is ignored.
-        let _ =
-            self.tx_state
-                .compare_exchange(TX_PENDING, word, Ordering::Release, Ordering::Relaxed);
+        if self
+            .tx_state
+            .compare_exchange(TX_PENDING, word, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.notify(EVENT_TX);
+        }
+    }
+
+    #[inline(always)]
+    fn complete_ed(&self, power: i8) {
+        if self
+            .ed_state
+            .compare_exchange(
+                ED_PENDING,
+                ED_DONE | u32::from(power as u8) << 8,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            self.notify(EVENT_ED);
+        }
+    }
+
+    /// `event` was just published: if the PHY waits for it, start the wake
+    /// timer (its callback wakes the PHY in task context). Bounded, no lock
+    /// besides `esp_timer`'s ISR-safe spinlock.
+    #[inline(always)]
+    fn notify(&self, event: u32) {
+        // Pairs with the fence in `arm_wait`: the event's publication is
+        // ordered before this read of `waiting`.
+        fence(Ordering::SeqCst);
+        if self.waiting.load(Ordering::Relaxed) & event == 0
+            || self.waiting.fetch_and(!event, Ordering::Relaxed) & event == 0
+        {
+            return;
+        }
+        let timer = self.wake_timer.load(Ordering::Relaxed);
+        if timer.is_null() {
+            self.counters.wake_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // SAFETY: a timer created by the PHY and never deleted. Armed
+        // already (`ESP_ERR_INVALID_STATE`): a wake is on its way.
+        match unsafe { sys::esp_timer_start_once(timer, 0) } {
+            sys::ESP_OK => {
+                self.counters.wakes.fetch_add(1, Ordering::Relaxed);
+            }
+            sys::ESP_ERR_INVALID_STATE => {}
+            _ => {
+                self.counters.wake_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     // ── consumer side (PHY owner) ──────────────────────────────────────
@@ -339,6 +529,24 @@ impl Shared {
         );
         self.rx_head.store(head.wrapping_add(1), Ordering::Release);
         Some(result)
+    }
+
+    /// A received frame is waiting in the ring.
+    pub(crate) fn rx_pending(&self) -> bool {
+        self.rx_head.load(Ordering::Relaxed) != self.rx_tail.load(Ordering::Acquire)
+    }
+
+    /// The PHY is about to park for `event`: set its bit, then order that
+    /// before the caller's re-check of the condition (pairs with the fence
+    /// in `notify`).
+    pub(crate) fn arm_wait(&self, event: u32) {
+        self.waiting.fetch_or(event, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+    }
+
+    /// The PHY no longer waits for `event`.
+    pub(crate) fn disarm_wait(&self, event: u32) {
+        self.waiting.fetch_and(!event, Ordering::Relaxed);
     }
 
     /// Drop every frame received so far (idle-RX discard).
@@ -475,12 +683,7 @@ pub(crate) unsafe extern "C" fn on_tx_failed(frame: *const u8, error: sys::TxErr
     unsafe(link_section = ".iram1.zrs_idf_ed_done")
 )]
 pub(crate) unsafe extern "C" fn on_ed_done(power: i8) {
-    let _ = SHARED.ed_state.compare_exchange(
-        ED_PENDING,
-        ED_DONE | u32::from(power as u8) << 8,
-        Ordering::Release,
-        Ordering::Relaxed,
-    );
+    SHARED.complete_ed(power);
 }
 
 /// `rx_sfd_done_cb`: nothing to do (no RX time stamps without `timed-tx`).
@@ -512,6 +715,12 @@ pub(crate) unsafe extern "C" fn on_enh_ack_generator(
     sys::ESP_FAIL
 }
 
+/// The wake timer's callback (`esp_timer` task, task context; not an
+/// interrupt callback, so neither IRAM nor bounded): wake the parked PHY.
+pub(crate) unsafe extern "C" fn on_wake_timer(_arg: *mut c_void) {
+    SHARED.waker.wake();
+}
+
 /// The callback list registered with `esp_ieee802154_event_callback_list_register`.
 pub(crate) const CALLBACKS: sys::EventCallbacks = sys::EventCallbacks {
     rx_done_cb: Some(on_rx_done),
@@ -522,3 +731,42 @@ pub(crate) const CALLBACKS: sys::EventCallbacks = sys::EventCallbacks {
     ed_done_cb: Some(on_ed_done),
     enh_ack_generator_cb: Some(on_enh_ack_generator),
 };
+
+#[cfg(test)]
+mod tests {
+    use super::AtomicWaker;
+    use crate::fake::Flag;
+    use std::sync::Arc;
+    use std::task::Waker;
+
+    fn flag() -> (Arc<Flag>, Waker) {
+        let flag = Arc::new(Flag::default());
+        (flag.clone(), Waker::from(flag))
+    }
+
+    #[test]
+    fn a_registered_waker_is_woken_once() {
+        let slot = AtomicWaker::new();
+        let (woken, waker) = flag();
+        slot.wake();
+        slot.register(&waker);
+        assert!(!woken.take());
+        slot.wake();
+        assert!(woken.take());
+        // Taken by the wake: a second wake finds nothing.
+        slot.wake();
+        assert!(!woken.take());
+    }
+
+    #[test]
+    fn the_latest_registration_wins() {
+        let slot = AtomicWaker::new();
+        let (old, old_waker) = flag();
+        let (new, new_waker) = flag();
+        slot.register(&old_waker);
+        slot.register(&new_waker);
+        slot.wake();
+        assert!(!old.take());
+        assert!(new.take());
+    }
+}
