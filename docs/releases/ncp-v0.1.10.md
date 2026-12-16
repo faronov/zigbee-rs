@@ -88,6 +88,21 @@ the same source, and an nRF52840 sniffer recorded the air traffic.
     keeping the network.
   - That hub predates the manufacturer code request, so it was not
     exercised here.
+- **nRF52840 PCA10059** (USB CDC-ACM, 921,600; the dry run's DFU
+  package, through the stock Open DFU bootloader in 19.4 s):
+  - **Start.** The NCP kept the journals of an earlier NCP install, and
+    the hub adopted that network; `network/reset` then formed a new one.
+  - **`NWK_SET_MANUFACTURER_CODE`** was accepted (`supported: true`).
+    The dongle is the lab's sniffer, so this run has no capture; the
+    answer on the air was checked on the EFR32MG24 above.
+  - **Join.** The Router joined with a unique Trust Center link key
+    (held by the NCP and in the hub's backup); interview complete.
+  - **Reset.** `SYS_RESET`, then a hub restart on its store: a new
+    cookie, the NCP restored its child from the durable table, and the
+    hub resumed in 321 ms and sent the manufacturer code again.
+  - **Leave and join again.** `devices/remove`: the Router left, joined
+    again and was interviewed. The link showed no bad frame, NAK or
+    receive overflow.
 - **CC2652P7:** not run (no unit in the lab); build-only.
 
 ### `FW_FINISH` and `FW_ACTIVATE` (#107, before merge)
