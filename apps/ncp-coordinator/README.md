@@ -264,6 +264,12 @@ drop-counting stores (no leak, no double drop).
   read-only, capability `APS_GROUP_TABLE`), `TBL_PUSH` (unique TCLK
   provisioning), `TBL_INVALIDATE` (device deletion), `TBL_SYNC`;
   `EVT_TBL_EPOCH_CHANGED` after a wipe (reason 1) and a restore (reason 2).
+* `NWK_REMOVE_DEVICE` of a current child (flags bit0 and bit1 clear): the
+  durable parent-side removal of the child journal asks it to leave (NWK
+  Leave request, no rejoin) and evicts it from the live and durable child
+  table, also when it never answers (it left already: after the bounded
+  attempts). Not a current child: `NOT_FOUND` (no Remove-Device through
+  another parent); bit0 or bit1: `INVALID_PARAMETER`.
 * BACKUP: export (`NODE`, `NETWORK`, keys, `DEVICE` records, `APS_GROUP`
   records with flags bit3, `RS_PARAMS`, `END` with CRC-32C, generated per
   read) and restore (records validated per 9.4 rule 2, staged in RAM with up
@@ -295,7 +301,7 @@ before `NWK_INIT`), restore commit marker (a power cut during
 partly written; the host repeats the restore), `table_epoch` as a persisted
 counter (it is a CRC of the stored network identity, so restoring the same
 network keeps the epoch), `src_ep` validation, `EVT_ADDRESS_CHANGED`,
-`NWK_REMOVE_DEVICE`, `SEC_GET_LINK_KEY`, `SEC_REMOVE_LINK_KEY`,
+`NWK_REMOVE_DEVICE` beyond the NCP's own children, `SEC_GET_LINK_KEY`, `SEC_REMOVE_LINK_KEY`,
 `SEC_SET_TC_POLICY` and `SEC_ROTATE_NETWORK_KEY`
 (answered `UNSUPPORTED_COMMAND`).
 

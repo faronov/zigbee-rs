@@ -33,7 +33,8 @@ use zigbee_zrhp::msg::network::{
     EvtEnergyScanResult, EvtNetworkState, EvtPermitJoinState, EvtRouteRecord, EvtScanProgress,
     NwkActiveScan, NwkActiveScanRsp, NwkAddEndpoint, NwkChangeChannel, NwkEnergyScan, NwkForm,
     NwkGetInfoRsp, NwkGroupMembership, NwkInit, NwkInitRsp, NwkLeaveReset, NwkPermitJoin,
-    NwkSetManufacturerCode, NwkSetTxPower, NwkSetTxPowerRsp, leave_reset_flags, permit_join_flags,
+    NwkRemoveDevice, NwkSetManufacturerCode, NwkSetTxPower, NwkSetTxPowerRsp, leave_reset_flags,
+    permit_join_flags,
 };
 use zigbee_zrhp::msg::security::{
     EvtFcCheckpoint, SecAddInstallCode, SecAddInstallCodeRsp, SecAddLinkKey, SecDeriveEzspKey,
@@ -1522,6 +1523,24 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             ids::NWK_SET_MANUFACTURER_CODE => {
                 let request = decode!(NwkSetManufacturerCode);
                 status_only(queues, op_status(port.set_manufacturer_code(request.code)));
+            }
+            ids::NWK_REMOVE_DEVICE => {
+                let request = decode!(NwkRemoveDevice);
+                // A child of this NCP is asked to leave (no rejoin) and
+                // evicted from its child table, durably. A rejoin, the
+                // removal of the device's own children, or a Remove-Device
+                // through another parent are not offered: a device that
+                // is not a current child is NOT_FOUND.
+                let status = if request.flags & 0x03 != 0 {
+                    Status::InvalidParameter
+                } else {
+                    match port.remove_child(request.ieee.0) {
+                        Ok(true) => Status::Success,
+                        Ok(false) => Status::NotFound,
+                        Err(e) => op_status(Err(e)),
+                    }
+                };
+                status_only(queues, status);
             }
             ids::NWK_CHANGE_CHANNEL => {
                 let request = decode!(NwkChangeChannel);

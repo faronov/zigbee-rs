@@ -620,6 +620,14 @@ pub trait CoordinatorPort {
         let _ = ieee;
         Err(OpError::Unsupported)
     }
+    /// The host removes the device `ieee` (`NWK_REMOVE_DEVICE`): when it
+    /// is a current child, it is asked to leave and evicted from the child
+    /// table, durably (also when it never answers: it left already).
+    /// `false` when it is not a current child.
+    fn remove_child(&mut self, ieee: [u8; 8]) -> Result<bool, OpError> {
+        let _ = ieee;
+        Err(OpError::Unsupported)
+    }
     /// Use `ieee` as the radio's EUI-64 from now on (the product persists
     /// the override separately). Only while the stack is stopped.
     async fn set_ieee(&mut self, ieee: [u8; 8]) -> Result<(), OpError> {

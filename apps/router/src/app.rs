@@ -3317,6 +3317,25 @@ where
         Ok(())
     }
 
+    /// Stage the durable parent-side removal of the current child
+    /// `child_address` on the host's request (`NWK_REMOVE_DEVICE`): the
+    /// router core asks it to leave (NWK Leave request, indirect) and evicts
+    /// it from the child table, durably, also when it never answers (it
+    /// left already). `false` when it is not a current child or a removal
+    /// or departure of it is already staged.
+    pub fn stage_child_removal(&mut self, child_address: &[u8; 8]) -> Result<bool, RouterAppError> {
+        let core = &mut self.coordinator.core;
+        let staged = core.children.stage_removal(&mut core.node, child_address)?;
+        if staged {
+            core.parts
+                .diagnostics
+                .record(DiagnosticEvent::ChildRemovalStaged {
+                    child_address: *child_address,
+                });
+        }
+        Ok(staged)
+    }
+
     pub async fn run(&mut self) -> ! {
         if let Err(error) = self.initialize().await {
             self.coordinator.core.fatal(error);
