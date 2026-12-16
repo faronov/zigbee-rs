@@ -128,7 +128,9 @@ fn build_device(
         .application_version(product::firmware::application_version(FIRMWARE_VERSION))
         .date_code(product::DATE_CODE)
         .sw_build(FIRMWARE_VERSION_STR)
-        .power_source(PowerSource::DcSource)
+        // A battery sensor design (Power Configuration reports the battery),
+        // also while a devkit runs it from USB.
+        .power_source(PowerSource::Battery)
         .channels(zigbee_types::ChannelMask::ALL_2_4GHZ)
         .endpoint(
             profile.endpoint(),
