@@ -1,17 +1,27 @@
-# ZRHP NCP 0.1.10 (unreleased)
+# ZRHP NCP 0.1.10
 
-Changes since `ncp-v0.1.9` so far. ZRHP stays at protocol 1.0.
+Changes since `ncp-v0.1.9`. ZRHP stays at protocol 1.0, and hosts written
+for 0.1.9 keep working. What is new:
 
-- **`FW_FINISH` and `FW_ACTIVATE` keep the host link up** (the ESP32
-  NCPs; measured on the ESP32-H2). Until now the NCP verified an image in
-  one step without servicing its link: about 3.4 s for `FW_FINISH` and 1.5 s for
-  `FW_ACTIVATE` with a 780 KB image, long enough for the host's link to
+- **`NWK_SET_MANUFACTURER_CODE` (0x010C) is supported (#106).** A host
+  can set the manufacturer code of the coordinator's node descriptor,
+  the one it answers `Node_Desc_req` with. Some Xiaomi/Aqara (LUMI)
+  devices read it while they join and expect LUMI's code 0x115F;
+  zigbee-rs-hub's LUMI join policy uses this request.
+  - The setting is volatile, like `NWK_SET_TX_POWER`: it is kept across
+    `NWK_INIT` and `NWK_LEAVE_RESET`, and an NCP reset brings back the
+    image's 0x0000. The host replays it after a reset (spec 12.4).
+  - No new capability bit: images up to 0.1.9 answer
+    `UNSUPPORTED_COMMAND`, which a host treats as unsupported.
+- **`FW_FINISH` and `FW_ACTIVATE` keep the host link up (#107)** (the
+  ESP32 NCPs; measured on the ESP32-H2). Until now the NCP verified an image in
+  one step without servicing its link: about 3.4 s for `FW_FINISH` and
+  1.5 s for `FW_ACTIVATE` with a 780 KB image, long enough for the host's link to
   time out and resynchronise. The NCP now hashes the transferred file, the
   bytes the signature covers and the received ESP image while they arrive,
   checks the signature when `FW_FINISH` comes, and reads the staged image
   back in 2 KiB steps between passes of its loop, as many in one pass as
-  fit about 16 ms. The answer goes out when
-  the last step is done; meanwhile the NCP acknowledges frames, sends
+  fit about 16 ms. The answer goes out when the last step is done; meanwhile the NCP acknowledges frames, sends
   keepalives and answers other requests. `FW_FINISH` takes about 2.6 s and
   `FW_ACTIVATE` about 2.3 s, and the link is never quiet for more than one
   keepalive interval (500 ms).
@@ -22,11 +32,80 @@ Changes since `ncp-v0.1.9` so far. ZRHP stays at protocol 1.0.
   like `FW_ABORT`. The waiting request is answered `INVALID_STATE` only
   if it belongs to the current host session. Work that stops without a
   result releases the loop instead of keeping it polling.
-- **Web flasher site:** for the boards zigbee-rs-hub installs, the release
-  index also carries the in-band update file (`fw_update`) with its signed
-  statement. A hub without TLS can then install it through the browser.
+- **Web flasher site (#107):** for the boards zigbee-rs-hub installs, the
+  release index also carries the in-band update file (`fw_update`) with
+  its signed statement. A hub without TLS can then install it through the
+  browser.
+- **Web flasher site (#109):** a zigbee-rs-hub release from 0.7.1 on
+  ships a small signed `release-manifest.json` that names a
+  `release-manifest-full.json` (size and SHA-256). The site build and the
+  browser check the full manifest against that entry before they read
+  boards and files from it. NCP releases keep a single manifest and read
+  as before; `tools/ncp-release/sign_manifest.py` stays identical to the
+  hub's.
+- **Documentation:** the book has a Russian translation under `/ru/`,
+  and every README an `.ru.md` pair (#104); the web flasher has an
+  EN | RU switch (#103); status claims were checked against master
+  (#102). The NCP images do not change.
+- **ZCL constant (#105):** IAS Zone type Personal Emergency is 0x002C
+  (0x002D is Vibration/Movement). No NCP code uses it.
 
 ## Hardware validation
+
+Every probe access went through hwlab, with a full flash backup first,
+and every board was restored afterwards. Test networks only.
+
+### This release's source
+
+zigbee-rs-hub came from its main branch (with the LUMI join policy,
+zigbee-rs-hub #272) on a Mac, or from the release installed on the
+board. The joiner was a zigbee-rs EFR32MG24 Router (EK2703A) built from
+the same source, and an nRF52840 sniffer recorded the air traffic.
+
+- **EFR32MG24 BRD4187A on a WSTK** (VCOM, 115,200; this pull request's
+  CI image, through the J-Link):
+  - **Install over 0.1.3.** The NCP logged "NV journals preserved" and
+    the hub resumed the stored network. A new network was then formed.
+  - **`NWK_SET_MANUFACTURER_CODE`.** The hub reported it supported. With
+    the code set to 0x115F, the decrypted capture shows the
+    coordinator's `Node_Desc_rsp` to the joining Router with
+    **Manufacturer Code 0x115F**. After the code went back to the default
+    and the Router was removed and joined again, the same answer carried
+    **0x0000**.
+  - **Join.** Both joins used a unique Trust Center link key:
+    Transport-Key, then Request-Key, Verify-Key and Confirm-Key
+    `SUCCESS` in the capture. Device_annce came through each time.
+  - **Reset.** A target reset through the J-Link: the host saw a restart
+    with a new cookie and resumed in 410 ms. It sent the manufacturer
+    code again 0.12 s later, as the setting does not survive a reset.
+- **SONOFF Dongle Max (EFR32MG24 Dongle-M)**, the release dry run's GBL:
+  - **Install over 0.1.9.** The hub on the dongle (zigbee-rs-hub 0.5.0)
+    took the GBL through its radio firmware update (Gecko bootloader,
+    XMODEM) after a network backup, in under a minute. The NCP came up as
+    0.1.10 and the hub resumed the kept network. The link showed no NAK
+    and no receive overflow.
+  - **Back to 0.1.9.** The same path put the `ncp-v0.1.9` GBL back, again
+    keeping the network.
+  - That hub predates the manufacturer code request, so it was not
+    exercised here.
+- **nRF52840 PCA10059** (USB CDC-ACM, 921,600; the dry run's DFU
+  package, through the stock Open DFU bootloader in 19.4 s):
+  - **Start.** The NCP kept the journals of an earlier NCP install, and
+    the hub adopted that network; `network/reset` then formed a new one.
+  - **`NWK_SET_MANUFACTURER_CODE`** was accepted (`supported: true`).
+    The dongle is the lab's sniffer, so this run has no capture; the
+    answer on the air was checked on the EFR32MG24 above.
+  - **Join.** The Router joined with a unique Trust Center link key
+    (held by the NCP and in the hub's backup); interview complete.
+  - **Reset.** `SYS_RESET`, then a hub restart on its store: a new
+    cookie, the NCP restored its child from the durable table, and the
+    hub resumed in 321 ms and sent the manufacturer code again.
+  - **Leave and join again.** `devices/remove`: the Router left, joined
+    again and was interviewed. The link showed no bad frame, NAK or
+    receive overflow.
+- **CC2652P7:** not run (no unit in the lab); build-only.
+
+### `FW_FINISH` and `FW_ACTIVATE` (#107, before merge)
 
 A development build of this source (`0.1.10-dev`, `dev-unsigned-fw`, a
 throwaway key added next to the release key) was installed through the H2
@@ -52,3 +131,50 @@ logged 381–383 steps in 76 passes, the longest pass 19.3 ms, and 0.29 s
 for the signature check. Each trial image came back with the
 network and was confirmed. Both radios were left on the signed 0.1.9
 release in both slots.
+
+## Validation
+
+- **Host-tested:** `NWK_SET_MANUFACTURER_CODE` (set, the serialised
+  `Node_Desc_rsp` bytes, kept across `NWK_LEAVE_RESET`, set back; #106);
+  the incremental verification, its steps and its ending by `FW_BEGIN`
+  or `FW_ABORT` (#107); the web flasher's full-manifest checks (#109).
+- **Lab-tested on hardware:** see [Hardware validation](#hardware-validation).
+- **Known issues:** unchanged from 0.1.9. The EFR32MG24 counts about a
+  thousand `rx_bad_frame` when a host probes it at the wrong rate before
+  it finds 460,800; these bytes arrive before the session and are
+  harmless.
+
+## Images
+
+The release workflow's dry run of this source (#110) against the files
+of the `ncp-v0.1.9` release:
+
+| Image | 0.1.9 | 0.1.10 | Change |
+|---|---|---|---|
+| ESP32-C6 USJ (app) | 787,344 B | 791,424 B | +4,080 B |
+| ESP32-H2 USJ (app) | 770,816 B | 774,896 B | +4,080 B |
+| ESP32-H2 Thread BR (app) | 779,104 B | 783,920 B | +4,816 B |
+| ESP32-H2 ZBBridge-PR2 (app, of 917,504 B) | 779,088 B (84.9 %) | 783,920 B (85.4 %) | +4,832 B |
+| EFR32MG24 Dongle-M (GBL) | 481,160 B | 481,520 B | +360 B |
+| CC2652P7 RF-BM-2652P4I (hex data) | 470,952 B | 471,224 B | +272 B |
+| nRF52840 DK (VCOM) | 474,612 B | 474,508 B | −104 B |
+| nRF52840 PCA10059 | 485,412 B | 485,844 B | +432 B |
+| nRF52840 other USB images | 484,720–484,796 B | 485,144–485,220 B | +412 to +424 B |
+
+- **What grows.** On the ESP32 images, the incremental hashing and the
+  stepwise read-back of `FW_FINISH`/`FW_ACTIVATE` (#107). On every image,
+  `NWK_SET_MANUFACTURER_CODE` (#106).
+- **Static RAM** (CI): CC2652P7 114,064 B, nRF52840 DK 168,840 B,
+  nRF52840 USB images 158,276–158,308 B. The CC2652P7 NCP's resolved
+  stack gap is 9,876 B. All layout and stack gates pass.
+
+## Upgrade notes
+
+- **Hosts.** No change is needed. A host that wants the coordinator to
+  answer with another manufacturer code sends `NWK_SET_MANUFACTURER_CODE`
+  in every new NCP session; an older NCP answers `UNSUPPORTED_COMMAND`.
+- **Signed `FW_*` files.** Signed with the same key as 0.1.9, so they
+  install over `FW_*` on 0.1.8 and 0.1.9.
+- **Going back to 0.1.9.** No stored data format changed. On the
+  Dongle-M, 0.1.9 resumed the network that 0.1.10 had kept.
+
