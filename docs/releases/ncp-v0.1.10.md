@@ -52,6 +52,44 @@ for 0.1.9 keep working. What is new:
 
 ## Hardware validation
 
+Every probe access went through hwlab, with a full flash backup first,
+and every board was restored afterwards. Test networks only.
+
+### This release's source
+
+zigbee-rs-hub came from its main branch (with the LUMI join policy,
+zigbee-rs-hub #272) on a Mac, or from the release installed on the
+board. The joiner was a zigbee-rs EFR32MG24 Router (EK2703A) built from
+the same source, and an nRF52840 sniffer recorded the air traffic.
+
+- **EFR32MG24 BRD4187A on a WSTK** (VCOM, 115,200; this pull request's
+  CI image, through the J-Link):
+  - **Install over 0.1.3.** The NCP logged "NV journals preserved" and
+    the hub resumed the stored network. A new network was then formed.
+  - **`NWK_SET_MANUFACTURER_CODE`.** The hub reported it supported. With
+    the code set to 0x115F, the decrypted capture shows the
+    coordinator's `Node_Desc_rsp` to the joining Router with
+    **Manufacturer Code 0x115F**. After the code went back to the default
+    and the Router was removed and joined again, the same answer carried
+    **0x0000**.
+  - **Join.** Both joins used a unique Trust Center link key:
+    Transport-Key, then Request-Key, Verify-Key and Confirm-Key
+    `SUCCESS` in the capture. Device_annce came through each time.
+  - **Reset.** A target reset through the J-Link: the host saw a restart
+    with a new cookie and resumed in 410 ms. It sent the manufacturer
+    code again 0.12 s later, as the setting does not survive a reset.
+- **SONOFF Dongle Max (EFR32MG24 Dongle-M)**, the release dry run's GBL:
+  - **Install over 0.1.9.** The hub on the dongle (zigbee-rs-hub 0.5.0)
+    took the GBL through its radio firmware update (Gecko bootloader,
+    XMODEM) after a network backup, in under a minute. The NCP came up as
+    0.1.10 and the hub resumed the kept network. The link showed no NAK
+    and no receive overflow.
+  - **Back to 0.1.9.** The same path put the `ncp-v0.1.9` GBL back, again
+    keeping the network.
+  - That hub predates the manufacturer code request, so it was not
+    exercised here.
+- **CC2652P7:** not run (no unit in the lab); build-only.
+
 ### `FW_FINISH` and `FW_ACTIVATE` (#107, before merge)
 
 A development build of this source (`0.1.10-dev`, `dev-unsigned-fw`, a
@@ -78,3 +116,50 @@ logged 381–383 steps in 76 passes, the longest pass 19.3 ms, and 0.29 s
 for the signature check. Each trial image came back with the
 network and was confirmed. Both radios were left on the signed 0.1.9
 release in both slots.
+
+## Validation
+
+- **Host-tested:** `NWK_SET_MANUFACTURER_CODE` (set, the serialised
+  `Node_Desc_rsp` bytes, kept across `NWK_LEAVE_RESET`, set back; #106);
+  the incremental verification, its steps and its ending by `FW_BEGIN`
+  or `FW_ABORT` (#107); the web flasher's full-manifest checks (#109).
+- **Lab-tested on hardware:** see [Hardware validation](#hardware-validation).
+- **Known issues:** unchanged from 0.1.9. The EFR32MG24 counts about a
+  thousand `rx_bad_frame` when a host probes it at the wrong rate before
+  it finds 460,800; these bytes arrive before the session and are
+  harmless.
+
+## Images
+
+The release workflow's dry run of this source (#110) against the files
+of the `ncp-v0.1.9` release:
+
+| Image | 0.1.9 | 0.1.10 | Change |
+|---|---|---|---|
+| ESP32-C6 USJ (app) | 787,344 B | 791,424 B | +4,080 B |
+| ESP32-H2 USJ (app) | 770,816 B | 774,896 B | +4,080 B |
+| ESP32-H2 Thread BR (app) | 779,104 B | 783,920 B | +4,816 B |
+| ESP32-H2 ZBBridge-PR2 (app, of 917,504 B) | 779,088 B (84.9 %) | 783,920 B (85.4 %) | +4,832 B |
+| EFR32MG24 Dongle-M (GBL) | 481,160 B | 481,520 B | +360 B |
+| CC2652P7 RF-BM-2652P4I (hex data) | 470,952 B | 471,224 B | +272 B |
+| nRF52840 DK (VCOM) | 474,612 B | 474,508 B | −104 B |
+| nRF52840 PCA10059 | 485,412 B | 485,844 B | +432 B |
+| nRF52840 other USB images | 484,720–484,796 B | 485,144–485,220 B | +412 to +424 B |
+
+- **What grows.** On the ESP32 images, the incremental hashing and the
+  stepwise read-back of `FW_FINISH`/`FW_ACTIVATE` (#107). On every image,
+  `NWK_SET_MANUFACTURER_CODE` (#106).
+- **Static RAM** (CI): CC2652P7 114,064 B, nRF52840 DK 168,840 B,
+  nRF52840 USB images 158,276–158,308 B. The CC2652P7 NCP's resolved
+  stack gap is 9,876 B. All layout and stack gates pass.
+
+## Upgrade notes
+
+- **Hosts.** No change is needed. A host that wants the coordinator to
+  answer with another manufacturer code sends `NWK_SET_MANUFACTURER_CODE`
+  in every new NCP session; an older NCP answers `UNSUPPORTED_COMMAND`.
+- **Signed `FW_*` files.** Signed with the same key as 0.1.9, so they
+  install over `FW_*` on 0.1.8 and 0.1.9.
+- **Going back to 0.1.9.** No stored data format changed. On the
+  Dongle-M, 0.1.9 resumed the network that 0.1.10 had kept.
+
