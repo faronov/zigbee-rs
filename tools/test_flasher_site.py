@@ -266,23 +266,27 @@ class FlasherSiteTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertFalse(SITE.dongle_max_flow({**board, **change}))
 
-    def test_the_app_a_host_installs_goes_onto_the_site(self):
-        # zigbee-rs-hub's web UI downloads the H2 NCP's app from the site (release assets have no CORS headers):
-        # REL + "releases/" + tag + "/" + the app's name, also for the PR2's H2 that the page does not install.
+    def test_the_parts_a_host_installs_go_onto_the_site(self):
+        # zigbee-rs-hub's web UI downloads the H2 NCP's app, bootloader and partition table from the site (release
+        # assets have no CORS headers): REL + "releases/" + tag + "/" + the part's name, also for the PR2's H2 that
+        # the page does not install.
         out, index = self.fetch([ncp_release_with_host_install("ncp-v0.1.9", "0.1.9", published="2026-12-06T10:00:00Z")])
         br, pr2 = index["products"][0]["releases"][0]["boards"]
         self.assertEqual((pr2["web_install"], pr2["guided"], pr2["manifests"]), (False, None, {}))
         self.assertEqual(list((out / "releases/ncp-v0.1.9").glob("sonoff-zbbridge-pr2-h2-ncp.*")), [])
         self.assertEqual(pr2["install_steps"], ["zigbee-rs-hub on the S3 writes it."])
-        for board, name in ((br, "ncp-v0.1.9-app.bin"), (pr2, "zrhp-ncp-h2-pr2-0.1.9-app.bin")):
+        hosted = ("app", "bootloader", "partition_table")
+        for board, name in ((br, "ncp-v0.1.9-{}.bin"), (pr2, "zrhp-ncp-h2-pr2-0.1.9-{}.bin")):
             with self.subTest(board=board["id"]):
                 self.assertEqual(board["host_install"], "zigbee-rs-hub")
                 self.assertEqual({f["role"]: f["site"] for f in board["files"] if "site" in f},
-                                 {"app": f"releases/ncp-v0.1.9/{name}"})
-                app = next(f for f in board["files"] if f["role"] == "app")
-                self.assertEqual(hashlib.sha256((out / app["site"]).read_bytes()).hexdigest(), app["sha256"])
-        # Only the app of the PR2's parts: the page installs none of them.
-        self.assertFalse((out / "releases/ncp-v0.1.9/zrhp-ncp-h2-pr2-0.1.9-bootloader.bin").exists())
+                                 {role: f"releases/ncp-v0.1.9/{name.format(role)}" for role in hosted})
+                for f in board["files"]:
+                    if f["role"] in hosted:
+                        self.assertEqual(hashlib.sha256((out / f["site"]).read_bytes()).hexdigest(), f["sha256"])
+        # The PR2's parts the hub writes, not its otadata or merged image: the page installs none of them.
+        self.assertTrue((out / "releases/ncp-v0.1.9/zrhp-ncp-h2-pr2-0.1.9-bootloader.bin").exists())
+        self.assertFalse((out / "releases/ncp-v0.1.9/zrhp-ncp-h2-pr2-0.1.9-otadata.bin").exists())
         self.assertEqual(set(br["manifests"]), {"update", "erase"})
         SITE.cmd_check(mock.Mock(dir=str(out)))
         app = out / "releases/ncp-v0.1.9/zrhp-ncp-h2-pr2-0.1.9-app.bin"
@@ -296,7 +300,7 @@ class FlasherSiteTests(unittest.TestCase):
                 for f in broken["products"][0]["releases"][0]["boards"][board]["files"]:
                     f.pop("site", None)
                 (out / "releases.json").write_text(json.dumps(broken))
-                with self.assertRaisesRegex(SITE.SiteError, r"site copies \[\], expected \['app'\]"):
+                with self.assertRaisesRegex(SITE.SiteError, r"site copies \[\], expected \['app', 'bootloader', 'partition_table'\]"):
                     SITE.cmd_check(mock.Mock(dir=str(out)))
         # A host this tool does not know, or one without its part, is refused.
         tag, (m, *_rest) = ncp_release_with_host_install("ncp-v0.1.9", "0.1.9", published="2026-12-06T10:00:00Z")

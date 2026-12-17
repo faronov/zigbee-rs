@@ -30,8 +30,9 @@ of the whole flash first, then the app into the slot that boots, or into
 ota_1 plus otadata sector 1 on a stock unit; never an erase), so its `app`
 and `otadata_ota1` parts are copied (`site` in their file entries,
 `"guided": "dongle-max"`). A board with `"host_install"` (a host firmware
-that writes the image itself: `zigbee-rs-hub` downloads the H2 NCP's app from
-this site, as its page cannot fetch release assets either) gets the parts
+that writes the image itself: `zigbee-rs-hub` downloads the H2 NCP's app,
+bootloader and partition table from this site, as its page cannot fetch
+release assets either) gets the parts
 that host downloads copied too (`HOST_INSTALL_PARTS`, `site` in their file
 entries), with or without web install: the SONOFF ZBBridge-PR2's H2 (no USB
 port: `web_install` false) and the Thread BR board's. A board with
@@ -110,12 +111,14 @@ PASSPORT = "compat-passport.json"
 DONGLE_MAX_LAYOUT = "sonoff-dongle-m-stock"
 DONGLE_MAX_PARTS = {"app": 0x660000, "otadata_ota1": 0x5D000}
 # Per `host_install`, the parts that host downloads from this site
-# (zigbee-rs-hub's web UI: `releases/<tag>/<app>`, Settings › Zigbee radio
-# firmware). Such a board's in-band update file (`fw_update.file`, ZRHP
+# (zigbee-rs-hub's web UI: `releases/<tag>/<name>`, Settings › Zigbee radio
+# firmware): the app, and the bootloader and partition table its ROM-loader
+# install writes with it when the H2 holds another layout (the Thread BR
+# board's H2 with 2 MB flash taking `h2-br-2mb` after the 4 MB image). Such a board's in-band update file (`fw_update.file`, ZRHP
 # `FW_*`) goes onto the site too, with its statement (`fw_update.site`,
 # `statement`, `statement_signature`): the hub's web UI hands it to a hub
 # without TLS.
-HOST_INSTALL_PARTS = {"zigbee-rs-hub": ("app",)}
+HOST_INSTALL_PARTS = {"zigbee-rs-hub": ("app", "bootloader", "partition_table")}
 ROOT = Path(__file__).resolve().parent.parent
 # The release keys (slot 0 current, slot 1 next), as in faronov/zigbee-rs-hub keys/.
 KEY_FILES = ("keys/release-manifest-ed25519.pub.pem", "keys/release-manifest-ed25519-2.pub.pem")
