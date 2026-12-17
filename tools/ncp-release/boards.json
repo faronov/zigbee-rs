@@ -29,7 +29,22 @@
     "wiring": {"uart": 0, "tx": 24, "rx": 23, "rts": 4, "cts": 5},
     "host_install": "zigbee-rs-hub",
     "transport": "UART0 to the S3, 921600 8N1 with RTS/CTS on the reserved R19/R20 lines",
-    "connect": "Flash through the H2's own USB port (USB1, USB-Serial-JTAG). The NCP then talks to the S3 over UART; the hub (or tbr-bridge) on the S3 is its host."
+    "connect": "Flash through the H2's own USB port (USB1, USB-Serial-JTAG). The NCP then talks to the S3 over UART; the hub (or tbr-bridge) on the S3 is its host.",
+    "size_group": "thread-br-h2-ncp"
+  },
+  {
+    "name": "h2-br-2mb",
+    "id": "thread-br-h2-ncp-2mb",
+    "title": "Espressif Thread Border Router board, H2 with 2 MB flash: ZRHP NCP",
+    "chip": "esp32h2",
+    "chip_family": "ESP32-H2",
+    "features": "esp32h2,transport-uart,thread-br-h2,rtscts-reserved-lines,flash-2mb",
+    "wiring": {"uart": 0, "tx": 24, "rx": 23, "rts": 4, "cts": 5},
+    "layout": "esp32h2-ncp-2mb",
+    "size_group": "thread-br-h2-ncp",
+    "host_install": "zigbee-rs-hub",
+    "transport": "UART0 to the S3, 921600 8N1 with RTS/CTS on the reserved R19/R20 lines (as h2-br)",
+    "connect": "For boards whose ESP32-H2-MINI-1 has 2 MB of flash (-H2S): the h2-br image needs 4 MB and its NCP refuses to start the stack on 2 MB (layout mismatch). Flash through the H2's own USB port (USB1, USB-Serial-JTAG), or let zigbee-rs-hub on the S3 write it through the H2's ROM loader."
   },
   {
     "name": "h2-pr2",

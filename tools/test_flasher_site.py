@@ -602,6 +602,28 @@ eq(wifiAddress("ethernet: down (no link)\\r\\nwifi: connecting to \\"home\\"\\r\
         SITE.mark_size_groups(same, "ncp")
         self.assertNotIn("size_group", same[0])
 
+    def test_ncp_builds_of_two_flash_sizes_name_their_group(self):
+        # The Thread BR board's H2 with 4 MB or 2 MB: their feature strings differ (`flash-2mb`), so only the
+        # manifest's `size_group` puts them in one entry.
+        def board(bid, title, size, features):
+            return {"id": bid, "title": title, "product": "zrhp-ncp", "firmware": "esp32-ncp",
+                    "chip_family": "ESP32-H2", "flash_size": size, "transport": "uart", "features": features,
+                    "size_group": "thread-br-h2-ncp"}
+        boards = [
+            board("thread-br-h2-ncp", "Thread BR board, H2: ZRHP NCP", "4MB", "esp32h2,thread-br-h2"),
+            board("thread-br-h2-ncp-2mb", "Thread BR board, H2 with 2 MB flash: ZRHP NCP", "2MB",
+                  "esp32h2,thread-br-h2,flash-2mb"),
+        ]
+        SITE.mark_size_groups(boards, "zigbee-rs ZRHP NCP")
+        self.assertEqual({b["size_group"] for b in boards}, {"thread-br-h2-ncp"})
+        self.assertEqual(boards[0]["size_group_title"],
+                         "Thread BR board, H2 (2 MB / 4 MB, detected): zigbee-rs ZRHP NCP")
+        # Without the group they stay apart.
+        for b in boards:
+            del b["size_group"], b["size_group_title"]
+        SITE.mark_size_groups(boards, "zigbee-rs ZRHP NCP")
+        self.assertFalse(any("size_group" in b for b in boards))
+
     def test_flash_and_psram_variants_form_one_group(self):
         def board(bid, size, psram, match):
             return {"id": bid, "title": f"Thread BR board, S3 ({size}): hub", "product": "zigbee-rs-hub",

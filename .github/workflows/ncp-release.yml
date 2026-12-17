@@ -7,7 +7,8 @@ name: NCP release
 # that sets the Gecko application version, and their Cargo.lock entries);
 # a tag with a suffix (`ncp-v0.2.0-rc.1`) needs the same Cargo version and
 # makes a pre-release. Per ESP board (tools/ncp-release/boards.json) the
-# release carries the full 4 MB flash image, bootloader, partition table,
+# release carries the full flash image (4 MB, or 2 MB for `h2-pr2` and
+# `h2-br-2mb`), bootloader, partition table,
 # blank otadata, app and the FW_* update file. It also carries Gecko
 # bootloader images for the SONOFF Dongle Max's EFR32MG24 (the Dongle-M ZRHP
 # NCP GBL and the NV clear GBL; listed under `gecko_images`, never in the
