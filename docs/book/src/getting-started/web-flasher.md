@@ -579,8 +579,11 @@ for (the SONOFF Dongle Max flow compares the chip's table with it). `host_instal
 firmware that writes the image itself and downloads it from this site, as
 its page cannot fetch release assets either: for `zigbee-rs-hub` (the
 Thread BR board's H2 and the ZBBridge-PR2's) the site keeps a copy of the
-board's `app` (`site` in its file entry, `releases/<tag>/<name>`) whether
-or not the page installs the board. `edition: "devtools"` marks a developer edition: it names its own
+board's `app`, `bootloader` and `partition_table` (`site` in their file
+entries, `releases/<tag>/<name>`) whether or not the page installs the
+board: the hub's ROM-loader install writes the bootloader and the table
+when the H2 holds another layout (a 2 MB H2 moving from `h2-br` to
+`h2-br-2mb`). `edition: "devtools"` marks a developer edition: it names its own
 `size_group`, so it is a separate, labelled entry and never joins (or
 replaces) the standard images' group. `edition: "matter"` marks the
 hub's experimental Matter image (`zrh-pr2-matter`): its own firmware name
