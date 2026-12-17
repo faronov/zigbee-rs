@@ -72,9 +72,12 @@ on:
 permissions:
     contents: read
 
+# A new push to a pull request cancels its dry run in progress (the
+# account's runners are shared); tags and workflow_dispatch keep one group
+# per ref and are never cancelled.
 concurrency:
-    group: ncp-release-${{ github.ref }}
-    cancel-in-progress: false
+    group: ncp-release-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
     CARGO_TERM_COLOR: always
