@@ -1067,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "esp32s31-ncp"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "embassy-time 0.4.0",
  "esp-alloc",
