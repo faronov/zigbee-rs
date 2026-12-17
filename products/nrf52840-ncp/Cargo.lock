@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "nrf52840-ncp-product"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "cortex-m",
  "embassy-nrf",
