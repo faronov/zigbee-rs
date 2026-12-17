@@ -400,6 +400,9 @@
           const key = board.size_group || board.id;
           if (!entries.has(key)) entries.set(key, {product, title: board.size_group_title || board.title, group: !!board.size_group, releases: []});
           const entry = entries.get(key);
+          // A group named after a board of older releases (the Thread BR board's H2 before its 2 MB image):
+          // those releases join it and are offered by the detected flash size too.
+          if (board.size_group && !entry.group) Object.assign(entry, {group: true, title: board.size_group_title || entry.title});
           let r = entry.releases.find((x) => x.release === release);
           if (!r) entry.releases.push(r = {release, boards: []});
           r.boards.push(board);

@@ -23,7 +23,7 @@ Every image comes from a tagged GitHub release, never from a CI artifact:
 |---|---|---|---|
 | ESP32-H2 DevKit | ZRHP NCP (`examples/esp32-ncp`, USB-Serial-JTAG) | `ncp-v*` (zigbee-rs) | the DevKit's "USB" port |
 | ESP32-C6 DevKit | ZRHP NCP (USB-Serial-JTAG) | `ncp-v*` | the DevKit's "USB" port |
-| Espressif Thread Border Router board, H2 | ZRHP NCP (UART 921 600, RTS/CTS on R19/R20) | `ncp-v*` | flash through the H2's own port USB1 |
+| Espressif Thread Border Router board, H2 (4 MB or 2 MB, detected) | ZRHP NCP (UART 921 600, RTS/CTS on R19/R20): `h2-br` for the 4 MB H2 (`-H4S`), `h2-br-2mb` (feature `flash-2mb`) for the 2 MB one (`-H2S`) | `ncp-v*` (`h2-br-2mb` from 0.1.11) | one entry; the image follows the H2's flash size. Flash through the H2's own port USB1 |
 | SONOFF Zigbee Bridge Pro Gen2 (ZBBridge-PR2), H2 | ZRHP NCP for its 2 MB H2 (`h2-pr2`: the Thread BR board's UART pins, 921 600 with RTS/CTS on the PR2's spare lines, features `zbbridge-pr2,flash-2mb`) | `ncp-v*` | listed only (`web_install: false`): the H2 has no USB port; zigbee-rs-hub on the PR2's S3 writes it (Settings › Zigbee radio firmware), downloading the app from this site (`host_install`) |
 | Espressif Thread Border Router board, S3 (4 MB or 8 MB, detected) | `tbr-hub`: A/B production layout on 8 MB, dev layout without OTA on 4 MB | `hub-v*` (zigbee-rs-hub) | one entry; the image follows the chip's flash size |
 | Espressif Thread Border Router board, S3 (8 MB, detected): **Developer edition** | `tbr-hub` with feature `dev` (the web UI's developer tools always on), 8 MB layout | `hub-v*` (once built) | its own entry, labelled; same layout as the 8 MB image, so switching keeps the data |
@@ -266,7 +266,13 @@ and installing takes one more step:
    the next install reads the flash again.
 
 `tools/flasher_site.py` marks these groups (`size_group`,
-`size_group_title`; a release manifest may set them itself). For checking
+`size_group_title`; a release manifest may set them itself). The NCP
+release names its group for the Thread BR board's H2 (`thread-br-h2-ncp`:
+`h2-br` and `h2-br-2mb`, whose builds differ in the feature `flash-2mb`).
+The group has the 4 MB image's board id, so the releases before the 2 MB
+image join the same entry and are offered by the detected flash too: on a
+2 MB H2 their 4 MB image is disabled. A 4 MB image on a 2 MB H2 starts,
+but its NCP refuses to start the stack ("layout mismatch"). For checking
 the selection without hardware, `?board=<group>&selftest=<MB>&table=<4MB|8MB|erased|other>`
 simulates a detection, `&psram=<MB>` the embedded PSRAM (installing stays
 blocked).

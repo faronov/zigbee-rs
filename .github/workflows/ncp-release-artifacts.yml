@@ -8,9 +8,9 @@ run-name: NCP images from ${{ inputs.ref || github.ref_name }}
 # board's H2 on UART 921 600 RTS/CTS).
 #
 # Each image directory holds:
-#   *-merged.bin           full 4 MB flash image: `esptool --chip <chip> write-flash 0x0 <file>` (wipes the Zigbee state)
+#   *-merged.bin           full flash image of the board's layout: `esptool --chip <chip> write-flash 0x0 <file>` (wipes the Zigbee state)
 #   *-bootloader.bin       second-stage bootloader            @ 0x0
-#   *-partition-table.bin  partition table (esp32h2-ncp-4mb)  @ 0x8000
+#   *-partition-table.bin  partition table (esp32h2-ncp-4mb, or -2mb for h2-pr2 and h2-br-2mb)  @ 0x8000
 #   *-otadata-blank.bin    blank otadata (boot ota_0)         @ 0x9000
 #   *-app.bin              NCP application (ota_0)            @ 0x10000
 #   board.json, FLASHING.txt, SHA256SUMS

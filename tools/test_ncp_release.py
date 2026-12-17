@@ -470,6 +470,26 @@ class LayoutTest(unittest.TestCase):
         self.assertNotIn("rtscts-reserved-lines", pr2["features"])
         self.assertEqual(REL.board_layout(REL.board("h2-br"))[0], "esp32h2-ncp-4mb")
 
+    def test_the_thread_br_h2_has_a_2mb_image_in_one_group(self):
+        # The board ships with a 2 MB (-H2S) or 4 MB (-H4S) H2: the same pins and link, two layouts, one entry
+        # of the web flasher (the image picked from the detected flash).
+        br, br2 = REL.board("h2-br"), REL.board("h2-br-2mb")
+        self.assertEqual(REL.board_layout(br2)[0], "esp32h2-ncp-2mb")
+        self.assertEqual(br2["features"], br["features"] + ",flash-2mb")
+        self.assertEqual((br2["wiring"], br2["chip"]), (br["wiring"], br["chip"]))
+        self.assertEqual(REL.group_fields(br), {"size_group": "thread-br-h2-ncp"})
+        self.assertEqual(REL.group_fields(br2), {"size_group": "thread-br-h2-ncp"})
+        self.assertEqual(REL.group_fields(REL.board("h2-pr2")), {})
+        self.assertEqual(REL.install_fields(br2), {"host_install": "zigbee-rs-hub"})
+
+    def test_a_size_group_needs_boards_of_different_sizes(self):
+        lone = {**REL.board("h2-usj"), "size_group": "lone"}
+        with mock.patch.object(REL, "BOARDS", REL.BOARDS + [lone]), self.assertRaisesRegex(REL.ReleaseError, "size group"):
+            REL.group_fields(lone)
+        twin = {**REL.board("h2-br"), "name": "h2-br-twin", "id": "twin"}
+        with mock.patch.object(REL, "BOARDS", REL.BOARDS + [twin]), self.assertRaisesRegex(REL.ReleaseError, "size group"):
+            REL.group_fields(twin)
+
     def test_a_layout_must_match_the_flash_feature(self):
         br = REL.board("h2-br")
         with self.assertRaises(REL.ReleaseError):

@@ -1,5 +1,5 @@
 [English](web-flasher.md) | **Русский**
-<!-- source: web-flasher.md sha256:efcd820f056a -->
+<!-- source: web-flasher.md sha256:a480807d0e82 -->
 
 # Веб-прошивальщик
 
@@ -24,7 +24,7 @@ Serial); Firefox и Safari прошивать не умеют. Страница 
 |---|---|---|---|
 | ESP32-H2 DevKit | NCP с ZRHP (`examples/esp32-ncp`, USB-Serial-JTAG) | `ncp-v*` (zigbee-rs) | порт «USB» на DevKit |
 | ESP32-C6 DevKit | NCP с ZRHP (USB-Serial-JTAG) | `ncp-v*` | порт «USB» на DevKit |
-| Плата Espressif Thread Border Router, H2 | NCP с ZRHP (UART 921 600, RTS/CTS на R19/R20) | `ncp-v*` | прошивается через собственный порт H2 — USB1 |
+| Плата Espressif Thread Border Router, H2 (4 МБ или 2 МБ, определяется) | NCP с ZRHP (UART 921 600, RTS/CTS на R19/R20): `h2-br` для H2 с 4 МБ (`-H4S`), `h2-br-2mb` (фича `flash-2mb`) для H2 с 2 МБ (`-H2S`) | `ncp-v*` (`h2-br-2mb` — с 0.1.11) | одна запись; образ выбирается по объёму флеша H2. Прошивается через собственный порт H2 — USB1 |
 | SONOFF Zigbee Bridge Pro Gen2 (ZBBridge-PR2), H2 | NCP с ZRHP для его H2 с 2 МБ (`h2-pr2`: выводы UART платы Thread BR, 921 600 с RTS/CTS на свободных линиях PR2, функции `zbbridge-pr2,flash-2mb`) | `ncp-v*` | только в списке (`web_install: false`): у H2 нет USB-порта; его прошивает zigbee-rs-hub на S3 в PR2 (**Settings › Zigbee radio firmware**), скачивая приложение с этого сайта (`host_install`) |
 | Плата Espressif Thread Border Router, S3 (4 МБ или 8 МБ, определяется) | `tbr-hub`: рабочая раскладка A/B на 8 МБ, раскладка для разработки без OTA на 4 МБ | `hub-v*` (zigbee-rs-hub) | одна запись; образ выбирается по размеру флеша чипа |
 | Плата Espressif Thread Border Router, S3 (8 МБ, определяется): **Developer edition** | `tbr-hub` с функцией `dev` (инструменты разработчика в веб-интерфейсе всегда включены), раскладка 8 МБ | `hub-v*` (когда будет собран) | отдельная запись с пометкой; раскладка та же, что у образа на 8 МБ, поэтому при переключении данные сохраняются |
@@ -281,7 +281,13 @@ whole chip first** и вместо текста о сохранении/стир
    установки чип перезагружается; следующая установка снова читает флеш.
 
 `tools/flasher_site.py` помечает такие группы (`size_group`,
-`size_group_title`; манифест релиза может задать их сам). Чтобы проверить
+`size_group_title`; манифест релиза может задать их сам). Релиз NCP сам
+задаёт группу для H2 платы Thread BR (`thread-br-h2-ncp`: `h2-br` и
+`h2-br-2mb`, их сборки отличаются фичей `flash-2mb`). У группы тот же
+идентификатор, что у платы с образом на 4 МБ, поэтому релизы до появления
+образа на 2 МБ попадают в ту же запись и тоже предлагаются по определённому
+объёму флеша: на H2 с 2 МБ их образ на 4 МБ недоступен. Образ на 4 МБ на H2
+с 2 МБ запускается, но NCP отказывается запускать стек («layout mismatch»). Чтобы проверить
 выбор без железа, `?board=<group>&selftest=<MB>&table=<4MB|8MB|erased|other>`
 имитирует определение, а `&psram=<MB>` — встроенную PSRAM (установка при
 этом остаётся заблокированной).

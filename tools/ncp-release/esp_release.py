@@ -114,6 +114,23 @@ def install_fields(spec: dict) -> dict:
     return fields
 
 
+def group_fields(spec: dict) -> dict:
+    """`size_group`: boards that differ only in flash size (the Thread BR
+    board's H2 with 4 MB or 2 MB) are one entry of the web flasher, which
+    reads the chip's flash ID and offers the images that fit, the largest
+    first. Their builds differ in a feature (`flash-2mb`), so the site cannot
+    group them by their fields alone; every member names the same group."""
+    group = spec.get("size_group")
+    if group is None:
+        return {}
+    members = [b for b in BOARDS if b.get("size_group") == group]
+    if len(members) < 2 or len({board_layout(b)[2] for b in members}) != len(members):
+        raise ReleaseError(f"{spec['name']}: size group {group!r} needs two or more boards of different flash sizes")
+    if len({(b["chip"], b.get("wiring", {}).get("rts")) for b in members}) != 1:
+        raise ReleaseError(f"{spec['name']}: size group {group!r} mixes chips or host links")
+    return {"size_group": group}
+
+
 def read_partitions(csv: Path) -> dict[str, tuple[int, int]]:
     parts = {}
     for line in csv.read_text().splitlines():
@@ -565,6 +582,7 @@ def cmd_assemble(args: argparse.Namespace) -> None:
         "fw_update": None,
     }
     entry.update(install_fields(spec))
+    entry.update(group_fields(spec))
     (out / "board.json").write_text(json.dumps(entry, indent=2) + "\n")
     print(f"{stem}: app {version}, bootloader {boot.stat().st_size} B, "
           f"app {len(app_bytes)} B, merged {len(image)} B")
