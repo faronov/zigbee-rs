@@ -860,7 +860,7 @@ impl<M: MacDriver> ZdoLayer<M> {
         }
         let mut matches: heapless::Vec<u8, 32> = heapless::Vec::new();
         for sd in self.endpoints() {
-            if sd.profile_id != req.profile_id {
+            if req.profile_id != zigbee_aps::PROFILE_WILDCARD && sd.profile_id != req.profile_id {
                 continue;
             }
             let mut matched = false;
@@ -2186,6 +2186,34 @@ mod tests {
         payload[6..8].copy_from_slice(&cluster.to_le_bytes());
         payload[8] = 0; // output cluster count
         payload
+    }
+
+    #[test]
+    fn wildcard_match_desc_finds_the_ias_client_but_still_checks_cluster_direction() {
+        let mut zdo = test_zdo();
+        zdo.endpoints[0].output_clusters.push(0x0500).unwrap();
+
+        let mut payload = match_desc_payload(0x26, ShortAddress::BROADCAST, 0xFFFF, 0x0500);
+        block_on(zdo.handle_indication(&broadcast(crate::MATCH_DESC_REQ, &payload))).unwrap();
+        assert_eq!(tx_count(&zdo), 0, "not an IAS server");
+
+        payload[5..].copy_from_slice(&[0, 1, 0x00, 0x05]);
+        block_on(zdo.handle_indication(&broadcast(crate::MATCH_DESC_REQ, &payload))).unwrap();
+        let (cluster, body) = last_zdp_tx(&zdo).expect("wildcard IAS client match");
+        assert_eq!(cluster, crate::MATCH_DESC_RSP);
+        assert_eq!(&body[..2], &[0x26, ZdpStatus::Success as u8]);
+        assert_eq!(&body[4..], &[1, 1]);
+    }
+
+    #[test]
+    fn unicast_match_desc_accepts_only_exact_or_wildcard_profiles() {
+        for (profile, status) in [(0xFFFF, ZdpStatus::Success), (0xC05E, ZdpStatus::NoMatch)] {
+            let mut zdo = test_zdo();
+            let payload = match_desc_payload(0x27, LOCAL_SHORT, profile, 0x0402);
+            block_on(zdo.handle_indication(&unicast(crate::MATCH_DESC_REQ, &payload))).unwrap();
+            let (_, body) = last_zdp_tx(&zdo).unwrap();
+            assert_eq!(body[1], status as u8);
+        }
     }
 
     #[test]
