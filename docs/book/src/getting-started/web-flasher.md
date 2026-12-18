@@ -29,7 +29,7 @@ Every image comes from a tagged GitHub release, never from a CI artifact:
 | Espressif Thread Border Router board, S3 (8 MB, detected): **Developer edition** | `tbr-hub` with feature `dev` (the web UI's developer tools always on), 8 MB layout | `hub-v*` (once built) | its own entry, labelled; same layout as the 8 MB image, so switching keeps the data |
 | SONOFF Zigbee Bridge Pro Gen2 (ZBBridge-PR2), S3 | `zrh-pr2`: zigbee-rs-hub for its ESP32-S3 (16 MB safeboot layout, octal PSRAM) | `hub-v*` (zigbee-rs-hub) | the full image with an erase, after the backup its page asks for |
 | SONOFF Zigbee Bridge Pro Gen2 (ZBBridge-PR2), S3, **with the Matter bridge** (experimental: Matter, test certificates; HA needs test-net DCL) | `zrh-pr2-matter`: `zrh-pr2` with the hub's Matter bridge, test attestation | `hub-v*` | its own entry, labelled (`edition: "matter"`); the same layout as `zrh-pr2`; its own update channel (board id `sonoff-zbbridge-pr2-matter`) |
-| SONOFF Dongle Max (experimental) | `zrh-donglem`: the hub on SONOFF's EmberZNet NCP, in `ota_1` of SONOFF's partition table | `hub-v*` (since 0.3.0) | **the page's own USB flow**, never ESP Web Tools: backup first, no erase (below) |
+| SONOFF Dongle Max (experimental) | `zrh-donglem`: the hub on SONOFF's EmberZNet NCP, in `ota_1` of SONOFF's partition table | `hub-v*` (since 0.3.0) | **the page's own USB flow**, never ESP Web Tools: backup first (optional in its expert mode), no chip erase; another table gets the full install (below) |
 
 There is no ESP32-C5 NCP image (that port has router and sensor examples
 only). The ESP32-S31 NCP (`examples/esp32s31-ncp`, USB-Serial-JTAG) is
@@ -105,7 +105,7 @@ section); SONOFF's web console (*Upload & Flash Firmware* with
 For the Dongle Max (`sonoff-dongle-max` and its developer edition, firmware
 `zrh-donglem`; classic ESP32, 16 MB flash, CP2102N with DTR/RTS auto-reset)
 the page has a third step of its own, *Install over USB from this page (no
-erase)*. It drives the vendored esptool-js directly and never ESP Web
+chip erase)*. It drives the vendored esptool-js directly and never ESP Web
 Tools; the decisions are a small pure module, `docs/flasher/dmax.js`,
 tested with Node. The rules are zigbee-rs-hub's
 [`docs/dongle-max.md`](https://github.com/faronov/zigbee-rs-hub/blob/main/docs/dongle-max.md)
@@ -116,9 +116,15 @@ SONOFF's EmberZNet NCP: boot loop").
    page resets the ESP32 into its ROM loader (DTR/RTS), starts the flasher
    stub and raises the baud rate to 921 600 (460 800, 230 400, 115 200 if a
    rate does not hold). It refuses, before reading anything else, a chip
-   other than the ESP32, a flash ID other than 16 MiB, and a partition
-   table at 0x8000 other than SONOFF's stock one.
-2. **Backup, mandatory.** It reads all 16 MiB in 64 KiB reads. Every read
+   other than the ESP32, a flash ID other than 16 MiB, and a chip with
+   flash encryption on (eFuse BLK0 word 0, `FLASH_CRYPT_CNT` bits 20..26
+   with an odd number of bits set: the flash reads as ciphertext, and the
+   page's plaintext writes would not boot; a release-mode unit could not be
+   reflashed at all) or secure boot (word 6, `ABS_DONE_0` bit 4 or
+   `ABS_DONE_1` bit 5: the hub's images are not signed with the unit's key),
+   or whose eFuses cannot be read; in either mode. Another partition
+   table is no reason to stop: the decision (4.) offers the full install.
+2. **Backup, mandatory** (except in the expert mode, below). It reads all 16 MiB in 64 KiB reads. Every read
    is checked against the MD5 the stub sends after it, and every MiB against
    the chip's `SPI_FLASH_MD5`; a failed MiB is read again after a reconnect,
    one baud rate lower from the second failure on. Progress, speed and the
@@ -129,7 +135,9 @@ SONOFF's EmberZNet NCP: boot loop").
    passwords in `nvs`, the MG24's factory data in `files`, the hub's token
    and network data once it ran): keep it private. *Install* stays disabled
    until the backup is saved.
-3. **What is on the dongle.** From the backup: the partition table (parsed
+3. **What is on the dongle.** From the backup: the bootloader at 0x1000
+   (an ESP32 image: header, segments, checksum, SHA-256; the flash size its
+   header was built for), the partition table (parsed
    entry by entry: `nvs` 0x1C000, `otadata` 0x5C000 (2 × 4 KiB), `phy_init`
    0x5E000, `ota_0` 0x60000, `ota_1` 0x660000, `files` 0xC60000; its MD5
    entry; and its SHA-256 against the release manifest's
@@ -153,13 +161,36 @@ SONOFF's EmberZNet NCP: boot loop").
      goes into `ota_1`, is verified, and only then the release's
      `otadata-ota1` sector (seq 2, checked to be exactly that) goes to
      0x5D000.
-   - *SONOFF's application boots in any other state* (its own update in
-     `ota_1`, whose seq 2 entry is byte-identical to the release's;
-     `stock confirm` or a hub self-update, seq 3 and up; a sector 1 that is
-     not blank): refused, as the hub's docs say ("flash nothing").
-   - *Anything else* (no valid `otadata` entry, another or damaged
-     application in the slot that boots, another table, chip or flash
-     size): refused.
+   - *Any other state on SONOFF's table* (SONOFF's own update in `ota_1`,
+     whose seq 2 entry is byte-identical to the release's; `stock confirm`
+     or a hub self-update, seq 3 and up; a sector 1 that is not blank;
+     another or damaged application in the slot that boots; no valid
+     `otadata` entry): the app goes into the slot that does **not** boot
+     (`other-slot`), is verified, and only then the next entry (the active
+     seq + 1, VALID) goes into the `otadata` sector that does not hold the
+     active one; with no valid entry both sectors are written fresh (seq 1,
+     plus seq 2 when the hub goes into `ota_1`; a hub already in `ota_0` is
+     updated there). An interrupted write leaves the dongle starting what it
+     starts now. The hub's `stock confirm` returns only to SONOFF's
+     application in `ota_0`; otherwise the way back is the backup.
+   - *Another partition table* (another firmware's layout, a changed or
+     erased table, or one that is not byte-identical to the release's
+     `stock_partition_table`): the **full install** (`relayout`) of
+     SONOFF's layout, which the hub is built for. Written in this order: the
+     app into `ota_0`; each data region (`nvs`, `phy_init`, `files`) the old
+     table did not have exactly so (label, type, offset, size, no flags) is
+     erased (`ESP_ERASE_REGION` of the stub, checked against the chip's MD5
+     of as many 0xFF bytes; a region the old table had stays, e.g. SONOFF's
+     `nvs` under a changed `files`); `otadata` both sectors (seq 1 in sector
+     0: `ota_0`); the release's bootloader when its manifest has one at
+     0x1000 (copied onto the site, at most 28 KiB), else the chip's stays,
+     which must be a valid ESP32 image (refused otherwise: code
+     `bootloader`; a bootloader built for less than 16 MB starts `ota_0`
+     but not a self-update in `ota_1`, which the plan says); the table last,
+     generated from SONOFF's layout and checked against
+     `stock_partition_table`. The hub's first boot then claims the blank
+     `files`.
+   - *Another chip or flash size*: refused.
 
    Before writing, the page lists the slots and versions it found, each
    region it will write (offset, size, what) and everything it keeps, the
@@ -172,11 +203,14 @@ SONOFF's EmberZNet NCP: boot loop").
    backup's. Then each part through the stub's compressed write, which
    erases exactly the 4 KiB sectors it covers: no `eraseAll`, flash mode,
    frequency and size `keep` (the image header is written as it is), and
-   only after the module's check that the write lies inside an app slot or
-   is `otadata` sector 1. Each part is verified by the chip's MD5 before
-   the next one; `otadata` is read back and must select the slot written.
-   The page never writes the bootloader, the partition table, `nvs`,
-   `phy_init`, `otadata` sector 0 or `files`.
+   only after the module's check (`checkWrite`) that the write is an app
+   slot, an `otadata` sector or both, a data region of SONOFF's layout
+   (erased), the bootloader region (0x1000 up to 0x8000) or the table (0x8000,
+   0xC00 B). Each part is verified by the chip's MD5 before the next one;
+   the table and `otadata` are read back and must be SONOFF's table and
+   select the slot written. On SONOFF's table only one app slot and one
+   `otadata` sector are written; the bootloader, the table and the data
+   regions only by a full install, never the whole chip.
 6. **First boot.** *Reset and watch the boot* closes the loader, opens the
    port at 115 200 Bd and resets the chip (RTS with GPIO0 released). The
    hub's first boot claims SONOFF's `files` for its data, then logs
@@ -198,14 +232,40 @@ SONOFF's application there reformats the hub's data in `files`. The page
 then leaves it in the loader and says so.
 
 If a write fails, the page says what state the chip is in: before the
-`otadata` sector of a first install, SONOFF's firmware still starts; an app
-slot cut short is written again with the same button (do not unplug). Until
+`otadata` sector of an install, the dongle still starts what it started; an
+app slot or a layout cut short is written again with the same button (do not
+unplug). Until
 that write completes, the board, the version and *Start again* stay locked;
 *Disconnect* then leaves the dongle in its ROM loader. The saved backup is
 the way back (`esptool write-flash 0 <file>`).
 
+### Expert mode: just flash
+
+A tick above step a, *Expert: just flash, without the mandatory backup*,
+for a dongle backed up by other means or one whose contents do not matter.
+*Connect without a backup* then reads only the partition table, `otadata`,
+the bootloader and the first 4 KiB of each app slot (each checked against
+the chip's MD5; seconds instead of 5 minutes), and *Install* needs no saved
+backup (a backup read but not saved does not block it either). The
+decision is the same (4.): the app slots' images are then known by their
+`esp_app_desc_t` only, not verified, so the restart rule does not hold the
+dongle for them. What stays: the chip and flash size check, the release's
+signature and SHA-256, the chip revision, `checkWrite`, the MD5 check of
+every write, and before the first write the chip's MD5 of every range read
+(changed since: nothing is written); after the writes the table and
+`otadata` are read back. The confirmation says that what the writes replace
+does not come back from the page: without a backup SONOFF's firmware, its
+settings and the MG24's factory data in `files` (which a full install
+erases) are gone.
+
+The MG24 (EFR32) is never written by this page: it sits behind the ESP32's
+UART, and the page only talks to the ESP32's ROM loader. Its firmware is
+replaced by the hub (zigbee-rs-hub's Gecko bootloader updater, *Settings*
+in its web UI) or with SONOFF's tools.
+
 `tools/flasher_site.py` copies the two parts of these boards onto the site
-(`"guided": "dongle-max"`, a `site` path per part) when the release
+(`"guided": "dongle-max"`, a `site` path per part; also the `bootloader`
+when the release has one at 0x1000) when the release
 manifest has SONOFF's stock layout (`sonoff-dongle-m-stock`, a 16 MB
 ESP32), the app at 0x660000, the 4 KiB `otadata` sector at 0x5D000 and
 `stock_partition_table`; `check` verifies their SHA-256. Every hub release
@@ -215,10 +275,20 @@ to change. Tests:
 built from ESP-IDF's formats: stock unit, hub in `ota_1` after a USB
 install, hub in `ota_0` after a self-update, the 0.5.0 boot-loop unit,
 SONOFF's own update, `stock confirm`, damaged `otadata` and INVALID/ABORTED
-entries, another table, another chip, flash size or revision, the restart
-rule) and `test_flasher_site.py`. No
-hardware run of the page itself is recorded yet: Web Serial needs a person
-at the browser.
+entries (the other-slot install), another table (the full install: which
+regions are erased, the bootloader kept, the release's or none), another
+chip, flash size or revision, the expert mode's partial read, the read-back
+check, the restart rule) and `test_flasher_site.py`. The browser itself
+has not been driven on hardware (Web Serial needs a person at the browser);
+the expert mode's esptool-js calls, copied from the page (quick read with the
+stub's read digests, `ESP_ERASE_REGION` and its MD5 check, the compressed
+writes, the read-back, the reset), ran on a lab unit in Node through a Web
+Serial shim (node-serialport), on the vendored esptool-js 0.7.1: the full
+install over another firmware's table (Arduino's `default_16MB`) took 41 s
+at 921 600 Bd and the hub started from `ota_0` and claimed the blank
+`files`. The other-slot install (SONOFF's own update in `ota_1`) ran there
+with esptool performing the module's plan: seq 3 in sector 0, the hub
+started from `ota_0`.
 
 ## Boards installed with an erase only
 

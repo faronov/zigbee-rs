@@ -269,6 +269,24 @@ class FlasherSiteTests(unittest.TestCase):
         (out / "releases.json").write_text(json.dumps(index))
         with self.assertRaisesRegex(SITE.SiteError, "site copies"):
             SITE.cmd_check(mock.Mock(dir=str(out)))
+        # A release with the bootloader at 0x1000 (the full install of another layout writes it): copied too.
+        tag, (m, assets, pre, published) = hub_release_with_dongle("ncp-v0.6.1", "0.6.1", published="2026-12-06T10:00:00Z",
+                                                                    stock_table=True)
+        boot = b"\xe9boot"
+        m["boards"][1]["files"]["bootloader"] = {"name": "zrh-donglem-0.6.1-bootloader.bin", "offset": 0x1000,
+                                                 "size": len(boot), "sha256": hashlib.sha256(boot).hexdigest()}
+        assets["zrh-donglem-0.6.1-bootloader.bin"] = boot
+        assets["release-manifest.json"] = json.dumps(m).encode()
+        out2, index2 = self.fetch([(tag, (m, assets, pre, published))])
+        roles = [(f["role"], f.get("site")) for f in index2["products"][0]["releases"][0]["boards"][1]["files"]]
+        self.assertIn(("bootloader", "releases/ncp-v0.6.1/zrh-donglem-0.6.1-bootloader.bin"), roles)
+        SITE.cmd_check(mock.Mock(dir=str(out2)))
+        # Elsewhere than 0x1000 it is not the flow's: listed, not copied.
+        m["boards"][1]["files"]["bootloader"]["offset"] = 0x0
+        assets["release-manifest.json"] = json.dumps(m).encode()
+        out3, index3 = self.fetch([(tag, (m, assets, pre, published))])
+        self.assertNotIn("site", next(f for f in index3["products"][0]["releases"][0]["boards"][1]["files"] if f["role"] == "bootloader"))
+        SITE.cmd_check(mock.Mock(dir=str(out3)))
         # Only SONOFF's stock layout on a 16 MB ESP32, with the parts at their places and the table's SHA-256.
         tag, (m, *_rest) = hub_release_with_dongle("ncp-v0.6.0", "0.6.0", published="2026-12-05T10:00:00Z",
                                                     stock_table=True)
@@ -402,9 +420,14 @@ class FlasherSiteTests(unittest.TestCase):
         self.assertIn("eraseAll: false, compress: true", page)
         self.assertIn("flashMode: 'keep', flashFreq: 'keep', flashSize: 'keep'", page)
         self.assertIn("dm.checkWrite(w);", page)
-        self.assertIn("const ready = !!(s?.loader && s.saved && p && p.action !== 'refuse' && !D.done);", page)
+        # A saved backup, or the expert mode the user ticked (no backup; the checks of chip, image and regions stay).
+        self.assertIn("const ready = !!(s?.loader && (s.saved || D.expert) && p && p.action !== 'refuse' && !D.done);", page)
         for forbidden in ("eraseFlash", "eraseAll: true", "eraseRegion", "erase_flash"):
             self.assertNotIn(forbidden, page)
+        # The only erase is ESP_ERASE_REGION of a data region a full install lists, after the module's region check.
+        self.assertEqual(page.count("'erase region'"), 1)
+        self.assertEqual(page.count("await dmaxErase("), 1)
+        self.assertLess(page.index("dm.checkWrite(w);"), page.index("await dmaxErase("))
         # Never a restart into the application after an incomplete write or onto a slot that is not valid
         # (dmax.js resetHazard); nothing but Install and Disconnect until the write completes.
         self.assertIn("left = dmaxHazard(s) ? 'loader' : 'app';", page)
