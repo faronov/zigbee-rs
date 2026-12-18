@@ -1,8 +1,15 @@
 # ZRHP NCP 0.1.11
 
 Changes since `ncp-v0.1.10`. ZRHP stays at protocol 1.0, and hosts written
-for 0.1.10 keep working. The NCP firmware is the same as 0.1.10's; this
-release adds an image for one board:
+for 0.1.10 keep working. This release adds an image for one board and
+one ZDO fix:
+
+- **Match_Desc with the wildcard profile (#119).** A `Match_Desc_req` for
+  profile 0xFFFF is now matched against the NCP's endpoints' clusters
+  (R22 §2.4.4.2.7: "exact profile or 0xFFFF"), as Z-Stack and EmberZNet
+  do. Before, only an exact profile matched, so devices that look for an
+  IAS CIE or OTA server with the wildcard profile (several IAS zones) got
+  no answer. A broadcast request with no match still gets no reply.
 
 - **An image for the Thread BR board with a 2 MB H2.** The Espressif
   Thread Border Router board comes with an ESP32-H2-MINI-1 of 2 MB
@@ -70,15 +77,20 @@ step went through hwlab, with a full flash backup first.
   `network/restore` was needed so the coordinator's frame counters were
   above what the Router had seen.
 
-The other images are built from the same NCP source as 0.1.10, whose
-hardware results are in the `ncp-v0.1.10` notes.
+The other images are built from the 0.1.10 NCP source plus the ZDO change
+(#119); the 0.1.10 hardware results are in the `ncp-v0.1.10` notes.
 
 - **Not run:** a Thread BR board with a 2 MB H2 (the lab's has 4 MB), and
   RTS/CTS on R19/R20 with a 2 MB H2.
 
 ## Other changes
 
-- **Release tooling (#116):** a release manifest board can name its
+- **Web flasher site (#121):** for boards zigbee-rs-hub installs itself,
+  the site now mirrors the bootloader and partition table with the app, so
+  the hub can move a 2 MB H2 to the `h2-br-2mb` layout through the ROM
+  loader.
+- **Release tooling (#116, #118):** a pull request's superseded release
+  dry run is cancelled (#118);** a release manifest board can name its
   `size_group`; `esp_release.py` checks that the group's boards differ in
   flash size on one chip and host link.
 - **Not in the NCP images:** #111 (esp-idf-radio event-driven waits) is
@@ -86,7 +98,9 @@ hardware results are in the `ncp-v0.1.10` notes.
 
 ## Validation
 
-- **Host-tested:** the new board and its layout, the size group check
+- **Host-tested:** wildcard and exact-profile Match_Desc, cluster
+  direction and broadcast silence (`zigbee-zdo` tests); the new board and
+  its layout, the size group check
   (`tools/test_ncp_release.py`), and the web flasher site's NCP group
   (`tools/test_flasher_site.py`).
 - **Lab-tested on hardware:** see [Hardware validation](#hardware-validation).
@@ -97,7 +111,7 @@ hardware results are in the `ncp-v0.1.10` notes.
 |---|---|
 | ESP32-H2 Thread BR, 2 MB (app, of 917,504 B) | 784,384 B (85.5 %) |
 
-The other images change only in their version string.
+The other images change by the ZDO fix (a few bytes) and their version string.
 
 ## Upgrade notes
 
