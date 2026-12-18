@@ -243,7 +243,7 @@ test('the dongle is reset into its application only when the bootloader would st
   // Refusals from the dongle's state end the session; those of the chosen release do not.
   assert.equal((await plan(flash({}), {chip: {...CHIP, revMajor: 1}})).device, false);
   assert.equal((await plan(flash({}), {app: SONOFF})).device, false);
-  const last = await plan(flash({otadata: [dmax.otadataSector(0xFFFFFFFE), BLANK]}));
+  const last = await plan(flash({otadata: [dmax.otadataSector(0xFFFFFFFE), BLANK], ota1: SONOFF}));
   assert.deepEqual([last.action, last.code, last.device], ['refuse', 'otadata', true]);
   // Another table: otadata at 0x5C000 is not otadata there; the dongle ran before and may be restarted.
   assert.equal(dmax.mayResetToApp({flash: await analysis(flash({table: new Uint8Array(0xC00).fill(0xFF), otadata: [BLANK, BLANK]}))}), true);
@@ -274,10 +274,37 @@ test('corrupted or blank otadata: both sectors written fresh, the hub into ota_1
     assert.deepEqual(writesOf(p), [['app', 0x660000, RELEASE_APP.length], ['otadata', 0x5C000, 0x2000]]);
     assert.ok((await dmax.expectedAfter(state, p, DATA)).ok);
   }
+  // The bootloader tries ota_0 first: a valid image there (here a hub) keeps running until ota_1 is verified.
   const hubThere = flash({otadata: [BLANK, BLANK], ota0: hub('0.5.0')});
   const p = await plan(hubThere);
-  assert.deepEqual(writesOf(p), [['app', 0x60000, RELEASE_APP.length], ['otadata', 0x5C000, 0x2000]]);
+  assert.deepEqual([p.slot, p.bootSlot], [1, 'ota_0']);
+  assert.deepEqual(writesOf(p), [['app', 0x660000, RELEASE_APP.length], ['otadata', 0x5C000, 0x2000]]);
   assert.ok((await dmax.expectedAfter(hubThere, p, DATA)).ok);
+  // Nothing valid in ota_0, SONOFF's application in ota_1 runs: the hub goes into ota_0.
+  const onlyOta1 = flash({otadata: [BLANK, BLANK], ota0: null, ota1: SONOFF});
+  const q = await plan(onlyOta1);
+  assert.deepEqual([q.slot, q.bootSlot], [0, 'ota_1']);
+  assert.deepEqual(writesOf(q), [['app', 0x60000, RELEASE_APP.length], ['otadata', 0x5C000, 0x2000]]);
+  assert.ok((await dmax.expectedAfter(onlyOta1, q, DATA)).ok);
+});
+
+test('otadata selects a slot whose image is not valid: the bootloader runs the other one, which stays', async () => {
+  // SONOFF's update in ota_1 damaged: the bootloader starts ota_0. The hub goes into ota_1, which otadata already
+  // selects; an interrupted write leaves ota_1 invalid and ota_0 running, as now.
+  const damaged = SONOFF_NEWER.slice();
+  damaged[600] ^= 1;
+  const state = flash({otadata: [dmax.otadataSector(1), RELEASE_OTADATA], ota1: damaged});
+  const p = await plan(state);
+  assert.deepEqual([p.action, p.code, p.slot, p.bootSlot], ['install', 'other-slot', 1, 'ota_0']);
+  assert.deepEqual(writesOf(p), [['app', 0x660000, RELEASE_APP.length]]);
+  assert.ok(p.keeps.some((k) => k.startsWith('ota_0')));
+  assert.match(p.detail, /starts ota_0 instead/);
+  assert.ok((await dmax.expectedAfter(state, p, DATA)).ok);
+  // Cut short: the selected slot is still not valid, the running one untouched.
+  const half = RELEASE_APP.length >> 1;
+  const cut = dmax.applyWrites(state, [{...p.writes[0], length: half}], {app: RELEASE_APP.subarray(0, half)});
+  const a = await dmax.analyzeFlash(cut);
+  assert.deepEqual([a.otadata.slot, a.slots[1].valid, a.slots[0].valid], [1, false, true]);
 });
 
 test('another partition table: the full install of SONOFF\'s layout, erasing only what the old table did not have', async () => {
@@ -383,14 +410,20 @@ test('the wrong chip, flash size or chip revision is refused', async () => {
 });
 
 test('another application in the selected slot stays; the hub goes into the other slot', async () => {
+  const state = flash({ota0: appImage({version: '2024.6.0', project: 'esphome'})});
+  const p = await plan(state);
+  assert.deepEqual([p.action, p.code, p.slot], ['install', 'other-slot', 1]);
+  assert.deepEqual(writesOf(p), [['app', 0x660000, RELEASE_APP.length], ['otadata_sector', 0x5D000, 0x1000]]);
+  assert.ok((await dmax.expectedAfter(state, p, DATA)).ok);
+  // Nothing valid in the selected slot (blank, no image, damaged): the hub goes there, otadata already selects it.
   const damagedSonoff = SONOFF.slice();
   damagedSonoff[600] ^= 1;
-  for (const ota0 of [appImage({version: '2024.6.0', project: 'esphome'}), null, filler(4096, 3), damagedSonoff]) {
-    const state = flash({ota0});
-    const p = await plan(state);
-    assert.deepEqual([p.action, p.code, p.slot], ['install', 'other-slot', 1]);
-    assert.deepEqual(writesOf(p), [['app', 0x660000, RELEASE_APP.length], ['otadata_sector', 0x5D000, 0x1000]]);
-    assert.ok((await dmax.expectedAfter(state, p, DATA)).ok);
+  for (const ota0 of [null, filler(4096, 3), damagedSonoff]) {
+    const s = flash({ota0});
+    const q = await plan(s);
+    assert.deepEqual([q.action, q.code, q.slot], ['install', 'other-slot', 0]);
+    assert.deepEqual(writesOf(q), [['app', 0x60000, RELEASE_APP.length]]);
+    assert.ok((await dmax.expectedAfter(s, q, DATA)).ok);
   }
 });
 
@@ -440,7 +473,8 @@ test('the same decisions in Russian, in Russian words', async () => {
     [flash({otadata: [dmax.otadataSector(1), RELEASE_OTADATA], ota1: SONOFF_NEWER})],
     [flash({otadata: [dmax.otadataSector(3), BLANK]})],
     [flash({otadata: [BLANK, BLANK]})],
-    [flash({otadata: [dmax.otadataSector(0xFFFFFFFE), BLANK]})],
+    [flash({otadata: [dmax.otadataSector(0xFFFFFFFE), BLANK], ota1: SONOFF})],
+    [flash({otadata: [dmax.otadataSector(1), RELEASE_OTADATA], ota1: SONOFF_NEWER.map((x, i) => i === 600 ? x ^ 1 : x)})],
     [flash({table: new Uint8Array(0xC00).fill(0xFF)})],
     [flash({table: new Uint8Array(0xC00).fill(0xFF), bootloader: null})],
     [flash({table: new Uint8Array(0xC00).fill(0xFF), bootloader: boot4mb()})],

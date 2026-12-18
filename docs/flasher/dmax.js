@@ -549,40 +549,46 @@ export function decide({chip, flash, release}) {
 function otherSlot(flash, release, refuse) {
   const o = flash.otadata;
   const version = release.image.appDesc.version;
-  let slot, boot, otadata;
+  // The slot the bootloader actually starts: the one otadata selects, unless its image is not valid (then the
+  // other one); with no valid entry ota_0 first. The hub goes into the other slot, so an interrupted write leaves
+  // the running firmware starting.
+  const usable = (i) => flash.slots[i].valid !== false;
+  let running, otadata = null;
   if (o.active >= 0) {
-    boot = o.slot;
-    slot = 1 - boot;
-    const seq = o.sectors[o.active].seq;
-    if (seq >= 0xFFFFFFFE) return refuse('otadata', t('dm.refuse_otadata_seq', {seq}), t('dm.refuse_otadata_seq_detail'));
-    const sector = 1 - o.active;
-    otadata = {region: `otadata${sector}`, label: t('dm.label_otadata_sector', {i: sector}), role: 'otadata_sector',
-      offset: OTADATA.offset + sector * SECTOR, length: SECTOR, bytes: otadataSector(seq + 1),
-      what: t('dm.write_otadata_next', {seq: seq + 1, slot: slotName(slot)})};
+    running = usable(o.slot) ? o.slot : 1 - o.slot;
+    if (running === o.slot) {
+      const seq = o.sectors[o.active].seq;
+      if (seq >= 0xFFFFFFFE) return refuse('otadata', t('dm.refuse_otadata_seq', {seq}), t('dm.refuse_otadata_seq_detail'));
+      const sector = 1 - o.active;
+      otadata = {region: `otadata${sector}`, label: t('dm.label_otadata_sector', {i: sector}), role: 'otadata_sector',
+        offset: OTADATA.offset + sector * SECTOR, length: SECTOR, bytes: otadataSector(seq + 1),
+        what: t('dm.write_otadata_next', {seq: seq + 1, slot: slotName(1 - running)})};
+    }
+    // Otherwise otadata already selects the slot written (its image is not valid now): it stays as it is.
   } else {
-    // No valid entry: the bootloader tries ota_0 first. A hub there is updated in place; anything else stays, and
-    // the hub goes into ota_1.
-    boot = 0;
-    slot = flash.slots[0].kind === 'hub' ? 0 : 1;
+    running = usable(0) ? 0 : 1;
+    const target = 1 - running;
     otadata = {region: 'otadata', label: 'otadata', role: 'otadata', offset: OTADATA.offset, length: OTADATA.size,
-      bytes: freshOtadata(slot), what: t(slot ? 'dm.write_otadata_fresh1' : 'dm.write_otadata_fresh0')};
+      bytes: freshOtadata(target), what: t(target ? 'dm.write_otadata_fresh1' : 'dm.write_otadata_fresh0')};
   }
+  const slot = 1 - running;
   const target = flash.slots[slot];
-  const kept = flash.slots[1 - slot];
   const writes = [
     {region: slotName(slot), label: slotName(slot), role: 'app', offset: SLOTS[slot].offset, length: release.app.length,
       what: t('dm.write_app_slot', {version, slot: slotName(slot), image: describeImage(target)})},
-    otadata,
+    ...(otadata ? [otadata] : []),
   ];
   const notes = [t('dm.note_other_slot', {slot: slotName(slot)})];
-  if (kept.kind === 'sonoff' && slot !== boot) notes.push(t('dm.note_sonoff_other', {slot: slotName(1 - slot)}));
+  if (flash.slots[running].kind === 'sonoff') notes.push(t('dm.note_sonoff_other', {slot: slotName(running)}));
   notes.push(t('dm.note_no_trial'));
-  return {slot, bootSlot: slotName(boot), installed: target.appDesc?.version ?? null, releaseVersion: version,
+  const boot = o.active < 0 ? t('dm.other_no_entry')
+    : running === o.slot ? t('dm.other_boots', {slot: slotName(running), image: describeImage(flash.slots[running])})
+    : t('dm.other_falls_back', {selected: slotName(o.slot), image: describeImage(flash.slots[o.slot]), slot: slotName(running)});
+  return {slot, bootSlot: slotName(running), installed: target.appDesc?.version ?? null, releaseVersion: version,
     action: 'install', code: 'other-slot', writes, keeps: KEPT(writes), notes,
     title: t('dm.other_title', {slot: slotName(slot)}),
-    detail: t('dm.other_detail', {s0: describeEntry(o.sectors[0]), s1: describeEntry(o.sectors[1]),
-      boot: o.active >= 0 ? t('dm.other_boots', {slot: slotName(boot), image: describeImage(flash.slots[boot])}) : t('dm.other_no_entry'),
-      slot: slotName(slot), image: describeImage(target)})};
+    detail: t('dm.other_detail', {s0: describeEntry(o.sectors[0]), s1: describeEntry(o.sectors[1]), boot, slot: slotName(slot),
+      image: describeImage(target)})};
 }
 
 // Another table than SONOFF's at 0x8000 (another firmware's layout, SONOFF's newer one, an erased chip): the full

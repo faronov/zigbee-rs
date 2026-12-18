@@ -873,6 +873,13 @@
     $('dmax-start').textContent = t(s?.backup || s?.read ? 'dmax.start_again' : 'dmax.start');
     $('dmax-confirm').disabled = !ready || D.busy;
     if ($('dmax-confirm').disabled) $('dmax-confirm').checked = false;
+    // The confirmation follows the backup's state (saved, or the expert mode without one) and the plan.
+    if (p && p.action !== 'refuse') {
+      const words = {version: D.plan.release.version, n: p.writes.length};
+      $('dmax-confirm-text').textContent = !s?.saved && D.expert ? t('dmax.confirm_expert', words)
+        : p.code === 'relayout' ? t('dmax.confirm_relayout', words)
+        : t(`dmax.confirm_${p.action === 'install' ? 'install' : 'update'}_${p.writes.length === 1 ? 'one' : 'many'}`, words);
+    }
     // The untested-hardware confirmation of the planned board and release (./gate.js).
     const gate = !!D.plan && confirmed(D.plan.release, D.plan.board, untestedOk);
     $('dmax-install').disabled = !ready || D.busy || !gate || !$('dmax-confirm').checked;
@@ -1236,11 +1243,6 @@
       <ul>${p.keeps.map((k) => `<li>${esc(k)}</li>`).join('')}</ul>
       ${p.notes.map((n) => `<div class="warn">${esc(n)}</div>`).join('')}
       ${s?.transport && dmaxHazard(s) ? `<div class="warn">${th('dmax.until_written_html', {hazard: dmaxHazard(s)})}</div>` : ''}`;
-    // Without a saved backup (expert mode) the confirmation says so; a full install names what it replaces.
-    $('dmax-confirm-text').textContent = !s?.saved ? t('dmax.confirm_expert', {version: release.version, n: p.writes.length})
-      : p.code === 'relayout' ? t('dmax.confirm_relayout', {version: release.version, n: p.writes.length})
-      : t(`dmax.confirm_${p.action === 'install' ? 'install' : 'update'}_${p.writes.length === 1 ? 'one' : 'many'}`,
-        {version: release.version, n: p.writes.length});
     $('dmax-confirm-box').classList.remove('hidden');
     dmaxButtons();
   }
