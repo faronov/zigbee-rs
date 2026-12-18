@@ -438,7 +438,26 @@ const KEPT = (writes, generic = false) => {
   ];
 };
 
-// The chip itself, before anything is read: an ESP32 with 16 MiB flash (esptool-js CHIP_NAME, the flash ID's size).
+// The ESP32's eFuse BLK0 read registers the page reads before anything else (ESP-IDF esp_efuse_table.csv, esptool's
+// ESP32ROM): word 0 holds FLASH_CRYPT_CNT (bits 20..26), word 6 ABS_DONE_0 (bit 4, secure boot v1) and ABS_DONE_1
+// (bit 5, secure boot v2).
+export const EFUSE_BLK0_RDATA0 = 0x3FF5A000;
+export const EFUSE_BLK0_RDATA6 = 0x3FF5A018;
+
+// Flash encryption is on while FLASH_CRYPT_CNT has an odd number of bits set (an even, non-zero count: it was
+// turned off again); secure boot once ABS_DONE_0 or ABS_DONE_1 is burnt.
+export function efuseSecurity({rdata0, rdata6}) {
+  const flashCryptCnt = (rdata0 >>> 20) & 0x7F;
+  let ones = 0;
+  for (let v = flashCryptCnt; v; v >>= 1) ones += v & 1;
+  return {flashCryptCnt, flashEncryption: ones % 2 === 1, secureBootV1: (rdata6 & 0x10) !== 0, secureBootV2: (rdata6 & 0x20) !== 0};
+}
+
+// The chip itself, before anything is read: an ESP32 with 16 MiB flash (esptool-js CHIP_NAME, the flash ID's size),
+// neither flash encryption nor secure boot (`security`: efuseSecurity() of its eFuses). With encryption on, the
+// flash reads as ciphertext and every write here is plaintext (the table, the bootloader, the app would be garbage
+// at the next boot; a release-mode unit cannot be reflashed over USB); with secure boot the bootloader refuses
+// the hub's unsigned images (or an unsigned bootloader).
 export function checkChip(chip) {
   if (chip.name !== 'ESP32') {
     return {code: 'chip', title: t('dm.wrong_chip', {chip: chip.name}), detail: t('dm.wrong_chip_detail')};
@@ -447,11 +466,19 @@ export function checkChip(chip) {
     return {code: 'flash-size', title: chip.flashBytes ? t('dm.wrong_flash', {size: mib(chip.flashBytes)}) : t('dm.unreadable_flash'),
       detail: t('dm.wrong_flash_detail')};
   }
+  const sec = chip.security;
+  if (!sec) return {code: 'security', title: t('dm.efuse_unread'), detail: t('dm.efuse_unread_detail')};
+  if (sec.flashEncryption) {
+    return {code: 'flash-encryption', title: t('dm.flash_encryption', {cnt: hex(sec.flashCryptCnt)}), detail: t('dm.flash_encryption_detail')};
+  }
+  if (sec.secureBootV1 || sec.secureBootV2) {
+    return {code: 'secure-boot', title: t('dm.secure_boot', {version: sec.secureBootV2 ? 'v2' : 'v1'}), detail: t('dm.secure_boot_detail')};
+  }
   return null;
 }
 
 // Refusals that come from the dongle itself, not from the chosen release: no other version would be accepted.
-export const DEVICE_REFUSALS = new Set(['chip', 'flash-size', 'otadata']);
+export const DEVICE_REFUSALS = new Set(['chip', 'flash-size', 'security', 'flash-encryption', 'secure-boot', 'otadata']);
 
 // Why the page must not reset the dongle into its application now (leaving the flow, a refusal, Disconnect), or
 // null when it may. The bootloader rejects a slot whose image is not valid and starts the other one, and SONOFF's

@@ -116,7 +116,13 @@ SONOFF's EmberZNet NCP: boot loop").
    page resets the ESP32 into its ROM loader (DTR/RTS), starts the flasher
    stub and raises the baud rate to 921 600 (460 800, 230 400, 115 200 if a
    rate does not hold). It refuses, before reading anything else, a chip
-   other than the ESP32 and a flash ID other than 16 MiB. Another partition
+   other than the ESP32, a flash ID other than 16 MiB, and a chip with
+   flash encryption on (eFuse BLK0 word 0, `FLASH_CRYPT_CNT` bits 20..26
+   with an odd number of bits set: the flash reads as ciphertext, and the
+   page's plaintext writes would not boot; a release-mode unit could not be
+   reflashed at all) or secure boot (word 6, `ABS_DONE_0` bit 4 or
+   `ABS_DONE_1` bit 5: the hub's images are not signed with the unit's key),
+   or whose eFuses cannot be read; in either mode. Another partition
    table is no reason to stop: the decision (4.) offers the full install.
 2. **Backup, mandatory** (except in the expert mode, below). It reads all 16 MiB in 64 KiB reads. Every read
    is checked against the MD5 the stub sends after it, and every MiB against

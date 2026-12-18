@@ -1084,6 +1084,11 @@
       s.chip = {name: L.chip.CHIP_NAME, flashId,
         flashBytes: flashId && flashId !== 0xffffff && capacity >= 0x12 && capacity <= 0x1a ? 2 ** capacity : 0,
         revMajor: L.chip.getChipRevision ? await L.chip.getChipRevision(L) : null, mac: await L.chip.readMac(L)};
+      // Flash encryption and secure boot (eFuse BLK0), before anything of the flash is read or planned, in both modes.
+      if (s.chip.name === 'ESP32') {
+        s.chip.security = dm.efuseSecurity({rdata0: await L.readReg(dm.EFUSE_BLK0_RDATA0), rdata6: await L.readReg(dm.EFUSE_BLK0_RDATA6)});
+        dlog(`eFuse: FLASH_CRYPT_CNT ${hex(s.chip.security.flashCryptCnt)}, secure boot v1 ${s.chip.security.secureBootV1}, v2 ${s.chip.security.secureBootV2}`);
+      }
       if (dm.checkChip(s.chip)) throw new Refusal(() => dm.checkChip(s.chip));
       if (!withBackup) {
         // Only what the decision reads; each range checked against the chip's MD5, and again before the first write.

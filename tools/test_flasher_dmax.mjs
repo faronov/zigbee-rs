@@ -58,7 +58,9 @@ const hub = (v) => appImage({version: `zrh-donglem-${v}`});
 const RELEASE_APP = hub('0.6.0');
 const RELEASE_OTADATA = dmax.otadataSector(2);
 const BLANK = new Uint8Array(dmax.SECTOR).fill(0xFF);
-const CHIP = {name: 'ESP32', flashBytes: dmax.FLASH_BYTES, revMajor: 3};
+// eFuse BLK0 words 0 and 6 of a unit without flash encryption or secure boot (the lab unit reads 0 in those fields).
+const PLAIN = dmax.efuseSecurity({rdata0: 0, rdata6: 0});
+const CHIP = {name: 'ESP32', flashBytes: dmax.FLASH_BYTES, revMajor: 3, security: PLAIN};
 // A second-stage bootloader stand-in: an ESP32 image (header, segments, checksum, SHA-256) for 16 MB (spi_size 4).
 const BOOT = appImage({version: 'bootloader', project: 'bootloader'});
 const boot4mb = () => { const b = appImage({version: 'bootloader', project: 'bootloader'}); b[3] = 0x20; return rehash(b); };
@@ -399,6 +401,33 @@ test('without a backup (expert mode): the same decisions from the regions read, 
   assert.equal(dmax.checkReadBack({table: new Uint8Array(0xC00).fill(0xFF), otadata: concat(dmax.otadataSector(1), RELEASE_OTADATA)}, p).ok, false);
 });
 
+test('flash encryption or secure boot (eFuse BLK0) is refused before anything else, with or without a backup', async () => {
+  // FLASH_CRYPT_CNT bits 20..26 of word 0: odd popcount = on; ABS_DONE_0/1 bits 4/5 of word 6. Other bits around.
+  const dec = (rdata0, rdata6) => dmax.efuseSecurity({rdata0, rdata6});
+  assert.deepEqual(dec(0x000FFFFF, 0xFFFFFFCF), {flashCryptCnt: 0, flashEncryption: false, secureBootV1: false, secureBootV2: false});
+  assert.equal(dec(1 << 20, 0).flashEncryption, true);
+  assert.equal(dec(0x7F << 20, 0).flashEncryption, true);
+  assert.equal(dec(0x03 << 20, 0).flashEncryption, false);  // turned on, then off again
+  assert.equal(dec(0x07 << 20 | 0x80000000, 0).flashCryptCnt, 7);
+  assert.deepEqual([dec(0, 0x10).secureBootV1, dec(0, 0x10).secureBootV2, dec(0, 0x20).secureBootV2], [true, false, true]);
+  const states = [flash({}), flash({table: new Uint8Array(0xC00).fill(0xFF)})];
+  const regions = (f) => dmax.analyzeRegions({table: f.subarray(0x8000, 0x8C00), otadata: f.subarray(0x5C000, 0x5E000),
+    bootloader: f.subarray(0x1000, 0x8000), slots: dmax.SLOTS.map((s) => f.subarray(s.offset, s.offset + dmax.SLOT_HEAD)), partial: true});
+  const release = await dmax.analyzeRelease({app: RELEASE_APP, otadata: RELEASE_OTADATA, tableSha256: STOCK_TABLE_SHA256});
+  for (const [security, code] of [[dec(1 << 20, 0), 'flash-encryption'], [dec(0x15 << 20, 0), 'flash-encryption'],
+    [dec(0, 0x10), 'secure-boot'], [dec(0, 0x20), 'secure-boot'], [undefined, 'security']]) {
+    const chip = {...CHIP, security};
+    assert.equal(dmax.checkChip(chip).code, code);
+    for (const state of states) {
+      for (const analysis of [await dmax.analyzeFlash(state), await regions(state)]) {
+        const p = dmax.decide({chip, flash: analysis, release});
+        assert.deepEqual([p.action, p.code, p.device, p.writes], ['refuse', code, true, []]);
+      }
+    }
+  }
+  assert.equal(dmax.checkChip({...CHIP, security: dec(0x03 << 20, 0)}), null);
+});
+
 test('the wrong chip, flash size or chip revision is refused', async () => {
   const state = flash({});
   for (const [chip, code] of [[{...CHIP, flashBytes: 8 << 20}, 'flash-size'], [{...CHIP, flashBytes: 0}, 'flash-size'],
@@ -482,6 +511,9 @@ test('the same decisions in Russian, in Russian words', async () => {
     [flash({}), {chip: {...CHIP, name: 'ESP32-S3'}}],
     [flash({}), {chip: {...CHIP, flashBytes: 0}}],
     [flash({}), {chip: {...CHIP, revMajor: null}}],
+    [flash({}), {chip: {...CHIP, security: dmax.efuseSecurity({rdata0: 1 << 20, rdata6: 0})}}],
+    [flash({}), {chip: {...CHIP, security: dmax.efuseSecurity({rdata0: 0, rdata6: 0x20})}}],
+    [flash({}), {chip: {...CHIP, security: undefined}}],
     [flash({}), {app: SONOFF}],
     [flash({ota0: appImage({version: '2024.6.0', project: 'esphome'})})],
   ];
