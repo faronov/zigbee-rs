@@ -91,6 +91,19 @@ def hub_release_with_dongle(tag, version, *, published, stock_table=False):
     return tag, (m, assets, pre, published)
 
 
+def with_gecko(m, assets):
+    """The release's Gecko bootloader images, as ncp-release.yml lists them (the Dongle Max's MG24 NCP, the NV clear)."""
+    images = [("sonoff-dongle-m-mg24-ncp", "application", b"GBL-ncp", m["version"]), ("efr32mg24-nv-clear", "maintenance", b"GBL-nv", None)]
+    m["gecko_images"] = []
+    for gid, kind, data, app_version in images:
+        name = f"{gid}.gbl"
+        m["gecko_images"].append({"id": gid, "title": gid, "chip_family": "EFR32MG24", "kind": kind, "install": "Gecko bootloader",
+                                  "file": {"name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()},
+                                  **({"app_version": app_version} if app_version else {})})
+        assets[name] = data
+    assets["release-manifest.json"] = json.dumps(m).encode()
+
+
 def ncp_release_with_host_install(tag, version, *, published):
     """An NCP release with the boards zigbee-rs-hub writes itself: the first one (the Thread BR board's H2, also
     web-installed) and the ZBBridge-PR2's H2, which has no USB port (`web_install: false`)."""
@@ -265,6 +278,37 @@ class FlasherSiteTests(unittest.TestCase):
                        {"files": {**board["files"], "app": {**board["files"]["app"], "offset": 0x60000}}}):
             with self.subTest(change=change):
                 self.assertFalse(SITE.dongle_max_flow({**board, **change}))
+
+    def test_gecko_images_go_onto_the_site_for_the_hub(self):
+        # The hub's web UI installs the Dongle Max's MG24 images through its Gecko bootloader; release assets have no
+        # CORS headers, so the site carries them, listed per release (never installed by the page itself).
+        tag, (m, assets, pre, published) = release("ncp-v0.1.11", "0.1.11", published="2026-12-10T10:00:00Z")
+        with_gecko(m, assets)
+        out, index = self.fetch([(tag, (m, assets, pre, published)),
+                                 release("ncp-v0.1.10", "0.1.10", published="2026-12-09T10:00:00Z")])
+        newer, older = index["products"][0]["releases"]
+        self.assertEqual(older["gecko_images"], [])
+        ncp, nv = newer["gecko_images"]
+        self.assertEqual((ncp["id"], ncp["kind"], ncp["app_version"], ncp["chip_family"]),
+                         ("sonoff-dongle-m-mg24-ncp", "application", "0.1.11", "EFR32MG24"))
+        self.assertEqual((nv["id"], nv["kind"], nv["app_version"]), ("efr32mg24-nv-clear", "maintenance", None))
+        self.assertEqual(ncp["site"], "releases/ncp-v0.1.11/sonoff-dongle-m-mg24-ncp.gbl")
+        self.assertEqual(ncp["download"], "https://dl/ncp-v0.1.11/sonoff-dongle-m-mg24-ncp.gbl")
+        self.assertEqual(ncp["file"], m["gecko_images"][0]["file"])
+        self.assertNotIn("statement", ncp)  # unsigned here; SignatureTests has the signed ones
+        self.assertEqual((out / ncp["site"]).read_bytes(), b"GBL-ncp")
+        SITE.cmd_check(mock.Mock(dir=str(out)))
+        (out / nv["site"]).write_bytes(b"tampered")
+        with self.assertRaisesRegex(SITE.SiteError, "SHA-256 mismatch"):
+            SITE.cmd_check(mock.Mock(dir=str(out)))
+        # The release's GBL must match its manifest, and an entry must name a file.
+        assets["sonoff-dongle-m-mg24-ncp.gbl"] = b"other"
+        with self.assertRaisesRegex(SITE.SiteError, "does not match release-manifest.json"):
+            self.fetch([(tag, (m, assets, pre, published))])
+        bad = json.loads(json.dumps(m))
+        bad["gecko_images"][0]["id"] = "../x"
+        with self.assertRaisesRegex(SITE.SiteError, "bad gecko image id"):
+            SITE.validate_manifest(bad, tag)
 
     def test_the_parts_a_host_installs_go_onto_the_site(self):
         # zigbee-rs-hub's web UI downloads the H2 NCP's app, bootloader and partition table from the site (release
@@ -718,9 +762,11 @@ class SignatureTests(unittest.TestCase):
         for name in names:
             (self.repo / name).write_bytes(self.pubs[name].read_bytes())
 
-    def signed(self, key, tag="ncp-v0.6.0", tamper=None):
+    def signed(self, key, tag="ncp-v0.6.0", tamper=None, gecko=False):
         tag, (m, assets, pre, published) = release(tag, tag[5:], published="2026-12-04T10:00:00Z")
         m["repository"] = "o/r"
+        if gecko:
+            with_gecko(m, assets)
         raw = json.dumps(m).encode()
         assets["release-manifest.json"] = raw
         d = self.root / f"sign-{len(list(self.root.iterdir()))}"
@@ -758,6 +804,15 @@ class SignatureTests(unittest.TestCase):
                          [SM.key_id(SM.raw_public_key(k)) for k in (self.current, self.next)])
         # Mirrored for the page's own check.
         self.assertTrue((out / "releases/ncp-v0.6.0/release-manifest.json.sig").is_file())
+        SITE.cmd_check(mock.Mock(dir=str(out)))
+
+    def test_gecko_images_carry_their_signed_statements(self):
+        self.commit(*SITE.KEY_FILES)
+        out, index = self.fetch([self.signed(self.current, gecko=True)])
+        ncp, nv = index["products"][0]["releases"][0]["gecko_images"]
+        self.assertIn("board sonoff-dongle-m-mg24-ncp\nrole file\nname sonoff-dongle-m-mg24-ncp.gbl\n", ncp["statement"])
+        self.assertEqual(ncp["statement_signature"]["alg"], "ed25519")
+        self.assertIn("board efr32mg24-nv-clear\nrole file\n", nv["statement"])
         SITE.cmd_check(mock.Mock(dir=str(out)))
 
     def test_rotation_the_next_key_verifies_while_both_are_committed(self):

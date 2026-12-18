@@ -549,7 +549,13 @@ entry; the statements cover the files of both.
 overlap. `gecko_images` lists EFR32 GBL files (plain, unsigned GBL v3). A
 browser cannot reach a chip that only its Gecko bootloader can install, so
 they are kept out of `boards`, and the page neither lists nor installs
-them. `nrf_images` lists the nRF52840 images for the same reason (the
+them. The site still copies them (`releases/<tag>/<name>`, checked against
+the manifest's size and SHA-256) and lists them per release in
+`releases.json` (`gecko_images`: `id`, `title`, `kind`, `chip_family`,
+`app_version`, `file`, `download`, `site`, and the signed `statement` and
+`statement_signature` of role `file` from `image-signatures.json`): the
+hub's web UI downloads them from there for the SONOFF Dongle Max's MG24,
+whose Gecko bootloader the hub drives. `nrf_images` lists the nRF52840 images for the same reason (the
 page flashes ESP chips only): an Intel HEX for J-Link on the DK, a UF2 for
 the boards with a UF2 bootloader and an nRF5 SDK DFU zip for the
 PCA10059's stock bootloader (`tools/ncp-release/nrf_release.py`, which
@@ -602,7 +608,8 @@ The Pages build copies them onto the site instead:
   verifies size and SHA-256, and writes one ESP Web Tools manifest per board
   and mode plus `releases.json` for the page (for the SONOFF Dongle Max no
   manifest, its two parts for the page's own flow; for a board with
-`host_install`, the parts that host downloads). ESP Web Tools itself is
+`host_install`, the parts that host downloads; every release's
+  `gecko_images` for the hub's MG24 update). ESP Web Tools itself is
   vendored from npm (pinned version, integrity-checked), and so is
   esptool-js for the flash-size detection and the Dongle Max flow.
 - `ci.yml` calls it on every run: deployed on master pushes, a preview

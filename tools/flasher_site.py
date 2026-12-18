@@ -35,7 +35,13 @@ bootloader and partition table from this site, as its page cannot fetch
 release assets either) gets the parts
 that host downloads copied too (`HOST_INSTALL_PARTS`, `site` in their file
 entries), with or without web install: the SONOFF ZBBridge-PR2's H2 (no USB
-port: `web_install` false) and the Thread BR board's. A board with
+port: `web_install` false) and the Thread BR board's. A release's
+`gecko_images` (the SONOFF Dongle Max's EFR32MG24: the ZRHP NCP GBL and the
+NV clear GBL, never installed by the page, which cannot reach that chip) are
+copied too and listed per release in releases.json (`gecko_images`: id,
+title, kind, chip_family, app_version, file, download, `site`, and the
+signed `statement` and `statement_signature` of role `file`), for the hub's
+web UI, which installs them through the MG24's Gecko bootloader. A board with
 `"usb_erase": true` whose `flash` is the full image at 0x0 (the hub's
 HMG-01 Plus lite images) installs **with an erase only**: whatever its
 `web_install` (0.5.0's manifest says false, from before this rule), it gets
@@ -251,6 +257,14 @@ def validate_manifest(manifest: dict, tag: str) -> None:
         if improv is not None and (not isinstance(improv, dict) or not isinstance(improv.get("wait_time", 0), int)
                                    or not isinstance(improv.get("firmware", ""), str)):
             raise SiteError(f"{tag}/{bid}: improv must be {{firmware, wait_time}}")
+    gecko = manifest.get("gecko_images", [])
+    if not isinstance(gecko, list):
+        raise SiteError(f"{tag}: gecko_images must be a list")
+    for image in gecko:
+        gid = image.get("id", "") if isinstance(image, dict) else ""
+        if not SAFE_NAME.match(gid):
+            raise SiteError(f"{tag}: bad gecko image id {gid!r}")
+        check_file(image.get("file"), f"{tag}/{gid}/file", offset=False)
 
 
 def sha256sums(text: str) -> dict[str, str]:
@@ -654,6 +668,21 @@ def cmd_fetch(args: argparse.Namespace) -> None:
             (directory / full_name).write_bytes(full_raw)
         boards = []
         downloads = {a["name"]: a["browser_download_url"] for a in release["assets"]}
+        # Gecko bootloader images (the SONOFF Dongle Max's EFR32MG24: the ZRHP NCP and the NV clear): never installed
+        # by the page, which cannot reach that chip, but copied onto the site with their statements for the hub's web
+        # UI, which installs them through the MG24's Gecko bootloader and cannot fetch release assets (no CORS).
+        gecko_images = []
+        for image in manifest.get("gecko_images") or []:
+            copy_image(release, image["file"], directory)
+            stmt = statements.get((image["id"], "file"))
+            gecko_images.append({
+                "id": image["id"], "title": image.get("title"), "kind": image.get("kind"),
+                "chip_family": image.get("chip_family"), "app_version": image.get("app_version"),
+                "file": {k: image["file"][k] for k in ("name", "size", "sha256")},
+                "download": downloads.get(image["file"]["name"]),
+                "site": f"releases/{tag}/{image['file']['name']}",
+                **({"statement": stmt["statement"], "statement_signature": stmt["signature"]} if stmt else {}),
+            })
         for board in manifest["boards"]:
             manifests = {}
             on_site = {}
@@ -736,6 +765,7 @@ def cmd_fetch(args: argparse.Namespace) -> None:
                 "download": downloads.get(PASSPORT),
             },
             "passport_error": passport_error,
+            "gecko_images": gecko_images,
             "boards": boards,
         })
     index = {
@@ -753,12 +783,20 @@ def cmd_fetch(args: argparse.Namespace) -> None:
 def cmd_check(args: argparse.Namespace) -> None:
     """Every ESP Web Tools manifest resolves to files whose SHA-256 is the
     one the release manifest promised; so do the SONOFF Dongle Max flow's parts
-    and the parts a host firmware downloads (`host_install`)."""
+    and the parts a host firmware downloads (`host_install`), and the Gecko
+    bootloader images (`gecko_images`)."""
     root = Path(args.dir)
     index = json.loads((root / "releases.json").read_text())
-    count = guided = hosted = 0
+    count = guided = hosted = gecko = 0
     for product in index["products"]:
         for release in product["releases"]:
+            for image in release.get("gecko_images") or []:
+                where = f"{release['tag']}/{image['id']}"
+                if image.get("site") != f"releases/{release['tag']}/{image['file']['name']}":
+                    raise SiteError(f"{where}: not on the site as the release has it")
+                if hashlib.sha256((root / image["site"]).read_bytes()).hexdigest() != image["file"]["sha256"]:
+                    raise SiteError(f"{where}: {image['file']['name']} SHA-256 mismatch")
+                gecko += 1
             for board in release["boards"]:
                 sums = {f["name"]: f["sha256"] for f in board["files"]}
                 where = f"{release['tag']}/{board['id']}"
@@ -812,7 +850,7 @@ def cmd_check(args: argparse.Namespace) -> None:
                                 raise SiteError(f"{rel}: offset must be a number")
                     count += 1
     print(f"{count} ESP Web Tools manifest(s) verified, {guided} SONOFF Dongle Max part set(s), "
-          f"{hosted} host download set(s)")
+          f"{hosted} host download set(s), {gecko} Gecko image(s)")
 
 
 def live_status(site: str) -> dict | None:
