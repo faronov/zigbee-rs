@@ -319,50 +319,122 @@ export function compareVersions(a, b) {
 
 // --- the whole flash, the release ------------------------------------------------------------------------------------
 
-export async function analyzeSlot(flash, slot) {
-  const image = await verifyImage(flash.subarray(slot.offset, slot.offset + slot.size), slot.size);
+// What the page reads of each app slot without a backup (the expert mode): esp_app_desc_t is at image offset 0x20.
+export const SLOT_HEAD = 0x1000;
+// The data partitions of SONOFF's layout: a full install erases each one the chip's old table did not have as it is.
+export const DATA_REGIONS = Object.freeze([STOCK_LAYOUT[0], STOCK_LAYOUT[2], STOCK_LAYOUT[5]]);
+const ERASE_WHAT = {nvs: 'dm.write_erase_nvs', phy_init: 'dm.write_erase_phy', files: 'dm.write_erase_files'};
+// esp_image_header_t spi_size of the ESP32: 0 = 1 MB, 1 = 2 MB, 2 = 4 MB, 3 = 8 MB, 4 = 16 MB.
+const SPI_SIZE_BYTES = [1, 2, 4, 8, 16].map((n) => n * 1048576);
+
+// An app slot. `partial`: only its first SLOT_HEAD bytes were read (no backup): its kind comes from esp_app_desc_t,
+// its validity is unknown (null) unless it holds no ESP image at all.
+export async function analyzeSlot(bytes, slot, partial = false) {
+  if (partial) {
+    const image = parseImage(bytes, slot.size);
+    const unknown = !image.blank && !!image.header;
+    return {...image, problems: unknown ? [] : image.problems, valid: unknown ? null : false, partial: true,
+      slot: slot.label, offset: slot.offset, kind: kindOf(image)};
+  }
+  const image = await verifyImage(bytes, slot.size);
   return {...image, slot: slot.label, offset: slot.offset, kind: kindOf(image)};
 }
 
-// Everything the decision needs, from a whole-flash read (the verified backup).
-export async function analyzeFlash(flash) {
-  if (!(flash instanceof Uint8Array) || flash.length !== FLASH_BYTES) throw new Error(t('dm.not_whole_flash', {size: flash?.length}));
-  const tableBytes = flash.subarray(TABLE.offset, TABLE.offset + TABLE.length);
-  const table = {...checkStockTable(tableBytes), sha256: toHex(await sha256(tableBytes))};
-  const otadata = parseOtadata(flash.subarray(OTADATA.offset, OTADATA.offset + OTADATA.size));
-  const slots = [];
-  for (const slot of SLOTS) slots.push(await analyzeSlot(flash, slot));
-  return {table, otadata, slots};
+// The second-stage bootloader at 0x1000 (an ESP32 image of at most 28 KiB) and the flash size its header was built for.
+export async function analyzeBootloader(bytes) {
+  const image = await verifyImage(bytes, BOOTLOADER.size);
+  return {...image, flashBytes: image.header ? SPI_SIZE_BYTES[image.header.spiSize] ?? 0 : 0};
 }
 
-// The release's two parts: the app (a valid zrh-donglem ESP32 image that fits a slot) and the otadata-ota1 sector.
-export async function analyzeRelease({app, otadata, tableSha256 = null}) {
+// Everything the decision needs: the table, otadata, the bootloader and both app slots (whole, from the verified
+// backup; or `partial`, their heads only, in the expert mode without a backup).
+export async function analyzeRegions({table, otadata, bootloader = null, slots, partial = false}) {
+  const parsed = parsePartitionTable(table);
+  // `valid`: entries and a matching MD5 entry, what ESP-IDF's bootloader needs to use it (data after it does not matter).
+  const tableInfo = {...checkStockTable(table), sha256: toHex(await sha256(table)),
+    valid: parsed.entries.length > 0 && !!parsed.md5 && parsed.md5.stored === parsed.md5.computed};
+  const analyzed = [];
+  for (let i = 0; i < SLOTS.length; i++) analyzed.push(await analyzeSlot(slots[i], SLOTS[i], partial));
+  return {table: tableInfo, otadata: parseOtadata(otadata), slots: analyzed,
+    bootloader: bootloader ? await analyzeBootloader(bootloader) : null, partial};
+}
+
+// The same from a whole-flash read (the verified backup).
+export async function analyzeFlash(flash) {
+  if (!(flash instanceof Uint8Array) || flash.length !== FLASH_BYTES) throw new Error(t('dm.not_whole_flash', {size: flash?.length}));
+  return analyzeRegions({
+    table: flash.subarray(TABLE.offset, TABLE.offset + TABLE.length),
+    otadata: flash.subarray(OTADATA.offset, OTADATA.offset + OTADATA.size),
+    bootloader: flash.subarray(BOOTLOADER.offset, BOOTLOADER.offset + BOOTLOADER.size),
+    slots: SLOTS.map((s) => flash.subarray(s.offset, s.offset + s.size)),
+  });
+}
+
+// SONOFF's stock table as gen_esp32part.py writes it (labels zero-padded, the MD5 entry, 0xFF up to 0xC00): what a
+// full install writes at 0x8000, checked against the release's stock_partition_table SHA-256 first.
+export function stockTable() {
+  const out = new Uint8Array(TABLE.length).fill(0xFF);
+  const dv = new DataView(out.buffer);
+  let off = 0;
+  for (const p of STOCK_LAYOUT) {
+    out.fill(0, off, off + 32);
+    dv.setUint16(off, 0x50AA, true);
+    out[off + 2] = p.type;
+    out[off + 3] = p.subtype;
+    dv.setUint32(off + 4, p.offset, true);
+    dv.setUint32(off + 8, p.size, true);
+    out.set(new TextEncoder().encode(p.label), off + 12);
+    off += 32;
+  }
+  const digest = md5(out.subarray(0, off));
+  out[off] = 0xEB;
+  out[off + 1] = 0xEB;
+  for (let i = 0; i < 16; i++) out[off + 16 + i] = parseInt(digest.slice(2 * i, 2 * i + 2), 16);
+  return out;
+}
+
+// The release's parts: the app (a valid zrh-donglem ESP32 image that fits a slot), the otadata-ota1 sector and, when
+// the release has one, the bootloader (a full install writes it; without one it keeps the chip's).
+export async function analyzeRelease({app, otadata, tableSha256 = null, bootloader = null}) {
   const image = await verifyImage(app, SLOTS[1].size);
   const kind = kindOf(image);
   const problems = [...image.problems];
   if (kind !== 'hub') problems.push(t('dm.not_hub_version', {version: JSON.stringify(image.appDesc?.version ?? null), prefix: HUB_PREFIX}));
   if (app.length > SLOTS[1].size) problems.push(t('dm.larger_than_slot'));
+  const table = stockTable();
+  let boot = null;
+  if (bootloader) {
+    boot = {...await analyzeBootloader(bootloader), bytes: bootloader};
+    if (bootloader.length > BOOTLOADER.size) boot = {...boot, valid: false, problems: [...boot.problems, t('dm.too_long', {size: bootloader.length, limit: BOOTLOADER.size})]};
+  }
   return {app, image, kind, ok: problems.length === 0, problems, otadata: otadata ?? null,
-    otadataCheck: otadata ? checkReleaseOtadata(otadata) : {ok: false, problems: [t('dm.missing')]}, tableSha256};
+    otadataCheck: otadata ? checkReleaseOtadata(otadata) : {ok: false, problems: [t('dm.missing')]}, tableSha256,
+    stockTable: table, stockTableOk: !tableSha256 || toHex(await sha256(table)) === tableSha256, bootloader: boot};
 }
 
 const slotName = (i) => SLOTS[i].label;
 const describeImage = (img) => img.blank ? t('dm.empty') : img.appDesc
-  ? t(img.valid ? 'dm.image' : 'dm.image_damaged', {what: t(img.kind === 'sonoff' ? 'dm.kind_sonoff' : img.kind === 'hub' ? 'dm.kind_hub' : 'dm.kind_other'),
+  ? t(img.valid === false ? 'dm.image_damaged' : img.partial ? 'dm.image_head' : 'dm.image', {what: t(img.kind === 'sonoff' ? 'dm.kind_sonoff' : img.kind === 'hub' ? 'dm.kind_hub' : 'dm.kind_other'),
     project: img.appDesc.project, version: img.appDesc.version, problems: img.problems.join(', ')})
-  : t('dm.no_application', {problems: img.problems.join(', ')});
+  : img.partial && img.header ? t('dm.image_no_desc') : t('dm.no_application', {problems: img.problems.join(', ')});
 export {describeImage};
 
-const KEPT = (writes) => {
-  const written = new Set(writes.map((w) => w.region));
+export const describeBootloader = (b) => !b ? t('dm.not_read') : b.blank ? t('dm.empty')
+  : b.valid ? t('dm.boot_image', {size: b.flashBytes ? mib(b.flashBytes) : '?'})
+  : t('dm.boot_damaged', {problems: b.problems.join(', ')});
+
+// What stays, by region (`generic`: the full install, where the bootloader is the chip's, not necessarily SONOFF's).
+const KEPT = (writes, generic = false) => {
+  const written = new Set(writes.flatMap((w) => w.region === 'otadata' ? ['otadata0', 'otadata1'] : [w.region]));
+  const keep = (region, line) => written.has(region) ? [] : [line()];
   return [
-    t('dm.kept_bootloader', {offset: hex(BOOTLOADER.offset)}),
-    t('dm.kept_table', {offset: hex(TABLE.offset)}),
-    t('dm.kept_nvs', {offset: hex(STOCK_LAYOUT[0].offset)}),
-    ...[0, 1].filter((i) => !written.has(`otadata${i}`)).map((i) => t('dm.kept_otadata', {i, offset: hex(OTADATA.offset + i * SECTOR)})),
-    t('dm.kept_phy', {offset: hex(STOCK_LAYOUT[2].offset)}),
-    ...[0, 1].filter((i) => !written.has(slotName(i))).map((i) => t('dm.kept_slot', {slot: slotName(i), offset: hex(SLOTS[i].offset)})),
-    t('dm.kept_files', {offset: hex(STOCK_LAYOUT[5].offset)}),
+    ...keep('bootloader', () => t(generic ? 'dm.kept_bootloader_chip' : 'dm.kept_bootloader', {offset: hex(BOOTLOADER.offset)})),
+    ...keep('table', () => t('dm.kept_table', {offset: hex(TABLE.offset)})),
+    ...keep('nvs', () => t('dm.kept_nvs', {offset: hex(STOCK_LAYOUT[0].offset)})),
+    ...[0, 1].flatMap((i) => keep(`otadata${i}`, () => t('dm.kept_otadata', {i, offset: hex(OTADATA.offset + i * SECTOR)}))),
+    ...keep('phy_init', () => t('dm.kept_phy', {offset: hex(STOCK_LAYOUT[2].offset)})),
+    ...[0, 1].flatMap((i) => keep(slotName(i), () => t('dm.kept_slot', {slot: slotName(i), offset: hex(SLOTS[i].offset)}))),
+    ...keep('files', () => t('dm.kept_files', {offset: hex(STOCK_LAYOUT[5].offset)})),
   ];
 };
 
@@ -379,40 +451,50 @@ export function checkChip(chip) {
 }
 
 // Refusals that come from the dongle itself, not from the chosen release: no other version would be accepted.
-export const DEVICE_REFUSALS = new Set(['chip', 'flash-size', 'partition-table', 'otadata', 'sonoff-state', 'unrecognised']);
+export const DEVICE_REFUSALS = new Set(['chip', 'flash-size', 'otadata']);
 
 // Why the page must not reset the dongle into its application now (leaving the flow, a refusal, Disconnect), or
 // null when it may. The bootloader rejects a slot whose image is not valid and starts the other one, and SONOFF's
 // application there reformats the hub's data in files. So the dongle stays in its ROM loader while a write the page
 // started has not completed and been verified, and, before any write, while the slot otadata selects holds no
-// valid image or otadata selects none (`flash`: analyzeFlash() of the backup; unknown before the backup).
+// valid image or otadata selects none (`flash`: analyzeFlash() or analyzeRegions() of what was read; unknown before
+// that). On another table than SONOFF's, otadata at 0x5C000 means nothing: the dongle ran before, it may run again.
 export function resetHazard({writeStarted = false, writeCompleted = false, flash = null} = {}) {
   if (writeCompleted) return null;
   if (writeStarted) return t('dm.hazard_write');
-  if (!flash) return null;
+  if (!flash || !flash.table.ok) return null;
   if (flash.otadata.active < 0) return t('dm.hazard_no_slot');
   const image = flash.slots[flash.otadata.slot];
-  return image.valid ? null : t('dm.selected_holds', {slot: slotName(flash.otadata.slot), image: describeImage(image)});
+  return image.valid !== false ? null : t('dm.selected_holds', {slot: slotName(flash.otadata.slot), image: describeImage(image)});
 }
 
 export const mayResetToApp = (state) => resetHazard(state) === null;
 
+const freshOtadata = (slot) => {
+  const bytes = new Uint8Array(OTADATA.size).fill(0xFF);
+  bytes.set(otadataSector(1));
+  if (slot === 1) bytes.set(otadataSector(2), SECTOR);
+  return bytes;
+};
+
 // What to write, or why not. `chip`: {name (esptool-js CHIP_NAME), flashBytes (from the flash ID), revMajor}.
 // Returns {action: 'update' | 'install' | 'refuse', code, title, detail, slot, writes, keeps, notes, ...}; a refusal
 // has `device: true` when it comes from the dongle's state (DEVICE_REFUSALS).
-// Writes are only ever an app into ota_0/ota_1 and, for the first install, otadata sector 1; nothing is erased
-// beyond the 4 KiB sectors a write covers.
+//   hub-slot       the slot that boots holds the hub: the app into that slot (otadata stays);
+//   first-install  SONOFF's firmware boots from ota_0 with the stock otadata: the app into ota_1, then the release's
+//                  otadata sector 1;
+//   other-slot     any other state of SONOFF's table: the app into the slot that does not boot, then the next otadata
+//                  entry in the sector that does not hold the active one (both sectors fresh when none is valid);
+//   relayout       another table (or none, or one not byte-identical to SONOFF's): the full install, SONOFF's
+//                  layout, the hub in ota_0 (otadata fresh), the data regions the old table did not have as they are
+//                  erased, the release's bootloader if it has one (else the chip's, which must be a valid image), the
+//                  table last.
+// Every write is an app slot, otadata, a data region erased, the bootloader or the table (checkWrite).
 export function decide({chip, flash, release}) {
   const refuse = (code, title, detail) => ({action: 'refuse', code, device: DEVICE_REFUSALS.has(code), title, detail,
     writes: [], keeps: [], notes: []});
   const wrongChip = checkChip(chip);
   if (wrongChip) return refuse(wrongChip.code, wrongChip.title, wrongChip.detail);
-  if (!flash.table.ok) {
-    return refuse('partition-table', t('dm.refuse_table'), t('dm.refuse_table_detail', {problems: flash.table.problems.join('; ')}));
-  }
-  if (release.tableSha256 && flash.table.sha256 !== release.tableSha256) {
-    return refuse('partition-table', t('dm.refuse_table_bytes'), t('dm.refuse_table_bytes_detail', {got: flash.table.sha256, want: release.tableSha256}));
-  }
   if (!release.ok) return refuse('release', t('dm.refuse_release'), release.problems.join('; '));
   const fits = chipRevisionFits(release.image.header, chip.revMajor);
   if (fits !== true) {
@@ -422,10 +504,9 @@ export function decide({chip, flash, release}) {
     return refuse('chip-revision', t(fits === null ? 'dm.refuse_rev_minor' : 'dm.refuse_rev', {range, rev: chip.revMajor ?? '?'}),
       t('dm.refuse_rev_detail'));
   }
+  if (!flash.table.ok || (release.tableSha256 && flash.table.sha256 !== release.tableSha256)) return relayout(flash, release, refuse);
   const o = flash.otadata;
-  if (o.active < 0) {
-    return refuse('otadata', t('dm.refuse_otadata'), t('dm.refuse_otadata_detail', {s0: describeEntry(o.sectors[0]), s1: describeEntry(o.sectors[1])}));
-  }
+  if (o.active < 0) return otherSlot(flash, release, refuse);
   const slot = o.slot;
   const image = flash.slots[slot];
   const other = flash.slots[1 - slot];
@@ -435,7 +516,7 @@ export function decide({chip, flash, release}) {
     const writes = [{region: slotName(slot), label: slotName(slot), role: 'app', offset: SLOTS[slot].offset, length: release.app.length,
       what: t('dm.write_update', {version: release.image.appDesc.version, slot: slotName(slot), installed})}];
     const notes = [];
-    if (!image.valid) notes.push(t('dm.note_damaged', {slot: slotName(slot), problems: image.problems.join(', '), other: slotName(1 - slot), image: describeImage(other)}));
+    if (image.valid === false) notes.push(t('dm.note_damaged', {slot: slotName(slot), problems: image.problems.join(', '), other: slotName(1 - slot), image: describeImage(other)}));
     const cmp = compareVersions(versionOf(installed), versionOf(release.image.appDesc.version));
     if (cmp === 1) {
       notes.push(t('dm.note_downgrade', {from: installed, to: release.image.appDesc.version}) +
@@ -446,26 +527,103 @@ export function decide({chip, flash, release}) {
       title: t('dm.update_title', {slot: slotName(slot)}),
       detail: t('dm.update_detail', {slot: slotName(slot), sector: o.active, seq: o.sectors[o.active].seq, image: describeImage(image)})};
   }
-  if (image.kind === 'sonoff' && image.valid) {
-    if (slot === 0 && o.stock) {
-      if (!release.otadataCheck.ok) return refuse('release', t('dm.refuse_release_otadata'), release.otadataCheck.problems.join('; '));
-      const writes = [
-        {region: 'ota_1', label: 'ota_1', role: 'app', offset: SLOTS[1].offset, length: release.app.length,
-          what: t('dm.write_app_ota1', {version: release.image.appDesc.version, image: describeImage(other)})},
-        {region: 'otadata1', label: t('dm.label_otadata1'), role: 'otadata_ota1', offset: OTADATA.offset + SECTOR, length: SECTOR,
-          what: t('dm.write_otadata1')},
-      ];
-      return {...base, slot: 1, action: 'install', code: 'first-install', writes, keeps: KEPT(writes),
-        notes: [t('dm.note_stock_stays'), t('dm.note_no_trial')],
-        title: t('dm.install_title'),
-        detail: t('dm.install_detail', {image: describeImage(image)})};
-    }
-    return refuse('sonoff-state', t('dm.refuse_sonoff_state', {slot: slotName(slot)}),
-      t('dm.refuse_sonoff_state_detail', {s0: describeEntry(o.sectors[0]), s1: describeEntry(o.sectors[1]), slot: slotName(slot),
-        image: describeImage(image), other: slotName(1 - slot), otherImage: describeImage(other)}));
+  if (image.kind === 'sonoff' && image.valid !== false && slot === 0 && o.stock) {
+    if (!release.otadataCheck.ok) return refuse('release', t('dm.refuse_release_otadata'), release.otadataCheck.problems.join('; '));
+    const writes = [
+      {region: 'ota_1', label: 'ota_1', role: 'app', offset: SLOTS[1].offset, length: release.app.length,
+        what: t('dm.write_app_ota1', {version: release.image.appDesc.version, image: describeImage(other)})},
+      {region: 'otadata1', label: t('dm.label_otadata1'), role: 'otadata_ota1', offset: OTADATA.offset + SECTOR, length: SECTOR,
+        what: t('dm.write_otadata1')},
+    ];
+    return {...base, slot: 1, action: 'install', code: 'first-install', writes, keeps: KEPT(writes),
+      notes: [t('dm.note_stock_stays'), t('dm.note_no_trial')],
+      title: t('dm.install_title'),
+      detail: t('dm.install_detail', {image: describeImage(image)})};
   }
-  return refuse('unrecognised', t('dm.selected_holds', {slot: slotName(slot), image: describeImage(image)}) + '.',
-    t('dm.refuse_unknown_detail', {prefix: HUB_PREFIX, project: SONOFF_PROJECT}));
+  return otherSlot(flash, release, refuse);
+}
+
+// SONOFF's table in a state neither guided route is made for (SONOFF's own update in ota_1, stock confirm, another
+// application, no valid otadata entry): the hub goes into the slot that does not boot; otadata selects it only
+// after the app is verified, so an interrupted write leaves the running firmware starting.
+function otherSlot(flash, release, refuse) {
+  const o = flash.otadata;
+  const version = release.image.appDesc.version;
+  let slot, boot, otadata;
+  if (o.active >= 0) {
+    boot = o.slot;
+    slot = 1 - boot;
+    const seq = o.sectors[o.active].seq;
+    if (seq >= 0xFFFFFFFE) return refuse('otadata', t('dm.refuse_otadata_seq', {seq}), t('dm.refuse_otadata_seq_detail'));
+    const sector = 1 - o.active;
+    otadata = {region: `otadata${sector}`, label: t('dm.label_otadata_sector', {i: sector}), role: 'otadata_sector',
+      offset: OTADATA.offset + sector * SECTOR, length: SECTOR, bytes: otadataSector(seq + 1),
+      what: t('dm.write_otadata_next', {seq: seq + 1, slot: slotName(slot)})};
+  } else {
+    // No valid entry: the bootloader tries ota_0 first. A hub there is updated in place; anything else stays, and
+    // the hub goes into ota_1.
+    boot = 0;
+    slot = flash.slots[0].kind === 'hub' ? 0 : 1;
+    otadata = {region: 'otadata', label: 'otadata', role: 'otadata', offset: OTADATA.offset, length: OTADATA.size,
+      bytes: freshOtadata(slot), what: t(slot ? 'dm.write_otadata_fresh1' : 'dm.write_otadata_fresh0')};
+  }
+  const target = flash.slots[slot];
+  const kept = flash.slots[1 - slot];
+  const writes = [
+    {region: slotName(slot), label: slotName(slot), role: 'app', offset: SLOTS[slot].offset, length: release.app.length,
+      what: t('dm.write_app_slot', {version, slot: slotName(slot), image: describeImage(target)})},
+    otadata,
+  ];
+  const notes = [t('dm.note_other_slot', {slot: slotName(slot)})];
+  if (kept.kind === 'sonoff' && slot !== boot) notes.push(t('dm.note_sonoff_other', {slot: slotName(1 - slot)}));
+  notes.push(t('dm.note_no_trial'));
+  return {slot, bootSlot: slotName(boot), installed: target.appDesc?.version ?? null, releaseVersion: version,
+    action: 'install', code: 'other-slot', writes, keeps: KEPT(writes), notes,
+    title: t('dm.other_title', {slot: slotName(slot)}),
+    detail: t('dm.other_detail', {s0: describeEntry(o.sectors[0]), s1: describeEntry(o.sectors[1]),
+      boot: o.active >= 0 ? t('dm.other_boots', {slot: slotName(boot), image: describeImage(flash.slots[boot])}) : t('dm.other_no_entry'),
+      slot: slotName(slot), image: describeImage(target)})};
+}
+
+// Another table than SONOFF's at 0x8000 (another firmware's layout, SONOFF's newer one, an erased chip): the full
+// install of SONOFF's layout, which the hub is built for.
+function relayout(flash, release, refuse) {
+  const version = release.image.appDesc.version;
+  if (!release.stockTableOk) return refuse('release', t('dm.refuse_stock_table'), t('dm.refuse_stock_table_detail', {want: release.tableSha256}));
+  const rel = release.bootloader;
+  if (rel && !rel.valid) return refuse('release', t('dm.refuse_release_bootloader'), rel.problems.join('; '));
+  if (!rel && !flash.bootloader?.valid) {
+    return refuse('bootloader', t('dm.refuse_bootloader'), t('dm.refuse_bootloader_detail', {image: describeBootloader(flash.bootloader)}));
+  }
+  // Entries that parse are compared even when the table is damaged: a region it had as it is keeps its data.
+  const old = flash.table.entries;
+  const same = (r) => old.some((e) => e.label === r.label && e.type === r.type && e.subtype === r.subtype &&
+    e.offset === r.offset && e.size === r.size && !e.flags);
+  const writes = [
+    {region: 'ota_0', label: 'ota_0', role: 'app', offset: SLOTS[0].offset, length: release.app.length,
+      what: t('dm.write_app_relayout', {version})},
+    ...DATA_REGIONS.filter((r) => !same(r)).map((r) => ({region: r.label, label: t('dm.label_erase', {label: r.label}),
+      role: 'erase', erase: true, offset: r.offset, length: r.size, what: t(ERASE_WHAT[r.label])})),
+    {region: 'otadata', label: 'otadata', role: 'otadata', offset: OTADATA.offset, length: OTADATA.size,
+      bytes: freshOtadata(0), what: t('dm.write_otadata_fresh0')},
+    ...(rel ? [{region: 'bootloader', label: t('dm.label_bootloader'), role: 'bootloader', offset: BOOTLOADER.offset,
+      length: rel.bytes.length, bytes: rel.bytes, what: t('dm.write_bootloader', {size: mib(rel.flashBytes)})}] : []),
+    {region: 'table', label: t('dm.label_table'), role: 'table', offset: TABLE.offset, length: TABLE.length,
+      bytes: release.stockTable, what: t('dm.write_table')},
+  ];
+  const notes = [];
+  if (!rel) {
+    notes.push(t('dm.note_keep_bootloader', {image: describeBootloader(flash.bootloader)}));
+    if (flash.bootloader.flashBytes && flash.bootloader.flashBytes < FLASH_BYTES) {
+      notes.push(t('dm.note_bootloader_small', {size: mib(flash.bootloader.flashBytes)}));
+    }
+    if (!flash.table.valid) notes.push(t('dm.note_no_table'));
+  }
+  notes.push(t('dm.note_relayout_back'), t('dm.note_no_trial'));
+  const problems = flash.table.ok ? [t('dm.refuse_table_bytes_detail', {got: flash.table.sha256, want: release.tableSha256})]
+    : flash.table.problems;
+  return {slot: 0, bootSlot: null, installed: null, releaseVersion: version, action: 'install', code: 'relayout', writes,
+    keeps: KEPT(writes, true), notes, title: t('dm.relayout_title'), detail: t('dm.relayout_detail', {problems: problems.join('; ')})};
 }
 
 export function describeEntry(e) {
@@ -476,36 +634,62 @@ export function describeEntry(e) {
     crc: t(e.crcOk ? 'dm.crc_ok' : 'dm.crc_wrong'), slot: slotName(((e.seq - 1) >>> 0) % 2)});
 }
 
-// The only regions a write may touch: a whole app slot, or otadata sector 1 (the first install). A write is
-// erased in 4 KiB sectors from its offset up, so its rounded-up end must stay inside the region.
+// The only regions a write may touch: a whole app slot, an otadata sector or both, a data region of SONOFF's layout
+// (erased), the bootloader region, the partition table. A write is erased in 4 KiB sectors from its offset up, so
+// its rounded-up end must stay inside the region.
 export function checkWrite(write) {
   const end = write.offset + Math.ceil(write.length / SECTOR) * SECTOR;
   const inside = (r) => write.offset === r.offset && end <= r.offset + r.size;
+  const exact = (r) => write.offset === r.offset && write.length === r.size;
+  const sector = (i) => write.offset === OTADATA.offset + i * SECTOR && write.length === SECTOR;
   const ok = write.length > 0 && (
     (write.role === 'app' && SLOTS.some(inside)) ||
-    (write.role === 'otadata_ota1' && write.length === SECTOR && write.offset === OTADATA.offset + SECTOR));
+    (write.role === 'otadata_ota1' && sector(1)) ||
+    (write.role === 'otadata_sector' && (sector(0) || sector(1))) ||
+    (write.role === 'otadata' && exact(OTADATA)) ||
+    (write.role === 'erase' && write.erase === true && DATA_REGIONS.some(exact)) ||
+    (write.role === 'bootloader' && inside(BOOTLOADER)) ||
+    (write.role === 'table' && exact({offset: TABLE.offset, size: TABLE.length})));
   if (!ok) throw new Error(t('dm.refuse_write', {size: write.length, offset: hex(write.offset), role: write.role}));
   return true;
 }
+
+// The bytes a write puts there: its own (generated otadata, the table, the bootloader) or the release part `data`
+// holds for its role; none for an erase.
+export const writeBytes = (write, data) => write.erase ? null : write.bytes ?? data[write.role];
 
 // The flash after the plan's writes (a copy): the page checks what the bootloader will then start.
 export function applyWrites(flash, writes, data) {
   const out = flash.slice();
   for (const w of writes) {
     checkWrite(w);
-    const bytes = data[w.role];
     const end = w.offset + Math.ceil(w.length / SECTOR) * SECTOR;
     out.fill(0xFF, w.offset, end);
-    out.set(bytes, w.offset);
+    if (!w.erase) out.set(writeBytes(w, data), w.offset);
   }
   return out;
 }
 
-// After the writes: the slot otadata selects must hold the release's app, valid.
+// After the writes: SONOFF's table, and the slot otadata selects holds the release's app, valid (and a full install
+// leaves a valid bootloader).
 export async function expectedAfter(flash, plan, data) {
-  const after = applyWrites(flash, plan.writes, data);
-  const otadata = parseOtadata(after.subarray(OTADATA.offset, OTADATA.offset + OTADATA.size));
-  const image = otadata.active < 0 ? null : await analyzeSlot(after, SLOTS[otadata.slot]);
-  const ok = !!image && otadata.slot === plan.slot && image.valid && image.appDesc?.version === plan.releaseVersion;
-  return {ok, otadata, image};
+  const after = await analyzeFlash(applyWrites(flash, plan.writes, data));
+  const otadata = after.otadata;
+  const image = otadata.active < 0 ? null : after.slots[otadata.slot];
+  const ok = !!image && after.table.ok && otadata.slot === plan.slot && image.valid && image.appDesc?.version === plan.releaseVersion &&
+    (plan.code !== 'relayout' || !!after.bootloader?.valid);
+  return {ok, otadata, image, table: after.table};
+}
+
+// Without a backup (the expert mode) the page reads the table and otadata back after the writes instead: SONOFF's
+// table, otadata selecting the slot written (each write was checked against the chip's MD5 already).
+export function checkReadBack({table, otadata}, plan) {
+  const problems = [];
+  const stock = checkStockTable(table);
+  if (!stock.ok) problems.push(t('dm.after_table', {problems: stock.problems.join('; ')}));
+  const o = parseOtadata(otadata);
+  if (o.active < 0 || o.slot !== plan.slot) {
+    problems.push(t('dm.after_otadata', {got: o.active < 0 ? t('dmax.nothing') : slotName(o.slot), want: slotName(plan.slot)}));
+  }
+  return {ok: problems.length === 0, problems, otadata: o};
 }

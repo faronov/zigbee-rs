@@ -128,16 +128,17 @@
          ESP Web Tools (its dialog offers "Erase device", which would wipe SONOFF's bootloader, table, nvs and
          factory data). Decisions: ./dmax.js. -->
     <section class="card hidden" id="dmax-card">
-      <h2 data-i18n="dmax.title">3. Install over USB from this page (no erase)</h2>
+      <h2 data-i18n="dmax.title">3. Install over USB from this page (no chip erase)</h2>
       <div class="note" style="margin-top:0" data-i18n-html="dmax.intro_html">
         <strong>What this does, and what it never does.</strong>
         <ol>
           <li>It first reads the <strong>whole 16 MiB flash</strong> and checks every MiB against the MD5 the chip
-            computes itself. You save that backup; <em>Install</em> stays disabled until it is saved. It holds the
-            dongle's credentials (Wi-Fi, SONOFF's passwords and settings in <code>nvs</code>, the MG24's factory data in
-            <code>files</code>, and once the hub ran, its API token and network data): keep it private. It is the way
-            back (<code>esptool write-flash 0 &lt;file&gt;</code>).</li>
-          <li>It reads SONOFF's partition table, <code>otadata</code> and both app slots from the backup and decides:
+            computes itself. You save that backup; <em>Install</em> stays disabled until it is saved (unless the expert
+            mode below is on). It holds the dongle's credentials (Wi-Fi, SONOFF's passwords and settings in
+            <code>nvs</code>, the MG24's factory data in <code>files</code>, and once the hub ran, its API token and
+            network data): keep it private. It is the way back (<code>esptool write-flash 0 &lt;file&gt;</code>).</li>
+          <li>It reads the partition table, <code>otadata</code>, the bootloader and both app slots from the backup and
+            decides:
             <ul>
               <li>the slot that boots holds the hub (<code>zrh-donglem</code>): the release's app goes into
                 <strong>that slot</strong>, <code>otadata</code> stays (an update, or the recovery of 0.5.0's boot loop on
@@ -145,12 +146,19 @@
               <li>SONOFF's firmware boots from <code>ota_0</code> with the stock <code>otadata</code>: the app goes into
                 <code>ota_1</code> first, is verified, and only then <code>otadata</code> sector 1 (0x5D000) selects it
                 (the first install);</li>
-              <li>anything else (SONOFF's own update in <code>ota_1</code>, <code>stock confirm</code>, another table,
-                another chip or flash size, unknown firmware): <strong>nothing is written</strong>, the page says why.</li>
+              <li>another state on SONOFF's table (SONOFF's own update in <code>ota_1</code>, <code>stock confirm</code>,
+                another application, no valid <code>otadata</code> entry): the app goes into the slot that does
+                <strong>not</strong> boot, is verified, and only then the next <code>otadata</code> entry selects it;</li>
+              <li>another partition table (another firmware's layout, SONOFF's table changed, an erased table): a
+                <strong>full install</strong> of SONOFF's layout, which the hub is built for: the hub into
+                <code>ota_0</code>, a fresh <code>otadata</code>, the data regions the old table did not have as they
+                are erased, the partition table last; the bootloader stays (or the release's is written, when it has
+                one);</li>
+              <li>another chip or flash size: <strong>nothing is written</strong>, the page says why.</li>
             </ul></li>
-          <li>It never erases the chip and never writes the bootloader, the partition table, <code>nvs</code>,
-            <code>phy_init</code> or <code>files</code>: only one app slot and, for the first install, one
-            <code>otadata</code> sector. It shows what it will write and keep, and asks before writing.</li>
+          <li>It never erases the whole chip. On SONOFF's table it writes one app slot and at most one
+            <code>otadata</code> sector; a full install also writes <code>otadata</code> and the table and erases what
+            it lists. It shows what it will write and keep, and asks before writing.</li>
         </ol>
         While the page holds the port (the backup takes about 5 minutes at 921 600 Bd), the dongle's ESP32 waits in its
         ROM loader: its firmware, web UI and network are offline until the page restarts it (after the install, on a
@@ -158,10 +166,21 @@
         in the loader until it is unplugged. After a write that did not complete it is never restarted: the
         bootloader would start the other slot.
       </div>
+      <div class="danger">
+        <label class="check"><input type="checkbox" id="dmax-expert"> <span data-i18n="dmax.expert_label">Expert: just flash, without the mandatory backup</span></label>
+        <p style="margin:.4rem 0 0" data-i18n-html="dmax.expert_html">For a dongle you have backed up yourself, or one whose
+          old contents do not matter. <em>Connect without a backup</em> reads only the partition table,
+          <code>otadata</code>, the bootloader and the start of each app slot (seconds), and <em>Install</em> needs no
+          saved backup. The checks stay: the chip must be an ESP32 with 16 MiB, the image the release's (signature,
+          SHA-256, chip revision), every write at SONOFF's offsets and verified by the chip's MD5. Without a backup,
+          what a write replaces does not come back from this page: SONOFF's firmware, its settings and the MG24's
+          factory data in <code>files</code> (a full install erases them).</p>
+      </div>
       <ol id="dmax-connect-steps"></ol>
 
       <h3 data-i18n="dmax.step_a">a. Connect and back up</h3>
       <button class="button" id="dmax-start">Connect and back up the whole flash (16 MiB)</button>
+      <button class="button secondary hidden" id="dmax-quick" data-i18n="dmax.quick">Connect without a backup (expert)</button>
       <button class="button secondary hidden" id="dmax-cancel" data-i18n="common.cancel">Cancel</button>
       <button class="button secondary hidden" id="dmax-disconnect">Disconnect and restart the dongle</button>
       <div id="dmax-status" class="muted" style="margin-top:.5rem"></div>
@@ -788,7 +807,7 @@
   const MIB = 1 << 20;
   const READ_CHUNK = 0x10000;         // per READ_FLASH command (esptool-js appends each 4 KiB packet to its result)
   const D = {session: null, plan: null, planKey: null, token: 0, busy: false, cancel: false, done: false, boot: null,
-    mod: null, parts: new Map(), verified: new Set()};
+    mod: null, parts: new Map(), verified: new Set(), expert: false};
   class Cancelled extends Error {}
   // A refusal's words: {title, detail}, or a function returning them in the current language (shown again on a switch).
   class Refusal extends Error {
@@ -841,14 +860,17 @@
 
   function dmaxButtons() {
     const s = D.session, p = D.plan?.plan;
-    const ready = !!(s?.loader && s.saved && p && p.action !== 'refuse' && !D.done);
+    // The expert mode installs without a saved backup (the page's checks of chip, image and offsets stay).
+    const ready = !!(s?.loader && (s.saved || D.expert) && p && p.action !== 'refuse' && !D.done);
     const locked = dmaxLocked();
     $('board').disabled = D.busy || locked;
     $('version').disabled = D.busy || locked;
     $('dmax-start').disabled = D.busy || !!D.boot || locked;
+    $('dmax-quick').disabled = D.busy || !!D.boot || locked;
+    $('dmax-quick').classList.toggle('hidden', !D.expert);
     $('dmax-disconnect').classList.toggle('hidden', !s?.transport || D.busy || !!D.boot);
     $('dmax-disconnect').textContent = t(s?.transport && dmaxHazard(s) ? 'dmax.disconnect_loader' : 'dmax.disconnect');
-    $('dmax-start').textContent = t(s?.backup ? 'dmax.start_again' : 'dmax.start');
+    $('dmax-start').textContent = t(s?.backup || s?.read ? 'dmax.start_again' : 'dmax.start');
     $('dmax-confirm').disabled = !ready || D.busy;
     if ($('dmax-confirm').disabled) $('dmax-confirm').checked = false;
     // The untested-hardware confirmation of the planned board and release (./gate.js).
@@ -862,7 +884,7 @@
     // s.saved: {how: 'file' | 'download', name}: how the backup was saved (the words come from it, never the reverse).
     $('dmax-saved').innerHTML = s?.saved ? `<span class="ok">✓</span> ${s.saved.how === 'file'
       ? th('dmax.saved_file_html', {name: s.saved.name, md5: s.backupMd5}) : th('dmax.saved_download_html', {name: s.saved.name})}`
-      : s?.backup ? th('dmax.not_saved_html') : '';
+      : s?.backup ? th(D.expert ? 'dmax.not_saved_expert_html' : 'dmax.not_saved_html') : '';
   }
 
   async function dmaxConnect(s, index) {
@@ -896,6 +918,18 @@
   async function dmaxMd5(s, addr, size) {
     const r = String(await s.loader.flashMd5sum(addr, size));
     return r.length === 64 ? r.match(/../g).map((h) => String.fromCharCode(parseInt(h, 16))).join('') : r;
+  }
+
+  // ESP_ERASE_REGION (0xD1, the stub's): 4 KiB-aligned, then checked against the chip's MD5 of that many 0xFF bytes.
+  async function dmaxErase(s, addr, size) {
+    const L = s.loader;
+    const args = new Uint8Array(8);
+    new DataView(args.buffer).setUint32(0, addr, true);
+    new DataView(args.buffer).setUint32(4, size, true);
+    await L.checkCommand('erase region', L.ESP_ERASE_REGION ?? 0xD1, args, 0, 0, Math.max(5000, Math.ceil(size / MIB * 30000)));
+    const want = D.mod.md5(new Uint8Array(size).fill(0xFF));
+    const got = await dmaxMd5(s, addr, size);
+    if (got !== want) throw new Error(t('dmax.err_erase', {offset: hex(addr), size: kib(size)}));
   }
 
   async function dmaxReadChunk(s, addr, size) {
@@ -1017,8 +1051,10 @@
       : th('dmax.disconnected_restarted'), '');
   }
 
-  async function dmaxStart() {
+  // `withBackup` false: the expert mode's quick read (the table, otadata, the bootloader and each app slot's head).
+  async function dmaxStart(withBackup = true) {
     if (D.busy || D.boot) return;
+    if (!withBackup && !D.expert) return;
     const dm = await dmaxModule();
     let port;
     try {
@@ -1042,10 +1078,21 @@
         flashBytes: flashId && flashId !== 0xffffff && capacity >= 0x12 && capacity <= 0x1a ? 2 ** capacity : 0,
         revMajor: L.chip.getChipRevision ? await L.chip.getChipRevision(L) : null, mac: await L.chip.readMac(L)};
       if (dm.checkChip(s.chip)) throw new Refusal(() => dm.checkChip(s.chip));
-      const tableBytes = await dmaxRead(s, dm.TABLE.offset, dm.TABLE.length);
-      if (!dm.checkStockTable(tableBytes).ok) {
-        throw new Refusal(() => ({title: t('dm.refuse_table'),
-          detail: t('dmax.table_detail', {problems: dm.checkStockTable(tableBytes).problems.join('; ')})}));
+      if (!withBackup) {
+        // Only what the decision reads; each range checked against the chip's MD5, and again before the first write.
+        dstatus(() => th('dmax.connected_quick', {chip: s.chip.name, rev: s.chip.revMajor, baud: s.baud}));
+        const read = {
+          table: await dmaxRead(s, dm.TABLE.offset, dm.TABLE.length),
+          otadata: await dmaxRead(s, dm.OTADATA.offset, dm.OTADATA.size),
+          bootloader: await dmaxRead(s, dm.BOOTLOADER.offset, dm.BOOTLOADER.size),
+          slots: [],
+        };
+        for (const slot of dm.SLOTS) read.slots.push(await dmaxRead(s, slot.offset, dm.SLOT_HEAD));
+        Object.assign(s, {read, fileName: '<backup>.bin', analysis: await dm.analyzeRegions({...read, partial: true})});
+        dstatus(() => th('dmax.quick_ok_html'), '');
+        D.planKey = null;
+        render();
+        return;
       }
       dstatus(() => th('dmax.connected', {chip: s.chip.name, rev: s.chip.revMajor, baud: s.baud}));
       $('dmax-progress-box').classList.remove('hidden');
@@ -1066,7 +1113,7 @@
       else if (e instanceof Cancelled) dstatus(() => th('dmax.cancelled'));
       else dstatus(() => th('dmax.read_failed_html', {error: e.message || e}), '');
       $('dmax-progress-box').classList.add('hidden');
-      if (!s.backup) {
+      if (!s.backup && !s.analysis) {
         await dmaxEnd(true);
         D.session = null;
       }
@@ -1136,10 +1183,11 @@
     const slot = (img, i) => `<dt>${dm.SLOTS[i].label} <span class="muted">${hex(dm.SLOTS[i].offset)}</span></dt>
       <dd>${esc(dm.describeImage(img))}${img.appDesc ? ` <span class="muted">(ESP-IDF ${esc(img.appDesc.idf)})</span>` : ''}
         ${o.active >= 0 && o.slot === i ? th('dmax.boots_html') : ''}</dd>`;
-    return `<dl>
+    return `${a.partial ? `<p class="muted" style="margin:0">${th('dmax.an_partial')}</p>` : ''}<dl>
       <dt>${th('info.chip')}</dt><dd>${th('dmax.an_chip', {chip: s.chip.name, rev: s.chip.revMajor, id: hex(s.chip.flashId)})}</dd>
       <dt>${th('dmax.an_table')}</dt><dd>${a.table.ok ? th('dmax.an_stock') : `<span class="bad">${esc(a.table.problems.join('; '))}</span>`}
         <span class="muted">SHA-256 ${esc(a.table.sha256.slice(0, 16))}…</span></dd>
+      <dt>${th('dmax.an_bootloader')} <span class="muted">0x1000</span></dt><dd>${esc(dm.describeBootloader(a.bootloader))}</dd>
       <dt>otadata <span class="muted">0x5C000</span></dt><dd>${th('dmax.an_sector', {n: 0, entry: dm.describeEntry(o.sectors[0])})}<br>
         ${th('dmax.an_sector', {n: 1, entry: dm.describeEntry(o.sectors[1])})}<br>
         ${o.active >= 0 ? th('dmax.an_starts_html', {slot: dm.SLOTS[o.slot].label}) : th('dmax.an_no_entry_html')}</dd>
@@ -1179,7 +1227,8 @@
           {installed, backend: k.backend, summary: k.summary || '', version: release.version})}</div>`);
       }
     }
-    $('dmax-plan').innerHTML = `<div class="note"><strong>${esc(p.title)}</strong> ${esc(p.detail)}</div>
+    const unguided = p.code === 'other-slot' || p.code === 'relayout';
+    $('dmax-plan').innerHTML = `<div class="${unguided ? 'warn' : 'note'}"><strong>${esc(p.title)}</strong> ${esc(p.detail)}</div>
       ${issues.join('')}
       <p style="margin:.8rem 0 .2rem">${th('dmax.written_html')}</p>
       <ol>${p.writes.map((w) => `<li>${th('dmax.write_item_html', {from: hex(w.offset), to: hex(w.offset + w.length - 1), size: kib(w.length), what: w.what})}</li>`).join('')}</ol>
@@ -1187,8 +1236,11 @@
       <ul>${p.keeps.map((k) => `<li>${esc(k)}</li>`).join('')}</ul>
       ${p.notes.map((n) => `<div class="warn">${esc(n)}</div>`).join('')}
       ${s?.transport && dmaxHazard(s) ? `<div class="warn">${th('dmax.until_written_html', {hazard: dmaxHazard(s)})}</div>` : ''}`;
-    $('dmax-confirm-text').textContent = t(`dmax.confirm_${p.action === 'install' ? 'install' : 'update'}_${p.writes.length === 1 ? 'one' : 'many'}`,
-      {version: release.version, n: p.writes.length});
+    // Without a saved backup (expert mode) the confirmation says so; a full install names what it replaces.
+    $('dmax-confirm-text').textContent = !s?.saved ? t('dmax.confirm_expert', {version: release.version, n: p.writes.length})
+      : p.code === 'relayout' ? t('dmax.confirm_relayout', {version: release.version, n: p.writes.length})
+      : t(`dmax.confirm_${p.action === 'install' ? 'install' : 'update'}_${p.writes.length === 1 ? 'one' : 'many'}`,
+        {version: release.version, n: p.writes.length});
     $('dmax-confirm-box').classList.remove('hidden');
     dmaxButtons();
   }
@@ -1208,11 +1260,15 @@
         if (!result.ok) throw new Refusal(() => ({title: t('dmax.sig_failed'), detail: checkText(result)}));
       }
       const part = (role) => dmaxPart(board.files.find((f) => f.role === role));
-      const [app, otadata] = await Promise.all([part('app'), part('otadata_ota1')]);
+      // The bootloader only when the release has one on the site (a full install then writes it).
+      const bootFile = board.files.find((f) => f.role === 'bootloader' && f.site);
+      const [app, otadata, bootloader] = await Promise.all([part('app'), part('otadata_ota1'), bootFile ? dmaxPart(bootFile) : null]);
       data = {app, otadata_ota1: otadata};
-      const rel = await dm.analyzeRelease({app, otadata, tableSha256: board.stock_partition_table?.sha256});
+      const rel = await dm.analyzeRelease({app, otadata, bootloader, tableSha256: board.stock_partition_table?.sha256});
       plan = dm.decide({chip: s.chip, flash: s.analysis, release: rel});
-      if (plan.action !== 'refuse' && !(await dm.expectedAfter(s.backup, plan, data)).ok) {
+      // From a backup: the whole flash after the writes, as the bootloader will see it. Without one the page reads
+      // the table and otadata back after the writes instead.
+      if (plan.action !== 'refuse' && s.backup && !(await dm.expectedAfter(s.backup, plan, data)).ok) {
         plan = {action: 'refuse', title: t('dmax.after_check'), detail: t('dmax.after_check_detail'), writes: [], keeps: [], notes: []};
       }
     } catch (e) {
@@ -1236,7 +1292,7 @@
     const s = D.session, P = D.plan;
     if (!s?.analysis || !P || D.busy || D.done || s.writing) return;
     const left = P.plan.left;
-    const analysis = await D.mod.analyzeFlash(s.backup);
+    const analysis = s.backup ? await D.mod.analyzeFlash(s.backup) : await D.mod.analyzeRegions({...s.read, partial: true});
     if (D.session !== s || D.plan !== P || D.busy || s.writing) return;
     s.analysis = analysis;
     await dmaxPlanNow(P.board, P.release, P.entry);
@@ -1260,7 +1316,7 @@
 
   async function dmaxInstall() {
     const s = D.session, P = D.plan, dm = D.mod;
-    if (D.busy || !s?.loader || !s.saved || !P || P.plan.action === 'refuse' || !$('dmax-confirm').checked
+    if (D.busy || !s?.loader || !(s.saved || D.expert) || !P || P.plan.action === 'refuse' || !$('dmax-confirm').checked
       || !confirmed(P.release, P.board, untestedOk)) return;
     const p = P.plan;
     // `words`: a function returning the HTML (again on a language switch).
@@ -1275,16 +1331,35 @@
         await dmaxConnectBest(s, s.baudIndex);
       }
       // Until the first write: the chip must still hold exactly the backup the plan was made from.
-      if (!s.writing) {
+      if (!s.writing && s.backup) {
         say(() => th('dmax.checking_backup'));
         if (await dmaxMd5(s, 0, dm.FLASH_BYTES) !== s.backupMd5) {
           throw new Refusal(() => ({title: t('dmax.not_backup'), detail: t('dmax.not_backup_detail')}));
+        }
+      } else if (!s.writing) {
+        // Without a backup: the ranges the plan was made from must be unchanged.
+        say(() => th('dmax.checking_read'));
+        const ranges = [[dm.TABLE.offset, s.read.table], [dm.OTADATA.offset, s.read.otadata], [dm.BOOTLOADER.offset, s.read.bootloader],
+          ...dm.SLOTS.map((slot, i) => [slot.offset, s.read.slots[i]])];
+        for (const [addr, bytes] of ranges) {
+          if (await dmaxMd5(s, addr, bytes.length) !== dm.md5(bytes)) {
+            throw new Refusal(() => ({title: t('dmax.not_read'), detail: t('dmax.not_read_detail')}));
+          }
         }
       }
       for (const w of p.writes) {
         dm.checkWrite(w);
         if (!s.loader.IS_STUB) throw new Error(t('dmax.err_stub_gone'));
-        const data = P.data[w.role];
+        if (w.erase) {
+          say(() => th('dmax.erasing', {what: w.what, offset: hex(w.offset)}));
+          s.writing = true;
+          await dmaxErase(s, w.offset, w.length);
+          verified++;
+          D.verified.add(w.offset);
+          dlog(`${w.label}: ${w.length} B erased at ${hex(w.offset)} and verified`);
+          continue;
+        }
+        const data = dm.writeBytes(w, P.data);
         if (data.length !== w.length) throw new Error(t('dmax.err_length', {role: w.role, size: data.length, plan: w.length}));
         say(() => th('dmax.writing', {what: w.what, offset: hex(w.offset)}));
         $('dmax-progress-box').classList.remove('hidden');
@@ -1300,9 +1375,10 @@
         D.verified.add(w.offset);
         dlog(`${w.label}: ${data.length} B written at ${hex(w.offset)} and verified (MD5 ${got})`);
       }
-      say(() => th('dmax.reading_otadata'));
-      const o = dm.parseOtadata(await dmaxRead(s, dm.OTADATA.offset, dm.OTADATA.size));
-      if (o.active < 0 || o.slot !== p.slot) throw new Error(t('dmax.err_otadata', {got: o.active < 0 ? t('dmax.nothing') : dm.SLOTS[o.slot].label, want: dm.SLOTS[p.slot].label}));
+      say(() => th('dmax.reading_back'));
+      const back = dm.checkReadBack({table: await dmaxRead(s, dm.TABLE.offset, dm.TABLE.length),
+        otadata: await dmaxRead(s, dm.OTADATA.offset, dm.OTADATA.size)}, p);
+      if (!back.ok) throw new Error(back.problems.join('; '));
       D.done = true;
       $('dmax-progress-box').classList.add('hidden');
       say(() => th('dmax.done_html', {writes: p.writes.map((w) => t('dmax.at', {label: w.label, offset: hex(w.offset)})).join(', '),
@@ -1310,7 +1386,8 @@
     } catch (e) {
       const failed = verified;
       const where = () => e instanceof Refusal ? '' : failed === p.writes.length ? ' ' + th('dmax.where_after')
-        : p.action === 'install' && failed === 0 ? ' ' + th('dmax.where_no_otadata')
+        : p.code === 'relayout' ? ' ' + th('dmax.where_relayout_html', {label: p.writes[failed].label, button: $('dmax-install').textContent})
+        : p.action === 'install' && failed === 0 ? ' ' + th('dmax.where_no_otadata', {slot: p.bootSlot})
         : ' ' + th('dmax.where_partial_html', {label: p.writes[failed].label, button: $('dmax-install').textContent});
       say(() => `<div class="danger">${th('dmax.stopped_html', {title: e instanceof Refusal ? e.title : t('dmax.install_stopped'),
         detail: e instanceof Refusal ? e.detail : e.message || e, where: raw(where()), file: s.fileName})}</div>`, '');
@@ -1371,18 +1448,34 @@
     try { await boot.reader?.cancel(); } catch { /* closed */ }
   }
 
+  // What the hub found on the MG24 (this page never writes it; the hub's own updater does): the backend it detected
+  // and the radio's firmware (`ncp: backend …`), an MG24 update's outcome, and a radio left in its Gecko bootloader.
+  function dmaxRadio(log) {
+    const found = /ncp: backend (\w+) \([^)\n]*\)(?:: (.+?) at \d+ Bd)?/.exec(log)
+      ?? /hub: application started on the (\w+) backend/.exec(log);
+    const update = /ncp: MG24 update: ([^\n]*)/.exec(log);
+    return (found ? `<br>${th(found[2] ? 'dmax.radio_html' : 'dmax.radio_bare_html', {backend: found[1], what: found[2]})}` : '')
+      + (update ? `<br>${th('dmax.mg24_update_html', {message: update[1].trim()})}` : '')
+      + (/the MG24 waits in its Gecko bootloader/.test(log) ? `<br><span class="bad">${th('dmax.mg24_parked_html')}</span>` : '');
+  }
+
   function dmaxBootVerdict(log, el) {
     const running = /running (ota_[01])/.exec(log);
     if (/stack overflow in task main/.test(log)) {
       el.innerHTML = `<div class="danger">${th('dmax.boot_loop_html')}</div>`;
     } else if (/hub: started on its own thread/.test(log)) {
-      el.innerHTML = `<div class="note">${th(running ? 'dmax.hub_started_from_html' : 'dmax.hub_started_html', {slot: running?.[1]})}</div>`;
+      el.innerHTML = `<div class="note">${th(running ? 'dmax.hub_started_from_html' : 'dmax.hub_started_html', {slot: running?.[1]})}${dmaxRadio(log)}</div>`;
     } else if (/Guru Meditation|abort\(\) was called|\*\*\*ERROR\*\*\*/.test(log)) {
       el.innerHTML = `<div class="warn">${th('dmax.crash_html')}</div>`;
     }
   }
 
-  $('dmax-start').addEventListener('click', dmaxStart);
+  $('dmax-start').addEventListener('click', () => dmaxStart(true));
+  $('dmax-quick').addEventListener('click', () => dmaxStart(false));
+  $('dmax-expert').addEventListener('change', () => {
+    D.expert = $('dmax-expert').checked;
+    dmaxRenderPlan();
+  });
   $('dmax-cancel').addEventListener('click', () => { D.cancel = true; });
   $('dmax-disconnect').addEventListener('click', dmaxDisconnect);
   $('dmax-save-file').addEventListener('click', dmaxSave);

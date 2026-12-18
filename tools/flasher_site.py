@@ -26,10 +26,12 @@ it. Its images are not copied, except for the SONOFF Dongle Max of the hub
 releases (`dongle_max_flow`: SONOFF's stock layout, `sonoff-dongle-m-stock`,
 on a 16 MB ESP32; ESP Web Tools' erase would wipe its stock firmware): the
 page installs it with its own flow (docs/flasher/dmax.js: a verified backup
-of the whole flash first, then the app into the slot that boots, or into
-ota_1 plus otadata sector 1 on a stock unit; never an erase), so its `app`
-and `otadata_ota1` parts are copied (`site` in their file entries,
-`"guided": "dongle-max"`). A board with `"host_install"` (a host firmware
+of the whole flash first (optional in its expert mode), then the app into
+the slot that boots, or into ota_1 plus otadata sector 1 on a stock unit, or
+the full install of SONOFF's layout on a unit with another table; never a
+chip erase), so its `app` and `otadata_ota1` parts are copied, and its
+`bootloader` when the release has one at 0x1000 (`site` in their file
+entries, `"guided": "dongle-max"`). A board with `"host_install"` (a host firmware
 that writes the image itself: `zigbee-rs-hub` downloads the H2 NCP's app,
 bootloader and partition table from this site, as its page cannot fetch
 release assets either) gets the parts
@@ -116,6 +118,9 @@ PASSPORT = "compat-passport.json"
 # parts it may write, the app (written into the slot that boots, or ota_1) and otadata sector 1.
 DONGLE_MAX_LAYOUT = "sonoff-dongle-m-stock"
 DONGLE_MAX_PARTS = {"app": 0x660000, "otadata_ota1": 0x5D000}
+# A part the flow copies when the release has it: the bootloader its full install writes (on another table than
+# SONOFF's; without it the page keeps the chip's bootloader), at 0x1000 and at most 28 KiB (up to the table).
+DONGLE_MAX_OPTIONAL = {"bootloader": (0x1000, 0x7000)}
 # Per `host_install`, the parts that host downloads from this site
 # (zigbee-rs-hub's web UI: `releases/<tag>/<name>`, Settings › Zigbee radio
 # firmware): the app, and the bootloader and partition table its ROM-loader
@@ -369,6 +374,15 @@ def dongle_max_flow(board: dict) -> bool:
             and files["otadata_ota1"].get("size") == 0x1000
             and table.get("offset") == 0x8000 and table.get("size") == 0xC00
             and re.fullmatch(r"[0-9a-f]{64}", str(table.get("sha256", ""))) is not None)
+
+
+def dongle_max_parts(board: dict) -> list[str]:
+    """The roles the Dongle Max flow copies onto the site: its two parts and an optional part the release has at
+    its place."""
+    files = board.get("files", {})
+    optional = [role for role, (offset, limit) in DONGLE_MAX_OPTIONAL.items()
+                if role in files and files[role].get("offset") == offset and 0 < files[role].get("size", 0) <= limit]
+    return [*DONGLE_MAX_PARTS, *optional]
 
 
 def host_parts(board: dict) -> tuple[str, ...]:
@@ -693,7 +707,7 @@ def cmd_fetch(args: argparse.Namespace) -> None:
                 for item in board["files"].values():
                     if item["name"] not in downloads:
                         raise SiteError(f"{tag}: asset {item['name']} missing")
-                for role in DONGLE_MAX_PARTS if guided else ():
+                for role in dongle_max_parts(board) if guided else ():
                     copy_image(release, board["files"][role], directory)
                     on_site[role] = f"releases/{tag}/{board['files'][role]['name']}"
             else:
@@ -804,13 +818,18 @@ def cmd_check(args: argparse.Namespace) -> None:
                 # release's places) and the host's, as the release has them; nothing else.
                 dongle = board.get("guided") == "dongle-max" and board.get("web_install") is False
                 host = set(host_parts(board))
-                want = (set(DONGLE_MAX_PARTS) if dongle else set()) | host
                 on_site = {f["role"]: f for f in board["files"] if f.get("site")}
+                # The flow's optional parts are copied when the release has them at their place.
+                optional = {r for r, (offset, limit) in DONGLE_MAX_OPTIONAL.items()
+                            if any(f["role"] == r and f.get("offset") == offset and 0 < f["size"] <= limit
+                                   for f in board["files"])} if dongle else set()
+                want = (set(DONGLE_MAX_PARTS) | optional if dongle else set()) | host
                 if set(on_site) != want:
                     raise SiteError(f"{where}: site copies {sorted(on_site)}, expected {sorted(want)}")
                 for role, f in on_site.items():
                     if (f["site"] != f"releases/{release['tag']}/{f['name']}"
-                            or dongle and role in DONGLE_MAX_PARTS and f.get("offset") != DONGLE_MAX_PARTS[role]):
+                            or dongle and role in DONGLE_MAX_PARTS and f.get("offset") != DONGLE_MAX_PARTS[role]
+                            or dongle and role in DONGLE_MAX_OPTIONAL and f.get("offset") != DONGLE_MAX_OPTIONAL[role][0]):
                         raise SiteError(f"{where}: {f['name']} is not the release's {role}")
                     if hashlib.sha256((root / f["site"]).read_bytes()).hexdigest() != f["sha256"]:
                         raise SiteError(f"{where}: {f['name']} SHA-256 mismatch")
