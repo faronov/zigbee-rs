@@ -112,11 +112,13 @@ pub const HOST_POLL_US: u64 = 2_000;
 /// `Break(stop)` returns `$stop(stop)`.
 macro_rules! pass {
     ($loop:ident, $hooks:ident, $stop:expr) => {{
+        // Before anything this pass looks at (the hooks' reset requests, the
+        // transport): whatever arrives after it signals again (`host_wake`),
+        // and ends the coming receive window.
+        zigbee_runtime::host_wake::clear();
         if let ControlFlow::Break(stop) = $hooks.poll(&mut *$loop) {
             return $stop(stop);
         }
-        // Bytes that arrive after this read signal again (`host_wake`).
-        zigbee_runtime::host_wake::clear();
         if let Some(request) = $loop.service()
             && let ControlFlow::Break(stop) = $hooks.request(&mut *$loop, request).await
         {
@@ -154,7 +156,12 @@ macro_rules! pass {
                 .ncp
                 .next_deadline()
                 .map(|at| at.saturating_sub(K::now_us()));
-            let limit = if H::HOST_WAKE {
+            // A frame the transport took only in part (USB: 64 bytes per
+            // write), a burst not yet ended, or bytes still in its transmit
+            // ring: nothing signals when it can take more, so the host link
+            // is serviced every `HOST_POLL_US` until the output drained.
+            let flushing = $loop.ncp.tx_flush_pending() || $loop.host.tx_backlog() != 0;
+            let limit = if H::HOST_WAKE && !flushing {
                 deadline
             } else {
                 Some(deadline.map_or(HOST_POLL_US, |us| us.min(HOST_POLL_US)))

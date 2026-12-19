@@ -25,6 +25,8 @@ pub struct Pipe {
     pub uart_applied: Vec<(u32, bool)>,
     /// Reported as the transmit ring's unsent bytes.
     pub tx_pending: usize,
+    /// The most bytes one `write` takes (USB-Serial-JTAG: 64), if any.
+    pub write_limit: Option<usize>,
 }
 
 impl HostTransport for Pipe {
@@ -36,8 +38,11 @@ impl HostTransport for Pipe {
         n
     }
     fn write(&mut self, data: &[u8]) -> usize {
-        self.to_host.extend_from_slice(data);
-        data.len()
+        let n = self
+            .write_limit
+            .map_or(data.len(), |limit| data.len().min(limit));
+        self.to_host.extend_from_slice(&data[..n]);
+        n
     }
     fn tx_backlog(&self) -> usize {
         self.tx_pending

@@ -319,8 +319,10 @@ pub trait MacRole: role_sealed::Sealed {
     ) {
     }
 
-    /// True (once) after a Data Request was queued: receive loops end early
-    /// so the runtime can service the child poll promptly.
+    /// True (once) after a parent command (Data, Beacon or Association
+    /// Request, Orphan Notification) was queued: the data-indication wait
+    /// ends early so the runtime services it promptly. MAC procedure
+    /// windows (`listen` for an ACK or a response) are not ended.
     #[doc(hidden)]
     fn take_service_request(&mut self) -> bool {
         false
@@ -4308,6 +4310,55 @@ mod tests {
         };
         assert_eq!(orphan.orphan_address, CHILD);
         assert!(core.phy().sent_acks.is_empty());
+    }
+
+    /// Every queued parent command ends the data-indication wait (issue
+    /// #115): a joiner's Beacon Request, Association Request or Orphan
+    /// Notification is serviced at once, not after a long idle window.
+    #[test]
+    fn every_parent_command_ends_the_data_indication_wait() {
+        let association_request = build_association_request(
+            0x41,
+            &MacAddress::Short(PAN, ROUTER),
+            &CHILD,
+            &crate::CapabilityInfo {
+                allocate_address: true,
+                ..Default::default()
+            },
+        );
+        let commands: [&[u8]; 4] = [
+            &build_beacon_request(0x30),
+            &association_request,
+            &crate::frames::build_orphan_notification(0x31, &CHILD),
+            &extended_data_request(0x32),
+        ];
+        let data = build_data_frame(
+            0x40,
+            AddressMode::Short,
+            CHILD_SHORT,
+            &[0; 8],
+            &MacAddress::Short(PAN, ROUTER),
+            &[0xDA],
+            true,
+            false,
+        )
+        .unwrap();
+        for command in commands {
+            let mut core = parent_core();
+            rx(&mut core, command);
+            rx(&mut core, &data);
+            // The wait ends at the command: the data frame behind it is
+            // still in the radio, not listened for.
+            assert_eq!(
+                block_on(core.receive_data(250_000)).map(|_| ()),
+                Err(MacError::NoData)
+            );
+            assert_eq!(core.phy().rx_timeouts.len(), 1);
+            assert_eq!(core.phy().rx_frames.len(), 1);
+            assert!(block_on(core.command_event(0)).is_ok());
+            let indication = block_on(core.receive_data(250_000)).unwrap();
+            assert_eq!(indication.payload.as_slice(), [0xDA]);
+        }
     }
 
     #[test]

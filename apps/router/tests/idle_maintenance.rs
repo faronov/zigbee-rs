@@ -14,7 +14,9 @@ use router_app::{
 use zigbee_aps::PROFILE_HOME_AUTOMATION;
 use zigbee_mac::PlatformServices;
 use zigbee_mac::mock::MockMac;
-use zigbee_mac::primitives::{MacFrame, McpsDataIndication};
+use zigbee_mac::primitives::{
+    MacCommandEvent, MacFrame, McpsDataIndication, MlmeBeaconRequestIndication,
+};
 use zigbee_runtime::ZigbeeDevice;
 use zigbee_runtime::child_store::RamChildTableStore;
 use zigbee_runtime::node::ZigbeeNode;
@@ -308,4 +310,95 @@ fn an_interval_beyond_the_table_aging_second_is_refused() {
     );
     assert!(matches!(result, Err(RouterAppError::InvalidPolicy)));
     assert!(IDLE_POLICY.is_valid());
+}
+
+/// A composition root whose host link is due now (`limit_next_wait(0)`,
+/// e.g. through a firmware transfer) still drains the radio and services
+/// the MAC parent commands on every step, without blocking.
+#[test]
+fn a_zero_wait_limit_still_drains_the_radio_and_serves_parent_commands() {
+    with_router(&IDLE_POLICY, |app| {
+        settle(app);
+        app.limit_next_wait(Some(0));
+        let mac = app.node_mut().device_mut().mac_mut();
+        mac.set_rx_delay_us(0);
+        mac.enqueue_rx(frame_from_neighbour());
+        mac.enqueue_command_event(MacCommandEvent::BeaconRequest(
+            MlmeBeaconRequestIndication {
+                destination_address: MacAddress::Short(PanId(0xFFFF), ShortAddress(0xFFFF)),
+                lqi: 200,
+                security_use: false,
+            },
+        ));
+        let start = now_us(app);
+        block_on(app.step()).unwrap();
+        assert_eq!(now_us(app), start, "never blocks");
+        assert_eq!(app.node().device().mac().queued_rx(), 0, "drained");
+        assert_eq!(
+            app.node().device().mac().queued_command_events(),
+            0,
+            "Beacon Request serviced"
+        );
+    });
+}
+
+/// The runtime tick ages permit joining (and every other second-granular
+/// timer) in whole seconds: an idle window ends at the tick's next second,
+/// so the countdown and its expiry are processed on time (within one
+/// window), not up to an idle interval late.
+#[test]
+fn permit_joining_ages_on_whole_seconds_while_idle() {
+    with_router(&IDLE_POLICY, |app| {
+        settle(app);
+        block_on(app.node_mut().device_mut().permit_joining(4)).unwrap();
+        app.note_activity();
+        let remaining = |app: &App<'_>| {
+            let nib = app.node().device().aps().nwk().nib();
+            if nib.permit_joining {
+                nib.permit_joining_duration
+            } else {
+                0
+            }
+        };
+        let mut last = remaining(app);
+        let mut changes = Vec::new();
+        let start = now_us(app);
+        while last != 0 && now_us(app).wrapping_sub(start) < 6_000_000 {
+            block_on(app.step()).unwrap();
+            let now = remaining(app);
+            if now != last {
+                changes.push(now_us(app));
+                last = now;
+            }
+        }
+        assert_eq!(last, 0, "closed");
+        assert_eq!(changes.len(), 4, "{changes:?}");
+        // One second apart, give or take one 20 ms window.
+        for pair in changes.windows(2) {
+            let apart = pair[1].wrapping_sub(pair[0]);
+            assert!(
+                apart.abs_diff(1_000_000) <= IDLE_POLICY.max_receive_slice_us,
+                "{changes:?}"
+            );
+        }
+    });
+}
+
+/// Timed work created outside a step without a note from the composition
+/// root (here an APS ACK wait) is read from the stack at the next step:
+/// the idle period ends there, not at the next maintenance.
+#[test]
+fn timed_work_created_between_steps_ends_the_idle_period_at_once() {
+    with_router(&IDLE_POLICY, |app| {
+        settle(app);
+        app.node_mut().device_mut().aps_mut().register_ack_pending(
+            7,
+            0x1234,
+            &[0x40, 0x00, 0x06, 0x00],
+        );
+        let before = app.maintenance_counters();
+        block_on(app.step()).unwrap();
+        assert!(!app.last_step_idle());
+        assert_eq!(app.maintenance_counters().since(&before).maintenance, 1);
+    });
 }

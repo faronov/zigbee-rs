@@ -47,6 +47,7 @@ use zigbee_runtime::role::Router;
 use zigbee_runtime::security_journal::SecurityStateJournal;
 use zigbee_runtime::trust_center_store::RamTrustCenterDeviceStore;
 use zigbee_zrhp::codec::{Bytes8, Rest};
+use zigbee_zrhp::msg::ids;
 use zigbee_zrhp::msg::network::NwkForm;
 use zigbee_zrhp::msg::system::{SysEcho, SysNegotiateReq};
 
@@ -248,6 +249,9 @@ type Loop<'r, A> = NcpLoop<'r, 8, Pipe, A, TestPlatform, SimClock>;
 struct Hooks<const WAKE: bool> {
     host: RefCell<Host>,
     passes: u64,
+    /// `poll` signals `host_wake` once, as a reset request or host bytes
+    /// arriving just after the hooks looked would.
+    signal_in_poll: bool,
 }
 
 fn mac_now<A: TcApp>(lp: &Loop<'_, A>) -> u32 {
@@ -264,6 +268,9 @@ impl<'r, A: TcApp, const WAKE: bool> NcpHooks<Loop<'r, A>> for Hooks<WAKE> {
         let now = u64::from(mac_now(lp)).max(NOW_US.load(Ordering::Relaxed));
         NOW_US.store(now, Ordering::Relaxed);
         self.host.get_mut().pump(now, lp.host);
+        if core::mem::take(&mut self.signal_in_poll) {
+            ncp_coordinator_app::host_wake::signal();
+        }
         ControlFlow::Continue(())
     }
 
@@ -369,6 +376,7 @@ fn measure<const WAKE: bool>(policy: &'static RouterPolicy, seconds: u32) -> Idl
     let mut hooks = Hooks::<WAKE> {
         host: RefCell::new(Host::new(SimClock::now_us())),
         passes: 0,
+        signal_in_poll: false,
     };
     pollster::block_on(async {
         bring_up_and_form(&mut lp, &mut hooks).await;
@@ -411,6 +419,86 @@ fn idle_maintenance_is_rate_limited_without_a_host_wake_up() {
 fn idle_windows_end_at_the_maintenance_with_a_host_wake_up() {
     let window = measure::<true>(&IDLE, 10);
     assert_idle(&window, 10.0);
+}
+
+/// A formed, idle loop with a host transport that signals `host_wake`,
+/// handed to `test` (the composition is leaked, as in [`measure`]).
+fn with_idle_loop(
+    test: impl FnOnce(&mut Loop<'_, &'static mut AppOf<'static, Parts>>, &mut Hooks<true>),
+) {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    NOW_US.store(0, Ordering::Relaxed);
+    let (port, ncp) = compose(&IDLE);
+    let log = LogRing::<8>::new();
+    let mut pipe = Pipe::default();
+    let mut platform = TestPlatform;
+    let mut lp: Loop<'_, _> = NcpLoop::new(ncp, &mut pipe, port, &mut platform, &log);
+    let mut hooks = Hooks::<true> {
+        host: RefCell::new(Host::new(SimClock::now_us())),
+        passes: 0,
+        signal_in_poll: false,
+    };
+    pollster::block_on(async {
+        bring_up_and_form(&mut lp, &mut hooks).await;
+        idle(&mut lp, &mut hooks, 2).await;
+    });
+    test(&mut lp, &mut hooks);
+}
+
+/// An unsolicited frame (an event: no host bytes come in to wake the
+/// loop) that the transport took only in part (USB-Serial-JTAG takes 64
+/// bytes per write; here 4): nothing signals when it can take more, so the
+/// loop keeps servicing the link every `HOST_POLL_US` until the frame is
+/// out, instead of idling until the link's retransmission deadline.
+#[test]
+fn a_frame_the_transport_took_in_part_is_finished_without_waiting() {
+    use ncp_coordinator_app::port::CoordinatorPort as _;
+    with_idle_loop(|lp, hooks| {
+        lp.host.write_limit = Some(4);
+        pollster::block_on(lp.port.permit_join(30, 0x0000)).unwrap();
+        let start = mac_now(lp);
+        // When the pass that wrote the frame's last bytes started (its own
+        // receive window follows the write).
+        let mut took = None;
+        for _ in 0..200 {
+            let pass_start = mac_now(lp).wrapping_sub(start);
+            let _ = pollster::block_on(lp.pass(hooks));
+            hooks.host.get_mut().pump(SimClock::now_us(), lp.host);
+            if hooks
+                .host
+                .get_mut()
+                .event(ids::EVT_PERMIT_JOIN_STATE)
+                .is_some()
+            {
+                took = Some(pass_start);
+                break;
+            }
+        }
+        let took = took.expect("never delivered");
+        assert!(took <= 15_000, "written out after {took} us");
+    });
+}
+
+/// A wake-up signalled while the hooks run (a reset request just after
+/// they looked for one) survives into the pass's receive window, which it
+/// ends: the loop clears `host_wake` before the hooks and the transport,
+/// not after them. (The mock MAC's wait completes at once, so the signal
+/// is still pending after the pass.)
+#[test]
+fn a_wake_up_during_the_hooks_reaches_the_coming_window() {
+    with_idle_loop(|lp, hooks| {
+        hooks.signal_in_poll = true;
+        let _ = pollster::block_on(lp.pass(hooks));
+        assert!(
+            ncp_coordinator_app::host_wake::pending(),
+            "the wake-up was cleared after the hooks signalled it"
+        );
+        // The next pass clears it before anything looks.
+        let _ = pollster::block_on(lp.pass(hooks));
+        assert!(!ncp_coordinator_app::host_wake::pending());
+    });
 }
 
 /// One measurement: [`measure`] with or without a host wake-up.

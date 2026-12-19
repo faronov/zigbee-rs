@@ -57,8 +57,8 @@ use zigbee_zrhp::msg::network::{
 };
 use zigbee_zrhp::msg::security::SecSetInstallKey;
 use zigbee_zrhp::msg::system::{
-    ConfigValue, SysGetConfig, SysGetConfigRsp, SysNegotiateReq, SysNegotiateRsp, SysSetConfig,
-    SysSetConfigRsp, capacity, caps, config, host_caps,
+    ConfigValue, SysEcho, SysGetConfig, SysGetConfigRsp, SysNegotiateReq, SysNegotiateRsp,
+    SysSetConfig, SysSetConfigRsp, capacity, caps, config, host_caps,
 };
 use zigbee_zrhp::msg::{Batch, Kind, MsgHeader, RawMessage, ids};
 use zigbee_zrhp::queue::EndpointQueues;
@@ -3485,4 +3485,44 @@ fn without_install_keys_the_commands_are_unsupported() {
     assert_eq!(host.status(only), Status::UnsupportedCommand.to_u8());
     assert_eq!(port.permit_join_remaining_s(), 0, "joining stays closed");
     assert_eq!(port.app().tc_table().install_keys().count(), 0);
+}
+
+/// A System request that changes what the stack does (`SYS_SET_CONFIG`
+/// `concentrator`: an immediate MTORR) is host activity: the next stack
+/// step runs its maintenance at once, not an idle interval later. Session
+/// and diagnostics requests are not.
+#[test]
+fn stack_settings_on_the_system_endpoint_are_host_activity() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let mut session = Session::negotiated(&mut port);
+    let serve = |session: &mut Session, port: &mut TcPort<_>| {
+        for _ in 0..4 {
+            session.now += 1_000;
+            session.host.pump(session.now, &mut session.pipe);
+            session
+                .ncp
+                .service(session.now, &mut session.pipe, port, &session.log);
+        }
+        session.ncp.take_host_activity()
+    };
+    let _ = serve(&mut session, &mut port);
+
+    let echo = session.host.request(&SysEcho {
+        data: zigbee_zrhp::codec::Rest(b"ping"),
+    });
+    assert!(!serve(&mut session, &mut port), "SYS_ECHO is not activity");
+    let _ = session.host.response(echo);
+
+    let set = session.host.request(&SysSetConfig {
+        values: List::new(&[ConfigValue {
+            id: config::CONCENTRATOR,
+            value: Bytes8(&[2]),
+        }]),
+    });
+    assert!(
+        serve(&mut session, &mut port),
+        "the concentrator setting is"
+    );
+    let _ = session.host.response(set);
 }

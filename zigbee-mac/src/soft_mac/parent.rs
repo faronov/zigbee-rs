@@ -103,12 +103,14 @@ impl<const EVENTS: usize, const ASSOC: usize, const PENDING: usize> MacRole
             indication.acked_without_frame_pending = acked_without_frame_pending;
             indication.ack_frame_pending = ack_frame_pending;
         }
-        let data_request = matches!(event, MacCommandEvent::DataRequest(_));
         if self.events.push_back(event).is_err() {
             self.dropped_events = self.dropped_events.saturating_add(1);
             return;
         }
-        self.service_request |= data_request;
+        // Every queued command (a child's Data Request, a joiner's Beacon
+        // or Association Request, an Orphan Notification) ends the data
+        // wait: a joiner's active scan listens 138 ms per channel.
+        self.service_request = true;
     }
 
     fn take_service_request(&mut self) -> bool {

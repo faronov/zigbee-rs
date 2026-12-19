@@ -288,6 +288,11 @@ impl MockMac {
         let _ = self.command_queue.push(event);
     }
 
+    /// Command events not yet taken by `mac_command_event`.
+    pub fn queued_command_events(&self) -> usize {
+        self.command_queue.len()
+    }
+
     /// What `MacDriver::rx_retransmissions_rejected` reports (`None`: a MAC
     /// that does not detect retransmissions, the default).
     pub fn set_rx_retransmissions_rejected(&mut self, rejected: Option<u32>) {
@@ -726,7 +731,10 @@ impl MacDriver for MockMac {
         &mut self,
         timeout_us: u32,
     ) -> Result<McpsDataIndication, MacError> {
-        if self.rx_delay_us >= timeout_us {
+        // A frame already there (`rx_delay_us` 0) is returned also by a
+        // non-blocking receive (`timeout_us` 0), as a radio's queue is.
+        let arrived = self.rx_delay_us == 0 && !self.rx_queue.is_empty();
+        if self.rx_delay_us >= timeout_us && !arrived {
             self.time_micros = self.time_micros.wrapping_add(timeout_us);
             return Err(MacError::NoData);
         }

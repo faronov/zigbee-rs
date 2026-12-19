@@ -102,6 +102,15 @@ event loop's hooks; the rest is here.
     endpoint (`Ncp::take_host_activity`, a queued operation) runs them at
     once, and after every window while timed work remains. Steps with work
     keep the policy's `max_receive_slice_us` (2 ms on the NCP products).
+    Every step reads the live state, not only the last step's verdict: the
+    stack's timed work, the Trust Center's readiness (initialized, no
+    durability barrier or timed work left) and the runtime tick's next
+    whole second, so second-granular timers (permit joining, the
+    Parent_annce window, aging) are aged on time. With the host link due
+    now (`limit_next_wait(Some(0))`) a step still drains the radio and
+    services MAC parent commands without blocking. Stack settings over the
+    System endpoint (`SYS_SET_CONFIG` `concentrator`,
+    `tc_require_key_exchange`) are host activity too.
   * **Host wake-up** (`host_wake`, zigbee-runtime `host-wake`): a transport
     that signals received bytes (an in-process pipe's bell, a receive
     interrupt) calls `host_wake::signal()` and its hooks set
@@ -112,9 +121,13 @@ event loop's hooks; the rest is here.
     MAC procedure window (ACK, poll response, association response) or
     parent servicing, and only on a MAC whose wait may be dropped
     (`MacDriver::data_indication_wait_cancel_safe`: a hardware auto-ACK soft
-    MAC). The loop calls `host_wake::clear()` before it reads the transport.
-    Without `HOST_WAKE` the loop bounds idle windows to `HOST_POLL_US`
-    (2 ms). The ESP32 NCP signals from its USB-Serial-JTAG and UART DMA
+    MAC). Every queued MAC parent command (a child's Data Request, a
+    joiner's Beacon or Association Request, an Orphan Notification) ends
+    that wait too. The loop calls `host_wake::clear()` at the top of the
+    pass, before the hooks and the transport. Without `HOST_WAKE`, and while
+    the transport has not taken a whole frame or burst yet
+    (`Ncp::tx_flush_pending`, `HostTransport::tx_backlog`), the loop bounds
+    windows to `HOST_POLL_US` (2 ms). The ESP32 NCP signals from its USB-Serial-JTAG and UART DMA
     receive interrupts (`esp-serial-stream` `set_rx_notify`); the nRF52840,
     CC26x2 and EFR32MG24 NCPs do not yet.
   * **Radio wake-up**: a long idle window must not poll the radio either.

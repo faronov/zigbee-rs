@@ -89,6 +89,11 @@ impl StepEvents {
     }
 }
 
+/// The runtime tick's unit (`elapsed_tick_secs`): an idle window never
+/// passes the next whole second of it (`idle-maintenance`).
+#[cfg(feature = "idle-maintenance")]
+const TICK_SECOND_US: u32 = 1_000_000;
+
 /// Work counters of a joined router/coordinator core (wrapping), for
 /// measuring what an idle node costs (issue #115): host benchmarks and
 /// on-target diagnostics compare two readings ([`Self::since`]).
@@ -1780,13 +1785,25 @@ where
     }
 
     /// Whether the next joined step will be an idle one (no mutation).
+    ///
+    /// The cached quiescence (the last complete step produced nothing and
+    /// owed no follow-up) is checked against the live state: the stack's
+    /// timed work (`ZigbeeDevice::has_timed_work`, which a host request may
+    /// have created since), the idle interval and the runtime tick's next
+    /// whole second. The tick ages every second-granular timer (permit
+    /// joining, the Parent_annce window, child and table aging): its
+    /// second is due on time, as it was with a maintenance after every
+    /// window.
     #[cfg(feature = "idle-maintenance")]
     fn idle_step_ahead(&self) -> bool {
+        let now = self.now_us();
         self.idle.quiescent
             && self.pending_factory_reset.is_none()
             && !self.network_activation_pending
             && self.node.device().is_joined()
-            && self.now_us().wrapping_sub(self.idle.last_run_us) < self.idle_interval_us()
+            && now.wrapping_sub(self.idle.last_run_us) < self.idle_interval_us()
+            && now.wrapping_sub(self.last_tick_us) < TICK_SECOND_US
+            && !self.node.device().has_timed_work()
     }
 
     /// Start a joined step: count it and decide whether it is idle (only
@@ -1807,8 +1824,12 @@ where
     /// [`IdleMaintenance::wait_limit_us`], not by the policy's slice.
     #[cfg(feature = "idle-maintenance")]
     fn idle_wait_us(&self) -> u32 {
-        let since = self.now_us().wrapping_sub(self.idle.last_run_us);
+        let now = self.now_us();
+        let since = now.wrapping_sub(self.idle.last_run_us);
         let mut wait_us = self.idle_interval_us().saturating_sub(since);
+        // The runtime tick's next whole second (see `idle_step_ahead`).
+        let since_tick = now.wrapping_sub(self.last_tick_us);
+        wait_us = wait_us.min(TICK_SECOND_US.saturating_sub(since_tick));
         if let Some(watchdog_ms) = self.parts.supervisor.max_wait_ms() {
             wait_us = wait_us.min(watchdog_ms.saturating_mul(1_000));
         }
@@ -2253,7 +2274,16 @@ where
             Some(gp_wait_us) => timeout_us.min(gp_wait_us),
             None => timeout_us,
         };
-        if timeout_us != 0 {
+        // A composition root whose host link is due now (`limit_next_wait`
+        // 0, e.g. a firmware transfer step by step) still gets a
+        // non-blocking receive: the frames the radio queued are drained and
+        // the MAC parent commands (child polls, beacon and association
+        // requests) are serviced on every step.
+        #[cfg(feature = "idle-maintenance")]
+        let drain = timeout_us == 0 && self.idle.wait_limit_us == Some(0);
+        #[cfg(not(feature = "idle-maintenance"))]
+        let drain = false;
+        if timeout_us != 0 || drain {
             let started_us = self.now_us();
             O::on_before_receive(self.node.device(), timeout_us);
             match await_out_of_line!(self.node.device_mut().receive_timeout(timeout_us)) {
@@ -3404,12 +3434,18 @@ where
     }
 
     pub async fn step_deferred_factory_reset(&mut self) -> Result<StepEvents, RouterAppError> {
-        // An idle core step (`idle-maintenance`): the last complete step left
-        // the Trust Center with nothing to finish (quiescence includes it),
-        // so neither its barriers before the step nor its follow-up after it
-        // have work unless the step saw activity.
+        // An idle core step (`idle-maintenance`): the core is idle and the
+        // Trust Center, checked now (not as cached by the last step), is
+        // initialized with no barrier or timed work outstanding, so neither
+        // its barriers before the step nor its follow-up after it have work
+        // unless the step saw activity. Otherwise the core runs a complete
+        // step too.
         #[cfg(feature = "idle-maintenance")]
-        let idle = self.coordinator.core.idle_step_ahead();
+        let idle = self.coordinator.core.idle_step_ahead() && self.trust_center_idle_ready();
+        #[cfg(feature = "idle-maintenance")]
+        if !idle {
+            self.coordinator.core.idle.quiescent = false;
+        }
         #[cfg(not(feature = "idle-maintenance"))]
         let idle = false;
         if !idle {
@@ -3433,6 +3469,12 @@ where
         if self.coordinator.core.idle.last_step_idle {
             return Ok(events);
         }
+        // The core settled its quiescence before this fallible follow-up:
+        // it holds only once the follow-up completed and left the Trust
+        // Center ready (an error, or a follow-up that left work, keeps the
+        // next step complete).
+        #[cfg(feature = "idle-maintenance")]
+        let settled = core::mem::take(&mut self.coordinator.core.idle.quiescent);
         if !self.coordinator.factory_reset_pending() {
             self.ensure_trust_center_initialized().await?;
             self.handle_security_events(&events).await?;
@@ -3443,17 +3485,39 @@ where
             self.service_trust_center_replay_retirements()?;
             self.service_network_key_rotation(false)?;
             self.stage_pending_trust_center_child_removal()?;
-            // The Trust Center's own timed work keeps the core out of idle
-            // steps, as the stack's does.
-            #[cfg(feature = "idle-maintenance")]
-            if self.trust_center.has_timed_work()
-                || self.pending_local_child_departure_completion.is_some()
-                || self.coordinator.node().device().has_timed_work()
-            {
-                self.coordinator.core.idle.quiescent = false;
-            }
+        }
+        #[cfg(feature = "idle-maintenance")]
+        {
+            self.coordinator.core.idle.quiescent = settled
+                && self.trust_center_idle_ready()
+                && !self.coordinator.node().device().has_timed_work();
         }
         Ok(events)
+    }
+
+    /// The Trust Center has nothing for an idle step to skip
+    /// (`idle-maintenance`): initialized, no durability barrier (security
+    /// indication commit, local child departure, replay tombstone, network
+    /// key activation, child removal to stage) and no timed work. Read from
+    /// the live state at every step: a journal compaction or a failed
+    /// follow-up after the last step is seen.
+    #[cfg(feature = "idle-maintenance")]
+    fn trust_center_idle_ready(&self) -> bool {
+        let device = self.coordinator.node().device();
+        !self.coordinator.factory_reset_pending()
+            && self.trust_center.is_initialized()
+            && !self.trust_center.has_timed_work()
+            && !self.coordinator.core.pending_security_indication_commit
+            && self.pending_local_child_departure_completion.is_none()
+            && self
+                .trust_center
+                .pending_device_replay_tombstone()
+                .is_none()
+            && self.trust_center.pending_network_key_activation().is_none()
+            && self
+                .trust_center
+                .pending_local_child_removal(device)
+                .is_none()
     }
 
     async fn ensure_trust_center_initialized(&mut self) -> Result<(), RouterAppError> {

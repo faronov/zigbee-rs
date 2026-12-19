@@ -1641,6 +1641,12 @@ impl FaultTrustCenterStore {
     fn store_attempts(&self) -> u32 {
         self.state.borrow().store_attempts
     }
+
+    /// The journal lost its state: the next load finds none.
+    #[cfg(feature = "idle-maintenance")]
+    fn forget(&self) {
+        self.state.borrow_mut().state = None;
+    }
 }
 
 #[cfg(feature = "trust-center")]
@@ -7117,4 +7123,64 @@ fn leave_request_from_an_unrelated_router_is_ignored() {
     assert!(state.commissioned);
     assert!(!state.rejoin_pending);
     assert_eq!(factory_resets(&app.parts().diagnostics.events), 0);
+}
+
+/// The coordinator NCPs' idle policy: maintenance every 250 ms while idle.
+#[cfg(all(feature = "trust-center", feature = "idle-maintenance"))]
+static IDLE_POLICY: RouterPolicy = RouterPolicy {
+    idle_maintenance_ms: 250,
+    ..POLICY
+};
+
+/// An idle Trust Center coordinator reads the Trust Center's readiness at
+/// every step, not from the last step's quiescence: a Trust Center closed
+/// after it (a failed commit whose reload failed, as a journal compaction
+/// can) is initialized again by the very next step, not by the next
+/// maintenance an idle interval later.
+#[cfg(all(feature = "trust-center", feature = "idle-maintenance"))]
+#[test]
+fn an_idle_trust_center_coordinator_reopens_a_closed_trust_center_at_once() {
+    let trust_center_store = FaultTrustCenterStore::default();
+    let mut security = RamSecurityStateStore::new();
+    security.store(&commissioned_coordinator_state()).unwrap();
+    let mut profile = profile();
+    let mut device = coordinator_device(&mut profile);
+    let node = ZigbeeNode::new(&mut device, &mut security, &mut profile);
+    let mut app = TrustCenterCoordinatorApp::new(
+        node,
+        PersistentChildren::new(CountingChildStore::default()),
+        trust_center_store.clone(),
+        &IDLE_POLICY,
+        RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+    assert!(app.trust_center().is_initialized());
+    // Settled: an idle step, then the maintenance's step; the next step is
+    // idle again with a whole interval ahead.
+    let mut idle_seen = false;
+    let mut settled = false;
+    for _ in 0..200 {
+        block_on(app.step()).unwrap();
+        if app.last_step_idle() {
+            idle_seen = true;
+        } else if idle_seen {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "never idle: {:?}", app.maintenance_counters());
+
+    trust_center_store.forget();
+    trust_center_store.fail_next_store();
+    assert!(
+        app.provision_trust_center_link_key([0x80; 8], [0x90; 16])
+            .is_err()
+    );
+    assert!(!app.trust_center().is_initialized());
+
+    block_on(app.step()).unwrap();
+    assert!(!app.last_step_idle());
+    assert!(app.trust_center().is_initialized());
 }
