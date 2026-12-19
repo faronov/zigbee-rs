@@ -231,7 +231,12 @@ TX, 192 мкс разворот, 352 мкс ACK). Значит, хвост с�
 Роутеры всегда включены. `RelayRouterApp`, `ParentRouterApp`,
 `DistributedRouterApp`, `CoordinatorApp` и `TrustCenterCoordinatorApp`
 выполняют ограниченные по времени отрезки приёма и тиков, но не используют
-опрос родителя, как спящее конечное устройство. `AlwaysOnEndDeviceApp`
+опрос родителя, как спящее конечное устройство. С feature `idle-maintenance`
+у `router-app` и ненулевым `RouterPolicy::idle_maintenance_ms` (NCP-
+координаторы: 250 мс) простаивающий узел выполняет тик раз в интервал, а не
+после каждого окна приёма (см. `apps/ncp-coordinator/README.ru.md`,
+«Стоимость простоя»); остальные продукты оставляют `0` — тик после каждого
+окна. `AlwaysOnEndDeviceApp`
 (продукт роутера на nRF52840) — конечное устройство с rx-on-when-idle, и оно
 тоже не спит.
 

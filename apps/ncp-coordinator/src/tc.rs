@@ -143,6 +143,25 @@ pub trait TcApp {
     fn compact_journal(&mut self) -> bool {
         false
     }
+
+    /// The coordinator core's work counters (idle-cost measurements).
+    fn maintenance_counters(&self) -> router_app::MaintenanceCounters {
+        router_app::MaintenanceCounters::ZERO
+    }
+
+    /// The host changed the stack outside `step` (see
+    /// `TrustCenterCoordinatorApp::note_activity`).
+    fn note_activity(&mut self) {}
+
+    /// The last `step` only received: nothing arrived and the maintenance
+    /// did not run.
+    fn last_step_idle(&self) -> bool {
+        false
+    }
+
+    /// Bound the following receive windows (see
+    /// `TrustCenterCoordinatorApp::limit_next_wait`).
+    fn limit_next_wait(&mut self, _limit_us: Option<u32>) {}
 }
 
 impl<'a, M, S, P, C, T, St, Sv, D, O, A> TcApp
@@ -192,6 +211,22 @@ where
 
     fn rearm_initialize(&mut self) -> bool {
         TrustCenterCoordinatorApp::rearm_initialize(self)
+    }
+
+    fn maintenance_counters(&self) -> router_app::MaintenanceCounters {
+        TrustCenterCoordinatorApp::maintenance_counters(self)
+    }
+
+    fn note_activity(&mut self) {
+        TrustCenterCoordinatorApp::note_activity(self);
+    }
+
+    fn last_step_idle(&self) -> bool {
+        TrustCenterCoordinatorApp::last_step_idle(self)
+    }
+
+    fn limit_next_wait(&mut self, limit_us: Option<u32>) {
+        TrustCenterCoordinatorApp::limit_next_wait(self, limit_us);
     }
 
     fn store_children(
@@ -558,10 +593,25 @@ impl<A: TcApp> TcPort<A> {
         self.apply_trust_center_policy();
         self.apply_concentrator_policy();
         self.app.step().await?;
-        self.collect_device_events();
-        self.poll_acks();
-        self.service_pre_erase();
+        // An idle step changed nothing these would find.
+        if !self.app.last_step_idle() {
+            self.collect_device_events();
+            self.poll_acks();
+            self.service_pre_erase();
+        }
         Ok(())
+    }
+
+    /// The host changed the stack outside a step: the next step runs the
+    /// stack's maintenance (`router_app` `idle-maintenance`).
+    pub fn note_activity(&mut self) {
+        self.app.note_activity();
+    }
+
+    /// Bound the following receive windows to `limit_us` (the host link's
+    /// next deadline), so a long window never delays the link.
+    pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {
+        self.app.limit_next_wait(limit_us);
     }
 
     /// Erase one unit of a journal's spare sector when the radio is quiet:
@@ -2238,6 +2288,22 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
 
     fn compact_journal(&mut self) -> bool {
         (**self).compact_journal()
+    }
+
+    fn maintenance_counters(&self) -> router_app::MaintenanceCounters {
+        (**self).maintenance_counters()
+    }
+
+    fn note_activity(&mut self) {
+        (**self).note_activity();
+    }
+
+    fn last_step_idle(&self) -> bool {
+        (**self).last_step_idle()
+    }
+
+    fn limit_next_wait(&mut self, limit_us: Option<u32>) {
+        (**self).limit_next_wait(limit_us);
     }
 
     fn store_children(

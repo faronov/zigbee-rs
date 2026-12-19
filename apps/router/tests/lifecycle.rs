@@ -144,6 +144,7 @@ static POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: 3,
+    idle_maintenance_ms: 0,
 };
 
 static REJOIN_POLICY: RouterPolicy = RouterPolicy {
@@ -151,6 +152,7 @@ static REJOIN_POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: 2,
+    idle_maintenance_ms: 0,
 };
 
 static RUN_AGAIN_POLICY: RouterPolicy = RouterPolicy {
@@ -158,6 +160,7 @@ static RUN_AGAIN_POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: 3,
+    idle_maintenance_ms: 0,
 };
 
 static FAST_RETRY_POLICY: RouterPolicy = RouterPolicy {
@@ -165,6 +168,7 @@ static FAST_RETRY_POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 40,
     join_retry_max_ms: 80,
     secure_rejoin_failure_limit: 3,
+    idle_maintenance_ms: 0,
 };
 
 type TestProfile = DeviceProfile<RangeExtender>;
@@ -5931,6 +5935,7 @@ static NEVER_RESET_POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 20_000,
     secure_rejoin_failure_limit: 0,
+    idle_maintenance_ms: 0,
 };
 
 #[test]
@@ -6858,6 +6863,7 @@ static PATIENT_REJOIN_POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: u8::MAX,
+    idle_maintenance_ms: 0,
 };
 
 fn leave_frame(

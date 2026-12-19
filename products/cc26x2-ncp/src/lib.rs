@@ -73,12 +73,15 @@ pub const TX_POWER_DBM: i8 = 8;
 pub const ROLE_TAG: u16 = 0x5203;
 
 /// Coordinator lifecycle policy: 2 ms receive slices so the host link is
-/// serviced at least every ~2 ms (ZRHP `ack_delay` 1 ms, spec 5.8).
+/// serviced at least every ~2 ms (ZRHP `ack_delay` 1 ms, spec 5.8); while
+/// the network is idle the stack's time-driven maintenance runs every
+/// 250 ms instead of after every slice (`router_app` `idle-maintenance`).
 pub static POLICY: router_app::RouterPolicy = router_app::RouterPolicy {
     max_receive_slice_us: 2_000,
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: 0,
+    idle_maintenance_ms: 250,
 };
 
 #[cfg(test)]

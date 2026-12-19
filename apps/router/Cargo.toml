@@ -23,6 +23,13 @@ global-aps-counter = ["trust-center", "zigbee-runtime/global-aps-counter"]
 ncp-capacity = ["global-aps-counter", "zigbee-runtime/ncp-capacity"]
 # Compact NCP tables (zigbee-runtime `ncp-capacity-compact`).
 ncp-capacity-compact = ["ncp-capacity", "zigbee-runtime/ncp-capacity-compact"]
+# Idle steps (`RouterPolicy::idle_maintenance_ms`): while nothing happens and
+# the stack holds no timed work, a joined node only receives and runs its
+# time-driven maintenance (the runtime tick, persistence checks, staged
+# child/Trust Center services) once per idle interval instead of after every
+# receive window. Off by default: images without it are unchanged (and
+# refuse a nonzero interval).
+idle-maintenance = []
 # Maintenance rejoin requests through `RouterObserver::take_rejoin_request`.
 # Off by default so products that never request one carry no request path.
 rejoin-request = []
@@ -82,6 +89,10 @@ zigbee-gp = { path = "../../zigbee-gp", features = ["proxy"] }
 [[test]]
 name = "lifecycle"
 required-features = ["router"]
+
+[[test]]
+name = "idle_maintenance"
+required-features = ["router", "idle-maintenance"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("tc32"))'] }

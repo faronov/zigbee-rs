@@ -52,6 +52,7 @@ static POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 10,
     join_retry_max_ms: 100,
     secure_rejoin_failure_limit: 2,
+    idle_maintenance_ms: 250,
 };
 
 /// Refused by the coordinator app (`RouterAppError::InvalidPolicy`).
@@ -60,6 +61,7 @@ static INVALID_POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 0,
     join_retry_max_ms: 0,
     secure_rejoin_failure_limit: 0,
+    idle_maintenance_ms: 250,
 };
 
 const CONFIG: CoordinatorConfig = CoordinatorConfig {

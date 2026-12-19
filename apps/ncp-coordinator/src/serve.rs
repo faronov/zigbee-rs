@@ -102,19 +102,28 @@ macro_rules! pass {
         if let ControlFlow::Break(stop) = $hooks.poll(&mut *$loop) {
             return $stop(stop);
         }
+        // Bytes that arrive after this read signal again (`host_wake`).
+        zigbee_runtime::host_wake::clear();
         if let Some(request) = $loop.service()
             && let ControlFlow::Break(stop) = $hooks.request(&mut *$loop, request).await
         {
             return $stop(stop);
         }
+        let mut drove = false;
         while $loop
             .ncp
             .drive_with($loop.port, $loop.platform, K::now_us)
             .await
         {
+            drove = true;
             // A request that becomes due here is handed out again at the
             // next pass's service.
             let _ = $loop.service();
+        }
+        // A host request or a queued operation may have changed the stack
+        // outside its step: the step runs its maintenance.
+        if $loop.ncp.take_host_activity() || drove {
+            $loop.port.note_activity();
         }
         if H::STATUS {
             $loop.indicate($hooks);
@@ -124,7 +133,13 @@ macro_rules! pass {
             $loop.ncp.note_indications_dropped(dropped);
         }
         if $loop.port.running() {
-            // Bounded by the product policy's receive slice.
+            // Bounded by the product policy's receive slice and by the host
+            // link's next deadline; host bytes end an idle wait early.
+            let limit = $loop
+                .ncp
+                .next_deadline()
+                .map(|at| at.saturating_sub(K::now_us()).min(u64::from(u32::MAX)) as u32);
+            $loop.port.limit_next_wait(limit);
             if let Err(error) = $loop.port.step().await {
                 log::error!("stack step failed: {:?}", error);
             }

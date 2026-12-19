@@ -125,13 +125,16 @@ pub const BOARD_NAME: &str = if cfg!(feature = "zbbridge-pr2") {
 pub const PRODUCT_NAME: &str = "zigbee-rs-ncp";
 
 /// Coordinator lifecycle policy: 2 ms receive slices so the host link is
-/// serviced at least every ~2 ms (ZRHP `ack_delay` 1 ms, spec 5.8).
+/// serviced at least every ~2 ms (ZRHP `ack_delay` 1 ms, spec 5.8); while
+/// the network is idle the stack's time-driven maintenance runs every
+/// 250 ms instead of after every slice (`router_app` `idle-maintenance`).
 #[cfg(target_os = "none")]
 pub static POLICY: router_app::RouterPolicy = router_app::RouterPolicy {
     max_receive_slice_us: 2_000,
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: 0,
+    idle_maintenance_ms: 250,
 };
 
 /// Security-journal role tag of the coordinator NCP. The devkit images use

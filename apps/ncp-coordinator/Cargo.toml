@@ -39,8 +39,11 @@ zigbee-bdb = { path = "../../zigbee-bdb", default-features = false, features = [
 # Descriptions reach the host as `EVT_GP_APP_DESCRIPTION`;
 # `green-power-sink-pairing-search`: the sink answers proxies' GP Pairing
 # Search.
-zigbee-runtime = { path = "../../zigbee-runtime", default-features = false, features = ["centralized-tclk", "trust-center", "global-aps-counter", "host-passthrough", "ncp-capacity", "green-power-ncp", "green-power-channel-request", "green-power-involve-tc", "green-power-key-provisioning", "green-power-app-description", "green-power-sink-pairing-search", "journal-pre-erase"] }
-router-app = { path = "../router", default-features = false, features = ["centralized-tclk", "global-aps-counter", "ncp-capacity", "green-power-sink"] }
+zigbee-runtime = { path = "../../zigbee-runtime", default-features = false, features = ["centralized-tclk", "trust-center", "global-aps-counter", "host-passthrough", "ncp-capacity", "green-power-ncp", "green-power-channel-request", "green-power-involve-tc", "green-power-key-provisioning", "green-power-app-description", "green-power-sink-pairing-search", "journal-pre-erase", "host-wake"] }
+# `idle-maintenance`: an idle coordinator only receives between its
+# maintenance runs (`setup`'s NCP policies set the interval); `host-wake`
+# (zigbee-runtime): the host transport ends an idle receive wait early.
+router-app = { path = "../router", default-features = false, features = ["centralized-tclk", "global-aps-counter", "ncp-capacity", "green-power-sink", "idle-maintenance"] }
 zigbee-gp = { path = "../../zigbee-gp", features = ["sink"] }
 # The NCP endpoint's device ID and the Basic power source (`setup`).
 zigbee-zcl = { path = "../../zigbee-zcl", default-features = false }
@@ -62,5 +65,6 @@ compact = ["zigbee-runtime/ncp-capacity-compact", "router-app/ncp-capacity-compa
 
 [dev-dependencies]
 critical-section = { version = "1.2", features = ["std"] }
+embedded-storage = "0.3"
 pollster = "0.4"
 zigbee-mac = { path = "../../zigbee-mac", features = ["mock"] }

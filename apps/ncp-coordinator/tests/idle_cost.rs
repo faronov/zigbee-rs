@@ -1,0 +1,435 @@
+//! What an idle in-process NCP costs per second (issue #115): the composed
+//! Trust Center coordinator (`setup::compose`, the security journal on a
+//! RAM flash, as the hub's in-process NCP) behind the NCP loop
+//! (`serve::NcpLoop`), network formed, nothing joined, nothing received.
+//!
+//! The mock MAC's clock moves only by the receive waits, so one simulated
+//! second is the slices the loop waited plus nothing for the CPU: the pass
+//! count per simulated second is the pass rate of a CPU that costs nothing,
+//! the upper bound of the real one. The test counts, per idle second:
+//!
+//! * loop passes and stack steps;
+//! * the stack's time-driven maintenance runs (the runtime tick, table
+//!   aging, persistence checks; `router_app::MaintenanceCounters`);
+//!
+//! and asserts the bounds the loop must keep (the regression guard). The
+//! `#[ignore]`d `idle_cost_report` also measures the host CPU time per pass
+//! (release build: `cargo test --release --test idle_cost -- --ignored
+//! --nocapture`), a relative figure for comparing builds on one machine.
+
+use std::cell::RefCell;
+use std::convert::Infallible;
+use std::mem::MaybeUninit;
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use embedded_storage::nor_flash::{
+    ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
+};
+use ncp_coordinator_app::serve::{NcpClock, NcpHooks, NcpLoop};
+use ncp_coordinator_app::setup::{
+    self, AppOf, CoordinatorConfig, CoordinatorMac, CoordinatorParts, CoordinatorSlots,
+    CoordinatorStores, NcpProfile, PortOf,
+};
+use ncp_coordinator_app::tc::TcApp;
+use ncp_coordinator_app::{LogRing, Ncp, NcpIdentity, NcpPlatform, PlatformRequest};
+use router_app::{PersistentApsTables, RouterPolicy};
+use zigbee_mac::PlatformServices as _;
+use zigbee_mac::mock::MockMac;
+use zigbee_runtime::ZigbeeDevice;
+use zigbee_runtime::aps_table_store::RamApsTableStore;
+use zigbee_runtime::child_store::RamChildTableStore;
+use zigbee_runtime::gp_store::RamGpProxyStore;
+use zigbee_runtime::role::Router;
+use zigbee_runtime::security_journal::SecurityStateJournal;
+use zigbee_runtime::trust_center_store::RamTrustCenterDeviceStore;
+use zigbee_zrhp::codec::{Bytes8, Rest};
+use zigbee_zrhp::msg::network::NwkForm;
+use zigbee_zrhp::msg::system::{SysEcho, SysNegotiateReq};
+
+mod support;
+use support::{Host, Pipe};
+
+const IEEE: [u8; 8] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+
+/// The ESP32 NCP images' and the in-process hub's policy before #115:
+/// 2 ms receive windows, maintenance after every window.
+static BEFORE: RouterPolicy = RouterPolicy {
+    max_receive_slice_us: 2_000,
+    join_retry_initial_ms: 5_000,
+    join_retry_max_ms: 60_000,
+    secure_rejoin_failure_limit: 0,
+    idle_maintenance_ms: 250,
+};
+
+/// A UART NCP without a host wake-up: 2 ms windows, idle maintenance.
+static IDLE_2MS: RouterPolicy = RouterPolicy {
+    idle_maintenance_ms: 250,
+    ..BEFORE
+};
+
+/// With the host wake-up (`host_wake`): 50 ms windows, idle maintenance.
+static IDLE_50MS: RouterPolicy = RouterPolicy {
+    max_receive_slice_us: 50_000,
+    idle_maintenance_ms: 250,
+    ..BEFORE
+};
+
+const POLICIES: [&RouterPolicy; 3] = [&BEFORE, &IDLE_2MS, &IDLE_50MS];
+
+/// NCP-loop time, kept equal to the mock MAC's clock by the hooks.
+static NOW_US: AtomicU64 = AtomicU64::new(1_000);
+
+struct SimClock;
+
+impl NcpClock for SimClock {
+    fn now_us() -> u64 {
+        NOW_US.load(Ordering::Relaxed)
+    }
+}
+
+/// A NOR flash in RAM (erased = 0xFF, writes only clear bits).
+struct RamFlash(Vec<u8>);
+
+#[derive(Debug)]
+struct FlashError;
+
+impl NorFlashError for FlashError {
+    fn kind(&self) -> NorFlashErrorKind {
+        NorFlashErrorKind::Other
+    }
+}
+
+impl ErrorType for RamFlash {
+    type Error = FlashError;
+}
+
+impl ReadNorFlash for RamFlash {
+    const READ_SIZE: usize = 1;
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), FlashError> {
+        let start = offset as usize;
+        let data = self.0.get(start..start + bytes.len()).ok_or(FlashError)?;
+        bytes.copy_from_slice(data);
+        Ok(())
+    }
+    fn capacity(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl NorFlash for RamFlash {
+    const WRITE_SIZE: usize = 1;
+    const ERASE_SIZE: usize = 4096;
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), FlashError> {
+        self.0
+            .get_mut(from as usize..to as usize)
+            .ok_or(FlashError)?
+            .fill(0xFF);
+        Ok(())
+    }
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), FlashError> {
+        let start = offset as usize;
+        let data = self
+            .0
+            .get_mut(start..start + bytes.len())
+            .ok_or(FlashError)?;
+        for (cell, byte) in data.iter_mut().zip(bytes) {
+            *cell &= byte;
+        }
+        Ok(())
+    }
+}
+
+/// The hub's security journal geometry: two 16 KiB sectors.
+const SECTOR: usize = 16 * 1024;
+type Journal = SecurityStateJournal<RamFlash, SECTOR>;
+
+struct Parts {
+    policy: &'static RouterPolicy,
+}
+
+impl CoordinatorParts for Parts {
+    type Mac = MockMac;
+    type Security = Journal;
+    type Children = RamChildTableStore;
+    type TrustCenter = RamTrustCenterDeviceStore;
+    type ApsTables = PersistentApsTables<RamApsTableStore>;
+    type GreenPower = RamGpProxyStore;
+    type Error = Infallible;
+
+    fn mac(&mut self) -> CoordinatorMac<MockMac> {
+        let mut mac = MockMac::new(IEEE);
+        // Nothing is ever received: every wait runs its full slice.
+        mac.set_rx_delay_us(u32::MAX);
+        mac.add_energy(zigbee_mac::EdValue {
+            channel: 15,
+            energy: 10,
+        });
+        CoordinatorMac { mac, ieee: IEEE }
+    }
+
+    fn open_security<'s>(
+        &mut self,
+        slot: &'s mut MaybeUninit<Journal>,
+    ) -> Result<&'s mut Journal, Infallible> {
+        let flash = RamFlash(vec![0xFF; 2 * SECTOR]);
+        Ok(slot.write(Journal::new_with_sector_size(flash, 0, SECTOR as u32)))
+    }
+
+    fn open_stores(
+        &mut self,
+    ) -> CoordinatorStores<
+        RamChildTableStore,
+        RamTrustCenterDeviceStore,
+        PersistentApsTables<RamApsTableStore>,
+        RamGpProxyStore,
+    > {
+        CoordinatorStores {
+            children: RamChildTableStore::new(),
+            trust_center: RamTrustCenterDeviceStore::new(),
+            aps_tables: PersistentApsTables::new(RamApsTableStore::new()),
+            green_power: RamGpProxyStore::new(),
+        }
+    }
+}
+
+struct Storage {
+    profile: MaybeUninit<NcpProfile>,
+    device: MaybeUninit<ZigbeeDevice<MockMac, Router>>,
+    security: MaybeUninit<Journal>,
+    app: MaybeUninit<AppOf<'static, Parts>>,
+    green_power: MaybeUninit<RamGpProxyStore>,
+    port: MaybeUninit<PortOf<'static, Parts>>,
+    ncp: MaybeUninit<Ncp<8>>,
+}
+
+fn compose(
+    policy: &'static RouterPolicy,
+) -> (&'static mut PortOf<'static, Parts>, &'static mut Ncp<8>) {
+    let storage: &'static mut Storage = Box::leak(Box::new(Storage {
+        profile: MaybeUninit::uninit(),
+        device: MaybeUninit::uninit(),
+        security: MaybeUninit::uninit(),
+        app: MaybeUninit::uninit(),
+        green_power: MaybeUninit::uninit(),
+        port: MaybeUninit::uninit(),
+        ncp: MaybeUninit::uninit(),
+    }));
+    let slots = CoordinatorSlots {
+        profile: &mut storage.profile,
+        device: &mut storage.device,
+        security: &mut storage.security,
+        app: &mut storage.app,
+        green_power: &mut storage.green_power,
+        port: &mut storage.port,
+    };
+    let mut parts = Parts { policy };
+    let config = CoordinatorConfig {
+        manufacturer: "zigbee-rs",
+        model: "idle-cost",
+        policy: parts.policy,
+    };
+    let port = setup::compose(slots, &mut parts, &config, SimClock::now_ms)
+        .unwrap_or_else(|_| panic!("composition failed"));
+    let identity = NcpIdentity {
+        flash_size: 4 * 1024 * 1024,
+        reset_reason: 1,
+        ..NcpIdentity::coordinator("test", 1, "pipe", "test")
+    };
+    let ncp = setup::new_ncp(&mut storage.ncp, identity, 0xC0FF_EE01, SimClock::now_us());
+    (port, ncp)
+}
+
+#[derive(Default)]
+struct TestPlatform;
+
+impl NcpPlatform for TestPlatform {}
+
+type Loop<'r, A> = NcpLoop<'r, 8, Pipe, A, TestPlatform, SimClock>;
+
+/// The host lives in the hooks. Every pass the NCP clock follows the mock
+/// MAC's (moved by the receive waits); a stopped stack's idle advances it.
+struct Hooks {
+    host: RefCell<Host>,
+    passes: u64,
+}
+
+fn mac_now<A: TcApp>(lp: &Loop<'_, A>) -> u32 {
+    lp.port.app().device().mac().monotonic_micros()
+}
+
+impl<'r, A: TcApp> NcpHooks<Loop<'r, A>> for Hooks {
+    type Stop = Infallible;
+
+    fn poll(&mut self, lp: &mut Loop<'r, A>) -> ControlFlow<Infallible> {
+        self.passes += 1;
+        let now = u64::from(mac_now(lp)).max(NOW_US.load(Ordering::Relaxed));
+        NOW_US.store(now, Ordering::Relaxed);
+        self.host.get_mut().pump(now, lp.host);
+        ControlFlow::Continue(())
+    }
+
+    async fn request(
+        &mut self,
+        _lp: &mut Loop<'r, A>,
+        _r: PlatformRequest,
+    ) -> ControlFlow<Infallible> {
+        ControlFlow::Continue(())
+    }
+
+    async fn idle(&mut self, max_us: u64) {
+        NOW_US.fetch_add(max_us, Ordering::Relaxed);
+    }
+}
+
+async fn passes<A: TcApp>(lp: &mut Loop<'_, A>, hooks: &mut Hooks, count: usize) {
+    for _ in 0..count {
+        let _ = lp.pass(hooks).await;
+    }
+}
+
+/// Bring the host session up and form the network.
+async fn bring_up_and_form<A: TcApp>(lp: &mut Loop<'_, A>, hooks: &mut Hooks) {
+    passes(lp, hooks, 8).await;
+    let host = hooks.host.get_mut();
+    let negotiate = host.request(&SysNegotiateReq {
+        major_min: 1,
+        major_max: 1,
+        host_caps: 0,
+        name: Bytes8(b"idle"),
+    });
+    passes(lp, hooks, 8).await;
+    assert_eq!(hooks.host.get_mut().response(negotiate).status(), 0);
+    let form = hooks.host.get_mut().request(&NwkForm {
+        channel_mask: 1 << 15,
+        pan_id: 0xFFFF,
+        ext_pan_id: [0; 8],
+        network_key: [0; 16],
+        key_seq: 0,
+        nwk_update_id: 0,
+        tx_power: 0,
+        nwk_manager: 0,
+    });
+    passes(lp, hooks, 16).await;
+    assert_eq!(hooks.host.get_mut().response(form).status(), 0);
+    assert!(lp.port.running());
+    // Settle: formation's own follow-up work (first ticks, announcements).
+    passes(lp, hooks, 200).await;
+}
+
+/// One measured idle window.
+#[derive(Debug)]
+struct IdleWindow {
+    simulated_us: u64,
+    passes: u64,
+    maintenance: router_app::MaintenanceCounters,
+    host_ns: u128,
+}
+
+impl IdleWindow {
+    fn per_second(&self, count: u64) -> f64 {
+        count as f64 * 1e6 / self.simulated_us as f64
+    }
+}
+
+/// Run the loop idle for `seconds` simulated seconds.
+async fn idle<A: TcApp>(lp: &mut Loop<'_, A>, hooks: &mut Hooks, seconds: u32) -> IdleWindow {
+    let start_us = u64::from(mac_now(lp));
+    let start_passes = hooks.passes;
+    let start = lp.port.app().maintenance_counters();
+    let started = Instant::now();
+    while u64::from(mac_now(lp)) - start_us < u64::from(seconds) * 1_000_000 {
+        let _ = lp.pass(hooks).await;
+    }
+    let host_ns = started.elapsed().as_nanos();
+    IdleWindow {
+        simulated_us: u64::from(mac_now(lp)) - start_us,
+        passes: hooks.passes - start_passes,
+        maintenance: lp.port.app().maintenance_counters().since(&start),
+        host_ns,
+    }
+}
+
+/// The clock and `host_wake` are process-wide: one measurement at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn measure(policy: &'static RouterPolicy, seconds: u32) -> IdleWindow {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A new composition's mock MAC starts at 0; so does the loop's clock.
+    NOW_US.store(0, Ordering::Relaxed);
+    let (port, ncp) = compose(policy);
+    let log = LogRing::<8>::new();
+    let mut pipe = Pipe::default();
+    let mut platform = TestPlatform;
+    let mut lp: Loop<'_, _> = NcpLoop::new(ncp, &mut pipe, port, &mut platform, &log);
+    let mut hooks = Hooks {
+        host: RefCell::new(Host::new(SimClock::now_us())),
+        passes: 0,
+    };
+    pollster::block_on(async {
+        bring_up_and_form(&mut lp, &mut hooks).await;
+        let window = idle(&mut lp, &mut hooks, seconds).await;
+        // The host link still answers at once after the idle window.
+        let echo = hooks.host.get_mut().request(&SysEcho {
+            data: Rest(b"ping"),
+        });
+        passes(&mut lp, &mut hooks, 4).await;
+        assert_eq!(hooks.host.get_mut().response(echo).payload, b"\x00ping");
+        window
+    })
+}
+
+/// Idle, the stack's time-driven maintenance runs at its own rate, not on
+/// every loop pass: at most a few runs per second whatever the slice.
+#[test]
+fn idle_maintenance_is_rate_limited() {
+    for policy in [&IDLE_2MS, &IDLE_50MS] {
+        let window = measure(policy, 10);
+        // One run per 250 ms interval, in a step of its own.
+        let maintenance = window.per_second(u64::from(window.maintenance.maintenance));
+        assert!(
+            (3.9..=4.1).contains(&maintenance),
+            "{maintenance:.1} maintenance runs/s idle ({window:?})"
+        );
+        // Otherwise one pass per receive window.
+        let passes = window.per_second(window.passes);
+        let windows = 1e6 / f64::from(policy.max_receive_slice_us);
+        assert!(
+            passes <= windows + maintenance + 1.0,
+            "{passes:.0} passes/s with a {} us slice",
+            policy.max_receive_slice_us
+        );
+        assert_eq!(window.passes, u64::from(window.maintenance.steps));
+    }
+}
+
+/// `cargo test --release --test idle_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark report"]
+fn idle_cost_report() {
+    println!(
+        "{:>9} {:>8} {:>9} {:>9} {:>12} {:>12} {:>14}",
+        "slice_us", "idle_ms", "passes/s", "steps/s", "maint/s", "host_us/pass", "host_ms/idle_s"
+    );
+    for policy in POLICIES {
+        let window = measure(policy, 60);
+        let passes_s = window.per_second(window.passes);
+        let steps_s = window.per_second(u64::from(window.maintenance.steps));
+        let maint_s = window.per_second(u64::from(window.maintenance.maintenance));
+        let per_pass_us = window.host_ns as f64 / 1e3 / window.passes as f64;
+        let per_idle_s_ms = window.host_ns as f64 / 1e6 / (window.simulated_us as f64 / 1e6);
+        println!(
+            "{:>9} {:>8} {:>9.1} {:>9.1} {:>12.2} {:>12.2} {:>14.2}",
+            policy.max_receive_slice_us,
+            policy.idle_maintenance_ms,
+            passes_s,
+            steps_s,
+            maint_s,
+            per_pass_us,
+            per_idle_s_ms
+        );
+    }
+}

@@ -1775,6 +1775,13 @@ macro_rules! soft_mac_driver_common {
             self.role.retransmissions_rejected()
         }
 
+        /// [`Self::receive_data`] awaits only the PHY's receive (which may
+        /// be dropped, [`RadioPhy::receive`]) and, on a PHY without hardware
+        /// auto-ACK, the software Imm-Ack, which must not be cut.
+        fn data_indication_wait_cancel_safe(&self) -> bool {
+            self.phy.capabilities().hardware_auto_ack
+        }
+
         fn mcps_data_indication_timeout(
             &mut self,
             timeout_us: u32,

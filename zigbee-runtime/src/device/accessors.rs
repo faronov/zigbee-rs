@@ -81,6 +81,52 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         self.secure_rejoin_retry_at.is_some()
     }
 
+    /// Whether the stack holds work with a deadline finer than the seconds
+    /// its periodic maintenance ages tables in: APS ACK retries and
+    /// fragmented transactions ([`ApsLayer::has_timed_work`]), NWK relays,
+    /// broadcast retries, route discoveries and frames queued for children
+    /// ([`NwkLayer::has_timed_work`]), a parent's staged child-table and
+    /// Trust Center transactions, ZCL responses to send, a pending user
+    /// action, a pending Device_annce, a Trust Center link-key exchange,
+    /// security indications and key/binding persistence still to commit,
+    /// or a secured rejoin to retry.
+    ///
+    /// While this is `false` (and nothing is received), a joined always-on
+    /// node may run its tick at a coarse idle interval instead of after
+    /// every receive window: the remaining maintenance (route, neighbour,
+    /// child and indirect aging, permit-join and Link Status timers,
+    /// duplicate-table reclaim) counts whole seconds of a monotonic clock.
+    ///
+    /// [`ApsLayer::has_timed_work`]: zigbee_aps::ApsLayer::has_timed_work
+    /// [`NwkLayer::has_timed_work`]: zigbee_nwk::NwkLayer::has_timed_work
+    pub fn has_timed_work(&self) -> bool {
+        #[cfg(feature = "router")]
+        let indication = self.pending_security_indication.is_some();
+        #[cfg(not(feature = "router"))]
+        let indication = false;
+        let zdo = self.bdb.zdo();
+        indication
+            || self.pending_action.is_some()
+            || !self.pending_responses.is_empty()
+            || self.secure_rejoin_retry_at.is_some()
+            || self.trust_center_removal_pending
+            || self.deferred_mgmt_leave.is_some()
+            || self.binding_persistence_pending()
+            || self.application_key_persistence_pending()
+            || self.bdb.tclk_exchange_active()
+            || zdo.nwk().nib().device_announce_pending
+            || zdo.aps().has_timed_work()
+            || zdo.nwk().has_timed_work()
+            || R::role_has_timed_work(self)
+    }
+
+    /// Whether MAC parent-command servicing (association, child data
+    /// requests, beacon requests) handled an event since the last call;
+    /// clears the flag. Always `false` for a role without children.
+    pub fn take_parent_rx_activity(&mut self) -> bool {
+        R::role_take_rx_activity(self)
+    }
+
     /// The device's NWK short address (0xFFFF if not joined).
     pub fn short_address(&self) -> u16 {
         self.bdb.zdo().nwk().nib().network_address.0
