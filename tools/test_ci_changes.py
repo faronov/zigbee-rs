@@ -102,6 +102,17 @@ class Selection(unittest.TestCase):
         self.assertTrue(all("ESP" in n or "ZBBridge" in n for n in host), host)
         self.assertNotIn("build-nrf52840", run)
 
+    def test_a_crate_directory_read_as_data_selects_the_readers_jobs(self):
+        # bootloaders/layout's tests check products/pb03f-kit/link/memory.x
+        # against the PB-03F layout ("../../products/pb03f-kit", then
+        # "link/memory.x"): not a dependency, but the `test` job reads it.
+        self.assertIn("products/pb03f-kit", cc.crate_reads("bootloaders/layout"))
+        self.assertIn("test", selected(["products/pb03f-kit/link/memory.x"])[0])
+        # Its README is still no build's input.
+        self.assertEqual(selected(["products/pb03f-kit/README.md"]), (set(), set()))
+        # A path dependency the manifest names is not a data read.
+        self.assertNotIn("zigbee-mac", cc.crate_reads("examples/esp32c6-sensor"))
+
     def test_an_include_str_target_is_read_even_if_it_is_markdown(self):
         reads = cc.crate_reads("vendor/embassy-stm32-wpan")
         self.assertIn("vendor/embassy-stm32-wpan/README.md", reads)

@@ -53,7 +53,9 @@ Nothing is listed by hand. `tools/ci-changes.py` reads `ci.yml` and
    This is how a test that reads a file selects the jobs that run it:
    `zigbee-zrhp`'s tests read the golden vectors under
    `docs/book/src/advanced/host-protocol-vectors/`, the ESP Thread Border
-   Router board's tests read `tools/ncp-release/boards.json`.
+   Router board's tests read `tools/ncp-release/boards.json`. A crate
+   directory read as data, not as a dependency, counts whole (but its
+   `*.md`): `bootloaders/layout`'s tests read `products/pb03f-kit/link/memory.x`.
 4. **Every other path the job names** (scripts, partition tables, layout
    files) and the paths those scripts name in turn (Python: string
    constants that are not docstrings, `ROOT / "a" / "b"`, imports; shell:

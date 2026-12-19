@@ -351,9 +351,13 @@ def crate_reads(d: str) -> frozenset[str]:
             p = _resolve_read(tok, [""])
             if p and not under(p, d) and "/" in p:
                 out.add(p)
-    # A crate's directory (a path dependency, a [patch]) is in the closure
-    # when the lock has it, its manifest when the closure does.
-    return frozenset(p for p in out if p not in crates())
+    # A crate's directory the manifest names (a path dependency, a [patch],
+    # optional or not) is a dependency: in the closure when the lock has it.
+    # Any other crate directory is read as data (bootloaders/layout's tests
+    # read products/pb03f-kit/link/memory.x through "../../products/pb03f-kit"):
+    # the reader's jobs claim it.
+    deps = closure(d) | _manifest_closure(d)
+    return frozenset(p for p in out if p not in crates() or p not in deps)
 
 
 @functools.cache
@@ -636,6 +640,9 @@ def claimed(c: Claims, path: str) -> str | None:
     for i in range(len(parts), 0, -1):
         prefix = "/".join(parts[:i])
         if prefix in c.literal:
+            # A crate directory read as data: not its README or licence.
+            if prefix in crates() and match(path[len(prefix) + 1:], CRATE_NON_BUILD):
+                continue
             return prefix
     for p in c.globs:
         if match(path, (p,)):

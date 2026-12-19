@@ -1,5 +1,5 @@
 [English](ci.md) | **Русский**
-<!-- source: ci.md sha256:2edc3e0b91f4 -->
+<!-- source: ci.md sha256:1c0700879a97 -->
 
 # CI: какие задачи запускает pull request
 
@@ -60,7 +60,10 @@
    Комментарии не считаются чтением. Так тест, читающий файл, выбирает
    задачи, которые его запускают: тесты `zigbee-zrhp` читают эталонные
    векторы в `docs/book/src/advanced/host-protocol-vectors/`, тесты платы
-   ESP Thread Border Router — `tools/ncp-release/boards.json`.
+   ESP Thread Border Router — `tools/ncp-release/boards.json`. Каталог
+   крейта, который читают как данные, а не как зависимость, считается
+   целиком (кроме его `*.md`): тесты `bootloaders/layout` читают
+   `products/pb03f-kit/link/memory.x`.
 4. **Любой другой путь, который называет задача** (скрипты, таблицы
    разделов, файлы разметки), и пути, которые называют уже эти скрипты
    (Python: строковые константы, кроме docstring, `ROOT / "a" / "b"`,
