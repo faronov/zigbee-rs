@@ -106,7 +106,10 @@ event loop's hooks; the rest is here.
     stack's timed work, the Trust Center's readiness (initialized, no
     durability barrier or timed work left) and the runtime tick's next
     whole second, so second-granular timers (permit joining, the
-    Parent_annce window, aging) are aged on time. With the host link due
+    Parent_annce window, aging) are aged on time; the Trust Center
+    coordinator also ends idle windows at the Trust Center's next aging
+    second while one of its deadlines runs (key exchange, network-key
+    delivery, install key), and ages them before it handles a request. With the host link due
     now (`limit_next_wait(Some(0))`) a step still drains the radio and
     services MAC parent commands without blocking. Stack settings over the
     System endpoint (`SYS_SET_CONFIG` `concentrator`,
@@ -123,7 +126,10 @@ event loop's hooks; the rest is here.
     (`MacDriver::data_indication_wait_cancel_safe`: a hardware auto-ACK soft
     MAC). Every queued MAC parent command (a child's Data Request, a
     joiner's Beacon or Association Request, an Orphan Notification) ends
-    that wait too. The loop calls `host_wake::clear()` at the top of the
+    that wait too (`MacDriver::mcps_data_indication_service_timeout`, the
+    runtime's service window only: a procedure's window, a rejoin
+    response, runs to its deadline). A zero window still probes the radio
+    once (a non-blocking drain). The loop calls `host_wake::clear()` at the top of the
     pass, before the hooks and the transport. Without `HOST_WAKE`, and while
     the transport has not taken a whole frame or burst yet
     (`Ncp::tx_flush_pending`, `HostTransport::tx_backlog`), the loop bounds
@@ -135,6 +141,8 @@ event loop's hooks; the rest is here.
     sleep until the radio's receive interrupt (`rx_available`) or the
     deadline, checking the queue at least every 10 ms; shorter waits (ACK,
     poll and association response windows) keep the 200 µs queue polling.
+    A record it discards (a poll whose ACK decision is unknown) does not
+    end the drain: the frames behind it are taken at once.
   `tests/idle_cost.rs` counts passes, steps and maintenance runs per idle
   second (host benchmark: `cargo test --release --test idle_cost --
   --include-ignored --nocapture`).

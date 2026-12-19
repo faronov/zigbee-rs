@@ -69,6 +69,9 @@ pub struct MockMac {
     poll_delay_us: u32,
     time_micros: u32,
     rx_delay_us: u32,
+    /// Receives with a timeout that end early, as `NoData`, before
+    /// anything else ([`Self::end_receives_early`]).
+    early_receive_ends: u8,
     random_state: u32,
     tx_failures: u32,
     poll_failures: u32,
@@ -166,6 +169,7 @@ impl MockMac {
             poll_delay_us: 0,
             time_micros: 0,
             rx_delay_us: 0,
+            early_receive_ends: 0,
             random_state: random_state.max(1),
             tx_failures: 0,
             poll_failures: 0,
@@ -300,6 +304,13 @@ impl MockMac {
     }
 
     /// Set the simulated delay before the next direct data indication.
+    /// The next `count` receives with a timeout end at once as `NoData`
+    /// (a MAC that ended the wait early for something else, as a parent's
+    /// service window does for a queued MAC command).
+    pub fn end_receives_early(&mut self, count: u8) {
+        self.early_receive_ends = count;
+    }
+
     pub fn set_rx_delay_us(&mut self, delay_us: u32) {
         self.rx_delay_us = delay_us;
     }
@@ -731,6 +742,11 @@ impl MacDriver for MockMac {
         &mut self,
         timeout_us: u32,
     ) -> Result<McpsDataIndication, MacError> {
+        if self.early_receive_ends != 0 {
+            self.early_receive_ends -= 1;
+            self.time_micros = self.time_micros.wrapping_add(1);
+            return Err(MacError::NoData);
+        }
         // A frame already there (`rx_delay_us` 0) is returned also by a
         // non-blocking receive (`timeout_us` 0), as a radio's queue is.
         let arrived = self.rx_delay_us == 0 && !self.rx_queue.is_empty();

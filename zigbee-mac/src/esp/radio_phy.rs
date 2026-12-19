@@ -86,6 +86,7 @@ use crate::ack_pending::{AckPendingError, AckPendingTable, PollAckLog, data_requ
 use crate::esp_entropy::Entropy;
 use crate::esp_phy_track::{Decision, PhyTrackStats, Tracker};
 use crate::pib::{MacPib, PibAttribute, PibValue};
+use crate::rx_drain::{RxTake, take_next};
 use crate::{
     AckResult, AckWaitTx, EndDevice, MAX_PHY_FRAME_LEN, MacError, PhyAddressFilter,
     PhyCapabilities, PhyError, PhyRxFrame, PlatformServices, RadioPhy, SoftMacCore,
@@ -1002,9 +1003,14 @@ impl<'a> EspRadioPhy<'a> {
             esp_hal::time::Instant::now() + esp_hal::time::Duration::from_micros(ACK_WINDOW_US);
         while !self.parked.is_full() && esp_hal::time::Instant::now() < deadline {
             let slot = self.parked.tail();
-            if !take_from_radio(&mut self.driver, slot, self.rssi_compensation_db) {
-                spin_micros(ACK_POLL_SPIN_US);
-                continue;
+            match take_from_radio(&mut self.driver, slot, self.rssi_compensation_db) {
+                RxTake::Frame => {}
+                // More may be queued behind it: look again at once.
+                RxTake::Discarded => continue,
+                RxTake::Empty => {
+                    spin_micros(ACK_POLL_SPIN_US);
+                    continue;
+                }
             }
             match crate::frames::ack_info(slot.as_slice()) {
                 Some((ack_sequence, frame_pending)) if ack_sequence == sequence => {
@@ -1063,16 +1069,16 @@ fn take_from_radio(
     driver: &mut Ieee802154<'_>,
     frame: &mut PhyRxFrame,
     rssi_compensation_db: i8,
-) -> bool {
+) -> RxTake {
     let Some(raw) = driver.raw_received() else {
-        return false;
+        return RxTake::Empty;
     };
     // raw.data[0] is the PHR: MAC frame length including the 2 FCS bytes.
     // The radio overwrites the FCS with RSSI (at len-1) and LQI (at len),
     // and only queues frames whose FCS checked out.
     let phr = usize::from(raw.data[0] & 0x7F);
     if phr < 3 || phr >= raw.data.len() {
-        return false;
+        return RxTake::Discarded;
     }
     // The raw RSSI byte needs the chip's compensation (10 dB on most
     // ESP32-H2 parts, `crate::esp_rssi`) before it is a received power.
@@ -1084,7 +1090,7 @@ fn take_from_radio(
     crate::rx_rssi!(frame, rssi_dbm);
     let lqi = crate::lqi::from_rssi_dbm(rssi_dbm);
     if frame.set(&raw.data[1..phr - 1], lqi).is_err() {
-        return false;
+        return RxTake::Discarded;
     }
     #[cfg(feature = "timed-tx")]
     {
@@ -1092,9 +1098,9 @@ fn take_from_radio(
     }
     #[cfg(feature = "esp-parent")]
     if !mark_poll_ack(frame) {
-        return false;
+        return RxTake::Discarded;
     }
-    true
+    RxTake::Frame
 }
 
 /// Convert the RX_DONE time stamp (`esp_hal::time::Instant` µs) into
@@ -1235,7 +1241,11 @@ impl RadioPhy for EspRadioPhy<'_> {
             // Cleared before the queue is read: a frame queued after the
             // read signals the wait below.
             RX_SIGNAL.store(false, Ordering::Release);
-            if take_from_radio(&mut self.driver, frame, self.rssi_compensation_db) {
+            // Past discarded records: the frames behind one are taken now,
+            // not after the next wake-up.
+            let compensation = self.rssi_compensation_db;
+            let driver = &mut self.driver;
+            if take_next(|| take_from_radio(driver, frame, compensation)) {
                 return Ok(true);
             }
             let now = Instant::now();

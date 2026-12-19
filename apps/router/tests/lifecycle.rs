@@ -7184,3 +7184,84 @@ fn an_idle_trust_center_coordinator_reopens_a_closed_trust_center_at_once() {
     assert!(!app.last_step_idle());
     assert!(app.trust_center().is_initialized());
 }
+
+/// While a Trust Center deadline runs (here an install-code admission key
+/// ageing out), an idle coordinator's windows end at the Trust Center's
+/// next aging second (its own clock, not the stack tick's): the key ages
+/// on time, not at the next maintenance up to an idle interval later.
+#[cfg(all(feature = "trust-center", feature = "idle-maintenance"))]
+#[test]
+fn an_idle_trust_center_coordinator_ages_trust_center_deadlines_on_time() {
+    let trust_center_store = FaultTrustCenterStore::default();
+    let mut security = RamSecurityStateStore::new();
+    security.store(&commissioned_coordinator_state()).unwrap();
+    let mut profile = profile();
+    let mut device = coordinator_device(&mut profile);
+    let node = ZigbeeNode::new(&mut device, &mut security, &mut profile);
+    let mut app = TrustCenterCoordinatorApp::new(
+        node,
+        PersistentChildren::new(CountingChildStore::default()),
+        trust_center_store.clone(),
+        &IDLE_POLICY,
+        RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+    for _ in 0..40 {
+        block_on(app.step()).unwrap();
+    }
+    // Put the Trust Center's aging second out of step with the stack
+    // tick's: it re-initializes (closed by a failed commit) 400 ms later.
+    block_on(app.node_mut().device_mut().mac_mut().delay_micros(400_000));
+    trust_center_store.forget();
+    trust_center_store.fail_next_store();
+    assert!(
+        app.provision_trust_center_link_key([0x80; 8], [0x90; 16])
+            .is_err()
+    );
+    block_on(app.step()).unwrap();
+    assert!(app.trust_center().is_initialized());
+
+    const JOINER: [u8; 8] = [0x81; 8];
+    {
+        let (trust_center, device) = app.trust_center_and_device_mut();
+        trust_center
+            .set_install_key(device, JOINER, [0x42; 16], 4)
+            .unwrap();
+    }
+    macro_rules! now {
+        ($app:expr) => {
+            $app.node().device().mac().monotonic_micros()
+        };
+    }
+    macro_rules! remaining {
+        ($app:expr) => {
+            $app.trust_center()
+                .table()
+                .install_key(&JOINER)
+                .map_or(0, |entry| entry.remaining_secs)
+        };
+    }
+    let start = now!(app);
+    let mut boundary = start.wrapping_add(app.trust_center().next_aging_us(start).unwrap());
+    let mut last = remaining!(app);
+    let mut late = Vec::new();
+    while last != 0 && now!(app).wrapping_sub(start) < 6_000_000 {
+        block_on(app.step()).unwrap();
+        let current = remaining!(app);
+        if current != last {
+            late.push(now!(app).wrapping_sub(boundary));
+            boundary = boundary.wrapping_add(1_000_000);
+            last = current;
+        }
+    }
+    assert_eq!(last, 0, "aged out");
+    assert_eq!(late.len(), 4, "{late:?}");
+    // Each second aged within one 20 ms window of the Trust Center's.
+    assert!(
+        late.iter()
+            .all(|&us| us <= IDLE_POLICY.max_receive_slice_us),
+        "{late:?} us late"
+    );
+}

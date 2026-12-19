@@ -134,6 +134,10 @@ struct IdleMaintenance {
     last_run_us: u32,
     /// Longest next receive window set by the composition root, µs.
     wait_limit_us: Option<u32>,
+    /// A deadline of the layer around the core (the Trust Center's next
+    /// aging second), MAC µs: no idle window passes it, and a step at or
+    /// after it is a complete one.
+    outer_deadline_us: Option<u32>,
     counters: MaintenanceCounters,
 }
 
@@ -145,6 +149,7 @@ impl IdleMaintenance {
             last_step_idle: false,
             last_run_us: now_us,
             wait_limit_us: None,
+            outer_deadline_us: None,
             counters: MaintenanceCounters::ZERO,
         }
     }
@@ -1803,6 +1808,10 @@ where
             && self.node.device().is_joined()
             && now.wrapping_sub(self.idle.last_run_us) < self.idle_interval_us()
             && now.wrapping_sub(self.last_tick_us) < TICK_SECOND_US
+            && self
+                .idle
+                .outer_deadline_us
+                .is_none_or(|deadline| (now.wrapping_sub(deadline) as i32) < 0)
             && !self.node.device().has_timed_work()
     }
 
@@ -1830,6 +1839,9 @@ where
         // The runtime tick's next whole second (see `idle_step_ahead`).
         let since_tick = now.wrapping_sub(self.last_tick_us);
         wait_us = wait_us.min(TICK_SECOND_US.saturating_sub(since_tick));
+        if let Some(deadline) = self.idle.outer_deadline_us {
+            wait_us = wait_us.min(Self::remaining_us(now, deadline));
+        }
         if let Some(watchdog_ms) = self.parts.supervisor.max_wait_ms() {
             wait_us = wait_us.min(watchdog_ms.saturating_mul(1_000));
         }
@@ -3440,6 +3452,17 @@ where
         // its barriers before the step nor its follow-up after it have work
         // unless the step saw activity. Otherwise the core runs a complete
         // step too.
+        // The Trust Center ages its deadlines in its own whole seconds
+        // (`TrustCenterRuntime::poll`): an idle window ends at the next one
+        // while a deadline runs, and that step is a complete one.
+        #[cfg(feature = "idle-maintenance")]
+        {
+            let now = self.coordinator.core.now_us();
+            self.coordinator.core.idle.outer_deadline_us = self
+                .trust_center
+                .next_aging_us(now)
+                .map(|wait_us| now.wrapping_add(wait_us));
+        }
         #[cfg(feature = "idle-maintenance")]
         let idle = self.coordinator.core.idle_step_ahead() && self.trust_center_idle_ready();
         #[cfg(feature = "idle-maintenance")]

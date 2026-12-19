@@ -204,11 +204,11 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         #[cfg(feature = "host-wake")]
         let result = {
             let wake = mac.data_indication_wait_cancel_safe();
-            let wait = mac.mcps_data_indication_timeout(timeout_us);
+            let wait = mac.mcps_data_indication_service_timeout(timeout_us);
             crate::host_wake::UntilSignalled::new(wait, wake).await
         };
         #[cfg(not(feature = "host-wake"))]
-        let result = mac.mcps_data_indication_timeout(timeout_us).await;
+        let result = mac.mcps_data_indication_service_timeout(timeout_us).await;
         R::run_role_parent_servicing(self).await;
         result
     }
