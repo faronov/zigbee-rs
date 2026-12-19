@@ -806,6 +806,11 @@ impl MacDriver for MockMac {
         self.gp_reply.outcome.take()
     }
 
+    /// The mock's receive wait completes in one poll; nothing to cut.
+    fn data_indication_wait_cancel_safe(&self) -> bool {
+        true
+    }
+
     fn rx_retransmissions_rejected(&self) -> Option<u32> {
         self.rx_retransmissions_rejected
     }

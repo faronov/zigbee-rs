@@ -14,6 +14,7 @@ pub static END_DEVICE_POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 15_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: 0,
+    idle_maintenance_ms: 0,
 };
 
 pub type EndDeviceProfile = DeviceProfile<RangeExtender>;

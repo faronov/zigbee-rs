@@ -373,6 +373,8 @@ pub struct Ncp<const LOG_N: usize> {
     route_records: RouteRecordLimiter,
     /// A `FW_FINISH`/`FW_ACTIVATE` the platform carries out in steps.
     fw_wait: Option<crate::firmware::FwWait>,
+    /// The host sent a message since [`Self::take_host_activity`].
+    host_activity: bool,
 }
 
 impl<const LOG_N: usize> Ncp<LOG_N> {
@@ -425,11 +427,19 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             child_polls: PollLimiter::new(),
             route_records: RouteRecordLimiter::new(),
             fw_wait: None,
+            host_activity: false,
         }
     }
 
     pub fn link(&self) -> &NcpLink {
         &self.link
+    }
+
+    /// Whether the host sent a message (a request, a data frame) since the
+    /// last call; clears it. A request may change the stack outside its
+    /// step, so the loop then lets the stack run its maintenance.
+    pub fn take_host_activity(&mut self) -> bool {
+        core::mem::take(&mut self.host_activity)
     }
 
     /// Session established and negotiated.
@@ -827,6 +837,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     self.negotiated = false;
                 }
                 LinkEvent::Data { endpoint, payload } => {
+                    self.host_activity = true;
                     let held = &mut self.held_credits[endpoint as usize];
                     *held = held.saturating_add(1);
                     match Batch::parse(payload) {
@@ -2997,6 +3008,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 child_polls: _,
                 route_records: _,
                 fw_wait: _,
+                host_activity: _,
             } = ncp;
         };
         let reason = match identity.reset_reason {
@@ -3050,6 +3062,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             addr_of_mut!((*slot).child_polls).write(PollLimiter::new());
             addr_of_mut!((*slot).route_records).write(RouteRecordLimiter::new());
             addr_of_mut!((*slot).fw_wait).write(None);
+            addr_of_mut!((*slot).host_activity).write(false);
             let ncp = &mut *slot;
             ncp.link.open(now_us, reason);
             ncp

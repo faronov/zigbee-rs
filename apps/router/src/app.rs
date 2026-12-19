@@ -89,6 +89,77 @@ impl StepEvents {
     }
 }
 
+/// Work counters of a joined router/coordinator core (wrapping), for
+/// measuring what an idle node costs (issue #115): host benchmarks and
+/// on-target diagnostics compare two readings ([`Self::since`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MaintenanceCounters {
+    /// Joined steps (one bounded receive window and its follow-up each).
+    pub steps: u32,
+    /// Runs of the time-driven runtime maintenance (the runtime tick:
+    /// table aging, APS/NWK retries, reporting, security upkeep).
+    pub maintenance: u32,
+}
+
+impl MaintenanceCounters {
+    pub const ZERO: Self = Self {
+        steps: 0,
+        maintenance: 0,
+    };
+
+    /// The work done since `earlier` (a reading of the same core).
+    pub const fn since(&self, earlier: &Self) -> Self {
+        Self {
+            steps: self.steps.wrapping_sub(earlier.steps),
+            maintenance: self.maintenance.wrapping_sub(earlier.maintenance),
+        }
+    }
+}
+
+/// What a joined step does (`idle-maintenance`).
+#[cfg(feature = "idle-maintenance")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepKind {
+    /// Only receive: quiescent, the maintenance is not due.
+    Idle,
+    /// Quiescent, the maintenance is due: run it now.
+    Due,
+    /// Activity or timed work: receive, then run the maintenance.
+    Full,
+}
+
+/// Idle-step state of a router core (`idle-maintenance`).
+#[cfg(feature = "idle-maintenance")]
+#[derive(Debug, Clone, Copy)]
+struct IdleMaintenance {
+    /// The last complete step found no timed work and nothing happened
+    /// since: steps may skip the maintenance until it is due.
+    quiescent: bool,
+    /// The last joined step was an idle one.
+    last_step_idle: bool,
+    /// When the maintenance (the runtime tick) last ran, MAC µs.
+    last_run_us: u32,
+    /// The last activity ([`RouterCore::note_activity`]), MAC µs.
+    last_activity_us: u32,
+    /// Longest next receive window set by the composition root, µs.
+    wait_limit_us: Option<u32>,
+    counters: MaintenanceCounters,
+}
+
+#[cfg(feature = "idle-maintenance")]
+impl IdleMaintenance {
+    const fn new(now_us: u32) -> Self {
+        Self {
+            quiescent: false,
+            last_step_idle: false,
+            last_run_us: now_us,
+            last_activity_us: now_us,
+            wait_limit_us: None,
+            counters: MaintenanceCounters::ZERO,
+        }
+    }
+}
+
 trait Archetype<R: DeviceRole> {
     const ID: NodeArchetype;
     const DEVICE_TYPE: DeviceType;
@@ -1001,6 +1072,9 @@ where
     /// A joined network is not usable until every auxiliary restore and replay
     /// barrier succeeds. Also covers a failed activation during later rejoin.
     network_activation_pending: bool,
+    /// Idle-step scheduling and work counters (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    idle: IdleMaintenance,
     _archetype: PhantomData<K>,
     _observer: PhantomData<O>,
 }
@@ -1071,6 +1145,8 @@ where
             pending_child_lifecycle_replay_commit: false,
             initialized: false,
             network_activation_pending: false,
+            #[cfg(feature = "idle-maintenance")]
+            idle: IdleMaintenance::new(now),
             _archetype: PhantomData,
             _observer: PhantomData,
         })
@@ -1105,6 +1181,10 @@ where
     fn next_wait_us(&self, include_retry: bool) -> u32 {
         let now = self.now_us();
         let mut wait_us = self.max_wait_us();
+        #[cfg(feature = "idle-maintenance")]
+        if let Some(limit_us) = self.idle.wait_limit_us {
+            wait_us = wait_us.min(limit_us);
+        }
         if let Some(deadline) = self.run_again_deadline_us {
             wait_us = wait_us.min(Self::remaining_us(now, deadline));
         }
@@ -1703,6 +1783,83 @@ where
         self.pending_factory_reset.is_some()
     }
 
+    #[cfg(feature = "idle-maintenance")]
+    const fn maintenance_counters(&self) -> MaintenanceCounters {
+        self.idle.counters
+    }
+
+    /// The idle interval, µs (`0`: maintenance after every step).
+    #[cfg(feature = "idle-maintenance")]
+    const fn idle_interval_us(&self) -> u32 {
+        self.policy.idle_maintenance_ms.saturating_mul(1_000)
+    }
+
+    /// Whether the next joined step will be an idle one (no mutation).
+    #[cfg(feature = "idle-maintenance")]
+    fn idle_step_ahead(&self) -> bool {
+        self.idle.quiescent
+            && self.pending_factory_reset.is_none()
+            && !self.network_activation_pending
+            && self.node.device().is_joined()
+            && self.now_us().wrapping_sub(self.idle.last_run_us) < self.idle_interval_us()
+    }
+
+    /// Start a joined step: count it and decide whether it is idle. A due
+    /// maintenance ends the quiescent period (the step's end decides anew)
+    /// and runs at once, without another receive window first.
+    #[cfg(feature = "idle-maintenance")]
+    fn begin_step(&mut self) -> StepKind {
+        self.idle.counters.steps = self.idle.counters.steps.wrapping_add(1);
+        if self.idle_step_ahead() {
+            return StepKind::Idle;
+        }
+        let due = self.idle.quiescent;
+        self.idle.quiescent = false;
+        if due { StepKind::Due } else { StepKind::Full }
+    }
+
+    /// Time left until the idle maintenance is due, µs.
+    #[cfg(feature = "idle-maintenance")]
+    fn idle_remaining_us(&self) -> u32 {
+        let since = self.now_us().wrapping_sub(self.idle.last_run_us);
+        self.idle_interval_us().saturating_sub(since)
+    }
+
+    /// Something happened outside an idle step's view: a frame, a parent
+    /// command, a request from the composition root. The next step runs the
+    /// maintenance, and steps keep running it for one idle interval.
+    #[cfg(feature = "idle-maintenance")]
+    fn note_activity(&mut self) {
+        self.idle.quiescent = false;
+        self.idle.last_activity_us = self.now_us();
+    }
+
+    #[cfg(feature = "idle-maintenance")]
+    fn note_maintenance(&mut self) {
+        self.idle.counters.maintenance = self.idle.counters.maintenance.wrapping_add(1);
+        self.idle.last_run_us = self.now_us();
+    }
+
+    /// After a complete step: quiescent when the policy allows idle steps,
+    /// the step produced nothing, no follow-up is owed, nothing happened for
+    /// a whole idle interval and the stack holds no timed work.
+    #[cfg(feature = "idle-maintenance")]
+    fn settle_quiescence(&mut self, events: &StepEvents) {
+        let interval_us = self.idle_interval_us();
+        let quiet = interval_us != 0
+            && events.is_empty()
+            && self.run_again_deadline_us.is_none()
+            && self.pending_factory_reset.is_none()
+            && !self.network_activation_pending
+            && !self.pending_security_indication_commit
+            && !self.pending_child_lifecycle_replay_commit
+            && self.now_us().wrapping_sub(self.idle.last_activity_us) >= interval_us
+            && !self.node.device().has_timed_work();
+        #[cfg(feature = "green-power")]
+        let quiet = quiet && self.node.device_mut().gp_next_wait_us().is_none();
+        self.idle.quiescent = quiet;
+    }
+
     async fn complete_pending_factory_reset_and_recommission(
         &mut self,
     ) -> Result<(), RouterAppError> {
@@ -2048,29 +2205,41 @@ where
         &mut self,
     ) -> Result<StepEvents, RouterAppError> {
         let mut events = StepEvents::default();
+        // An idle step (`idle-maintenance`): nothing happened since the last
+        // maintenance found no timed work, and the next one is not due yet.
+        // It only receives; the pre-receive services and the maintenance
+        // below would find nothing to do.
+        #[cfg(feature = "idle-maintenance")]
+        let kind = self.begin_step();
+        #[cfg(feature = "idle-maintenance")]
+        let idle = kind == StepKind::Idle;
+        #[cfg(not(feature = "idle-maintenance"))]
+        let idle = false;
         self.parts.supervisor.heartbeat();
-        await_out_of_line!(self.complete_pending_receive_durability::<DEFER_SECURITY>())?;
-        await_out_of_line!(self.persist_aps_tables_if_dirty())?;
-        #[cfg(feature = "rejoin-request")]
-        if let Some(request) = O::take_rejoin_request(self.node.device()) {
-            await_out_of_line!(self.perform_requested_rejoin(request))?;
-            self.parts.supervisor.heartbeat();
-            return Ok(events);
-        }
-        match await_out_of_line!(self.service_pending_child_leave_cascade())? {
-            LeaveCascadeControl::Completed { rejoin: true } => {
-                await_out_of_line!(self.perform_secure_rejoin())?;
+        if !idle {
+            await_out_of_line!(self.complete_pending_receive_durability::<DEFER_SECURITY>())?;
+            await_out_of_line!(self.persist_aps_tables_if_dirty())?;
+            #[cfg(feature = "rejoin-request")]
+            if let Some(request) = O::take_rejoin_request(self.node.device()) {
+                await_out_of_line!(self.perform_requested_rejoin(request))?;
+                self.parts.supervisor.heartbeat();
                 return Ok(events);
             }
-            LeaveCascadeControl::Completed { rejoin: false } => {
-                self.request_factory_reset(Self::after_leave());
-                return Ok(events);
-            }
-            LeaveCascadeControl::Progress => {}
-            LeaveCascadeControl::Inactive => {
-                await_out_of_line!(self.service_pending_child_reassignment())?;
-                await_out_of_line!(self.service_pending_child_departure())?;
-                await_out_of_line!(self.service_pending_child_removal())?;
+            match await_out_of_line!(self.service_pending_child_leave_cascade())? {
+                LeaveCascadeControl::Completed { rejoin: true } => {
+                    await_out_of_line!(self.perform_secure_rejoin())?;
+                    return Ok(events);
+                }
+                LeaveCascadeControl::Completed { rejoin: false } => {
+                    self.request_factory_reset(Self::after_leave());
+                    return Ok(events);
+                }
+                LeaveCascadeControl::Progress => {}
+                LeaveCascadeControl::Inactive => {
+                    await_out_of_line!(self.service_pending_child_reassignment())?;
+                    await_out_of_line!(self.service_pending_child_departure())?;
+                    await_out_of_line!(self.service_pending_child_removal())?;
+                }
             }
         }
 
@@ -2084,11 +2253,21 @@ where
             Some(gp_wait_us) => timeout_us.min(gp_wait_us),
             None => timeout_us,
         };
+        // An idle window ends when the maintenance is due; a due maintenance
+        // runs without another window first.
+        #[cfg(feature = "idle-maintenance")]
+        let timeout_us = match kind {
+            StepKind::Idle => timeout_us.min(self.idle_remaining_us()),
+            StepKind::Due => 0,
+            StepKind::Full => timeout_us,
+        };
         if timeout_us != 0 {
             let started_us = self.now_us();
             O::on_before_receive(self.node.device(), timeout_us);
             match await_out_of_line!(self.node.device_mut().receive_timeout(timeout_us)) {
                 Ok(indication) => {
+                    #[cfg(feature = "idle-maintenance")]
+                    self.note_activity();
                     let receive_elapsed_us = self.now_us().wrapping_sub(started_us);
                     self.parts
                         .diagnostics
@@ -2126,6 +2305,17 @@ where
                 Err(error) => return Err(RouterAppError::Mac(error)),
             }
         }
+        // MAC parent commands (association, child polls) serviced around the
+        // window are activity too; with none and no frame, an idle step ends
+        // here.
+        #[cfg(feature = "idle-maintenance")]
+        if self.node.device_mut().take_parent_rx_activity() {
+            self.note_activity();
+        } else if idle && self.idle.quiescent {
+            self.idle.last_step_idle = true;
+            self.parts.supervisor.heartbeat();
+            return Ok(events);
+        }
 
         // Parent command servicing surrounds receive_timeout and may mutate
         // the child table even when no normal data indication arrived.
@@ -2155,6 +2345,8 @@ where
 
         let elapsed_secs = self.elapsed_tick_secs();
         self.run_again_deadline_us = None;
+        #[cfg(feature = "idle-maintenance")]
+        self.note_maintenance();
         let result = await_out_of_line!(K::tick(&mut self.node, elapsed_secs))?;
         let control =
             await_out_of_line!(self.handle_tick_result(elapsed_secs, result, &mut events))?;
@@ -2180,6 +2372,8 @@ where
         if matches!(control, EventControl::Continue) {
             self.refresh_online_status();
         }
+        #[cfg(feature = "idle-maintenance")]
+        self.settle_quiescence(&events);
         self.parts.supervisor.heartbeat();
         Ok(events)
     }
@@ -2276,6 +2470,11 @@ where
     ) -> Result<StepEvents, RouterAppError> {
         if !self.initialized {
             return Err(RouterAppError::NotInitialized);
+        }
+        // Only a joined step that ends idle sets it again.
+        #[cfg(feature = "idle-maintenance")]
+        {
+            self.idle.last_step_idle = false;
         }
         if self.pending_factory_reset.is_some() {
             Ok(StepEvents::default())
@@ -2414,6 +2613,36 @@ where
 
     pub const fn factory_reset_pending(&self) -> bool {
         self.core.factory_reset_pending()
+    }
+
+    /// Work counters for idle-cost measurements ([`MaintenanceCounters`]).
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn maintenance_counters(&self) -> MaintenanceCounters {
+        self.core.maintenance_counters()
+    }
+
+    /// The composition root changed the stack outside `step` (a host
+    /// request, a provisioned key, a send): the next step runs the
+    /// maintenance (`idle-maintenance`; see
+    /// [`RouterPolicy::idle_maintenance_ms`]).
+    #[cfg(feature = "idle-maintenance")]
+    pub fn note_activity(&mut self) {
+        self.core.note_activity();
+    }
+
+    /// Bound the following receive windows to `limit_us` (`None`: the
+    /// policy's slice only), e.g. by a host link's next deadline
+    /// (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {
+        self.core.idle.wait_limit_us = limit_us;
+    }
+
+    /// The last step was an idle one: it only received, nothing arrived,
+    /// and the maintenance did not run (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn last_step_idle(&self) -> bool {
+        self.core.idle.last_step_idle
     }
 
     pub async fn complete_pending_factory_reset_and_recommission(
@@ -2558,6 +2787,36 @@ where
 
     pub const fn factory_reset_pending(&self) -> bool {
         self.core.factory_reset_pending()
+    }
+
+    /// Work counters for idle-cost measurements ([`MaintenanceCounters`]).
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn maintenance_counters(&self) -> MaintenanceCounters {
+        self.core.maintenance_counters()
+    }
+
+    /// The composition root changed the stack outside `step` (a host
+    /// request, a provisioned key, a send): the next step runs the
+    /// maintenance (`idle-maintenance`; see
+    /// [`RouterPolicy::idle_maintenance_ms`]).
+    #[cfg(feature = "idle-maintenance")]
+    pub fn note_activity(&mut self) {
+        self.core.note_activity();
+    }
+
+    /// Bound the following receive windows to `limit_us` (`None`: the
+    /// policy's slice only), e.g. by a host link's next deadline
+    /// (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {
+        self.core.idle.wait_limit_us = limit_us;
+    }
+
+    /// The last step was an idle one: it only received, nothing arrived,
+    /// and the maintenance did not run (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn last_step_idle(&self) -> bool {
+        self.core.idle.last_step_idle
     }
 
     pub async fn complete_pending_factory_reset_and_recommission(
@@ -2727,6 +2986,36 @@ where
 
     pub const fn factory_reset_pending(&self) -> bool {
         self.core.factory_reset_pending()
+    }
+
+    /// Work counters for idle-cost measurements ([`MaintenanceCounters`]).
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn maintenance_counters(&self) -> MaintenanceCounters {
+        self.core.maintenance_counters()
+    }
+
+    /// The composition root changed the stack outside `step` (a host
+    /// request, a provisioned key, a send): the next step runs the
+    /// maintenance (`idle-maintenance`; see
+    /// [`RouterPolicy::idle_maintenance_ms`]).
+    #[cfg(feature = "idle-maintenance")]
+    pub fn note_activity(&mut self) {
+        self.core.note_activity();
+    }
+
+    /// Bound the following receive windows to `limit_us` (`None`: the
+    /// policy's slice only), e.g. by a host link's next deadline
+    /// (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {
+        self.core.idle.wait_limit_us = limit_us;
+    }
+
+    /// The last step was an idle one: it only received, nothing arrived,
+    /// and the maintenance did not run (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn last_step_idle(&self) -> bool {
+        self.core.idle.last_step_idle
     }
 
     pub async fn complete_pending_factory_reset_and_recommission(
@@ -3036,6 +3325,36 @@ where
         self.coordinator.factory_reset_pending()
     }
 
+    /// Work counters for idle-cost measurements ([`MaintenanceCounters`]).
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn maintenance_counters(&self) -> MaintenanceCounters {
+        self.coordinator.core.maintenance_counters()
+    }
+
+    /// The composition root changed the stack outside `step` (a host
+    /// request, a provisioned key, a send): the next step runs the
+    /// maintenance (`idle-maintenance`; see
+    /// [`RouterPolicy::idle_maintenance_ms`]).
+    #[cfg(feature = "idle-maintenance")]
+    pub fn note_activity(&mut self) {
+        self.coordinator.core.note_activity();
+    }
+
+    /// Bound the following receive windows to `limit_us` (`None`: the
+    /// policy's slice only), e.g. by a host link's next deadline
+    /// (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {
+        self.coordinator.core.idle.wait_limit_us = limit_us;
+    }
+
+    /// The last step was an idle one: it only received, nothing arrived,
+    /// and the maintenance did not run (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn last_step_idle(&self) -> bool {
+        self.coordinator.core.idle.last_step_idle
+    }
+
     pub async fn complete_pending_factory_reset_and_recommission(
         &mut self,
     ) -> Result<(), RouterAppError> {
@@ -3085,20 +3404,35 @@ where
     }
 
     pub async fn step_deferred_factory_reset(&mut self) -> Result<StepEvents, RouterAppError> {
-        // A failed TC/replay restore can leave the NWK coordinator running.
-        // Retry the barrier before the core is allowed to receive or tick;
-        // checking only after core.step() exposes a partially restored table.
-        self.ensure_trust_center_initialized().await?;
-        // Finish a failed revocation before another indication can replace
-        // its pending replay tombstone.
-        self.service_trust_center_replay_retirements()?;
-        self.complete_pending_security_indication_durability()
-            .await?;
+        // An idle core step (`idle-maintenance`): the last complete step left
+        // the Trust Center with nothing to finish (quiescence includes it),
+        // so neither its barriers before the step nor its follow-up after it
+        // have work unless the step saw activity.
+        #[cfg(feature = "idle-maintenance")]
+        let idle = self.coordinator.core.idle_step_ahead();
+        #[cfg(not(feature = "idle-maintenance"))]
+        let idle = false;
+        if !idle {
+            // A failed TC/replay restore can leave the NWK coordinator
+            // running. Retry the barrier before the core is allowed to
+            // receive or tick; checking only after core.step() exposes a
+            // partially restored table.
+            self.ensure_trust_center_initialized().await?;
+            // Finish a failed revocation before another indication can
+            // replace its pending replay tombstone.
+            self.service_trust_center_replay_retirements()?;
+            self.complete_pending_security_indication_durability()
+                .await?;
+        }
         let events = self
             .coordinator
             .core
             .step_deferred_factory_reset_mode::<true>()
             .await?;
+        #[cfg(feature = "idle-maintenance")]
+        if self.coordinator.core.idle.last_step_idle {
+            return Ok(events);
+        }
         if !self.coordinator.factory_reset_pending() {
             self.ensure_trust_center_initialized().await?;
             self.handle_security_events(&events).await?;
@@ -3109,6 +3443,15 @@ where
             self.service_trust_center_replay_retirements()?;
             self.service_network_key_rotation(false)?;
             self.stage_pending_trust_center_child_removal()?;
+            // The Trust Center's own timed work keeps the core out of idle
+            // steps, as the stack's does.
+            #[cfg(feature = "idle-maintenance")]
+            if self.trust_center.has_timed_work()
+                || self.pending_local_child_departure_completion.is_some()
+                || self.coordinator.node().device().has_timed_work()
+            {
+                self.coordinator.core.idle.quiescent = false;
+            }
         }
         Ok(events)
     }
@@ -3566,6 +3909,36 @@ where
         self.core.factory_reset_pending()
     }
 
+    /// Work counters for idle-cost measurements ([`MaintenanceCounters`]).
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn maintenance_counters(&self) -> MaintenanceCounters {
+        self.core.maintenance_counters()
+    }
+
+    /// The composition root changed the stack outside `step` (a host
+    /// request, a provisioned key, a send): the next step runs the
+    /// maintenance (`idle-maintenance`; see
+    /// [`RouterPolicy::idle_maintenance_ms`]).
+    #[cfg(feature = "idle-maintenance")]
+    pub fn note_activity(&mut self) {
+        self.core.note_activity();
+    }
+
+    /// Bound the following receive windows to `limit_us` (`None`: the
+    /// policy's slice only), e.g. by a host link's next deadline
+    /// (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {
+        self.core.idle.wait_limit_us = limit_us;
+    }
+
+    /// The last step was an idle one: it only received, nothing arrived,
+    /// and the maintenance did not run (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn last_step_idle(&self) -> bool {
+        self.core.idle.last_step_idle
+    }
+
     pub async fn complete_pending_factory_reset_and_recommission(
         &mut self,
     ) -> Result<(), RouterAppError> {
@@ -3775,6 +4148,36 @@ where
 
     pub const fn factory_reset_pending(&self) -> bool {
         self.core.factory_reset_pending()
+    }
+
+    /// Work counters for idle-cost measurements ([`MaintenanceCounters`]).
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn maintenance_counters(&self) -> MaintenanceCounters {
+        self.core.maintenance_counters()
+    }
+
+    /// The composition root changed the stack outside `step` (a host
+    /// request, a provisioned key, a send): the next step runs the
+    /// maintenance (`idle-maintenance`; see
+    /// [`RouterPolicy::idle_maintenance_ms`]).
+    #[cfg(feature = "idle-maintenance")]
+    pub fn note_activity(&mut self) {
+        self.core.note_activity();
+    }
+
+    /// Bound the following receive windows to `limit_us` (`None`: the
+    /// policy's slice only), e.g. by a host link's next deadline
+    /// (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {
+        self.core.idle.wait_limit_us = limit_us;
+    }
+
+    /// The last step was an idle one: it only received, nothing arrived,
+    /// and the maintenance did not run (`idle-maintenance`).
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn last_step_idle(&self) -> bool {
+        self.core.idle.last_step_idle
     }
 
     pub async fn complete_pending_factory_reset_and_recommission(

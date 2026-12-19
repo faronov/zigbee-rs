@@ -183,6 +183,11 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
     /// fresh reserved NWK counter. This method has no store and cannot reserve
     /// counters itself. Refreshing a reservation does not release a pending
     /// receive-side activation; its snapshot and replay commit remain required.
+    ///
+    /// With `host-wake`, [`host_wake::signal`](crate::host_wake::signal)
+    /// ends the data-indication wait between the two parent batches early,
+    /// as `MacError::NoData`, on a MAC whose wait may be dropped
+    /// ([`MacDriver::data_indication_wait_cancel_safe`]).
     pub async fn receive_timeout(
         &mut self,
         timeout_us: u32,
@@ -192,14 +197,18 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         // and it self-gates on `parent_mode_active`. A relay/end device is a
         // compile-time no-op here, so no parent future is instantiated.
         R::run_role_parent_servicing(self).await;
-        let result = self
-            .bdb
-            .zdo_mut()
-            .aps_mut()
-            .nwk_mut()
-            .mac_mut()
-            .mcps_data_indication_timeout(timeout_us)
-            .await;
+        let mac = self.bdb.zdo_mut().aps_mut().nwk_mut().mac_mut();
+        // An NCP's host link ends the idle wait between the two parent
+        // batches early (`host_wake`): only this data-indication wait, never
+        // a MAC procedure window, and only where dropping it is safe.
+        #[cfg(feature = "host-wake")]
+        let result = {
+            let wake = mac.data_indication_wait_cancel_safe();
+            let wait = mac.mcps_data_indication_timeout(timeout_us);
+            crate::host_wake::UntilSignalled::new(wait, wake).await
+        };
+        #[cfg(not(feature = "host-wake"))]
+        let result = mac.mcps_data_indication_timeout(timeout_us).await;
         R::run_role_parent_servicing(self).await;
         result
     }

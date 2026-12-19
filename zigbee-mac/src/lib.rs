@@ -457,6 +457,20 @@ pub trait MacDriver: PlatformServices {
         None
     }
 
+    /// Whether a pending [`Self::mcps_data_indication_timeout`] future may be
+    /// dropped before it completes with nothing lost and no MAC timing cut:
+    /// it then only waits for a frame (an Imm-Ack is the radio's own; no
+    /// software ACK or other transmission is in progress inside it), a frame
+    /// already received stays queued for the next call, and the radio keeps
+    /// receiving.
+    ///
+    /// The stack ends an idle receive wait early this way when its owner
+    /// asks (an NCP's host link, `zigbee-runtime` `host-wake`); a backend
+    /// that answers `false` (the default) always runs its window to the end.
+    fn data_indication_wait_cancel_safe(&self) -> bool {
+        false
+    }
+
     // ── Capability queries ──────────────────────────────────
 
     /// Returns the hardware capabilities of this MAC backend.

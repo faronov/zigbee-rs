@@ -29,6 +29,13 @@
 //!
 //! With RTS/CTS the same paths apply; hardware flow control only pauses a
 //! frame, the ring never has to absorb a stall.
+//!
+//! * **Receive notification.** The receive channel's GDMA "successful EOF"
+//!   interrupt (a descriptor closed at UART idle: a burst from the host has
+//!   landed) calls [`crate::set_rx_notify`]'s function. The handler only
+//!   clears that flag; the stream's own polling of the stop flags is
+//!   unchanged. During a flash stall with interrupts masked it runs once
+//!   they are unmasked.
 
 use esp_hal::Blocking;
 use esp_hal::dma::DmaChannelFor;
@@ -165,6 +172,7 @@ impl UartDmaStream {
         let tx_buf = DmaTxBuf::new(&mut memory.tx_descriptors, &mut memory.tx)
             .map_err(|_| UartStreamError::Dma)?;
         let rx = rx.read(rx_buf).map_err(|_| UartStreamError::Dma)?;
+        listen_rx_eof(usize::from(dma_channel));
         Ok(Self {
             rx: Some(rx),
             tx: Tx::Idle(tx, tx_buf),
@@ -325,8 +333,53 @@ impl UartDmaStream {
             let transfer = self.rx.take().expect("checked above");
             let (rx, buf) = transfer.cancel();
             self.rx = rx.read(buf).ok();
+            listen_rx_eof(self.dma_channel);
         }
     }
+}
+
+/// Enable the receive channel's "successful EOF" interrupt and bind its
+/// handler ([`crate::set_rx_notify`]). The stream drives the channel in
+/// blocking mode, so esp-hal binds no handler of its own to it. Called
+/// again after every (re)start, which may clear the channel's state.
+fn listen_rx_eof(channel: usize) {
+    use esp_hal::interrupt;
+    use esp_hal::peripherals::Interrupt;
+    let (irq, handler) = match channel {
+        0 => (Interrupt::DMA_IN_CH0, dma_in_ch0),
+        1 => (Interrupt::DMA_IN_CH1, dma_in_ch1),
+        _ => (Interrupt::DMA_IN_CH2, dma_in_ch2),
+    };
+    let int = esp_hal::peripherals::DMA::regs().in_int_ch(channel);
+    int.clr().write(|w| w.in_suc_eof().clear_bit_by_one());
+    int.ena().modify(|_, w| w.in_suc_eof().set_bit());
+    // SAFETY: the interrupt belongs to this stream's receive channel, which
+    // nothing else drives; the handler only clears a flag and notifies.
+    unsafe { interrupt::bind_interrupt(irq, handler.handler()) };
+    let _ = interrupt::enable(irq, handler.priority());
+}
+
+fn rx_eof(channel: usize) {
+    esp_hal::peripherals::DMA::regs()
+        .in_int_ch(channel)
+        .clr()
+        .write(|w| w.in_suc_eof().clear_bit_by_one());
+    crate::notify_rx();
+}
+
+#[esp_hal::handler(priority = esp_hal::interrupt::Priority::Priority1)]
+fn dma_in_ch0() {
+    rx_eof(0);
+}
+
+#[esp_hal::handler(priority = esp_hal::interrupt::Priority::Priority1)]
+fn dma_in_ch1() {
+    rx_eof(1);
+}
+
+#[esp_hal::handler(priority = esp_hal::interrupt::Priority::Priority1)]
+fn dma_in_ch2() {
+    rx_eof(2);
 }
 
 /// The UART has shifted out every byte: empty TX FIFO and an idle

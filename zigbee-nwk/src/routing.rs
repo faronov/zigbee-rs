@@ -526,6 +526,12 @@ impl Concentrator {
         }
     }
 
+    /// An MTORR is due at the next routing pass regardless of the minimum
+    /// interval (startup, host request).
+    pub const fn immediate_pending(&self) -> bool {
+        self.immediate.is_some()
+    }
+
     pub fn tick(&mut self, elapsed_secs: u16) {
         if self.config.is_some() {
             self.since_last_secs = self.since_last_secs.saturating_add(elapsed_secs);
@@ -720,6 +726,10 @@ impl Concentrator {
     }
 
     pub fn reset_stats(&mut self) {}
+
+    pub const fn immediate_pending(&self) -> bool {
+        false
+    }
 
     pub fn tick(&mut self, _elapsed_secs: u16) {}
 

@@ -219,6 +219,11 @@ of the sleep floor between attempts is a hardware gate.
 Routers are always-on. `RelayRouterApp`, `ParentRouterApp`,
 `DistributedRouterApp`, `CoordinatorApp`, and `TrustCenterCoordinatorApp` run
 bounded receive/tick slices but do not use sleepy end-device parent polling.
+With `router-app`'s `idle-maintenance` feature and a nonzero
+`RouterPolicy::idle_maintenance_ms` (the coordinator NCPs: 250 ms), an idle
+node runs its tick once per interval instead of after every receive window
+(see `apps/ncp-coordinator/README.md`, "Idle cost"); every other product keeps
+`0`, a tick after every window.
 `AlwaysOnEndDeviceApp` (the nRF52840 router product) is an rx-on-when-idle
 end device and does not sleep either.
 

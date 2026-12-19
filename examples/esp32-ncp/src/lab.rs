@@ -251,3 +251,58 @@ pub use stall_imp::stall;
 #[cfg(not(feature = "uart-stall-lab"))]
 #[inline(always)]
 pub fn stall(_now_us: u64) {}
+
+/// `cpu-lab` (never in shipped images): every 5 s, the share of time the
+/// executor was busy (not waiting for an interrupt: the NCP loop, its
+/// interrupt handlers and the radio's timer polls) and the loop passes per
+/// second, as a LOG endpoint record (`cpu: busy 12.3% idle 87.7%, 48
+/// passes/s`). Called at the top of every pass.
+#[cfg(feature = "cpu-lab")]
+mod cpu_imp {
+    use core::sync::atomic::AtomicU32;
+    use core::sync::atomic::Ordering::Relaxed;
+
+    use portable_atomic::AtomicU64;
+
+    const WINDOW_US: u64 = 5_000_000;
+
+    pub fn cpu(now_us: u64) {
+        static START_US: AtomicU64 = AtomicU64::new(0);
+        static START_IDLE: AtomicU32 = AtomicU32::new(0);
+        static PASSES: AtomicU32 = AtomicU32::new(0);
+        let passes = PASSES.fetch_add(1, Relaxed) + 1;
+        let start = START_US.load(Relaxed);
+        let idle = esp32_zigbee_devkit_product::executor::idle_us();
+        if start == 0 {
+            START_US.store(now_us, Relaxed);
+            START_IDLE.store(idle, Relaxed);
+            PASSES.store(0, Relaxed);
+            return;
+        }
+        let elapsed = now_us.saturating_sub(start);
+        if elapsed < WINDOW_US {
+            return;
+        }
+        let idle_us = u64::from(idle.wrapping_sub(START_IDLE.load(Relaxed))).min(elapsed);
+        let idle_permille = idle_us * 1000 / elapsed;
+        let busy_permille = 1000 - idle_permille;
+        log::info!(
+            "cpu: busy {}.{}% idle {}.{}%, {} passes/s",
+            busy_permille / 10,
+            busy_permille % 10,
+            idle_permille / 10,
+            idle_permille % 10,
+            u64::from(passes) * 1_000_000 / elapsed
+        );
+        START_US.store(now_us, Relaxed);
+        START_IDLE.store(idle, Relaxed);
+        PASSES.store(0, Relaxed);
+    }
+}
+
+#[cfg(feature = "cpu-lab")]
+pub use cpu_imp::cpu;
+
+#[cfg(not(feature = "cpu-lab"))]
+#[inline(always)]
+pub fn cpu(_now_us: u64) {}

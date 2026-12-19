@@ -260,4 +260,9 @@ fn usj_interrupt() {
             drain_out_fifo(producer);
         }
     });
+    // An OUT packet arrived (in the ring now, or held in the FIFO while the
+    // ring is full): the reader has bytes to take.
+    if status.serial_out_recv_pkt().bit_is_set() {
+        crate::notify_rx();
+    }
 }

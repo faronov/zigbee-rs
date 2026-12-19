@@ -83,6 +83,7 @@ static POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 10,
     join_retry_max_ms: 100,
     secure_rejoin_failure_limit: 2,
+    idle_maintenance_ms: 250,
 };
 
 // ── Host side ───────────────────────────────────────────────────────
