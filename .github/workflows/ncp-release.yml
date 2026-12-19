@@ -27,7 +27,8 @@ name: NCP release
 # EFR32MG24 build ID is the image hash, filled in by tools/efr32-gbl).
 #
 # Dry run (`workflow_dispatch`, and pull requests that touch this workflow,
-# tools/ncp-release, docs/releases or the NCP versions): every image is
+# tools/ncp-release and what it reads, docs/releases, the NCP versions or the
+# images' layout and stack checks): every image is
 # built, checked and described, and the release directory and notes are
 # uploaded as the `ncp-release-dry-run` artifact; nothing is published or
 # deployed, and the signing is only rehearsed on a copy with a throwaway key
@@ -56,6 +57,11 @@ on:
     push:
         tags: ['ncp-v*']
     workflow_dispatch:
+    # The release tooling and what it reads, the NCP versions (Cargo.toml and
+    # Cargo.lock of every NCP version source), the images' layout and stack
+    # checks; the images themselves are built by ci.yml on every pull request
+    # that changes them (docs/book/src/reference/ci.md;
+    # tools/test_ci_changes.py checks this list).
     pull_request:
         paths:
             - .github/workflows/ncp-release.yml
@@ -63,11 +69,30 @@ on:
             - keys/**
             - docs/releases/**
             - examples/esp32-ncp/Cargo.toml
+            - examples/esp32-ncp/Cargo.lock
+            - examples/esp32s31-ncp/Cargo.toml
+            - examples/esp32s31-ncp/Cargo.lock
             - examples/cc26x2-ncp/Cargo.toml
+            - examples/cc26x2-ncp/Cargo.lock
             - examples/efr32mg24-ncp/Cargo.toml
+            - examples/efr32mg24-ncp/Cargo.lock
+            - examples/efr32mg24-router/Cargo.lock
             - products/efr32mg24/Cargo.toml
+            - products/efr32mg24/Cargo.lock
             - products/cc26x2-ncp/Cargo.toml
             - examples/nrf52840-ncp/Cargo.toml
+            - examples/nrf52840-ncp/Cargo.lock
+            - zigbee-zrhp/src/lib.rs
+            - products/esp32-zigbee-ncp/partitions/**
+            - products/esp32-zigbee-devkit/partitions/**
+            - bootloaders/keys/own-ec-p256.xy.hex
+            - examples/efr32mg24-ncp/tools/**
+            - examples/cc26x2-router/tools/**
+            - examples/nrf52840-ncp/tools/**
+            - tools/esp32-ncp-stack-gate.py
+            - tools/mac-footprint.py
+            - tools/*-ncp-stack-gate.args
+            - tools/efr32-gbl/**
 
 permissions:
     contents: read

@@ -10,12 +10,13 @@ on:
 permissions:
   contents: read
 
-# Supersede stale runs for the same PR/branch, but give every main/master
-# push its own group so each commit is fully checked. Pages deployment is
-# serialized separately on the deploy-site job.
+# A new push to a pull request cancels its run in progress; every other run
+# (master/main pushes, workflow_dispatch) is a group of its own, never
+# cancelled nor replaced while pending (docs/book/src/reference/ci.md).
+# Pages deployment is serialized separately on the deploy-site job.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,25 +29,36 @@ env:
   IMGTOOL_VERSION: 2.4.0
 
 jobs:
-  check:
-    name: Check
+  # Which jobs a pull request needs (tools/ci-changes.py,
+  # docs/book/src/reference/ci.md): the files it changes against each job's
+  # inputs, derived from this workflow and the Cargo manifests; a skipped
+  # job passes. Any other event (a push to master, workflow_dispatch) runs
+  # every job; a path no job claims runs every job too.
+  changes:
+    name: Changed paths (the jobs this run needs)
     runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.select.outputs.run }}
+      standalone_host: ${{ steps.select.outputs.standalone_host }}
     steps:
+      # The pull request's merge commit and its base (HEAD^1).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: x86_64-unknown-linux-gnu-workspace-${{ env.RUST_TOOLCHAIN }}-all-targets-${{ hashFiles('Cargo.lock') }}
-      - run: cargo check --workspace --all-targets --locked
-      - run: cargo check -p zigbee-mac --features mock --locked
+          fetch-depth: 2
+      - id: select
+        env:
+          EVENT: ${{ github.event_name }}
+        run: python3 tools/ci-changes.py ci --event "$EVENT" >>"$GITHUB_OUTPUT"
 
-  test:
-    name: Test
+  # Every pull request: the documentation and the Python/JavaScript tools'
+  # tests (no Rust toolchain), so none of them depends on a path rule.
+  repo-checks:
+    name: Docs, Python and JavaScript tools, CI job selection
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Test the CI job selection (tools/ci-changes.py)
+        run: python3 -m unittest discover -s tools -p 'test_ci_changes.py' -v
       - name: Test ESP application image preflight
         run: python3 -m unittest discover -s products/esp32-zigbee-devkit/partitions -p 'test_esp_app_image.py' -v
       - name: Test fail-closed Pages firmware publication
@@ -99,6 +111,30 @@ jobs:
       # ZRHP golden vectors must match their generator (spec 14.1).
       - name: Check ZRHP vectors are up to date
         run: python3 docs/book/src/advanced/host-protocol-vectors/generate.py --check
+
+  check:
+    name: Check
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'check')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: x86_64-unknown-linux-gnu-workspace-${{ env.RUST_TOOLCHAIN }}-all-targets-${{ hashFiles('Cargo.lock') }}
+      - run: cargo check --workspace --all-targets --locked
+      - run: cargo check -p zigbee-mac --features mock --locked
+
+  test:
+    name: Test
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'test')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -195,6 +231,8 @@ jobs:
   # builds exactly the selected crate's graph.
   feature-graphs:
     name: Stack crates without features and as a sleepy end device
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'feature-graphs')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -228,506 +266,18 @@ jobs:
           cargo clippy -p zigbee-bdb --all-targets --no-default-features \
             --features sleepy-end-device,finding-binding-target --locked -- -D warnings
 
+  # The crates outside the root workspace on the host, one entry per crate
+  # and feature set (.github/standalone-host.toml): on a pull request only
+  # the entries whose crate it changes (tools/ci-changes.py).
   standalone-host:
     name: Host ${{ matrix.name }}
+    needs: changes
+    if: needs.changes.outputs.standalone_host != '[]'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: LP-EM-CC2340R5 board
-            manifest: boards/lp-em-cc2340r5/Cargo.toml
-            workspace: boards/lp-em-cc2340r5
-            features: ""
-          - name: CC2340 sensor product
-            manifest: products/cc2340-sensor/Cargo.toml
-            workspace: products/cc2340-sensor
-            features: ""
-          - name: CC2340 sensor product (mains roles)
-            manifest: products/cc2340-sensor/Cargo.toml
-            workspace: products/cc2340-sensor
-            features: roles
-          - name: CC2340R5 HAL
-            manifest: cc2340r5-hal/Cargo.toml
-            workspace: cc2340r5-hal
-            features: ""
-          # Workspace member; its optional firmware-writer and compact
-          # SHA-256 paths are not covered by the plain workspace test run.
-          - name: CC2340R5 loader shell
-            manifest: bootloaders/cc2340r5-boot/Cargo.toml
-            workspace: bootloaders/cc2340r5-boot
-            features: ""
-          # Ed25519 does not fit the 16 KiB loader: that feature must fail
-          # the build (checked in the CC2340 firmware job).
-          - name: CC2340R5 loader shell (swap-move)
-            manifest: bootloaders/cc2340r5-boot/Cargo.toml
-            workspace: bootloaders/cc2340r5-boot
-            features: swap-move
-          # Workspace member; the power-cut simulator and the compact
-          # SHA-256 path are feature-gated.
-          - name: Bootloader core (power-cut simulation)
-            manifest: bootloaders/core/Cargo.toml
-            workspace: .
-            features: sim,compact-sha256
-          - name: Bootloader core (Ed25519, swap-move)
-            manifest: bootloaders/core/Cargo.toml
-            workspace: .
-            features: sim,compact-sha256,ed25519,swap-move
-          - name: MCUboot image firmware writer
-            manifest: mcuboot-image/Cargo.toml
-            workspace: .
-            features: firmware-writer,compact-sha256
-          - name: MCUboot image (Ed25519, swap-move)
-            manifest: mcuboot-image/Cargo.toml
-            workspace: .
-            features: firmware-writer,compact-sha256,ed25519,swap-move
-          - name: ESP32-C6 sensor product
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32c6,sed,roles
-          - name: ESP32-H2 sensor product
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32h2,sed,roles
-          - name: ESP32-H2 router product (Green Power proxy)
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32h2,roles,green-power
-          - name: ESP32-C6 router product (Green Power proxy)
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32c6,roles,green-power
-          - name: ESP32-C6 light-sleep product
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32c6,light-sleep,sed
-          - name: ESP32-H2 light-sleep product
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32h2,light-sleep,sed
-          # Signed MCUboot envelopes over OTA (boot/app-verify.conf keys).
-          - name: ESP32-C6 sensor product (signed OTA)
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32c6,sed,roles,signed-ota
-          - name: ESP32-H2 sensor product (signed OTA)
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32h2,sed,roles,signed-ota
-          # WS2812 status LED: shared indicator, product palette, RMT timing.
-          - name: ESP32-H2 router product (status LED)
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32h2,roles,status-led
-          # GP Combo light: On/Off Light profile, LED composition, sink.
-          - name: ESP32-H2 router product (GP Combo light)
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32h2,roles,combo-light
-          - name: ESP32 devkit board (status LED RMT timing)
-            manifest: boards/esp32-zigbee-devkit/Cargo.toml
-            workspace: boards/esp32-zigbee-devkit
-            features: esp32h2,status-led
-          - name: ESP serial stream (USJ/UART transports)
-            manifest: esp-serial-stream/Cargo.toml
-            workspace: esp-serial-stream
-            features: ""
-          - name: ESP serial stream (ESP32-S31 USJ)
-            manifest: esp-serial-stream/Cargo.toml
-            workspace: esp-serial-stream
-            features: esp32s31
-          - name: ESP Thread Border Router H2 board
-            manifest: boards/esp-thread-br-h2/Cargo.toml
-            workspace: boards/esp-thread-br-h2
-            features: ""
-          - name: ESP Thread Border Router H2 board (RTS/CTS)
-            manifest: boards/esp-thread-br-h2/Cargo.toml
-            workspace: boards/esp-thread-br-h2
-            features: rtscts-reserved-lines
-          - name: SONOFF ZBBridge-PR2 H2 board (RTS/CTS on GPIO11/12)
-            manifest: boards/esp-thread-br-h2/Cargo.toml
-            workspace: boards/esp-thread-br-h2
-            features: zbbridge-pr2
-          - name: ESP32-H2 NCP product (USB-Serial-JTAG)
-            manifest: products/esp32-zigbee-ncp/Cargo.toml
-            workspace: products/esp32-zigbee-ncp
-            features: esp32h2,transport-usj
-          - name: ESP32-H2 NCP product (Thread BR UART RTS/CTS, 2 MB)
-            manifest: products/esp32-zigbee-ncp/Cargo.toml
-            workspace: products/esp32-zigbee-ncp
-            features: esp32h2,transport-uart,thread-br-h2,rtscts-reserved-lines,flash-2mb
-          - name: ESP32-H2 NCP product (Thread BR UART fallback, no flow control)
-            manifest: products/esp32-zigbee-ncp/Cargo.toml
-            workspace: products/esp32-zigbee-ncp
-            features: esp32h2,transport-uart,thread-br-h2
-          - name: ESP32-H2 NCP product (ZBBridge-PR2 UART RTS/CTS, 2 MB)
-            manifest: products/esp32-zigbee-ncp/Cargo.toml
-            workspace: products/esp32-zigbee-ncp
-            features: esp32h2,transport-uart,zbbridge-pr2,flash-2mb
-          # PTA follower: the fail-closed OS adapter and state machine
-          # (`pta::os_adapter`, `pta::Follower`) are host-tested here.
-          - name: ESP32-H2 NCP product (Thread BR, PTA)
-            manifest: products/esp32-zigbee-ncp/Cargo.toml
-            workspace: products/esp32-zigbee-ncp
-            features: esp32h2,transport-uart,thread-br-h2,rtscts-reserved-lines,pta
-          - name: ESP32-C6 NCP product (USB-Serial-JTAG)
-            manifest: products/esp32-zigbee-ncp/Cargo.toml
-            workspace: products/esp32-zigbee-ncp
-            features: esp32c6,transport-usj
-          # ESP32-S31 NCP: identity, TX power table, S31 running-image MMU
-          # decoder against the NCP layout, flash verdict from a known size.
-          - name: ESP32-S31 NCP product (USB-Serial-JTAG)
-            manifest: products/esp32-zigbee-ncp/Cargo.toml
-            workspace: products/esp32-zigbee-ncp
-            features: esp32s31,transport-usj
-          # ESP32-C5 (esp-hal 1.1 / esp-radio 0.18 train; no light sleep).
-          - name: ESP32-C5 sensor product
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32c5,sed,roles
-          - name: ESP32-C5 router product (Green Power proxy, status LED)
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32c5,roles,green-power,status-led
-          - name: ESP32 devkit board (ESP32-C5 status LED)
-            manifest: boards/esp32-zigbee-devkit/Cargo.toml
-            workspace: boards/esp32-zigbee-devkit
-            features: esp32c5,status-led
-          # ESP32-S31 (esp-hal 1.2 / esp-radio 1.0 train; no light sleep).
-          - name: ESP32-S31 sensor product
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32s31,sed,roles
-          - name: ESP32-S31 router product (Green Power proxy, status LED)
-            manifest: products/esp32-zigbee-devkit/Cargo.toml
-            workspace: products/esp32-zigbee-devkit
-            features: esp32s31,roles,green-power,status-led
-          - name: ESP32 devkit board (ESP32-S31 status LED)
-            manifest: boards/esp32-zigbee-devkit/Cargo.toml
-            workspace: boards/esp32-zigbee-devkit
-            features: esp32s31,status-led
-          - name: nRF52840 always-on End Device product
-            manifest: products/nrf52840-router/Cargo.toml
-            workspace: products/nrf52840-router
-            features: ""
-          - name: nRF52840 router product (Green Power proxy)
-            manifest: products/nrf52840-router/Cargo.toml
-            workspace: products/nrf52840-router
-            features: green-power
-          - name: nRF52840 router product (AT2401C FEM policy)
-            manifest: products/nrf52840-router/Cargo.toml
-            workspace: products/nrf52840-router
-            features: fem-at2401c
-          # ZRHP NCP product: layout, NV opening policy, transport policy,
-          # TX power, fatal record and reset reasons per board variant.
-          - name: nRF52840 NCP product (DK, VCOM UART)
-            manifest: products/nrf52840-ncp/Cargo.toml
-            workspace: products/nrf52840-ncp
-            features: dk,transport-uart
-          - name: nRF52840 NCP product (DK, USB, AT2401C)
-            manifest: products/nrf52840-ncp/Cargo.toml
-            workspace: products/nrf52840-ncp
-            features: dk,transport-usb,fem-at2401c
-          - name: nRF52840 NCP product (PCA10059)
-            manifest: products/nrf52840-ncp/Cargo.toml
-            workspace: products/nrf52840-ncp
-            features: pca10059,transport-usb
-          - name: nRF52840 NCP product (MDK dongle)
-            manifest: products/nrf52840-ncp/Cargo.toml
-            workspace: products/nrf52840-ncp
-            features: mdk-dongle,transport-usb
-          - name: nRF52840 NCP product (MDK dongle, Open Bootloader)
-            manifest: products/nrf52840-ncp/Cargo.toml
-            workspace: products/nrf52840-ncp
-            features: mdk-dongle-open,transport-usb
-          - name: nRF52840 NCP product (ProMicro)
-            manifest: products/nrf52840-ncp/Cargo.toml
-            workspace: products/nrf52840-ncp
-            features: promicro,transport-usb
-          - name: EFR32MG21 board
-            manifest: boards/efr32mg21-devkit/Cargo.toml
-            workspace: boards/efr32mg21-devkit
-            features: ""
-          - name: EFR32MG21 sensor product
-            manifest: products/efr32mg21-sensor/Cargo.toml
-            workspace: products/efr32mg21-sensor
-            features: ""
-          - name: EFR32MG21 sensor product (sleepy policy)
-            manifest: products/efr32mg21-sensor/Cargo.toml
-            workspace: products/efr32mg21-sensor
-            features: sed
-          - name: EFR32MG21 sensor product (router Green Power proxy)
-            manifest: products/efr32mg21-sensor/Cargo.toml
-            workspace: products/efr32mg21-sensor
-            features: green-power
-          - name: EFR32MG22 board
-            manifest: boards/efr32mg22-devkit/Cargo.toml
-            workspace: boards/efr32mg22-devkit
-            features: ""
-          - name: Home Assistant Connect ZBT-1 board
-            manifest: boards/ha-connect-zbt1/Cargo.toml
-            workspace: boards/ha-connect-zbt1
-            features: ""
-          - name: EFR32MG22 sensor product
-            manifest: products/efr32mg22-sensor/Cargo.toml
-            workspace: products/efr32mg22-sensor
-            features: ""
-          - name: EFR32MG22 sensor product (sleepy policy)
-            manifest: products/efr32mg22-sensor/Cargo.toml
-            workspace: products/efr32mg22-sensor
-            features: sed
-          - name: EFR32MG22 sensor product (loader-linked sleepy OTA)
-            manifest: products/efr32mg22-sensor/Cargo.toml
-            workspace: products/efr32mg22-sensor
-            features: sed,zrs-boot
-          - name: EFR32MG22 Green Power Device product
-            manifest: products/efr32mg22-gpd/Cargo.toml
-            workspace: products/efr32mg22-gpd
-            features: ""
-          - name: EFR32MG22 Green Power Device product (bidirectional)
-            manifest: products/efr32mg22-gpd/Cargo.toml
-            workspace: products/efr32mg22-gpd
-            features: bidirectional
-          - name: Home Assistant Connect ZBT-1 product
-            manifest: products/ha-connect-zbt1/Cargo.toml
-            workspace: products/ha-connect-zbt1
-            features: ""
-          - name: Home Assistant Connect ZBT-1 product (sleepy policy)
-            manifest: products/ha-connect-zbt1/Cargo.toml
-            workspace: products/ha-connect-zbt1
-            features: sed
-          - name: Home Assistant Connect ZBT-1 product (loader-linked router)
-            manifest: products/ha-connect-zbt1/Cargo.toml
-            workspace: products/ha-connect-zbt1
-            features: zrs-boot
-          - name: Home Assistant Connect ZBT-1 product (Green Power proxy)
-            manifest: products/ha-connect-zbt1/Cargo.toml
-            workspace: products/ha-connect-zbt1
-            features: green-power
-          - name: PHY6222 sensor product
-            manifest: products/phy62x2-evk/Cargo.toml
-            workspace: products/phy62x2-evk
-            features: ""
-          - name: PHY6252 sensor product
-            manifest: products/phy62x2-evk/Cargo.toml
-            workspace: products/phy62x2-evk
-            features: phy6252
-          - name: PB-03F-Kit product
-            manifest: products/pb03f-kit/Cargo.toml
-            workspace: products/pb03f-kit
-            features: ""
-          - name: PB-03F-Kit product (mains roles)
-            manifest: products/pb03f-kit/Cargo.toml
-            workspace: products/pb03f-kit
-            features: roles
-          - name: PHY6222 sensor product (mains roles)
-            manifest: products/phy62x2-evk/Cargo.toml
-            workspace: products/phy62x2-evk
-            features: phy6222,roles
-          - name: PHY6252 sensor product (mains roles)
-            manifest: products/phy62x2-evk/Cargo.toml
-            workspace: products/phy62x2-evk
-            features: phy6252,roles
-          # The EFR32MG1 HAL currently has host clippy findings
-          # (manual is_multiple_of, Result<_, ()>); test it until they are
-          # fixed, then drop `clippy: false`.
-          - name: EFR32MG1 HAL
-            manifest: efr32mg1-hal/Cargo.toml
-            workspace: efr32mg1-hal
-            features: ""
-            clippy: false
-          - name: EFR32MG1 TRADFRI board
-            manifest: boards/efr32mg1-tradfri/Cargo.toml
-            workspace: boards/efr32mg1-tradfri
-            features: ""
-          - name: EFR32MG1 TRADFRI product
-            manifest: products/efr32mg1-tradfri/Cargo.toml
-            workspace: products/efr32mg1-tradfri
-            features: ""
-          - name: EFR32MG1 TRADFRI product (mains roles)
-            manifest: products/efr32mg1-tradfri/Cargo.toml
-            workspace: products/efr32mg1-tradfri
-            features: roles
-          - name: EFR32 Series 2 HAL (MG21)
-            manifest: efr32s2-hal/Cargo.toml
-            workspace: efr32s2-hal
-            features: "efr32mg21"
-          - name: EFR32 Series 2 HAL (MG22)
-            manifest: efr32s2-hal/Cargo.toml
-            workspace: efr32s2-hal
-            features: "efr32mg22"
-          # Router images: interrupt-driven Imm-Ack with the HAL-owned
-          # Frame Pending table (radio::isr_ack host tests).
-          - name: EFR32 Series 2 HAL (MG21, ISR Imm-Ack)
-            manifest: efr32s2-hal/Cargo.toml
-            workspace: efr32s2-hal
-            features: "efr32mg21,isr-ack"
-          - name: EFR32 Series 2 HAL (MG22, ISR Imm-Ack)
-            manifest: efr32s2-hal/Cargo.toml
-            workspace: efr32s2-hal
-            features: "efr32mg22,isr-ack"
-          # EFR32MG24: SYSRTC time base, xG24 HFXO/CMU/GPIO/USART maps, the
-          # USART0 host rings, the SE mailbox TRNG framing, the xG24 radio
-          # tables captured on the BRD4187A (20 dBm PA) and the EK2703A
-          # (10 dBm PA) at 39 MHz, RAIL's per-channel words (exact against
-          # the 39 MHz silicon) for the 38.4 MHz PHY (`hfxo-38m4hz`), and the
-          # explicit `Unsupported` radio of an xG24 build naming no crystal.
-          - name: EFR32 Series 2 HAL (MG24 10 dBm, 39 MHz, host UART)
-            manifest: efr32s2-hal/Cargo.toml
-            workspace: efr32s2-hal
-            features: "efr32mg24-pa10,hfxo-39mhz,usart0-host"
-          - name: EFR32 Series 2 HAL (MG24 20 dBm, ISR Imm-Ack)
-            manifest: efr32s2-hal/Cargo.toml
-            workspace: efr32s2-hal
-            features: "efr32mg24-pa20,isr-ack"
-          - name: EFR32 Series 2 HAL (MG24 20 dBm, 39 MHz)
-            manifest: efr32s2-hal/Cargo.toml
-            workspace: efr32s2-hal
-            features: "efr32mg24-pa20,hfxo-39mhz"
-          - name: EFR32 Series 2 HAL (MG24 20 dBm, 38.4 MHz, host UART)
-            manifest: efr32s2-hal/Cargo.toml
-            workspace: efr32s2-hal
-            features: "efr32mg24-pa20,hfxo-38m4hz,usart0-host"
-          - name: EFR32 Series 2 HAL (MG24 10 dBm, 39 MHz, ISR Imm-Ack)
-            manifest: efr32s2-hal/Cargo.toml
-            workspace: efr32s2-hal
-            features: "efr32mg24-pa10,hfxo-39mhz,isr-ack"
-          - name: BRD4187 (xG24 20 dBm) board on a WSTK
-            manifest: boards/efr32mg24-brd4187/Cargo.toml
-            workspace: boards/efr32mg24-brd4187
-            features: "host-uart"
-          - name: xG24 Explorer Kit EK2703A (10 dBm) board
-            manifest: boards/efr32mg24-ek2703a/Cargo.toml
-            workspace: boards/efr32mg24-ek2703a
-            features: "host-uart"
-          - name: RF-BM-MG24B1 board
-            manifest: boards/rf-bm-mg24b1/Cargo.toml
-            workspace: boards/rf-bm-mg24b1
-            features: "host-uart"
-          - name: SONOFF Dongle-M board
-            manifest: boards/sonoff-dongle-m/Cargo.toml
-            workspace: boards/sonoff-dongle-m
-            features: "host-uart"
-          - name: EFR32MG24 product (RF-BM-MG24B1, NCP)
-            manifest: products/efr32mg24/Cargo.toml
-            workspace: products/efr32mg24
-            features: "rf-bm-mg24b1,ncp"
-          - name: EFR32MG24 product (Dongle-M, NCP)
-            manifest: products/efr32mg24/Cargo.toml
-            workspace: products/efr32mg24
-            features: "sonoff-dongle-m,ncp"
-          - name: EFR32MG24 product (Dongle-M, Router)
-            manifest: products/efr32mg24/Cargo.toml
-            workspace: products/efr32mg24
-            features: "sonoff-dongle-m,router"
-          - name: EFR32MG24 product (RF-BM-MG24B1, Router)
-            manifest: products/efr32mg24/Cargo.toml
-            workspace: products/efr32mg24
-            features: "rf-bm-mg24b1,router"
-          - name: EFR32MG24 product (BRD4187 on a WSTK, Router)
-            manifest: products/efr32mg24/Cargo.toml
-            workspace: products/efr32mg24
-            features: "wstk-brd4187,router"
-          - name: EFR32MG24 product (BRD4187 on a WSTK, NCP)
-            manifest: products/efr32mg24/Cargo.toml
-            workspace: products/efr32mg24
-            features: "wstk-brd4187,ncp"
-          - name: EFR32MG24 product (EK2703A, Router)
-            manifest: products/efr32mg24/Cargo.toml
-            workspace: products/efr32mg24
-            features: "ek2703a,router"
-          # CC26x2/CC13x2: CCFG builder, identity decode, RF core command
-          # layouts, PA tables and override lists, flash/UART/RTC logic.
-          - name: CC26x2 HAL (CC2652P)
-            manifest: cc26x2-hal/Cargo.toml
-            workspace: cc26x2-hal
-            features: "cc2652p"
-          - name: CC26x2 HAL (CC2652P7)
-            manifest: cc26x2-hal/Cargo.toml
-            workspace: cc26x2-hal
-            features: "cc2652p7"
-          - name: CC26x2 HAL (CC2652R)
-            manifest: cc26x2-hal/Cargo.toml
-            workspace: cc26x2-hal
-            features: "cc2652r"
-          - name: CC26x2 dongle board (ZBDongle-P)
-            manifest: boards/cc26x2-dongle/Cargo.toml
-            workspace: boards/cc26x2-dongle
-            features: "zbdongle-p"
-          - name: CC26x2 dongle board (CC2652P7)
-            manifest: boards/cc26x2-dongle/Cargo.toml
-            workspace: boards/cc26x2-dongle
-            features: "cc2652p7-dongle"
-          - name: CC26x2 dongle board (RF-BM-2652P4I gateway radio)
-            manifest: boards/cc26x2-dongle/Cargo.toml
-            workspace: boards/cc26x2-dongle
-            features: "rf-bm-2652p4i"
-          - name: CC26x2 dongle product (ZBDongle-P)
-            manifest: products/cc26x2-dongle/Cargo.toml
-            workspace: products/cc26x2-dongle
-            features: "zbdongle-p"
-          - name: CC26x2 dongle product (CC2652P7)
-            manifest: products/cc26x2-dongle/Cargo.toml
-            workspace: products/cc26x2-dongle
-            features: "cc2652p7-dongle"
-          - name: CC26x2 dongle product (ZBDongle-P, Green Power)
-            manifest: products/cc26x2-dongle/Cargo.toml
-            workspace: products/cc26x2-dongle
-            features: "zbdongle-p,green-power"
-          - name: CC26x2 NCP product (CC2652P7)
-            manifest: products/cc26x2-ncp/Cargo.toml
-            workspace: products/cc26x2-ncp
-            features: "cc2652p7-dongle"
-          - name: CC26x2 NCP product (RF-BM-2652P4I, HMG-01 Plus / UZG-01)
-            manifest: products/cc26x2-ncp/Cargo.toml
-            workspace: products/cc26x2-ncp
-            features: "rf-bm-2652p4i"
-          # Chip-independent logic (word flash, MAC address/confirm mapping);
-          # the chip feature only builds for the target.
-          - name: STM32WB HAL
-            manifest: stm32wb-hal/Cargo.toml
-            workspace: stm32wb-hal
-            features: ""
-          - name: STM32WB5MM-DK router product
-            manifest: products/stm32wb5mm-dk-router/Cargo.toml
-            workspace: products/stm32wb5mm-dk-router
-            features: ""
-          - name: STM32WB5MM-DK router product (Green Power proxy)
-            manifest: products/stm32wb5mm-dk-router/Cargo.toml
-            workspace: products/stm32wb5mm-dk-router
-            features: green-power
-          # Sensor endpoints (EP2/EP3 Analog Input, temperature, occupancy)
-          # and the EP4 sound-level endpoint compile independently.
-          - name: STM32WB5MM-DK router product (sensors, sound)
-            manifest: products/stm32wb5mm-dk-router/Cargo.toml
-            workspace: products/stm32wb5mm-dk-router
-            features: "sensors,sound"
-          - name: STM32WB5MM-DK router product (sensors)
-            manifest: products/stm32wb5mm-dk-router/Cargo.toml
-            workspace: products/stm32wb5mm-dk-router
-            features: sensors
-          - name: STM32WB5MM-DK router product (sound)
-            manifest: products/stm32wb5mm-dk-router/Cargo.toml
-            workspace: products/stm32wb5mm-dk-router
-            features: sound
-          # Shared STM32WB router kit (layout, SFSA guard, button policy)
-          # and the two P-NUCLEO-WB55 products built on it.
-          - name: STM32WB router kit
-            manifest: products/stm32wb-router/Cargo.toml
-            workspace: products/stm32wb-router
-            features: ""
-          - name: STM32WB router kit (Green Power proxy)
-            manifest: products/stm32wb-router/Cargo.toml
-            workspace: products/stm32wb-router
-            features: green-power
-          - name: Nucleo-WB55 router product
-            manifest: products/nucleo-wb55-router/Cargo.toml
-            workspace: products/nucleo-wb55-router
-            features: ""
-          - name: WB55 USB dongle router product
-            manifest: products/wb55-dongle-router/Cargo.toml
-            workspace: products/wb55-dongle-router
-            features: ""
+        include: ${{ fromJSON(needs.changes.outputs.standalone_host) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb
@@ -759,6 +309,8 @@ jobs:
 
   clippy:
     name: Clippy
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'clippy')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -806,6 +358,8 @@ jobs:
 
   fmt:
     name: Format
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'fmt')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -917,6 +471,8 @@ jobs:
   # (ESP32-H2, riscv32imac) and on small Cortex-M parts.
   zrhp-no-std:
     name: ZRHP no_std (${{ matrix.target }})
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'zrhp-no-std')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -937,6 +493,8 @@ jobs:
 
   doc:
     name: Doc
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'doc')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -959,6 +517,8 @@ jobs:
 
   build-nrf52840:
     name: Build nRF52840 sensor (${{ matrix.variant }})
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-nrf52840')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -1058,6 +618,8 @@ jobs:
 
   build-nrf52840-always-on-end-device:
     name: Build nRF52840 always-on End Device
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-nrf52840-always-on-end-device')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1172,6 +734,8 @@ jobs:
 
   build-nrf52833:
     name: Build nRF52833 sensor (${{ matrix.variant }})
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-nrf52833')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -1271,6 +835,8 @@ jobs:
 
   build-nrf52-roles:
     name: Build nRF52833 End Device and Router, nRF52840 Router
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-nrf52-roles')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1412,6 +978,8 @@ jobs:
   # host-tested in the workspace (tools/radio-lab-protocol).
   build-nrf52840-radio-lab:
     name: Build nRF52840 dongle radio lab (sniffer + TX)
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-nrf52840-radio-lab')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1465,6 +1033,8 @@ jobs:
   # checked below).
   build-esp32s31-radio-lab:
     name: Build ESP32-S31 radio lab
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-esp32s31-radio-lab')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1511,6 +1081,8 @@ jobs:
   # only internal-RAM data (object-code check).
   check-esp-idf-radio:
     name: Check ESP-IDF radio backend (riscv32imafc)
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'check-esp-idf-radio')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1536,6 +1108,8 @@ jobs:
 
   build-nrf52840-uf2:
     name: Build nRF52840 sensor UF2 (${{ matrix.board }})
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-nrf52840-uf2')
     # Pinned: setup-python has no pinned CPython builds for ubuntu-26.04 yet.
     runs-on: ubuntu-24.04
     strategy:
@@ -1720,6 +1294,8 @@ jobs:
   # last passing nightly until the upstream HAL release catches up.
   build-esp32c6:
     name: Build ESP32-C6 sensor
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-esp32c6')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1866,6 +1442,8 @@ jobs:
 
   build-esp32h2:
     name: Build ESP32-H2 sensor
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-esp32h2')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -2065,6 +1643,8 @@ jobs:
 
   build-esp32-ncp:
     name: Build ESP32 ZRHP NCP (${{ matrix.name }})
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-esp32-ncp')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -2174,6 +1754,8 @@ jobs:
   # results are in docs/book/src/platform-guides/esp32.md.
   build-esp32s31-ncp:
     name: Build ESP32 ZRHP NCP (s31-usj)
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-esp32s31-ncp')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -2249,6 +1831,8 @@ jobs:
   # C6/H2 one (vendor/esp-radio-0.18/LOCAL-PATCHES.md, checked below).
   build-esp32c5:
     name: Build ESP32-C5 sensor and router
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-esp32c5')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -2355,6 +1939,8 @@ jobs:
   # hardware yet.
   build-esp32s31:
     name: Build ESP32-S31 sensor and router
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-esp32s31')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -2469,6 +2055,8 @@ jobs:
 
   build-esp-light-sleep:
     name: Build ${{ matrix.chip }} retained light sleep
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-esp-light-sleep')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -2539,6 +2127,8 @@ jobs:
 
   build-bl702:
     name: Build BL702 sensor
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-bl702')
     # Pinned: setup-python has no pinned CPython builds for ubuntu-26.04 yet.
     runs-on: ubuntu-24.04
     steps:
@@ -2758,6 +2348,8 @@ jobs:
   # ── CC2340 (TI, ARM Cortex-M0+) ────────────────────────────
   build-cc2340:
     name: Build CC2340 sensor
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-cc2340')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -2948,6 +2540,8 @@ jobs:
 
   build-phy6222:
     name: Build PHY6222/PHY6252 sensor
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-phy6222')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -3050,6 +2644,8 @@ jobs:
   # ── Ai-Thinker PB-03F-Kit (PHY6252, ROM-boot image) ──────────
   build-pb03f:
     name: Build PB-03F-Kit (PHY6252)
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-pb03f')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -3144,6 +2740,8 @@ jobs:
   # ── EFR32MG1P (Silicon Labs, ARM Cortex-M4F) ─────────────────
   build-efr32mg1:
     name: Build EFR32MG1 sensor
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-efr32mg1')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -3227,6 +2825,8 @@ jobs:
 
   build-efr32mg21:
     name: Build EFR32MG21 sensor, End Device and Router
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-efr32mg21')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -3300,6 +2900,8 @@ jobs:
 
   build-ha-connect-zbt1:
     name: Build Home Assistant Connect ZBT-1 role images and MG21 lab gates
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-ha-connect-zbt1')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -3403,6 +3005,8 @@ jobs:
 
   build-cc26x2-dongle:
     name: Build CC26x2 dongle router and lab images (CC2652P, CC2652P7)
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-cc26x2-dongle')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -3489,6 +3093,8 @@ jobs:
 
   build-cc26x2-ncp:
     name: Build CC2652P7 ZRHP NCP (compact capacity)
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-cc26x2-ncp')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -3565,6 +3171,8 @@ jobs:
   # device joined and a 2 h soak); the USB images have not run.
   build-nrf52840-ncp:
     name: Build nRF52840 ZRHP NCP (DK, PCA10059, MDK dongle UF2 and Open Bootloader, ProMicro)
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-nrf52840-ncp')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -3668,6 +3276,8 @@ jobs:
   # at 115 200 baud) against hubctl; the RF-BM-MG24B1 NCP image has not run.
   build-efr32mg24:
     name: Build EFR32MG24 ZRHP NCP, Router and device zoo (RF-BM-MG24B1, Dongle-M, BRD4187, EK2703A)
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-efr32mg24')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -3845,6 +3455,8 @@ jobs:
 
   build-efr32mg22:
     name: Build EFR32MG22 sensor and End Device, Series 2 lab gates
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-efr32mg22')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -4008,6 +3620,8 @@ jobs:
   # Gecko Bootloader, which the layout reserves.
   build-efr32s2-boot:
     name: Build EFR32 Series 2 zigbee-rs loader
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-efr32s2-boot')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -4066,6 +3680,8 @@ jobs:
   # only when every original firmware dependency passes; otherwise install is disabled.
   build-stm32wb:
     name: Build STM32WB5MM-DK router
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-stm32wb')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -4158,6 +3774,8 @@ jobs:
   # flash-resident FUS sequencer that services the dongle's coprocessor.
   build-nucleo-wb55:
     name: Build P-NUCLEO-WB55 routers
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build-nucleo-wb55')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -4255,16 +3873,24 @@ jobs:
 
   # The Pages site (book, release web flasher, CI sensor flasher) through
   # site.yml: deployed on master/main pushes, built as a preview artifact
-  # (`github-pages`) everywhere else.
+  # (`github-pages`) everywhere else. On a pull request it runs when its
+  # inputs change (the book, the flasher, their tools); a skipped check job
+  # does not hold the preview back (a push to master runs every job).
   deploy-site:
     name: Deploy Site
-    needs: [check, test, clippy, fmt, doc, build-esp32c6, build-esp32h2, build-bl702]
+    needs: [changes, check, test, clippy, fmt, doc, build-esp32c6, build-esp32h2, build-bl702]
     if: >-
       ${{
-        !cancelled() &&
-        needs.check.result == 'success' && needs.test.result == 'success' &&
-        needs.clippy.result == 'success' && needs.fmt.result == 'success' &&
-        needs.doc.result == 'success'
+        !cancelled() && contains(fromJSON(needs.changes.outputs.run), 'deploy-site') &&
+        contains(fromJSON('["success", "skipped"]'), needs.check.result) &&
+        contains(fromJSON('["success", "skipped"]'), needs.test.result) &&
+        contains(fromJSON('["success", "skipped"]'), needs.clippy.result) &&
+        contains(fromJSON('["success", "skipped"]'), needs.fmt.result) &&
+        contains(fromJSON('["success", "skipped"]'), needs.doc.result) &&
+        (github.event_name == 'pull_request' || (
+          needs.check.result == 'success' && needs.test.result == 'success' &&
+          needs.clippy.result == 'success' && needs.fmt.result == 'success' &&
+          needs.doc.result == 'success'))
       }}
     permissions:
       contents: read
@@ -4279,3 +3905,25 @@ jobs:
       esp32h2_result: ${{ needs.build-esp32h2.result }}
       bl702_result: ${{ needs.build-bl702.result }}
       deploy: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') }}
+
+  # master runs every job: a failure there opens (or comments on) the issue
+  # "main is failing: CI" with the failed jobs, and the next green run closes
+  # it (tools/ci-main-report.sh). Pull requests skip the jobs their changes
+  # do not reach, so master is where such a failure shows.
+  main-report:
+    name: Report master's result (an issue while it fails)
+    needs: [changes, repo-checks, check, test, feature-graphs, standalone-host, clippy, fmt, zrhp-no-std, doc, build-nrf52840, build-nrf52840-always-on-end-device, build-nrf52833, build-nrf52-roles, build-nrf52840-radio-lab, build-esp32s31-radio-lab, check-esp-idf-radio, build-nrf52840-uf2, build-esp32c6, build-esp32h2, build-esp32-ncp, build-esp32s31-ncp, build-esp32c5, build-esp32s31, build-esp-light-sleep, build-bl702, build-cc2340, build-phy6222, build-pb03f, build-efr32mg1, build-efr32mg21, build-ha-connect-zbt1, build-cc26x2-dongle, build-cc26x2-ncp, build-nrf52840-ncp, build-efr32mg24, build-efr32mg22, build-efr32s2-boot, build-stm32wb, build-nucleo-wb55, deploy-site]
+    if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: tools/ci-main-report.sh
+          sparse-checkout-cone-mode: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: tools/ci-main-report.sh

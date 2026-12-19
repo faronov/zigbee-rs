@@ -1,0 +1,734 @@
+# The `standalone-host` matrix of ci.yml: host tests and clippy of the
+# crates outside the root workspace (and feature sets the workspace run does
+# not cover), one entry per crate and feature set.
+#
+# tools/ci-changes.py reads this file: on a pull request the matrix is the
+# entries whose crate (its path dependencies, the files it reads) the pull
+# request changes; on master every entry (docs/book/src/reference/ci.md).
+#
+#   name       the check's name ("Host <name>"; also the cache key: unique)
+#   manifest   the crate's Cargo.toml
+#   workspace  the directory of its Cargo.lock (rust-cache)
+#   features   --no-default-features --features <features>; "" = defaults
+#   clippy     false: tests only (optional)
+
+[[include]]
+name = "LP-EM-CC2340R5 board"
+manifest = "boards/lp-em-cc2340r5/Cargo.toml"
+workspace = "boards/lp-em-cc2340r5"
+features = ""
+
+[[include]]
+name = "CC2340 sensor product"
+manifest = "products/cc2340-sensor/Cargo.toml"
+workspace = "products/cc2340-sensor"
+features = ""
+
+[[include]]
+name = "CC2340 sensor product (mains roles)"
+manifest = "products/cc2340-sensor/Cargo.toml"
+workspace = "products/cc2340-sensor"
+features = "roles"
+
+[[include]]
+name = "CC2340R5 HAL"
+manifest = "cc2340r5-hal/Cargo.toml"
+workspace = "cc2340r5-hal"
+features = ""
+
+# Workspace member; its optional firmware-writer and compact
+# SHA-256 paths are not covered by the plain workspace test run.
+[[include]]
+name = "CC2340R5 loader shell"
+manifest = "bootloaders/cc2340r5-boot/Cargo.toml"
+workspace = "bootloaders/cc2340r5-boot"
+features = ""
+
+# Ed25519 does not fit the 16 KiB loader: that feature must fail
+# the build (checked in the CC2340 firmware job).
+[[include]]
+name = "CC2340R5 loader shell (swap-move)"
+manifest = "bootloaders/cc2340r5-boot/Cargo.toml"
+workspace = "bootloaders/cc2340r5-boot"
+features = "swap-move"
+
+# Workspace member; the power-cut simulator and the compact
+# SHA-256 path are feature-gated.
+[[include]]
+name = "Bootloader core (power-cut simulation)"
+manifest = "bootloaders/core/Cargo.toml"
+workspace = "."
+features = "sim,compact-sha256"
+
+[[include]]
+name = "Bootloader core (Ed25519, swap-move)"
+manifest = "bootloaders/core/Cargo.toml"
+workspace = "."
+features = "sim,compact-sha256,ed25519,swap-move"
+
+[[include]]
+name = "MCUboot image firmware writer"
+manifest = "mcuboot-image/Cargo.toml"
+workspace = "."
+features = "firmware-writer,compact-sha256"
+
+[[include]]
+name = "MCUboot image (Ed25519, swap-move)"
+manifest = "mcuboot-image/Cargo.toml"
+workspace = "."
+features = "firmware-writer,compact-sha256,ed25519,swap-move"
+
+[[include]]
+name = "ESP32-C6 sensor product"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32c6,sed,roles"
+
+[[include]]
+name = "ESP32-H2 sensor product"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32h2,sed,roles"
+
+[[include]]
+name = "ESP32-H2 router product (Green Power proxy)"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32h2,roles,green-power"
+
+[[include]]
+name = "ESP32-C6 router product (Green Power proxy)"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32c6,roles,green-power"
+
+[[include]]
+name = "ESP32-C6 light-sleep product"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32c6,light-sleep,sed"
+
+[[include]]
+name = "ESP32-H2 light-sleep product"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32h2,light-sleep,sed"
+
+# Signed MCUboot envelopes over OTA (boot/app-verify.conf keys).
+[[include]]
+name = "ESP32-C6 sensor product (signed OTA)"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32c6,sed,roles,signed-ota"
+
+[[include]]
+name = "ESP32-H2 sensor product (signed OTA)"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32h2,sed,roles,signed-ota"
+
+# WS2812 status LED: shared indicator, product palette, RMT timing.
+[[include]]
+name = "ESP32-H2 router product (status LED)"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32h2,roles,status-led"
+
+# GP Combo light: On/Off Light profile, LED composition, sink.
+[[include]]
+name = "ESP32-H2 router product (GP Combo light)"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32h2,roles,combo-light"
+
+[[include]]
+name = "ESP32 devkit board (status LED RMT timing)"
+manifest = "boards/esp32-zigbee-devkit/Cargo.toml"
+workspace = "boards/esp32-zigbee-devkit"
+features = "esp32h2,status-led"
+
+[[include]]
+name = "ESP serial stream (USJ/UART transports)"
+manifest = "esp-serial-stream/Cargo.toml"
+workspace = "esp-serial-stream"
+features = ""
+
+[[include]]
+name = "ESP serial stream (ESP32-S31 USJ)"
+manifest = "esp-serial-stream/Cargo.toml"
+workspace = "esp-serial-stream"
+features = "esp32s31"
+
+[[include]]
+name = "ESP Thread Border Router H2 board"
+manifest = "boards/esp-thread-br-h2/Cargo.toml"
+workspace = "boards/esp-thread-br-h2"
+features = ""
+
+[[include]]
+name = "ESP Thread Border Router H2 board (RTS/CTS)"
+manifest = "boards/esp-thread-br-h2/Cargo.toml"
+workspace = "boards/esp-thread-br-h2"
+features = "rtscts-reserved-lines"
+
+[[include]]
+name = "SONOFF ZBBridge-PR2 H2 board (RTS/CTS on GPIO11/12)"
+manifest = "boards/esp-thread-br-h2/Cargo.toml"
+workspace = "boards/esp-thread-br-h2"
+features = "zbbridge-pr2"
+
+[[include]]
+name = "ESP32-H2 NCP product (USB-Serial-JTAG)"
+manifest = "products/esp32-zigbee-ncp/Cargo.toml"
+workspace = "products/esp32-zigbee-ncp"
+features = "esp32h2,transport-usj"
+
+[[include]]
+name = "ESP32-H2 NCP product (Thread BR UART RTS/CTS, 2 MB)"
+manifest = "products/esp32-zigbee-ncp/Cargo.toml"
+workspace = "products/esp32-zigbee-ncp"
+features = "esp32h2,transport-uart,thread-br-h2,rtscts-reserved-lines,flash-2mb"
+
+[[include]]
+name = "ESP32-H2 NCP product (Thread BR UART fallback, no flow control)"
+manifest = "products/esp32-zigbee-ncp/Cargo.toml"
+workspace = "products/esp32-zigbee-ncp"
+features = "esp32h2,transport-uart,thread-br-h2"
+
+[[include]]
+name = "ESP32-H2 NCP product (ZBBridge-PR2 UART RTS/CTS, 2 MB)"
+manifest = "products/esp32-zigbee-ncp/Cargo.toml"
+workspace = "products/esp32-zigbee-ncp"
+features = "esp32h2,transport-uart,zbbridge-pr2,flash-2mb"
+
+# PTA follower: the fail-closed OS adapter and state machine
+# (`pta::os_adapter`, `pta::Follower`) are host-tested here.
+[[include]]
+name = "ESP32-H2 NCP product (Thread BR, PTA)"
+manifest = "products/esp32-zigbee-ncp/Cargo.toml"
+workspace = "products/esp32-zigbee-ncp"
+features = "esp32h2,transport-uart,thread-br-h2,rtscts-reserved-lines,pta"
+
+[[include]]
+name = "ESP32-C6 NCP product (USB-Serial-JTAG)"
+manifest = "products/esp32-zigbee-ncp/Cargo.toml"
+workspace = "products/esp32-zigbee-ncp"
+features = "esp32c6,transport-usj"
+
+# ESP32-S31 NCP: identity, TX power table, S31 running-image MMU
+# decoder against the NCP layout, flash verdict from a known size.
+[[include]]
+name = "ESP32-S31 NCP product (USB-Serial-JTAG)"
+manifest = "products/esp32-zigbee-ncp/Cargo.toml"
+workspace = "products/esp32-zigbee-ncp"
+features = "esp32s31,transport-usj"
+
+# ESP32-C5 (esp-hal 1.1 / esp-radio 0.18 train; no light sleep).
+[[include]]
+name = "ESP32-C5 sensor product"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32c5,sed,roles"
+
+[[include]]
+name = "ESP32-C5 router product (Green Power proxy, status LED)"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32c5,roles,green-power,status-led"
+
+[[include]]
+name = "ESP32 devkit board (ESP32-C5 status LED)"
+manifest = "boards/esp32-zigbee-devkit/Cargo.toml"
+workspace = "boards/esp32-zigbee-devkit"
+features = "esp32c5,status-led"
+
+# ESP32-S31 (esp-hal 1.2 / esp-radio 1.0 train; no light sleep).
+[[include]]
+name = "ESP32-S31 sensor product"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32s31,sed,roles"
+
+[[include]]
+name = "ESP32-S31 router product (Green Power proxy, status LED)"
+manifest = "products/esp32-zigbee-devkit/Cargo.toml"
+workspace = "products/esp32-zigbee-devkit"
+features = "esp32s31,roles,green-power,status-led"
+
+[[include]]
+name = "ESP32 devkit board (ESP32-S31 status LED)"
+manifest = "boards/esp32-zigbee-devkit/Cargo.toml"
+workspace = "boards/esp32-zigbee-devkit"
+features = "esp32s31,status-led"
+
+[[include]]
+name = "nRF52840 always-on End Device product"
+manifest = "products/nrf52840-router/Cargo.toml"
+workspace = "products/nrf52840-router"
+features = ""
+
+[[include]]
+name = "nRF52840 router product (Green Power proxy)"
+manifest = "products/nrf52840-router/Cargo.toml"
+workspace = "products/nrf52840-router"
+features = "green-power"
+
+[[include]]
+name = "nRF52840 router product (AT2401C FEM policy)"
+manifest = "products/nrf52840-router/Cargo.toml"
+workspace = "products/nrf52840-router"
+features = "fem-at2401c"
+
+# ZRHP NCP product: layout, NV opening policy, transport policy,
+# TX power, fatal record and reset reasons per board variant.
+[[include]]
+name = "nRF52840 NCP product (DK, VCOM UART)"
+manifest = "products/nrf52840-ncp/Cargo.toml"
+workspace = "products/nrf52840-ncp"
+features = "dk,transport-uart"
+
+[[include]]
+name = "nRF52840 NCP product (DK, USB, AT2401C)"
+manifest = "products/nrf52840-ncp/Cargo.toml"
+workspace = "products/nrf52840-ncp"
+features = "dk,transport-usb,fem-at2401c"
+
+[[include]]
+name = "nRF52840 NCP product (PCA10059)"
+manifest = "products/nrf52840-ncp/Cargo.toml"
+workspace = "products/nrf52840-ncp"
+features = "pca10059,transport-usb"
+
+[[include]]
+name = "nRF52840 NCP product (MDK dongle)"
+manifest = "products/nrf52840-ncp/Cargo.toml"
+workspace = "products/nrf52840-ncp"
+features = "mdk-dongle,transport-usb"
+
+[[include]]
+name = "nRF52840 NCP product (MDK dongle, Open Bootloader)"
+manifest = "products/nrf52840-ncp/Cargo.toml"
+workspace = "products/nrf52840-ncp"
+features = "mdk-dongle-open,transport-usb"
+
+[[include]]
+name = "nRF52840 NCP product (ProMicro)"
+manifest = "products/nrf52840-ncp/Cargo.toml"
+workspace = "products/nrf52840-ncp"
+features = "promicro,transport-usb"
+
+[[include]]
+name = "EFR32MG21 board"
+manifest = "boards/efr32mg21-devkit/Cargo.toml"
+workspace = "boards/efr32mg21-devkit"
+features = ""
+
+[[include]]
+name = "EFR32MG21 sensor product"
+manifest = "products/efr32mg21-sensor/Cargo.toml"
+workspace = "products/efr32mg21-sensor"
+features = ""
+
+[[include]]
+name = "EFR32MG21 sensor product (sleepy policy)"
+manifest = "products/efr32mg21-sensor/Cargo.toml"
+workspace = "products/efr32mg21-sensor"
+features = "sed"
+
+[[include]]
+name = "EFR32MG21 sensor product (router Green Power proxy)"
+manifest = "products/efr32mg21-sensor/Cargo.toml"
+workspace = "products/efr32mg21-sensor"
+features = "green-power"
+
+[[include]]
+name = "EFR32MG22 board"
+manifest = "boards/efr32mg22-devkit/Cargo.toml"
+workspace = "boards/efr32mg22-devkit"
+features = ""
+
+[[include]]
+name = "Home Assistant Connect ZBT-1 board"
+manifest = "boards/ha-connect-zbt1/Cargo.toml"
+workspace = "boards/ha-connect-zbt1"
+features = ""
+
+[[include]]
+name = "EFR32MG22 sensor product"
+manifest = "products/efr32mg22-sensor/Cargo.toml"
+workspace = "products/efr32mg22-sensor"
+features = ""
+
+[[include]]
+name = "EFR32MG22 sensor product (sleepy policy)"
+manifest = "products/efr32mg22-sensor/Cargo.toml"
+workspace = "products/efr32mg22-sensor"
+features = "sed"
+
+[[include]]
+name = "EFR32MG22 sensor product (loader-linked sleepy OTA)"
+manifest = "products/efr32mg22-sensor/Cargo.toml"
+workspace = "products/efr32mg22-sensor"
+features = "sed,zrs-boot"
+
+[[include]]
+name = "EFR32MG22 Green Power Device product"
+manifest = "products/efr32mg22-gpd/Cargo.toml"
+workspace = "products/efr32mg22-gpd"
+features = ""
+
+[[include]]
+name = "EFR32MG22 Green Power Device product (bidirectional)"
+manifest = "products/efr32mg22-gpd/Cargo.toml"
+workspace = "products/efr32mg22-gpd"
+features = "bidirectional"
+
+[[include]]
+name = "Home Assistant Connect ZBT-1 product"
+manifest = "products/ha-connect-zbt1/Cargo.toml"
+workspace = "products/ha-connect-zbt1"
+features = ""
+
+[[include]]
+name = "Home Assistant Connect ZBT-1 product (sleepy policy)"
+manifest = "products/ha-connect-zbt1/Cargo.toml"
+workspace = "products/ha-connect-zbt1"
+features = "sed"
+
+[[include]]
+name = "Home Assistant Connect ZBT-1 product (loader-linked router)"
+manifest = "products/ha-connect-zbt1/Cargo.toml"
+workspace = "products/ha-connect-zbt1"
+features = "zrs-boot"
+
+[[include]]
+name = "Home Assistant Connect ZBT-1 product (Green Power proxy)"
+manifest = "products/ha-connect-zbt1/Cargo.toml"
+workspace = "products/ha-connect-zbt1"
+features = "green-power"
+
+[[include]]
+name = "PHY6222 sensor product"
+manifest = "products/phy62x2-evk/Cargo.toml"
+workspace = "products/phy62x2-evk"
+features = ""
+
+[[include]]
+name = "PHY6252 sensor product"
+manifest = "products/phy62x2-evk/Cargo.toml"
+workspace = "products/phy62x2-evk"
+features = "phy6252"
+
+[[include]]
+name = "PB-03F-Kit product"
+manifest = "products/pb03f-kit/Cargo.toml"
+workspace = "products/pb03f-kit"
+features = ""
+
+[[include]]
+name = "PB-03F-Kit product (mains roles)"
+manifest = "products/pb03f-kit/Cargo.toml"
+workspace = "products/pb03f-kit"
+features = "roles"
+
+[[include]]
+name = "PHY6222 sensor product (mains roles)"
+manifest = "products/phy62x2-evk/Cargo.toml"
+workspace = "products/phy62x2-evk"
+features = "phy6222,roles"
+
+[[include]]
+name = "PHY6252 sensor product (mains roles)"
+manifest = "products/phy62x2-evk/Cargo.toml"
+workspace = "products/phy62x2-evk"
+features = "phy6252,roles"
+
+# The EFR32MG1 HAL currently has host clippy findings
+# (manual is_multiple_of, Result<_, ()>); test it until they are
+# fixed, then drop `clippy: false`.
+[[include]]
+name = "EFR32MG1 HAL"
+manifest = "efr32mg1-hal/Cargo.toml"
+workspace = "efr32mg1-hal"
+features = ""
+clippy = false
+
+[[include]]
+name = "EFR32MG1 TRADFRI board"
+manifest = "boards/efr32mg1-tradfri/Cargo.toml"
+workspace = "boards/efr32mg1-tradfri"
+features = ""
+
+[[include]]
+name = "EFR32MG1 TRADFRI product"
+manifest = "products/efr32mg1-tradfri/Cargo.toml"
+workspace = "products/efr32mg1-tradfri"
+features = ""
+
+[[include]]
+name = "EFR32MG1 TRADFRI product (mains roles)"
+manifest = "products/efr32mg1-tradfri/Cargo.toml"
+workspace = "products/efr32mg1-tradfri"
+features = "roles"
+
+[[include]]
+name = "EFR32 Series 2 HAL (MG21)"
+manifest = "efr32s2-hal/Cargo.toml"
+workspace = "efr32s2-hal"
+features = "efr32mg21"
+
+[[include]]
+name = "EFR32 Series 2 HAL (MG22)"
+manifest = "efr32s2-hal/Cargo.toml"
+workspace = "efr32s2-hal"
+features = "efr32mg22"
+
+# Router images: interrupt-driven Imm-Ack with the HAL-owned
+# Frame Pending table (radio::isr_ack host tests).
+[[include]]
+name = "EFR32 Series 2 HAL (MG21, ISR Imm-Ack)"
+manifest = "efr32s2-hal/Cargo.toml"
+workspace = "efr32s2-hal"
+features = "efr32mg21,isr-ack"
+
+[[include]]
+name = "EFR32 Series 2 HAL (MG22, ISR Imm-Ack)"
+manifest = "efr32s2-hal/Cargo.toml"
+workspace = "efr32s2-hal"
+features = "efr32mg22,isr-ack"
+
+# EFR32MG24: SYSRTC time base, xG24 HFXO/CMU/GPIO/USART maps, the
+# USART0 host rings, the SE mailbox TRNG framing, the xG24 radio
+# tables captured on the BRD4187A (20 dBm PA) and the EK2703A
+# (10 dBm PA) at 39 MHz, RAIL's per-channel words (exact against
+# the 39 MHz silicon) for the 38.4 MHz PHY (`hfxo-38m4hz`), and the
+# explicit `Unsupported` radio of an xG24 build naming no crystal.
+[[include]]
+name = "EFR32 Series 2 HAL (MG24 10 dBm, 39 MHz, host UART)"
+manifest = "efr32s2-hal/Cargo.toml"
+workspace = "efr32s2-hal"
+features = "efr32mg24-pa10,hfxo-39mhz,usart0-host"
+
+[[include]]
+name = "EFR32 Series 2 HAL (MG24 20 dBm, ISR Imm-Ack)"
+manifest = "efr32s2-hal/Cargo.toml"
+workspace = "efr32s2-hal"
+features = "efr32mg24-pa20,isr-ack"
+
+[[include]]
+name = "EFR32 Series 2 HAL (MG24 20 dBm, 39 MHz)"
+manifest = "efr32s2-hal/Cargo.toml"
+workspace = "efr32s2-hal"
+features = "efr32mg24-pa20,hfxo-39mhz"
+
+[[include]]
+name = "EFR32 Series 2 HAL (MG24 20 dBm, 38.4 MHz, host UART)"
+manifest = "efr32s2-hal/Cargo.toml"
+workspace = "efr32s2-hal"
+features = "efr32mg24-pa20,hfxo-38m4hz,usart0-host"
+
+[[include]]
+name = "EFR32 Series 2 HAL (MG24 10 dBm, 39 MHz, ISR Imm-Ack)"
+manifest = "efr32s2-hal/Cargo.toml"
+workspace = "efr32s2-hal"
+features = "efr32mg24-pa10,hfxo-39mhz,isr-ack"
+
+[[include]]
+name = "BRD4187 (xG24 20 dBm) board on a WSTK"
+manifest = "boards/efr32mg24-brd4187/Cargo.toml"
+workspace = "boards/efr32mg24-brd4187"
+features = "host-uart"
+
+[[include]]
+name = "xG24 Explorer Kit EK2703A (10 dBm) board"
+manifest = "boards/efr32mg24-ek2703a/Cargo.toml"
+workspace = "boards/efr32mg24-ek2703a"
+features = "host-uart"
+
+[[include]]
+name = "RF-BM-MG24B1 board"
+manifest = "boards/rf-bm-mg24b1/Cargo.toml"
+workspace = "boards/rf-bm-mg24b1"
+features = "host-uart"
+
+[[include]]
+name = "SONOFF Dongle-M board"
+manifest = "boards/sonoff-dongle-m/Cargo.toml"
+workspace = "boards/sonoff-dongle-m"
+features = "host-uart"
+
+[[include]]
+name = "EFR32MG24 product (RF-BM-MG24B1, NCP)"
+manifest = "products/efr32mg24/Cargo.toml"
+workspace = "products/efr32mg24"
+features = "rf-bm-mg24b1,ncp"
+
+[[include]]
+name = "EFR32MG24 product (Dongle-M, NCP)"
+manifest = "products/efr32mg24/Cargo.toml"
+workspace = "products/efr32mg24"
+features = "sonoff-dongle-m,ncp"
+
+[[include]]
+name = "EFR32MG24 product (Dongle-M, Router)"
+manifest = "products/efr32mg24/Cargo.toml"
+workspace = "products/efr32mg24"
+features = "sonoff-dongle-m,router"
+
+[[include]]
+name = "EFR32MG24 product (RF-BM-MG24B1, Router)"
+manifest = "products/efr32mg24/Cargo.toml"
+workspace = "products/efr32mg24"
+features = "rf-bm-mg24b1,router"
+
+[[include]]
+name = "EFR32MG24 product (BRD4187 on a WSTK, Router)"
+manifest = "products/efr32mg24/Cargo.toml"
+workspace = "products/efr32mg24"
+features = "wstk-brd4187,router"
+
+[[include]]
+name = "EFR32MG24 product (BRD4187 on a WSTK, NCP)"
+manifest = "products/efr32mg24/Cargo.toml"
+workspace = "products/efr32mg24"
+features = "wstk-brd4187,ncp"
+
+[[include]]
+name = "EFR32MG24 product (EK2703A, Router)"
+manifest = "products/efr32mg24/Cargo.toml"
+workspace = "products/efr32mg24"
+features = "ek2703a,router"
+
+# CC26x2/CC13x2: CCFG builder, identity decode, RF core command
+# layouts, PA tables and override lists, flash/UART/RTC logic.
+[[include]]
+name = "CC26x2 HAL (CC2652P)"
+manifest = "cc26x2-hal/Cargo.toml"
+workspace = "cc26x2-hal"
+features = "cc2652p"
+
+[[include]]
+name = "CC26x2 HAL (CC2652P7)"
+manifest = "cc26x2-hal/Cargo.toml"
+workspace = "cc26x2-hal"
+features = "cc2652p7"
+
+[[include]]
+name = "CC26x2 HAL (CC2652R)"
+manifest = "cc26x2-hal/Cargo.toml"
+workspace = "cc26x2-hal"
+features = "cc2652r"
+
+[[include]]
+name = "CC26x2 dongle board (ZBDongle-P)"
+manifest = "boards/cc26x2-dongle/Cargo.toml"
+workspace = "boards/cc26x2-dongle"
+features = "zbdongle-p"
+
+[[include]]
+name = "CC26x2 dongle board (CC2652P7)"
+manifest = "boards/cc26x2-dongle/Cargo.toml"
+workspace = "boards/cc26x2-dongle"
+features = "cc2652p7-dongle"
+
+[[include]]
+name = "CC26x2 dongle board (RF-BM-2652P4I gateway radio)"
+manifest = "boards/cc26x2-dongle/Cargo.toml"
+workspace = "boards/cc26x2-dongle"
+features = "rf-bm-2652p4i"
+
+[[include]]
+name = "CC26x2 dongle product (ZBDongle-P)"
+manifest = "products/cc26x2-dongle/Cargo.toml"
+workspace = "products/cc26x2-dongle"
+features = "zbdongle-p"
+
+[[include]]
+name = "CC26x2 dongle product (CC2652P7)"
+manifest = "products/cc26x2-dongle/Cargo.toml"
+workspace = "products/cc26x2-dongle"
+features = "cc2652p7-dongle"
+
+[[include]]
+name = "CC26x2 dongle product (ZBDongle-P, Green Power)"
+manifest = "products/cc26x2-dongle/Cargo.toml"
+workspace = "products/cc26x2-dongle"
+features = "zbdongle-p,green-power"
+
+[[include]]
+name = "CC26x2 NCP product (CC2652P7)"
+manifest = "products/cc26x2-ncp/Cargo.toml"
+workspace = "products/cc26x2-ncp"
+features = "cc2652p7-dongle"
+
+[[include]]
+name = "CC26x2 NCP product (RF-BM-2652P4I, HMG-01 Plus / UZG-01)"
+manifest = "products/cc26x2-ncp/Cargo.toml"
+workspace = "products/cc26x2-ncp"
+features = "rf-bm-2652p4i"
+
+# Chip-independent logic (word flash, MAC address/confirm mapping);
+# the chip feature only builds for the target.
+[[include]]
+name = "STM32WB HAL"
+manifest = "stm32wb-hal/Cargo.toml"
+workspace = "stm32wb-hal"
+features = ""
+
+[[include]]
+name = "STM32WB5MM-DK router product"
+manifest = "products/stm32wb5mm-dk-router/Cargo.toml"
+workspace = "products/stm32wb5mm-dk-router"
+features = ""
+
+[[include]]
+name = "STM32WB5MM-DK router product (Green Power proxy)"
+manifest = "products/stm32wb5mm-dk-router/Cargo.toml"
+workspace = "products/stm32wb5mm-dk-router"
+features = "green-power"
+
+# Sensor endpoints (EP2/EP3 Analog Input, temperature, occupancy)
+# and the EP4 sound-level endpoint compile independently.
+[[include]]
+name = "STM32WB5MM-DK router product (sensors, sound)"
+manifest = "products/stm32wb5mm-dk-router/Cargo.toml"
+workspace = "products/stm32wb5mm-dk-router"
+features = "sensors,sound"
+
+[[include]]
+name = "STM32WB5MM-DK router product (sensors)"
+manifest = "products/stm32wb5mm-dk-router/Cargo.toml"
+workspace = "products/stm32wb5mm-dk-router"
+features = "sensors"
+
+[[include]]
+name = "STM32WB5MM-DK router product (sound)"
+manifest = "products/stm32wb5mm-dk-router/Cargo.toml"
+workspace = "products/stm32wb5mm-dk-router"
+features = "sound"
+
+# Shared STM32WB router kit (layout, SFSA guard, button policy)
+# and the two P-NUCLEO-WB55 products built on it.
+[[include]]
+name = "STM32WB router kit"
+manifest = "products/stm32wb-router/Cargo.toml"
+workspace = "products/stm32wb-router"
+features = ""
+
+[[include]]
+name = "STM32WB router kit (Green Power proxy)"
+manifest = "products/stm32wb-router/Cargo.toml"
+workspace = "products/stm32wb-router"
+features = "green-power"
+
+[[include]]
+name = "Nucleo-WB55 router product"
+manifest = "products/nucleo-wb55-router/Cargo.toml"
+workspace = "products/nucleo-wb55-router"
+features = ""
+
+[[include]]
+name = "WB55 USB dongle router product"
+manifest = "products/wb55-dongle-router/Cargo.toml"
+workspace = "products/wb55-dongle-router"
+features = ""

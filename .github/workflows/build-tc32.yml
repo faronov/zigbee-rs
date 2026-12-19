@@ -1,60 +1,23 @@
 name: Build TLSR8258 (tc32)
 
+# Pull requests: the jobs run when the pull request changes their inputs
+# (tools/ci-changes.py tc32, docs/book/src/reference/ci.md); a path no job
+# claims runs them too. Pushes and workflow_dispatch always run them.
 on:
   push:
     branches: [master, main, develop, experiment/zephyr-app-model, experiment/r22-bdb-complete]
-    paths:
-      - "examples/telink-tlsr8258-sensor/**"
-      - "examples/telink-tlsr8258-router/**"
-      - "examples/telink-tlsr8258-ed/**"
-      - "scripts/tlsr8258.sh"
-      - "tools/check-role-symbols.sh"
-      - "tools/tlsr8258-firmware.sh"
-      - "tools/tlsr8258-stack-report.py"
-      - "tools/tlsr8258-*-stack-gate.args"
-      - "tools/test_tlsr8258_stack_tools.py"
-      - "tools/firmware-size-report.sh"
-      - "examples/telink-tlsr8258-radio/**"
-      - "tlsr8258-hal/**"
-      - "boards/tlsr8258-tb04/**"
-      - "products/tlsr8258-tb04/**"
-      - "tlsr8258-rt/**"
-      - "apps/router/**"
-      - "apps/sensor-sed/**"
-      - "apps/tlsr8258-sensor/**"
-      - "zigbee-*/**"
-      - ".github/workflows/build-tc32.yml"
   pull_request:
     branches: [master, main, develop, experiment/zephyr-app-model, experiment/r22-bdb-complete]
-    paths:
-      - "examples/telink-tlsr8258-sensor/**"
-      - "examples/telink-tlsr8258-router/**"
-      - "examples/telink-tlsr8258-ed/**"
-      - "scripts/tlsr8258.sh"
-      - "tools/check-role-symbols.sh"
-      - "tools/tlsr8258-firmware.sh"
-      - "tools/tlsr8258-stack-report.py"
-      - "tools/tlsr8258-*-stack-gate.args"
-      - "tools/test_tlsr8258_stack_tools.py"
-      - "tools/firmware-size-report.sh"
-      - "examples/telink-tlsr8258-radio/**"
-      - "tlsr8258-hal/**"
-      - "boards/tlsr8258-tb04/**"
-      - "products/tlsr8258-tb04/**"
-      - "tlsr8258-rt/**"
-      - "apps/router/**"
-      - "apps/sensor-sed/**"
-      - "apps/tlsr8258-sensor/**"
-      - "zigbee-*/**"
-      - ".github/workflows/build-tc32.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A new push to a pull request cancels its run in progress; every other run
+# is a group of its own, never cancelled nor replaced while pending.
 concurrency:
-  group: tc32-${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
+  group: tc32-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   TC32_TOOLCHAIN_TAG: tc32-1.98.1-20261003-31a272
@@ -64,8 +27,25 @@ env:
   HOST_RUST_TOOLCHAIN: 1.94.1
 
 jobs:
+  # Which jobs a pull request needs (tools/ci-changes.py tc32).
+  changes:
+    name: Changed paths (the jobs this run needs)
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.select.outputs.run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+      - id: select
+        env:
+          EVENT: ${{ github.event_name }}
+        run: python3 tools/ci-changes.py tc32 --event "$EVENT" >>"$GITHUB_OUTPUT"
+
   build:
     name: Production and lab firmware
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'build')
     runs-on: ubuntu-latest
     timeout-minutes: 75
 
@@ -333,6 +313,8 @@ jobs:
 
   quality:
     name: Formatting
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'quality')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -352,3 +334,24 @@ jobs:
           cargo "+${HOST_RUST_TOOLCHAIN}" fmt --manifest-path products/tlsr8258-tb04/Cargo.toml -- --check
           cargo "+${HOST_RUST_TOOLCHAIN}" fmt --manifest-path examples/telink-tlsr8258-sensor/Cargo.toml -- --check
           cargo "+${HOST_RUST_TOOLCHAIN}" fmt --manifest-path apps/tlsr8258-sensor/Cargo.toml -- --check
+
+  # A failure on master opens (or comments on) the issue "main is failing:
+  # Build TLSR8258 (tc32)"; the next green run closes it
+  # (tools/ci-main-report.sh).
+  main-report:
+    name: Report master's result (an issue while it fails)
+    needs: [changes, build, quality]
+    if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: tools/ci-main-report.sh
+          sparse-checkout-cone-mode: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: tools/ci-main-report.sh
