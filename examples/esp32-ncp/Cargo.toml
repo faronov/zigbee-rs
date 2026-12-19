@@ -105,6 +105,10 @@ dev-unsigned-fw = ["esp32-zigbee-ncp-product/dev-unsigned-fw"]
 pta = ["thread-br-h2", "esp32-zigbee-ncp-product/pta", "zigbee-mac/esp-extcoex"]
 # `pta_lab` binary (src/bin/pta_lab.rs).
 pta-lab = ["pta", "dep:esp-println"]
+# Lab: CPU load of the NCP loop (src/lab.rs; never in shipped images): every
+# 5 s the LOG endpoint gets the share of time the executor was busy (not
+# waiting for an interrupt) and the loop passes per second.
+cpu-lab = ["esp32-zigbee-devkit-product/idle-accounting"]
 # Lab: boot markers, panic/stage/transport records across resets and a
 # boot watchdog on UART0 (src/lab.rs; never in shipped images).
 boot-trace = []

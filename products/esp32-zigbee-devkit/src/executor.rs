@@ -81,13 +81,29 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     run(future, &SIGNAL, |signal| {
         critical_section::with(|_| {
             if signal.should_idle() {
+                #[cfg(feature = "idle-accounting")]
+                let started = embassy_time::Instant::now();
                 // esp-hal masks mstatus.MIE, not individual interrupt sources.
                 // RISC-V WFI resumes for a pending enabled source even with MIE
                 // clear, closing the check/idle race; the ISR runs on CS exit.
                 unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+                #[cfg(feature = "idle-accounting")]
+                IDLE_US.fetch_add(started.elapsed().as_micros() as u32, Ordering::Relaxed);
             }
         });
     })
+}
+
+/// Microseconds the executor spent waiting for an interrupt (`wfi`), since
+/// boot, wrapping (`idle-accounting`, lab images only). The interrupt
+/// handlers that end each wait count as busy.
+#[cfg(feature = "idle-accounting")]
+static IDLE_US: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// [`IDLE_US`]: compare two readings over a known interval.
+#[cfg(feature = "idle-accounting")]
+pub fn idle_us() -> u32 {
+    IDLE_US.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]

@@ -89,7 +89,7 @@ dev-unsigned-fw = ["esp32-zigbee-ncp-product/dev-unsigned-fw"]
 # Features of the shared source that the S31 image does not offer (UART
 # transport and its boards, PTA, the UART lab tools).
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("transport-uart", "rtscts-reserved-lines", "zbbridge-pr2", "pta", "boot-trace", "uart-stall-lab"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("transport-uart", "rtscts-reserved-lines", "zbbridge-pr2", "pta", "boot-trace", "uart-stall-lab", "cpu-lab"))'] }
 
 [profile.release]
 opt-level = "s"

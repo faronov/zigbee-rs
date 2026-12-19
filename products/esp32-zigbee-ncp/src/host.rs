@@ -22,6 +22,8 @@ impl Host {
     pub fn new(usb: esp_hal::peripherals::USB_DEVICE<'static>) -> Option<Self> {
         let stream =
             esp_serial_stream::usj::UsjStream::new(usb, crate::transport::USJ_BURST_FILLER)?;
+        // Host bytes end the stack's idle receive window at once.
+        esp_serial_stream::set_rx_notify(Some(ncp_coordinator_app::host_wake::signal));
         Some(Self { stream })
     }
 
@@ -68,6 +70,8 @@ pub struct Host {
 #[cfg(feature = "transport-uart")]
 impl Host {
     pub fn new(stream: esp_serial_stream::uart::UartDmaStream) -> Self {
+        // Host bytes end the stack's idle receive window at once.
+        esp_serial_stream::set_rx_notify(Some(ncp_coordinator_app::host_wake::signal));
         Self { stream }
     }
 
