@@ -77,3 +77,4 @@
 - [ZCL Cluster Table](./reference/zcl-table.md)
 - [Error Types](./reference/errors.md)
 - [Glossary](./reference/glossary.md)
+- [CI: Which Jobs a Pull Request Runs](./reference/ci.md)
