@@ -274,6 +274,11 @@ impl MockMac {
     }
 
     /// Enqueue a frame that will be delivered via mcps_data_indication.
+    /// Data indications queued and not yet received.
+    pub fn queued_rx(&self) -> usize {
+        self.rx_queue.len()
+    }
+
     pub fn enqueue_rx(&mut self, ind: McpsDataIndication) {
         let _ = self.rx_queue.push(ind);
     }

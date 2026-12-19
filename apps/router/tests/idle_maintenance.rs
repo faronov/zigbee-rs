@@ -159,11 +159,15 @@ fn run_for(app: &mut App<'_>, duration_us: u32) -> u32 {
     steps
 }
 
-/// Step until the router is in its quiescent state (an idle step ran).
+/// Step until the router is quiescent and has just run its idle
+/// maintenance: the next step is an idle one with a whole interval ahead.
 fn settle(app: &mut App<'_>) {
+    let mut idle_seen = false;
     for _ in 0..200 {
         block_on(app.step()).unwrap();
         if app.last_step_idle() {
+            idle_seen = true;
+        } else if idle_seen {
             return;
         }
     }
@@ -190,11 +194,11 @@ fn an_idle_router_runs_its_maintenance_once_per_interval() {
         let steps = run_for(app, 2_000_000);
         let work = app.maintenance_counters().since(&before);
         assert_eq!(work.steps, steps);
-        // 2 s of 20 ms windows; one maintenance (in a step of its own,
-        // without a window) every 250 ms.
+        // One maintenance every 250 ms, in a step of its own (without a
+        // window); between two, one idle window until it is due (the
+        // policy's 20 ms slice bounds only the windows of steps with work).
         assert!((7..=9).contains(&work.maintenance), "{work:?}");
-        // Per interval: twelve 20 ms windows, a 10 ms one, the maintenance.
-        assert!((104..=115).contains(&steps), "{steps} steps");
+        assert!((14..=18).contains(&steps), "{steps} steps");
     });
 }
 
@@ -217,9 +221,13 @@ fn a_received_frame_runs_the_maintenance_at_once_and_for_an_interval() {
             .device_mut()
             .mac_mut()
             .enqueue_rx(frame_from_neighbour());
-        app.node_mut().device_mut().mac_mut().set_rx_delay_us(0);
+        // The frame arrives 1 ms into the idle window.
+        app.node_mut().device_mut().mac_mut().set_rx_delay_us(1_000);
         let before = app.maintenance_counters();
+        let start = now_us(app);
         block_on(app.step()).unwrap();
+        assert_eq!(app.node().device().mac().queued_rx(), 0);
+        assert_eq!(now_us(app).wrapping_sub(start), 1_000);
         assert!(!app.last_step_idle());
         assert_eq!(app.maintenance_counters().since(&before).maintenance, 1);
 
@@ -277,10 +285,12 @@ fn the_wait_limit_bounds_every_window() {
         block_on(app.step()).unwrap();
         assert!(app.last_step_idle());
         assert_eq!(now_us(app).wrapping_sub(start), 3_000);
+        // Without a limit the idle window runs until the maintenance is due.
         app.limit_next_wait(None);
         let start = now_us(app);
         block_on(app.step()).unwrap();
-        assert!(now_us(app).wrapping_sub(start) <= 20_000);
+        assert!(app.last_step_idle());
+        assert_eq!(now_us(app).wrapping_sub(start), 250_000 - 3_000);
     });
 }
 

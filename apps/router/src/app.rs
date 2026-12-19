@@ -1818,11 +1818,20 @@ where
         if due { StepKind::Due } else { StepKind::Full }
     }
 
-    /// Time left until the idle maintenance is due, µs.
+    /// An idle step's window: until the idle maintenance is due, bounded by
+    /// the supervisor's watchdog and the composition root's
+    /// [`IdleMaintenance::wait_limit_us`], not by the policy's slice.
     #[cfg(feature = "idle-maintenance")]
-    fn idle_remaining_us(&self) -> u32 {
+    fn idle_wait_us(&self) -> u32 {
         let since = self.now_us().wrapping_sub(self.idle.last_run_us);
-        self.idle_interval_us().saturating_sub(since)
+        let mut wait_us = self.idle_interval_us().saturating_sub(since);
+        if let Some(watchdog_ms) = self.parts.supervisor.max_wait_ms() {
+            wait_us = wait_us.min(watchdog_ms.saturating_mul(1_000));
+        }
+        if let Some(limit_us) = self.idle.wait_limit_us {
+            wait_us = wait_us.min(limit_us);
+        }
+        wait_us
     }
 
     /// Something happened outside an idle step's view: a frame, a parent
@@ -2247,19 +2256,22 @@ where
         // for the next one (the tunnelling delay is 15-100 ms).
         #[cfg(feature = "green-power")]
         await_out_of_line!(self.node.device_mut().gp_poll());
+        // An idle window lasts until the maintenance is due (not the policy's
+        // slice, which bounds the windows of steps with work: the
+        // composition root bounds it with `limit_next_wait`); a due
+        // maintenance runs without another window first.
+        #[cfg(feature = "idle-maintenance")]
+        let timeout_us = match kind {
+            StepKind::Idle => self.idle_wait_us(),
+            StepKind::Due => 0,
+            StepKind::Full => self.next_wait_us(false),
+        };
+        #[cfg(not(feature = "idle-maintenance"))]
         let timeout_us = self.next_wait_us(false);
         #[cfg(feature = "green-power")]
         let timeout_us = match self.node.device_mut().gp_next_wait_us() {
             Some(gp_wait_us) => timeout_us.min(gp_wait_us),
             None => timeout_us,
-        };
-        // An idle window ends when the maintenance is due; a due maintenance
-        // runs without another window first.
-        #[cfg(feature = "idle-maintenance")]
-        let timeout_us = match kind {
-            StepKind::Idle => timeout_us.min(self.idle_remaining_us()),
-            StepKind::Due => 0,
-            StepKind::Full => timeout_us,
         };
         if timeout_us != 0 {
             let started_us = self.now_us();
@@ -2631,7 +2643,9 @@ where
     }
 
     /// Bound the following receive windows to `limit_us` (`None`: the
-    /// policy's slice only), e.g. by a host link's next deadline
+    /// policy's slice, and an idle step's window lasts until its
+    /// maintenance is due), e.g. by a host link's next deadline, or by how
+    /// often a host link without a wake-up must be serviced
     /// (`idle-maintenance`).
     #[cfg(feature = "idle-maintenance")]
     pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {
@@ -2805,7 +2819,9 @@ where
     }
 
     /// Bound the following receive windows to `limit_us` (`None`: the
-    /// policy's slice only), e.g. by a host link's next deadline
+    /// policy's slice, and an idle step's window lasts until its
+    /// maintenance is due), e.g. by a host link's next deadline, or by how
+    /// often a host link without a wake-up must be serviced
     /// (`idle-maintenance`).
     #[cfg(feature = "idle-maintenance")]
     pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {
@@ -3004,7 +3020,9 @@ where
     }
 
     /// Bound the following receive windows to `limit_us` (`None`: the
-    /// policy's slice only), e.g. by a host link's next deadline
+    /// policy's slice, and an idle step's window lasts until its
+    /// maintenance is due), e.g. by a host link's next deadline, or by how
+    /// often a host link without a wake-up must be serviced
     /// (`idle-maintenance`).
     #[cfg(feature = "idle-maintenance")]
     pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {
@@ -3341,7 +3359,9 @@ where
     }
 
     /// Bound the following receive windows to `limit_us` (`None`: the
-    /// policy's slice only), e.g. by a host link's next deadline
+    /// policy's slice, and an idle step's window lasts until its
+    /// maintenance is due), e.g. by a host link's next deadline, or by how
+    /// often a host link without a wake-up must be serviced
     /// (`idle-maintenance`).
     #[cfg(feature = "idle-maintenance")]
     pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {
@@ -3925,7 +3945,9 @@ where
     }
 
     /// Bound the following receive windows to `limit_us` (`None`: the
-    /// policy's slice only), e.g. by a host link's next deadline
+    /// policy's slice, and an idle step's window lasts until its
+    /// maintenance is due), e.g. by a host link's next deadline, or by how
+    /// often a host link without a wake-up must be serviced
     /// (`idle-maintenance`).
     #[cfg(feature = "idle-maintenance")]
     pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {
@@ -4166,7 +4188,9 @@ where
     }
 
     /// Bound the following receive windows to `limit_us` (`None`: the
-    /// policy's slice only), e.g. by a host link's next deadline
+    /// policy's slice, and an idle step's window lasts until its
+    /// maintenance is due), e.g. by a host link's next deadline, or by how
+    /// often a host link without a wake-up must be serviced
     /// (`idle-maintenance`).
     #[cfg(feature = "idle-maintenance")]
     pub fn limit_next_wait(&mut self, limit_us: Option<u32>) {

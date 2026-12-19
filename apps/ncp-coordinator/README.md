@@ -85,10 +85,8 @@ event loop's hooks; the rest is here.
   serviced after each, report dropped indications, then step the stack when
   it runs or idle until the next link deadline (at most 1 ms) when it does
   not. `run` returns when a hook stops it.
-* Idle cost (issue #115). A stack step is one receive window (the policy's
-  `max_receive_slice_us`, also bounded by the host link's next deadline:
-  `TcPort::limit_next_wait`) followed by the stack's maintenance. Two
-  things keep an idle coordinator cheap:
+* Idle cost (issue #115). A stack step is one receive window followed by
+  the stack's maintenance. Two things keep an idle coordinator cheap:
   * **Idle maintenance** (`router_app` `idle-maintenance`,
     `RouterPolicy::idle_maintenance_ms`, 250 ms on the NCP products): while
     nothing is received, no MAC parent command is serviced, no host message
@@ -99,20 +97,25 @@ event loop's hooks; the rest is here.
     receives; the runtime tick (table aging, timers, security upkeep),
     persistence checks, child and Trust Center services and the port's
     follow-up (device events, ACK latching, journal pre-erase) run once per
-    interval. A received frame, a parent command or a host message
-    (`Ncp::take_host_activity`, a queued operation) runs them in that step
-    and after every window for one interval.
+    interval, in a step of their own. A received frame, a parent command or
+    a host message (`Ncp::take_host_activity`, a queued operation) runs them
+    in that step and after every window for one interval. Steps with work
+    keep the policy's `max_receive_slice_us` (2 ms on the NCP products).
   * **Host wake-up** (`host_wake`, zigbee-runtime `host-wake`): a transport
-    that can signal received bytes (an in-process pipe's bell, a receive
-    interrupt) calls `host_wake::signal()`; the idle data-indication wait
-    then ends at once as a normal end of window, and the pass services the
-    host. Only that wait ends early: never a MAC procedure window (ACK,
-    poll response, association response) or parent servicing, and only on a
-    MAC whose wait may be dropped (`MacDriver::data_indication_wait_cancel_safe`:
-    a hardware auto-ACK soft MAC). The loop calls `host_wake::clear()` before
-    it reads the transport. With it the window can be long (tens of ms)
-    without adding host latency; without it (the UART/USB NCP images today)
-    the window stays at 2 ms.
+    that signals received bytes (an in-process pipe's bell, a receive
+    interrupt) calls `host_wake::signal()` and its hooks set
+    `NcpHooks::HOST_WAKE`. The idle data-indication wait then ends at once
+    as a normal end of window, and the pass services the host; so an idle
+    window can last until the next maintenance or the host link's next
+    deadline (`TcPort::limit_next_wait`). Only that wait ends early: never a
+    MAC procedure window (ACK, poll response, association response) or
+    parent servicing, and only on a MAC whose wait may be dropped
+    (`MacDriver::data_indication_wait_cancel_safe`: a hardware auto-ACK soft
+    MAC). The loop calls `host_wake::clear()` before it reads the transport.
+    Without `HOST_WAKE` the loop bounds idle windows to `HOST_POLL_US`
+    (2 ms). The ESP32 NCP signals from its USB-Serial-JTAG and UART DMA
+    receive interrupts (`esp-serial-stream` `set_rx_notify`); the nRF52840,
+    CC26x2 and EFR32MG24 NCPs do not yet.
   `tests/idle_cost.rs` counts passes, steps and maintenance runs per idle
   second (host benchmark: `cargo test --release --test idle_cost --
   --include-ignored --nocapture`).

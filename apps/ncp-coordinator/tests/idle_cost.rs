@@ -12,7 +12,9 @@
 //! * the stack's time-driven maintenance runs (the runtime tick, table
 //!   aging, persistence checks; `router_app::MaintenanceCounters`);
 //!
-//! and asserts the bounds the loop must keep (the regression guard). The
+//! with and without a host transport that signals `host_wake`
+//! (`NcpHooks::HOST_WAKE`), and asserts the bounds the loop must keep (the
+//! regression guard). The
 //! `#[ignore]`d `idle_cost_report` also measures the host CPU time per pass
 //! (release build: `cargo test --release --test idle_cost -- --ignored
 //! --nocapture`), a relative figure for comparing builds on one machine.
@@ -60,23 +62,15 @@ static BEFORE: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: 0,
-    idle_maintenance_ms: 250,
+    idle_maintenance_ms: 0,
 };
 
-/// A UART NCP without a host wake-up: 2 ms windows, idle maintenance.
-static IDLE_2MS: RouterPolicy = RouterPolicy {
-    idle_maintenance_ms: 250,
-    ..BEFORE
-};
-
-/// With the host wake-up (`host_wake`): 50 ms windows, idle maintenance.
-static IDLE_50MS: RouterPolicy = RouterPolicy {
-    max_receive_slice_us: 50_000,
+/// The NCP products' policy: 2 ms windows while the stack has work, the
+/// time-driven maintenance every 250 ms while it idles.
+static IDLE: RouterPolicy = RouterPolicy {
     idle_maintenance_ms: 250,
     ..BEFORE
 };
-
-const POLICIES: [&RouterPolicy; 3] = [&BEFORE, &IDLE_2MS, &IDLE_50MS];
 
 /// NCP-loop time, kept equal to the mock MAC's clock by the hooks.
 static NOW_US: AtomicU64 = AtomicU64::new(1_000);
@@ -250,7 +244,8 @@ type Loop<'r, A> = NcpLoop<'r, 8, Pipe, A, TestPlatform, SimClock>;
 
 /// The host lives in the hooks. Every pass the NCP clock follows the mock
 /// MAC's (moved by the receive waits); a stopped stack's idle advances it.
-struct Hooks {
+/// `WAKE`: the transport signals `host_wake` (`NcpHooks::HOST_WAKE`).
+struct Hooks<const WAKE: bool> {
     host: RefCell<Host>,
     passes: u64,
 }
@@ -259,8 +254,10 @@ fn mac_now<A: TcApp>(lp: &Loop<'_, A>) -> u32 {
     lp.port.app().device().mac().monotonic_micros()
 }
 
-impl<'r, A: TcApp> NcpHooks<Loop<'r, A>> for Hooks {
+impl<'r, A: TcApp, const WAKE: bool> NcpHooks<Loop<'r, A>> for Hooks<WAKE> {
     type Stop = Infallible;
+
+    const HOST_WAKE: bool = WAKE;
 
     fn poll(&mut self, lp: &mut Loop<'r, A>) -> ControlFlow<Infallible> {
         self.passes += 1;
@@ -283,14 +280,14 @@ impl<'r, A: TcApp> NcpHooks<Loop<'r, A>> for Hooks {
     }
 }
 
-async fn passes<A: TcApp>(lp: &mut Loop<'_, A>, hooks: &mut Hooks, count: usize) {
+async fn passes<A: TcApp, const W: bool>(lp: &mut Loop<'_, A>, hooks: &mut Hooks<W>, count: usize) {
     for _ in 0..count {
         let _ = lp.pass(hooks).await;
     }
 }
 
 /// Bring the host session up and form the network.
-async fn bring_up_and_form<A: TcApp>(lp: &mut Loop<'_, A>, hooks: &mut Hooks) {
+async fn bring_up_and_form<A: TcApp, const W: bool>(lp: &mut Loop<'_, A>, hooks: &mut Hooks<W>) {
     passes(lp, hooks, 8).await;
     let host = hooks.host.get_mut();
     let negotiate = host.request(&SysNegotiateReq {
@@ -334,7 +331,11 @@ impl IdleWindow {
 }
 
 /// Run the loop idle for `seconds` simulated seconds.
-async fn idle<A: TcApp>(lp: &mut Loop<'_, A>, hooks: &mut Hooks, seconds: u32) -> IdleWindow {
+async fn idle<A: TcApp, const W: bool>(
+    lp: &mut Loop<'_, A>,
+    hooks: &mut Hooks<W>,
+    seconds: u32,
+) -> IdleWindow {
     let start_us = u64::from(mac_now(lp));
     let start_passes = hooks.passes;
     let start = lp.port.app().maintenance_counters();
@@ -354,7 +355,7 @@ async fn idle<A: TcApp>(lp: &mut Loop<'_, A>, hooks: &mut Hooks, seconds: u32) -
 /// The clock and `host_wake` are process-wide: one measurement at a time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn measure(policy: &'static RouterPolicy, seconds: u32) -> IdleWindow {
+fn measure<const WAKE: bool>(policy: &'static RouterPolicy, seconds: u32) -> IdleWindow {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -365,7 +366,7 @@ fn measure(policy: &'static RouterPolicy, seconds: u32) -> IdleWindow {
     let mut pipe = Pipe::default();
     let mut platform = TestPlatform;
     let mut lp: Loop<'_, _> = NcpLoop::new(ncp, &mut pipe, port, &mut platform, &log);
-    let mut hooks = Hooks {
+    let mut hooks = Hooks::<WAKE> {
         host: RefCell::new(Host::new(SimClock::now_us())),
         passes: 0,
     };
@@ -382,54 +383,85 @@ fn measure(policy: &'static RouterPolicy, seconds: u32) -> IdleWindow {
     })
 }
 
-/// Idle, the stack's time-driven maintenance runs at its own rate, not on
-/// every loop pass: at most a few runs per second whatever the slice.
-#[test]
-fn idle_maintenance_is_rate_limited() {
-    for policy in [&IDLE_2MS, &IDLE_50MS] {
-        let window = measure(policy, 10);
-        // One run per 250 ms interval, in a step of its own.
-        let maintenance = window.per_second(u64::from(window.maintenance.maintenance));
-        assert!(
-            (3.9..=4.1).contains(&maintenance),
-            "{maintenance:.1} maintenance runs/s idle ({window:?})"
-        );
-        // Otherwise one pass per receive window.
-        let passes = window.per_second(window.passes);
-        let windows = 1e6 / f64::from(policy.max_receive_slice_us);
-        assert!(
-            passes <= windows + maintenance + 1.0,
-            "{passes:.0} passes/s with a {} us slice",
-            policy.max_receive_slice_us
-        );
-        assert_eq!(window.passes, u64::from(window.maintenance.steps));
-    }
+/// Idle, the stack's time-driven maintenance runs once per 250 ms, in a step
+/// of its own, not after every receive window.
+fn assert_idle(window: &IdleWindow, max_passes: f64) {
+    let maintenance = window.per_second(u64::from(window.maintenance.maintenance));
+    assert!(
+        (3.9..=4.1).contains(&maintenance),
+        "{maintenance:.1} maintenance runs/s idle ({window:?})"
+    );
+    let passes = window.per_second(window.passes);
+    assert!(passes <= max_passes, "{passes:.0} passes/s ({window:?})");
+    assert_eq!(window.passes, u64::from(window.maintenance.steps));
 }
+
+/// Without a host wake-up the loop still services the host every 2 ms.
+#[test]
+fn idle_maintenance_is_rate_limited_without_a_host_wake_up() {
+    let window = measure::<false>(&IDLE, 10);
+    assert_idle(&window, 1e6 / 2_000.0 + 5.0);
+    assert!(window.per_second(window.passes) >= 450.0, "{window:?}");
+}
+
+/// With one, an idle window lasts until the next maintenance or the host
+/// link's next deadline (its 500 ms keepalive): a handful of passes a
+/// second.
+#[test]
+fn idle_windows_end_at_the_maintenance_with_a_host_wake_up() {
+    let window = measure::<true>(&IDLE, 10);
+    assert_idle(&window, 10.0);
+}
+
+/// One measurement: [`measure`] with or without a host wake-up.
+type Measure = fn(&'static RouterPolicy, u32) -> IdleWindow;
 
 /// `cargo test --release --test idle_cost -- --ignored --nocapture`
 #[test]
 #[ignore = "benchmark report"]
 fn idle_cost_report() {
     println!(
-        "{:>9} {:>8} {:>9} {:>9} {:>12} {:>12} {:>14}",
-        "slice_us", "idle_ms", "passes/s", "steps/s", "maint/s", "host_us/pass", "host_ms/idle_s"
+        "{:>9} {:>8} {:>5} {:>9} {:>9} {:>9} {:>12} {:>14}",
+        "slice_us",
+        "idle_ms",
+        "wake",
+        "passes/s",
+        "steps/s",
+        "maint/s",
+        "host_us/pass",
+        "host_ms/idle_s"
     );
-    for policy in POLICIES {
-        let window = measure(policy, 60);
+    let runs: [(&RouterPolicy, bool, Measure); 3] = [
+        (&BEFORE, false, measure::<false>),
+        (&IDLE, false, measure::<false>),
+        (&IDLE, true, measure::<true>),
+    ];
+    for (policy, wake, run) in runs {
+        let window = run(policy, 60);
         let passes_s = window.per_second(window.passes);
         let steps_s = window.per_second(u64::from(window.maintenance.steps));
         let maint_s = window.per_second(u64::from(window.maintenance.maintenance));
         let per_pass_us = window.host_ns as f64 / 1e3 / window.passes as f64;
         let per_idle_s_ms = window.host_ns as f64 / 1e6 / (window.simulated_us as f64 / 1e6);
         println!(
-            "{:>9} {:>8} {:>9.1} {:>9.1} {:>12.2} {:>12.2} {:>14.2}",
+            "{:>9} {:>8} {:>5} {:>9.1} {:>9.1} {:>9.2} {:>12.2} {:>14.2}",
             policy.max_receive_slice_us,
             policy.idle_maintenance_ms,
+            wake,
             passes_s,
             steps_s,
             maint_s,
             per_pass_us,
             per_idle_s_ms
         );
+    }
+}
+
+#[test]
+#[ignore = "profiling aid"]
+fn idle_profile_loop() {
+    for _ in 0..8 {
+        let window = measure::<false>(&IDLE, 4_000);
+        println!("{window:?}");
     }
 }

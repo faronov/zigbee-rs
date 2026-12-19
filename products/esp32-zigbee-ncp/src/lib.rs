@@ -124,16 +124,16 @@ pub const BOARD_NAME: &str = if cfg!(feature = "zbbridge-pr2") {
 /// `SYS_GET_INFO.product`.
 pub const PRODUCT_NAME: &str = "zigbee-rs-ncp";
 
-/// Coordinator lifecycle policy: 20 ms receive windows. Host bytes end a
-/// window at once (the transport's receive interrupt signals
-/// `ncp_coordinator_app::host_wake`, see `host`) and the host link's own
-/// deadlines bound it (ZRHP `ack_delay` 1 ms, spec 5.8), so the window adds
-/// no host latency. While the network is idle the stack's time-driven
-/// maintenance runs every 250 ms instead of after every window
-/// (`router_app` `idle-maintenance`).
+/// Coordinator lifecycle policy: 2 ms receive slices while the stack has
+/// work (ZRHP `ack_delay` 1 ms, spec 5.8); while the network is idle the
+/// stack's time-driven maintenance runs every 250 ms (`router_app`
+/// `idle-maintenance`) and an idle receive window lasts until then: host
+/// bytes end it at once (the transport's receive interrupt signals
+/// `ncp_coordinator_app::host_wake`, see `host`; `NcpHooks::HOST_WAKE`) and
+/// the host link's own deadlines bound it.
 #[cfg(target_os = "none")]
 pub static POLICY: router_app::RouterPolicy = router_app::RouterPolicy {
-    max_receive_slice_us: 20_000,
+    max_receive_slice_us: 2_000,
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: 0,

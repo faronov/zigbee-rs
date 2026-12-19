@@ -78,6 +78,14 @@ pub trait NcpHooks<L> {
     /// the transport is polled again at once.
     async fn idle(&mut self, max_us: u64);
 
+    /// Whether the host transport calls [`crate::host_wake::signal`] when
+    /// host bytes arrive (an in-process pipe's bell, a receive interrupt).
+    /// Then an idle stack step's receive window lasts until its next
+    /// maintenance or the host link's next deadline. `false` (default): the
+    /// loop services the host at least every [`HOST_POLL_US`] while the
+    /// stack idles, as with the 2 ms slice of a busy one.
+    const HOST_WAKE: bool = false;
+
     /// Whether this product shows the NCP status ([`Self::status`],
     /// [`Self::radio_activity`]). `false` (default): the loop derives no
     /// status and reads no radio counter.
@@ -94,6 +102,11 @@ pub trait NcpHooks<L> {
     /// transmitted. Same context as [`Self::status`]. Default: nothing.
     fn radio_activity(&mut self) {}
 }
+
+/// Longest idle receive window of a loop whose host transport does not
+/// signal [`crate::host_wake`] ([`NcpHooks::HOST_WAKE`] `false`): the host
+/// link is serviced at least this often (ZRHP `ack_delay` 1 ms, spec 5.8).
+pub const HOST_POLL_US: u64 = 2_000;
 
 /// The body of [`NcpLoop::pass`], shared with [`NcpLoop::run`]; a hook's
 /// `Break(stop)` returns `$stop(stop)`.
@@ -133,12 +146,20 @@ macro_rules! pass {
             $loop.ncp.note_indications_dropped(dropped);
         }
         if $loop.port.running() {
-            // Bounded by the product policy's receive slice and by the host
-            // link's next deadline; host bytes end an idle wait early.
-            let limit = $loop
+            // Bounded by the product policy's receive slice (a step with
+            // work), by the host link's next deadline and, without a host
+            // wake-up, by how often the link must be serviced; with one,
+            // host bytes end an idle window early.
+            let deadline = $loop
                 .ncp
                 .next_deadline()
-                .map(|at| at.saturating_sub(K::now_us()).min(u64::from(u32::MAX)) as u32);
+                .map(|at| at.saturating_sub(K::now_us()));
+            let limit = if H::HOST_WAKE {
+                deadline
+            } else {
+                Some(deadline.map_or(HOST_POLL_US, |us| us.min(HOST_POLL_US)))
+            }
+            .map(|us| us.min(u64::from(u32::MAX)) as u32);
             $loop.port.limit_next_wait(limit);
             if let Err(error) = $loop.port.step().await {
                 log::error!("stack step failed: {:?}", error);
