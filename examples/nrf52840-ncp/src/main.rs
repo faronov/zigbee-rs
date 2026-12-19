@@ -357,9 +357,14 @@ async fn main(spawner: Spawner) {
     let leds = product::status_led::StatusLeds::new(p.P0_06, p.P0_08, p.P1_09, p.P0_12);
     #[cfg(not(feature = "pca10059"))]
     let leds = product::status_led::StatusLeds;
-    match NcpLoop::new(ncp, host, port, &mut platform, &LOG)
-        .run(&mut Hooks { leds })
-        .await {}
+    let mut hooks = Hooks { leds };
+    // Polled through a `dyn Future`: the loop's root future keeps a poll
+    // function of its own (the stack gate's `serve` chain) instead of being
+    // merged into the main task's.
+    let serve = core::pin::pin!(NcpLoop::new(ncp, host, port, &mut platform, &LOG).run(&mut hooks));
+    let serve: core::pin::Pin<&mut dyn core::future::Future<Output = core::convert::Infallible>> =
+        serve;
+    match serve.await {}
 }
 
 /// The main stack cortex-m-rt painted at reset (`_stack_end` ..
