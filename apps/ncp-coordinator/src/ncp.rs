@@ -435,9 +435,10 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         &self.link
     }
 
-    /// Whether the host sent a message (a request, a data frame) since the
-    /// last call; clears it. A request may change the stack outside its
-    /// step, so the loop then lets the stack run its maintenance.
+    /// Whether the host sent a message to the Zigbee, Tables or Bulk
+    /// endpoint (a request, a data frame) since the last call; clears it.
+    /// Such a request may change the stack outside its step, so the loop
+    /// then lets the stack run its maintenance.
     pub fn take_host_activity(&mut self) -> bool {
         core::mem::take(&mut self.host_activity)
     }
@@ -837,7 +838,9 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     self.negotiated = false;
                 }
                 LinkEvent::Data { endpoint, payload } => {
-                    self.host_activity = true;
+                    // System (session, config, diagnostics) and LOG
+                    // messages leave the stack alone.
+                    self.host_activity |= !matches!(endpoint, Endpoint::System | Endpoint::Log);
                     let held = &mut self.held_credits[endpoint as usize];
                     *held = held.saturating_add(1);
                     match Batch::parse(payload) {

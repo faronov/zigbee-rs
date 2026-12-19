@@ -12,6 +12,7 @@ use ncp_coordinator_app::port::{
     CoordinatorPort, DataConfirm, DataRequest, Destination, DeviceEvent, FormParams, OpError,
     joined, key_source, left,
 };
+use ncp_coordinator_app::serve::HOST_POLL_US;
 use ncp_coordinator_app::tc::{TcApp, TcPort};
 use ncp_coordinator_app::transport::{HostTransport, TransportInfo};
 use ncp_coordinator_app::{LogRing, Ncp, NcpIdentity};
@@ -1251,7 +1252,16 @@ impl Session {
                     .service(self.now, &mut self.pipe, port, &self.log)
                     .is_none()
             );
-            while pollster::block_on(self.ncp.drive(port, || 0)) {}
+            let mut drove = false;
+            while pollster::block_on(self.ncp.drive(port, || 0)) {
+                drove = true;
+            }
+            // As the serve loop does without a host wake-up: host work ends
+            // the idle period, and the host is polled every `HOST_POLL_US`.
+            if self.ncp.take_host_activity() || drove {
+                port.note_activity();
+            }
+            port.limit_next_wait(Some(HOST_POLL_US as u32));
             if port.running() {
                 pollster::block_on(port.step()).unwrap();
             }

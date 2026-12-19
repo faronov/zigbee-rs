@@ -31,15 +31,16 @@ pub struct RouterPolicy {
     ///
     /// Nonzero (at most [`MAX_IDLE_MAINTENANCE_MS`], only with the
     /// `idle-maintenance` feature): while the joined node is idle (nothing
-    /// received, no MAC parent command, no request from the composition
-    /// root for a whole interval, and the stack holds no timed work:
+    /// received, no MAC parent command and no request from the composition
+    /// root since the last maintenance, which found no timed work:
     /// `ZigbeeDevice::has_timed_work`), a step only receives, and the
     /// maintenance runs once per interval. Such an idle step's receive
     /// window lasts until the maintenance is due: [`Self::max_receive_slice_us`]
     /// bounds only the windows of steps with work, and a composition root
     /// that must run between windows (a host link without a wake-up)
-    /// bounds idle windows itself (`limit_next_wait`). Any activity returns
-    /// to a maintenance after every window at once.
+    /// bounds idle windows itself (`limit_next_wait`). Activity runs the
+    /// maintenance at once, and after every window while timed work
+    /// remains.
     pub idle_maintenance_ms: u32,
 }
 

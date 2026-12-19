@@ -383,12 +383,12 @@ fn measure<const WAKE: bool>(policy: &'static RouterPolicy, seconds: u32) -> Idl
     })
 }
 
-/// Idle, the stack's time-driven maintenance runs once per 250 ms, in a step
-/// of its own, not after every receive window.
+/// Idle, the stack's time-driven maintenance runs once per 250 ms (plus the
+/// receive window of the step that runs it), not after every window.
 fn assert_idle(window: &IdleWindow, max_passes: f64) {
     let maintenance = window.per_second(u64::from(window.maintenance.maintenance));
     assert!(
-        (3.9..=4.1).contains(&maintenance),
+        (3.7..=4.1).contains(&maintenance),
         "{maintenance:.1} maintenance runs/s idle ({window:?})"
     );
     let passes = window.per_second(window.passes);

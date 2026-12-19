@@ -194,9 +194,9 @@ fn an_idle_router_runs_its_maintenance_once_per_interval() {
         let steps = run_for(app, 2_000_000);
         let work = app.maintenance_counters().since(&before);
         assert_eq!(work.steps, steps);
-        // One maintenance every 250 ms, in a step of its own (without a
-        // window); between two, one idle window until it is due (the
-        // policy's 20 ms slice bounds only the windows of steps with work).
+        // One maintenance every 250 ms, after a 20 ms window of its own
+        // step; between two, one idle window until it is due (the policy's
+        // slice bounds only the windows of steps with work).
         assert!((7..=9).contains(&work.maintenance), "{work:?}");
         assert!((14..=18).contains(&steps), "{steps} steps");
     });
@@ -214,7 +214,7 @@ fn without_an_interval_every_step_runs_the_maintenance() {
 }
 
 #[test]
-fn a_received_frame_runs_the_maintenance_at_once_and_for_an_interval() {
+fn a_received_frame_runs_the_maintenance_at_once() {
     with_router(&IDLE_POLICY, |app| {
         settle(app);
         app.node_mut()
@@ -231,16 +231,16 @@ fn a_received_frame_runs_the_maintenance_at_once_and_for_an_interval() {
         assert!(!app.last_step_idle());
         assert_eq!(app.maintenance_counters().since(&before).maintenance, 1);
 
-        // Every window keeps its maintenance for one idle interval after the
-        // activity, then the router is idle again.
+        // It left no timed work: the next window is idle again, until the
+        // maintenance (which ran at the frame) is due.
         app.node_mut()
             .device_mut()
             .mac_mut()
             .set_rx_delay_us(u32::MAX);
-        let before = app.maintenance_counters();
-        let steps = run_for(app, 200_000);
-        assert_eq!(app.maintenance_counters().since(&before).maintenance, steps);
-        settle(app);
+        let start = now_us(app);
+        block_on(app.step()).unwrap();
+        assert!(app.last_step_idle());
+        assert_eq!(now_us(app).wrapping_sub(start), 250_000);
     });
 }
 

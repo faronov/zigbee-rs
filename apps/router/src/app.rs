@@ -116,18 +116,6 @@ impl MaintenanceCounters {
     }
 }
 
-/// What a joined step does (`idle-maintenance`).
-#[cfg(feature = "idle-maintenance")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StepKind {
-    /// Only receive: quiescent, the maintenance is not due.
-    Idle,
-    /// Quiescent, the maintenance is due: run it now.
-    Due,
-    /// Activity or timed work: receive, then run the maintenance.
-    Full,
-}
-
 /// Idle-step state of a router core (`idle-maintenance`).
 #[cfg(feature = "idle-maintenance")]
 #[derive(Debug, Clone, Copy)]
@@ -139,8 +127,6 @@ struct IdleMaintenance {
     last_step_idle: bool,
     /// When the maintenance (the runtime tick) last ran, MAC µs.
     last_run_us: u32,
-    /// The last activity ([`RouterCore::note_activity`]), MAC µs.
-    last_activity_us: u32,
     /// Longest next receive window set by the composition root, µs.
     wait_limit_us: Option<u32>,
     counters: MaintenanceCounters,
@@ -153,7 +139,6 @@ impl IdleMaintenance {
             quiescent: false,
             last_step_idle: false,
             last_run_us: now_us,
-            last_activity_us: now_us,
             wait_limit_us: None,
             counters: MaintenanceCounters::ZERO,
         }
@@ -1804,18 +1789,17 @@ where
             && self.now_us().wrapping_sub(self.idle.last_run_us) < self.idle_interval_us()
     }
 
-    /// Start a joined step: count it and decide whether it is idle. A due
-    /// maintenance ends the quiescent period (the step's end decides anew)
-    /// and runs at once, without another receive window first.
+    /// Start a joined step: count it and decide whether it is idle (only
+    /// receives). A due maintenance ends the quiescent period: this step
+    /// runs it after its window, and its end decides anew.
     #[cfg(feature = "idle-maintenance")]
-    fn begin_step(&mut self) -> StepKind {
+    fn begin_step(&mut self) -> bool {
         self.idle.counters.steps = self.idle.counters.steps.wrapping_add(1);
-        if self.idle_step_ahead() {
-            return StepKind::Idle;
+        let idle = self.idle_step_ahead();
+        if !idle {
+            self.idle.quiescent = false;
         }
-        let due = self.idle.quiescent;
-        self.idle.quiescent = false;
-        if due { StepKind::Due } else { StepKind::Full }
+        idle
     }
 
     /// An idle step's window: until the idle maintenance is due, bounded by
@@ -1835,12 +1819,12 @@ where
     }
 
     /// Something happened outside an idle step's view: a frame, a parent
-    /// command, a request from the composition root. The next step runs the
-    /// maintenance, and steps keep running it for one idle interval.
+    /// command, a request from the composition root. This step (or the next
+    /// one) runs the maintenance, and steps keep running it after every
+    /// window while the stack holds timed work.
     #[cfg(feature = "idle-maintenance")]
     fn note_activity(&mut self) {
         self.idle.quiescent = false;
-        self.idle.last_activity_us = self.now_us();
     }
 
     #[cfg(feature = "idle-maintenance")]
@@ -1850,8 +1834,8 @@ where
     }
 
     /// After a complete step: quiescent when the policy allows idle steps,
-    /// the step produced nothing, no follow-up is owed, nothing happened for
-    /// a whole idle interval and the stack holds no timed work.
+    /// the step produced nothing, no follow-up is owed and the stack holds
+    /// no timed work.
     #[cfg(feature = "idle-maintenance")]
     fn settle_quiescence(&mut self, events: &StepEvents) {
         let interval_us = self.idle_interval_us();
@@ -1862,7 +1846,6 @@ where
             && !self.network_activation_pending
             && !self.pending_security_indication_commit
             && !self.pending_child_lifecycle_replay_commit
-            && self.now_us().wrapping_sub(self.idle.last_activity_us) >= interval_us
             && !self.node.device().has_timed_work();
         #[cfg(feature = "green-power")]
         let quiet = quiet && self.node.device_mut().gp_next_wait_us().is_none();
@@ -2219,9 +2202,7 @@ where
         // It only receives; the pre-receive services and the maintenance
         // below would find nothing to do.
         #[cfg(feature = "idle-maintenance")]
-        let kind = self.begin_step();
-        #[cfg(feature = "idle-maintenance")]
-        let idle = kind == StepKind::Idle;
+        let idle = self.begin_step();
         #[cfg(not(feature = "idle-maintenance"))]
         let idle = false;
         self.parts.supervisor.heartbeat();
@@ -2258,13 +2239,12 @@ where
         await_out_of_line!(self.node.device_mut().gp_poll());
         // An idle window lasts until the maintenance is due (not the policy's
         // slice, which bounds the windows of steps with work: the
-        // composition root bounds it with `limit_next_wait`); a due
-        // maintenance runs without another window first.
+        // composition root bounds it with `limit_next_wait`).
         #[cfg(feature = "idle-maintenance")]
-        let timeout_us = match kind {
-            StepKind::Idle => self.idle_wait_us(),
-            StepKind::Due => 0,
-            StepKind::Full => self.next_wait_us(false),
+        let timeout_us = if idle {
+            self.idle_wait_us()
+        } else {
+            self.next_wait_us(false)
         };
         #[cfg(not(feature = "idle-maintenance"))]
         let timeout_us = self.next_wait_us(false);

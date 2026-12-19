@@ -90,17 +90,18 @@ event loop's hooks; the rest is here.
   * **Idle maintenance** (`router_app` `idle-maintenance`,
     `RouterPolicy::idle_maintenance_ms`, 250 ms on the NCP products): while
     nothing is received, no MAC parent command is serviced, no host message
-    arrived for one interval and the stack holds no timed work
+    arrived since the last maintenance and the stack holds no timed work
     (`ZigbeeDevice::has_timed_work`: APS ACK waits, fragments, relays and
     broadcast retries, route discoveries, frames queued for children, staged
     child and Trust Center transactions, pending responses), a step only
     receives; the runtime tick (table aging, timers, security upkeep),
     persistence checks, child and Trust Center services and the port's
     follow-up (device events, ACK latching, journal pre-erase) run once per
-    interval, in a step of their own. A received frame, a parent command or
-    a host message (`Ncp::take_host_activity`, a queued operation) runs them
-    in that step and after every window for one interval. Steps with work
-    keep the policy's `max_receive_slice_us` (2 ms on the NCP products).
+    interval, after the window of the step that finds them due. A received frame, a parent command or
+    a host message to the Zigbee, Tables or Bulk endpoint
+    (`Ncp::take_host_activity`, a queued operation) runs them at once, and
+    after every window while timed work remains. Steps with work keep the
+    policy's `max_receive_slice_us` (2 ms on the NCP products).
   * **Host wake-up** (`host_wake`, zigbee-runtime `host-wake`): a transport
     that signals received bytes (an in-process pipe's bell, a receive
     interrupt) calls `host_wake::signal()` and its hooks set
