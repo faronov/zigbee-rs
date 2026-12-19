@@ -327,3 +327,5 @@ tools use Rust `1.94.1`.
 ## License
 
 Workspace crates declare `MIT OR Apache-2.0`.
+
+<!-- throwaway: CI skip-path check for #126, do not merge -->

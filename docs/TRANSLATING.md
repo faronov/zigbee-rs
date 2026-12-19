@@ -68,3 +68,5 @@ the `.ru.md` files, with a `SUMMARY.md` generated from the English one
 (chapter titles from each translation's first heading, part titles from
 `PART_TITLES` in the script); the site publishes it under `/ru/`, next to
 the English book, whose URLs do not change.
+
+<!-- throwaway: CI skip-path check for #126, do not merge -->
