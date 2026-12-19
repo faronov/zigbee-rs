@@ -254,29 +254,40 @@ pub fn stall(_now_us: u64) {}
 
 /// `cpu-lab` (never in shipped images): every 5 s, the share of time the
 /// executor was busy (not waiting for an interrupt: the NCP loop, its
-/// interrupt handlers and the radio's timer polls) and the loop passes per
-/// second, as a LOG endpoint record (`cpu: busy 12.3% idle 87.7%, 48
-/// passes/s`). Called at the top of every pass.
+/// interrupt handlers and the radio's timer polls), and per second the loop
+/// passes, the polls of the root future (executor wake-ups) and the stack's
+/// maintenance runs (`maintenance`: the coordinator's running count), as a
+/// LOG endpoint record (`cpu: busy 12.3% idle 87.7%, 48 passes/s, 60
+/// polls/s, 4 maintenance/s`). Called at the top of every pass.
 #[cfg(feature = "cpu-lab")]
 mod cpu_imp {
     use core::sync::atomic::AtomicU32;
     use core::sync::atomic::Ordering::Relaxed;
 
+    use esp32_zigbee_devkit_product::executor;
     use portable_atomic::AtomicU64;
 
     const WINDOW_US: u64 = 5_000_000;
 
-    pub fn cpu(now_us: u64) {
+    pub fn cpu(now_us: u64, maintenance: u32) {
         static START_US: AtomicU64 = AtomicU64::new(0);
         static START_IDLE: AtomicU32 = AtomicU32::new(0);
+        static START_POLLS: AtomicU32 = AtomicU32::new(0);
+        static START_MAINTENANCE: AtomicU32 = AtomicU32::new(0);
         static PASSES: AtomicU32 = AtomicU32::new(0);
         let passes = PASSES.fetch_add(1, Relaxed) + 1;
         let start = START_US.load(Relaxed);
-        let idle = esp32_zigbee_devkit_product::executor::idle_us();
-        if start == 0 {
+        let idle = executor::idle_us();
+        let polls = executor::polls();
+        let restart = || {
             START_US.store(now_us, Relaxed);
             START_IDLE.store(idle, Relaxed);
+            START_POLLS.store(polls, Relaxed);
+            START_MAINTENANCE.store(maintenance, Relaxed);
             PASSES.store(0, Relaxed);
+        };
+        if start == 0 {
+            restart();
             return;
         }
         let elapsed = now_us.saturating_sub(start);
@@ -286,23 +297,20 @@ mod cpu_imp {
         let idle_us = u64::from(idle.wrapping_sub(START_IDLE.load(Relaxed))).min(elapsed);
         let idle_permille = idle_us * 1000 / elapsed;
         let busy_permille = 1000 - idle_permille;
+        let per_s = |n: u32| u64::from(n) * 1_000_000 / elapsed;
         log::info!(
-            "cpu: busy {}.{}% idle {}.{}%, {} passes/s",
+            "cpu: busy {}.{}% idle {}.{}%, {} passes/s, {} polls/s, {} maintenance/s",
             busy_permille / 10,
             busy_permille % 10,
             idle_permille / 10,
             idle_permille % 10,
-            u64::from(passes) * 1_000_000 / elapsed
+            per_s(passes),
+            per_s(polls.wrapping_sub(START_POLLS.load(Relaxed))),
+            per_s(maintenance.wrapping_sub(START_MAINTENANCE.load(Relaxed))),
         );
-        START_US.store(now_us, Relaxed);
-        START_IDLE.store(idle, Relaxed);
-        PASSES.store(0, Relaxed);
+        restart();
     }
 }
 
 #[cfg(feature = "cpu-lab")]
 pub use cpu_imp::cpu;
-
-#[cfg(not(feature = "cpu-lab"))]
-#[inline(always)]
-pub fn cpu(_now_us: u64) {}

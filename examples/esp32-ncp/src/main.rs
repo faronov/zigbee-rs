@@ -522,7 +522,8 @@ impl NcpHooks<Loop> for Hooks {
     fn poll(&mut self, ncp: &mut Loop) -> ControlFlow<Infallible> {
         lab::tick(ncp.host);
         lab::stall(now_us());
-        lab::cpu(now_us());
+        #[cfg(feature = "cpu-lab")]
+        lab::cpu(now_us(), ncp.port.app().maintenance_counters().maintenance);
         radio_watch(now_us());
         radio_stats(now_us());
         phy_track_log(now_us());

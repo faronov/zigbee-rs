@@ -97,11 +97,11 @@ event loop's hooks; the rest is here.
     receives; the runtime tick (table aging, timers, security upkeep),
     persistence checks, child and Trust Center services and the port's
     follow-up (device events, ACK latching, journal pre-erase) run once per
-    interval, after the window of the step that finds them due. A received frame, a parent command or
-    a host message to the Zigbee, Tables or Bulk endpoint
-    (`Ncp::take_host_activity`, a queued operation) runs them at once, and
-    after every window while timed work remains. Steps with work keep the
-    policy's `max_receive_slice_us` (2 ms on the NCP products).
+    interval, after the window of the step that finds them due. A received
+    frame, a parent command or a host message to the Zigbee, Tables or Bulk
+    endpoint (`Ncp::take_host_activity`, a queued operation) runs them at
+    once, and after every window while timed work remains. Steps with work
+    keep the policy's `max_receive_slice_us` (2 ms on the NCP products).
   * **Host wake-up** (`host_wake`, zigbee-runtime `host-wake`): a transport
     that signals received bytes (an in-process pipe's bell, a receive
     interrupt) calls `host_wake::signal()` and its hooks set
@@ -117,6 +117,11 @@ event loop's hooks; the rest is here.
     (2 ms). The ESP32 NCP signals from its USB-Serial-JTAG and UART DMA
     receive interrupts (`esp-serial-stream` `set_rx_notify`); the nRF52840,
     CC26x2 and EFR32MG24 NCPs do not yet.
+  * **Radio wake-up**: a long idle window must not poll the radio either.
+    The ESP32-C6/H2 PHY (zigbee-mac `esp`, esp-radio) waits of 2 ms or more
+    sleep until the radio's receive interrupt (`rx_available`) or the
+    deadline, checking the queue at least every 10 ms; shorter waits (ACK,
+    poll and association response windows) keep the 200 µs queue polling.
   `tests/idle_cost.rs` counts passes, steps and maintenance runs per idle
   second (host benchmark: `cargo test --release --test idle_cost --
   --include-ignored --nocapture`).
