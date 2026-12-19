@@ -347,6 +347,242 @@ fn ias_zone_enrolls_only_on_a_response_from_its_cie() {
     assert_eq!(zone.get_zone_id(), 7);
 }
 
+/// A ZCL frame to IAS Zone endpoint 1 from the coordinator's endpoint
+/// `src_ep`; `zcl_fc` 0x00 is a global, 0x01 a cluster-specific command
+/// (client to server).
+fn ias_frame_from(
+    src_ep: u8,
+    zcl_fc: u8,
+    command: u8,
+    args: &[u8],
+    counter: u8,
+) -> zigbee_mac::MacFrame {
+    let mut payload: heapless::Vec<u8, 40> = heapless::Vec::new();
+    let [cluster_lo, cluster_hi] = crate::ClusterId::IAS_ZONE.0.to_le_bytes();
+    payload
+        .extend_from_slice(&[
+            0x00, 1, cluster_lo, cluster_hi, 0x04, 0x01, src_ep, counter, zcl_fc, counter, command,
+        ])
+        .unwrap();
+    payload.extend_from_slice(args).unwrap();
+    nwk_frame_from(
+        zigbee_nwk::frames::NwkFrameType::Data,
+        COORDINATOR,
+        COORDINATOR_IEEE,
+        ShortAddress(OUR_SHORT),
+        &payload,
+        u32::from(counter),
+        true,
+    )
+}
+
+/// ZCL r8 §8.2.2.2.3: the zone keeps its CIE, ZoneID and ZoneState across
+/// a cold restart without a new write or enroll response, on the network
+/// it enrolled in only; a Leave forgets it; the CIE's endpoint (here 2,
+/// not the usual 1) is learnt from its write and kept; a replaced CIE
+/// un-enrolls the zone.
+#[test]
+fn ias_zone_enrolment_survives_a_restart_and_is_forgotten_on_leave() {
+    use crate::ias_zone_store::IasZonePersistence;
+    use crate::settings_journal::RamSettingsStore;
+    use zigbee_zcl::clusters::Cluster;
+    use zigbee_zcl::clusters::ias_zone::{
+        ATTR_IAS_CIE_ADDRESS, CMD_ZONE_ENROLL_RESPONSE, IasZoneCluster, ZONE_TYPE_FIRE_SENSOR,
+    };
+
+    const CIE_EP: u8 = 2;
+    let cie = u64::from_le_bytes(COORDINATOR_IEEE);
+    let boot = |security: &mut RamSecurityStateStore| {
+        let mut device = ZigbeeDevice::builder(MockMac::new(IEEE_ADDRESS))
+            .endpoint(1, 0x0104, crate::DeviceId::IAS_ZONE, |endpoint| {
+                endpoint.cluster_server(crate::ClusterId::IAS_ZONE)
+            })
+            .build();
+        let resumed = security
+            .load()
+            .unwrap()
+            .filter(|state| state.commissioned)
+            .map(|state| state.extended_pan_id);
+        block_on(device.start_or_resume_with_security_store(security)).unwrap();
+        (device, resumed)
+    };
+    let receive = |device: &mut ZigbeeDevice<MockMac>,
+                   zone: &mut IasZoneCluster,
+                   persistence: &mut IasZonePersistence<RamSettingsStore>,
+                   frame| {
+        let mut clusters = [crate::ClusterRef {
+            endpoint: 1,
+            cluster: zone,
+        }];
+        let event = block_on(device.process_incoming(&indication(frame), &mut clusters));
+        persistence.observe(device, &event.expect("an event"), &mut [(1, zone)]);
+    };
+    let mut write_cie = [0x10, 0x00, 0xF0, 0, 0, 0, 0, 0, 0, 0, 0];
+    write_cie[3..].copy_from_slice(&cie.to_le_bytes());
+
+    let mut security = RamSecurityStateStore::new();
+    security.store(&commissioned_state()).unwrap();
+    let (mut device, resumed) = boot(&mut security);
+    let mut zone = IasZoneCluster::new(ZONE_TYPE_FIRE_SENSOR);
+    let mut persistence = IasZonePersistence::new(RamSettingsStore::new());
+    assert_eq!(
+        persistence.restore(&device, resumed, &mut [(1, &mut zone)]),
+        Ok(0)
+    );
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(false));
+
+    // The CIE writes its address from endpoint 2 and enrolls the zone.
+    receive(
+        &mut device,
+        &mut zone,
+        &mut persistence,
+        ias_frame_from(CIE_EP, 0x00, 0x02, &write_cie, 1),
+    );
+    assert_eq!(zone.get_cie_address(), cie);
+    assert_eq!(zone.cie_endpoint(), Some(CIE_EP));
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(true));
+    receive(
+        &mut device,
+        &mut zone,
+        &mut persistence,
+        ias_frame_from(CIE_EP, 0x01, CMD_ZONE_ENROLL_RESPONSE.0, &[0x00, 0x17], 2),
+    );
+    assert!(zone.is_enrolled());
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(true));
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(false));
+    assert_eq!(persistence.store_mut().writes(), 2);
+
+    // Cold restart: enrolled again from flash, nothing rewritten.
+    let store = core::mem::take(persistence.store_mut());
+    let (rebooted, resumed) = boot(&mut security);
+    let mut zone = IasZoneCluster::new(ZONE_TYPE_FIRE_SENSOR);
+    let mut persistence = IasZonePersistence::new(store);
+    assert_eq!(
+        persistence.restore(&rebooted, resumed, &mut [(1, &mut zone)]),
+        Ok(1)
+    );
+    assert!(zone.is_enrolled());
+    assert_eq!(zone.get_zone_id(), 0x17);
+    assert!(zone.is_from_cie(cie));
+    assert_eq!(zone.cie_endpoint(), Some(CIE_EP));
+    assert_eq!(
+        persistence.sync(&rebooted, &mut [(1, &mut zone)]),
+        Ok(false)
+    );
+    assert_eq!(persistence.store_mut().writes(), 2);
+
+    // Not a resumed network (a fresh join to the same extended PAN ID):
+    // nothing is applied, and the stale record is replaced.
+    let store = core::mem::take(persistence.store_mut());
+    let (fresh, _) = boot(&mut security);
+    let mut zone = IasZoneCluster::new(ZONE_TYPE_FIRE_SENSOR);
+    let mut persistence = IasZonePersistence::new(store);
+    assert_eq!(
+        persistence.restore(&fresh, None, &mut [(1, &mut zone)]),
+        Ok(0)
+    );
+    assert!(!zone.is_enrolled());
+    assert_eq!(persistence.sync(&fresh, &mut [(1, &mut zone)]), Ok(true));
+    assert_eq!(persistence.store_mut().writes(), 3);
+
+    // Enrolled again; then the node leaves: the enrolment is forgotten in
+    // RAM and in flash.
+    let mut store = core::mem::take(persistence.store_mut());
+    let mut zone = IasZoneCluster::new(ZONE_TYPE_FIRE_SENSOR);
+    zone.attributes_mut()
+        .set(
+            ATTR_IAS_CIE_ADDRESS,
+            zigbee_zcl::data_types::ZclValue::IeeeAddr(cie),
+        )
+        .unwrap();
+    zone.handle_enroll_response_from(cie, &[0x00, 0x17])
+        .unwrap();
+    let mut persistence = IasZonePersistence::new(core::mem::take(&mut store));
+    let (mut device, resumed) = boot(&mut security);
+    assert_eq!(
+        persistence.restore(&device, resumed, &mut [(1, &mut zone)]),
+        Ok(0)
+    );
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(true));
+    block_on(device.factory_reset_with_security_store(&mut security)).unwrap();
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(true));
+    assert!(!zone.is_enrolled());
+    assert_eq!(zone.get_cie_address(), 0);
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(false));
+    let store = core::mem::take(persistence.store_mut());
+    security.store(&commissioned_state()).unwrap();
+    let (rebooted, resumed) = boot(&mut security);
+    let mut zone = IasZoneCluster::new(ZONE_TYPE_FIRE_SENSOR);
+    let mut persistence = IasZonePersistence::new(store);
+    assert_eq!(
+        persistence.restore(&rebooted, resumed, &mut [(1, &mut zone)]),
+        Ok(0)
+    );
+    assert!(!zone.is_enrolled());
+}
+
+/// A replaced CIE (another `IAS_CIE_Address` written) un-enrolls the zone
+/// and the change is persisted; a record of another network is never
+/// applied; a node with more zones than one record holds is refused.
+#[test]
+fn ias_zone_persistence_follows_a_cie_replacement() {
+    use crate::ias_zone_store::{IasZonePersistence, IasZoneStoreError, MAX_PERSISTED_IAS_ZONES};
+    use crate::settings_journal::RamSettingsStore;
+    use zigbee_zcl::clusters::ias_zone::{IasZoneCluster, ZONE_TYPE_CO_SENSOR};
+
+    let cie = u64::from_le_bytes(COORDINATOR_IEEE);
+    let mut security = RamSecurityStateStore::new();
+    security.store(&commissioned_state()).unwrap();
+    let mut device = ZigbeeDevice::builder(MockMac::new(IEEE_ADDRESS)).build();
+    block_on(device.start_or_resume_with_security_store(&mut security)).unwrap();
+    let resumed = Some(commissioned_state().extended_pan_id);
+
+    let mut zone = IasZoneCluster::new(ZONE_TYPE_CO_SENSOR);
+    zone.set_cie_address(cie);
+    zone.handle_enroll_response_from(cie, &[0x00, 3]).unwrap();
+    let mut persistence = IasZonePersistence::new(RamSettingsStore::new());
+    assert_eq!(
+        persistence.restore(&device, resumed, &mut [(4, &mut zone)]),
+        Ok(0)
+    );
+    assert_eq!(persistence.sync(&device, &mut [(4, &mut zone)]), Ok(true));
+    zone.set_cie_address(cie ^ 1);
+    assert!(!zone.is_enrolled());
+    assert_eq!(persistence.sync(&device, &mut [(4, &mut zone)]), Ok(true));
+    let mut rebooted = IasZoneCluster::new(ZONE_TYPE_CO_SENSOR);
+    let store = core::mem::take(persistence.store_mut());
+    let mut persistence = IasZonePersistence::new(store);
+    assert_eq!(
+        persistence.restore(&device, resumed, &mut [(4, &mut rebooted)]),
+        Ok(1)
+    );
+    assert_eq!(rebooted.get_cie_address(), cie ^ 1);
+    assert!(!rebooted.is_enrolled());
+
+    // Another network's record is not applied.
+    let store = core::mem::take(persistence.store_mut());
+    let mut persistence = IasZonePersistence::new(store);
+    let mut zone = IasZoneCluster::new(ZONE_TYPE_CO_SENSOR);
+    assert_eq!(
+        persistence.restore(&device, Some([2; 8]), &mut [(4, &mut zone)]),
+        Ok(0)
+    );
+    assert_eq!(zone.get_cie_address(), 0);
+
+    // Too many zones for one record.
+    let mut zones: [IasZoneCluster; MAX_PERSISTED_IAS_ZONES + 1] =
+        core::array::from_fn(|_| IasZoneCluster::new(ZONE_TYPE_CO_SENSOR));
+    let mut slots: heapless::Vec<(u8, &mut IasZoneCluster), 8> = zones
+        .iter_mut()
+        .enumerate()
+        .map(|(i, zone)| (i as u8 + 1, zone))
+        .collect();
+    assert_eq!(
+        persistence.restore(&device, resumed, &mut slots),
+        Err(IasZoneStoreError::TooManyZones)
+    );
+}
+
 /// Store Scene captures the endpoint's On/Off state and Recall Scene
 /// restores it, for a group the endpoint joined over ZCL; a group the
 /// endpoint is not a member of is refused (ZCL r8 §3.7.2.4).

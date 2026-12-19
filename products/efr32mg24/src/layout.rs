@@ -11,6 +11,9 @@
 //! 0x158000..0x180000  NV journals (outside every GBL)             160 KiB
 //! ```
 //!
+//! The router role keeps its application settings ([`ROUTER_SETTINGS`]) in
+//! the NCP-only Trust Center window.
+//!
 //! The journals follow the ESP32-H2 NCP (ZRHP spec 8.9). Logical sectors
 //! are whole multiples of the 8 KiB page, so every journal half erases
 //! independently. They sit at the top of flash so that a GBL, which only
@@ -65,6 +68,17 @@ pub const APS_TABLES: Window = below(GREEN_POWER.start, FLASH_PAGE_SIZE);
 /// (IEEE override, UART default reserved): 2 x 8 KiB.
 pub const IDENTITY: Window = below(APS_TABLES.start, FLASH_PAGE_SIZE);
 
+/// Router role only: the application settings journal (the device zoo's
+/// IAS Zone enrolments, `zigbee_runtime::ias_zone_store`) in the first two
+/// pages of [`TRUST_CENTER`], which only the NCP uses: 2 x 8 KiB. Both
+/// directions of a role change erase the Trust Center window
+/// (`stores.rs`), so neither role ever reads the other's records there.
+pub const ROUTER_SETTINGS: Window = Window {
+    start: TRUST_CENTER.start,
+    size: 2 * FLASH_PAGE_SIZE,
+    sector: FLASH_PAGE_SIZE,
+};
+
 /// Start of the NV journals = end of the application window.
 pub const NV_START: u32 = IDENTITY.start;
 /// Total NV size.
@@ -90,6 +104,9 @@ const _: () = {
     assert!(TRUST_CENTER.start == 0x16_8000);
     assert!(SECURITY.start == 0x17_8000);
     assert!(SECURITY.end() == FLASH_SIZE);
+    assert!(ROUTER_SETTINGS.start == TRUST_CENTER.start);
+    assert!(ROUTER_SETTINGS.end() <= TRUST_CENTER.end());
+    assert!(ROUTER_SETTINGS.size == 2 * ROUTER_SETTINGS.sector);
 };
 
 #[cfg(test)]

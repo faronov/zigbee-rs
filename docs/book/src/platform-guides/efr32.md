@@ -1343,7 +1343,8 @@ and the IEEE source at boot (the NCP on the ZRHP LOG endpoint).
 0x0800_0000..0x0800_6000  Gecko bootloader (kept, never written)      24 KiB
 0x0800_6000..0x0815_8000  application = GBL payload                 1352 KiB
 0x0815_8000..0x0818_0000  journals: identity, APS, GP, children,
-                          Trust Center (NCP), security                160 KiB
+                          Trust Center (NCP) or router settings,
+                          security                                    160 KiB
 
 0x2000_0000..0x2000_0004  Gecko BootloaderResetCause_t (outside the image)
 0x2000_0004..0x2004_0000  image RAM, stack at the top             256 KiB - 4
@@ -1358,7 +1359,11 @@ it; flash the bootloader again before going back to the Router.
 The journals are those of the ESP32-H2 and CC2652P7 NCPs (spec 8.9). The
 router uses the same security, child, APS and GP windows, so a reflash
 between the NCP (role tag `0x5203`) and the router (`0x5201`) keeps the
-frame-counter reservations and erases the other role's tables. A GBL only
+frame-counter reservations and erases the other role's tables. The router
+keeps its application settings (`ROUTER_SETTINGS`: the device zoo's IAS
+Zone enrolments) in a 2 x 8 KiB settings journal at the start of the
+NCP-only Trust Center window (`0x0816_8000..0x0816_C000`), which a role
+change in either direction erases. A GBL only
 erases the pages it programs, so the journals survive a firmware update.
 The stock EmberZNet NVM3 (`0x0817_6000..0x0817_E000`) sits inside the
 journal window; the first boot treats it as foreign and erases it, together

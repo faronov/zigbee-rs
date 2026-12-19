@@ -99,7 +99,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
     /// The IEEE address of `src` from the NWK neighbor table/address map,
     /// or the Trust Center address for the coordinator (`0x0000`) of a
     /// centralized-security network.
-    fn source_ieee(&self, src: ShortAddress) -> Option<u64> {
+    pub(crate) fn source_ieee(&self, src: ShortAddress) -> Option<u64> {
         let ieee = self.bdb.zdo().nwk().find_ieee_by_short(src).or_else(|| {
             let tc = self.bdb.zdo().aps().aib().aps_trust_center_address;
             (src.0 == 0x0000 && tc != [0; 8] && tc != [0xFF; 8]).then_some(tc)

@@ -41,9 +41,48 @@ pub const CMD_INITIATE_TEST_MODE: CommandId = CommandId(0x02);
 pub const CMD_ZONE_STATUS_CHANGE_NOTIFICATION: CommandId = CommandId(0x00);
 pub const CMD_ZONE_ENROLL_REQUEST: CommandId = CommandId(0x01);
 
+/// The zone's enrolment with its CIE: the state ZCL r8 §8.2.2.2.3 keeps
+/// across resets (`IAS_CIE_Address`, `ZoneID`, `ZoneState`), and the
+/// CIE's endpoint, which `IAS_CIE_Address` does not carry.
+///
+/// [`IasZoneCluster::enrollment`] captures it for non-volatile storage and
+/// [`IasZoneCluster::restore_enrollment`] puts it back after a reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IasZoneEnrollment {
+    /// `IAS_CIE_Address`; 0 (or all ones) while no CIE is set.
+    pub cie_address: u64,
+    /// The CIE's endpoint, learnt from its Write of `IAS_CIE_Address` or
+    /// its Zone Enroll Response; `None` while unknown.
+    pub cie_endpoint: Option<u8>,
+    /// `ZoneID` while `ZoneState` is Enrolled, `None` while not enrolled.
+    pub zone_id: Option<u8>,
+}
+
+impl IasZoneEnrollment {
+    /// No CIE, not enrolled: the factory-new zone.
+    pub const NONE: Self = Self {
+        cie_address: 0,
+        cie_endpoint: None,
+        zone_id: None,
+    };
+
+    /// Whether `ieee` can be a CIE address (not unset, not all ones).
+    pub const fn is_valid_cie(ieee: u64) -> bool {
+        ieee != 0 && ieee != u64::MAX
+    }
+
+    /// Nothing worth keeping: no CIE (an enrolment needs one).
+    pub const fn is_none(&self) -> bool {
+        !Self::is_valid_cie(self.cie_address)
+    }
+}
+
 /// IAS Zone cluster implementation.
 pub struct IasZoneCluster {
     store: AttributeStore<10>,
+    /// The CIE's endpoint (not a ZCL attribute), see
+    /// [`IasZoneEnrollment::cie_endpoint`].
+    cie_endpoint: Option<u8>,
 }
 
 impl IasZoneCluster {
@@ -112,7 +151,10 @@ impl IasZoneCluster {
             },
             ZclValue::U8(0),
         );
-        Self { store }
+        Self {
+            store,
+            cie_endpoint: None,
+        }
     }
 
     /// Update zone status bits.
@@ -174,10 +216,92 @@ impl IasZoneCluster {
     }
 
     /// Set the CIE IEEE address (written by the CIE during enrollment setup).
+    ///
+    /// Another address than the current one un-enrolls the zone, as a
+    /// Write of `IAS_CIE_Address` does: an enrolment belongs to the CIE
+    /// that granted it, so a replaced CIE starts a new one.
     pub fn set_cie_address(&mut self, ieee: u64) {
+        let changed = self.get_cie_address() != ieee;
         let _ = self
             .store
             .set_raw(ATTR_IAS_CIE_ADDRESS, ZclValue::IeeeAddr(ieee));
+        if changed {
+            self.cie_changed();
+        }
+    }
+
+    /// A new CIE: the old one's zone ID and endpoint no longer apply.
+    fn cie_changed(&mut self) {
+        self.set_zone_state(None);
+        self.cie_endpoint = None;
+    }
+
+    fn set_zone_state(&mut self, zone_id: Option<u8>) {
+        let state = match zone_id {
+            Some(_) => ZONE_STATE_ENROLLED,
+            None => ZONE_STATE_NOT_ENROLLED,
+        };
+        let _ = self.store.set_raw(ATTR_ZONE_STATE, ZclValue::Enum8(state));
+        let _ = self
+            .store
+            .set_raw(ATTR_ZONE_ID, ZclValue::U8(zone_id.unwrap_or(0xFF)));
+    }
+
+    /// The CIE's endpoint, once learnt (see [`IasZoneEnrollment`]).
+    pub fn cie_endpoint(&self) -> Option<u8> {
+        self.cie_endpoint
+    }
+
+    /// Record the CIE's endpoint: the source endpoint of its Write of
+    /// `IAS_CIE_Address` or of its Zone Enroll Response. Ignored while no
+    /// CIE is set and for endpoints outside 1–240.
+    pub fn set_cie_endpoint(&mut self, endpoint: u8) {
+        if IasZoneEnrollment::is_valid_cie(self.get_cie_address()) && (1..=240).contains(&endpoint)
+        {
+            self.cie_endpoint = Some(endpoint);
+        }
+    }
+
+    /// The enrolment to keep across resets (ZCL r8 §8.2.2.2.3).
+    pub fn enrollment(&self) -> IasZoneEnrollment {
+        let cie_address = self.get_cie_address();
+        if !IasZoneEnrollment::is_valid_cie(cie_address) {
+            return IasZoneEnrollment::NONE;
+        }
+        IasZoneEnrollment {
+            cie_address,
+            cie_endpoint: self.cie_endpoint,
+            zone_id: self.is_enrolled().then(|| self.get_zone_id()),
+        }
+    }
+
+    /// Put back an enrolment captured by [`Self::enrollment`] (at start-up,
+    /// from non-volatile storage). An enrolment without a valid CIE address
+    /// restores the factory-new state.
+    pub fn restore_enrollment(&mut self, enrollment: IasZoneEnrollment) {
+        if enrollment.is_none() {
+            self.forget_enrollment();
+            return;
+        }
+        let _ = self.store.set_raw(
+            ATTR_IAS_CIE_ADDRESS,
+            ZclValue::IeeeAddr(enrollment.cie_address),
+        );
+        self.set_zone_state(enrollment.zone_id);
+        self.cie_endpoint = None;
+        if let Some(endpoint) = enrollment.cie_endpoint {
+            self.set_cie_endpoint(endpoint);
+        }
+    }
+
+    /// Back to factory-new: no CIE, not enrolled. For a Leave of the
+    /// network the enrolment was made in (a Basic Reset to Factory Defaults
+    /// keeps it, see [`Cluster::reset_to_factory_defaults`]).
+    pub fn forget_enrollment(&mut self) {
+        let _ = self
+            .store
+            .set_raw(ATTR_IAS_CIE_ADDRESS, ZclValue::IeeeAddr(0));
+        self.cie_changed();
     }
 
     /// Whether `src_ieee` is the enrolled CIE (`IAS_CIE_Address`).
@@ -187,7 +311,7 @@ impl IasZoneCluster {
     /// passing a Zone Enroll Response from any source to `handle_command`.
     pub fn is_from_cie(&self, src_ieee: u64) -> bool {
         let cie = self.get_cie_address();
-        cie != 0 && cie != u64::MAX && cie == src_ieee
+        IasZoneEnrollment::is_valid_cie(cie) && cie == src_ieee
     }
 
     /// Process a Zone Enroll Response, accepting it only from the CIE whose
@@ -222,9 +346,19 @@ impl IasZoneCluster {
 }
 
 impl AttributeStoreMutAccess for IasZoneCluster {
+    /// A Write of another `IAS_CIE_Address` un-enrolls the zone (see
+    /// [`IasZoneCluster::set_cie_address`]); writing the same address
+    /// again keeps the enrolment. ZCL r8 §8.2.2.2.3.1 leaves it to the zone
+    /// when to permit the write; refusing it while enrolled would strand
+    /// the zone when its CIE is replaced.
     fn set(&mut self, id: AttributeId, value: ZclValue) -> Result<(), ZclStatus> {
         AttributeStoreMutAccess::validate_set(self, id, &value)?;
-        self.store.set(id, value)
+        let before = self.get_cie_address();
+        self.store.set(id, value)?;
+        if id == ATTR_IAS_CIE_ADDRESS && self.get_cie_address() != before {
+            self.cie_changed();
+        }
+        Ok(())
     }
     fn set_raw(&mut self, id: AttributeId, value: ZclValue) -> Result<(), ZclStatus> {
         self.store.set_raw(id, value)
@@ -263,13 +397,7 @@ impl Cluster for IasZoneCluster {
                 // Success (0x00) enrolls with the given ZoneID; any other
                 // code (not supported / no enroll permit / too many zones)
                 // leaves the zone un-enrolled (ZCL r8 §8.2.2.3.1).
-                let (state, zone_id) = if payload[0] == 0x00 {
-                    (ZONE_STATE_ENROLLED, payload[1])
-                } else {
-                    (ZONE_STATE_NOT_ENROLLED, 0xFF)
-                };
-                let _ = self.store.set_raw(ATTR_ZONE_STATE, ZclValue::Enum8(state));
-                let _ = self.store.set_raw(ATTR_ZONE_ID, ZclValue::U8(zone_id));
+                self.set_zone_state((payload[0] == 0x00).then_some(payload[1]));
                 Ok(heapless::Vec::new())
             }
             CMD_INITIATE_NORMAL_OP_MODE => Ok(heapless::Vec::new()),
@@ -418,6 +546,118 @@ mod tests {
                 Some(&ZclValue::U8(0xFF))
             )
         );
+    }
+
+    fn enrolled(cie: u64, zone_id: u8) -> IasZoneCluster {
+        let mut z = IasZoneCluster::new(ZONE_TYPE_FIRE_SENSOR);
+        z.attributes_mut()
+            .set(ATTR_IAS_CIE_ADDRESS, ZclValue::IeeeAddr(cie))
+            .unwrap();
+        z.set_cie_endpoint(2);
+        z.handle_enroll_response_from(cie, &[0, zone_id]).unwrap();
+        z
+    }
+
+    /// The enrolment survives a reset through `enrollment` /
+    /// `restore_enrollment` (ZCL r8 §8.2.2.2.3): a cold restart needs no new
+    /// CIE write or enroll response.
+    #[test]
+    fn enrollment_round_trips_through_a_restart() {
+        let z = enrolled(CIE, 7);
+        let saved = z.enrollment();
+        assert_eq!(
+            saved,
+            IasZoneEnrollment {
+                cie_address: CIE,
+                cie_endpoint: Some(2),
+                zone_id: Some(7),
+            }
+        );
+        let mut rebooted = IasZoneCluster::new(ZONE_TYPE_FIRE_SENSOR);
+        assert_eq!(rebooted.enrollment(), IasZoneEnrollment::NONE);
+        rebooted.restore_enrollment(saved);
+        assert!(rebooted.is_enrolled());
+        assert_eq!(rebooted.get_zone_id(), 7);
+        assert_eq!(rebooted.get_cie_address(), CIE);
+        assert_eq!(rebooted.cie_endpoint(), Some(2));
+        assert!(rebooted.is_from_cie(CIE));
+        assert_eq!(rebooted.enrollment(), saved);
+    }
+
+    /// A CIE set but not enrolled yet is kept too; an enrolment without a
+    /// valid CIE address is nothing to keep.
+    #[test]
+    fn enrollment_needs_a_valid_cie() {
+        let mut z = IasZoneCluster::new(ZONE_TYPE_CO_SENSOR);
+        z.handle_command(CMD_ZONE_ENROLL_RESPONSE, &[0, 3]).unwrap();
+        assert!(z.is_enrolled());
+        assert_eq!(z.enrollment(), IasZoneEnrollment::NONE);
+        z.set_cie_endpoint(1);
+        assert_eq!(z.cie_endpoint(), None, "no CIE: no CIE endpoint");
+
+        let mut z = IasZoneCluster::new(ZONE_TYPE_CO_SENSOR);
+        z.set_cie_address(CIE);
+        z.set_cie_endpoint(0);
+        z.set_cie_endpoint(241);
+        assert_eq!(
+            z.enrollment(),
+            IasZoneEnrollment {
+                cie_address: CIE,
+                cie_endpoint: None,
+                zone_id: None,
+            }
+        );
+        let mut restored = enrolled(CIE + 1, 9);
+        restored.restore_enrollment(IasZoneEnrollment {
+            cie_address: u64::MAX,
+            cie_endpoint: Some(1),
+            zone_id: Some(4),
+        });
+        assert_eq!(restored.enrollment(), IasZoneEnrollment::NONE);
+        assert!(!restored.is_enrolled());
+        assert_eq!(restored.get_zone_id(), 0xFF);
+    }
+
+    /// A Write of another `IAS_CIE_Address` (a replaced CIE) un-enrolls the
+    /// zone and forgets the old CIE's endpoint; the same address written
+    /// again keeps the enrolment.
+    #[test]
+    fn a_new_cie_address_unenrolls_the_zone() {
+        let mut z = enrolled(CIE, 7);
+        z.attributes_mut()
+            .set(ATTR_IAS_CIE_ADDRESS, ZclValue::IeeeAddr(CIE))
+            .unwrap();
+        assert!(z.is_enrolled(), "same CIE written again");
+        assert_eq!(z.cie_endpoint(), Some(2));
+
+        z.attributes_mut()
+            .set(ATTR_IAS_CIE_ADDRESS, ZclValue::IeeeAddr(CIE + 1))
+            .unwrap();
+        assert!(!z.is_enrolled());
+        assert_eq!(z.get_zone_id(), 0xFF);
+        assert_eq!(z.cie_endpoint(), None);
+        // The old CIE can no longer enroll it; the new one can.
+        assert_eq!(
+            z.handle_enroll_response_from(CIE, &[0, 7]),
+            Err(ZclStatus::Failure)
+        );
+        z.handle_enroll_response_from(CIE + 1, &[0, 8]).unwrap();
+        assert_eq!(z.get_zone_id(), 8);
+
+        z.set_cie_address(CIE);
+        assert!(!z.is_enrolled(), "set_cie_address follows the write");
+    }
+
+    /// Leave: back to factory-new. Basic Reset keeps the enrolment.
+    #[test]
+    fn forget_and_basic_reset() {
+        let mut z = enrolled(CIE, 7);
+        z.reset_to_factory_defaults();
+        assert!(z.is_enrolled());
+        z.forget_enrollment();
+        assert_eq!(z.enrollment(), IasZoneEnrollment::NONE);
+        assert!(!z.is_enrolled());
+        assert_eq!(z.get_cie_address(), 0);
     }
 
     #[test]

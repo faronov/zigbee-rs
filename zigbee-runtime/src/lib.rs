@@ -875,3 +875,6 @@ mod parent_router_tests;
 #[cfg(test)]
 #[path = "tests/role.rs"]
 mod role_tests;
+
+/// Durable IAS Zone enrolment (declared last, like `settings_journal`).
+pub mod ias_zone_store;

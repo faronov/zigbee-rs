@@ -235,6 +235,35 @@ if zone.is_enrolled() {
 }
 ```
 
+### Enrollment across resets and CIE changes
+
+ZCL r8 §8.2.2.2.3: the zone keeps `IAS_CIE_Address`, `ZoneID` and
+`ZoneState` across resets, so a power cycle needs no new enrollment.
+`IasZoneCluster::enrollment()` returns them, with the CIE's endpoint, as an
+`IasZoneEnrollment`, and `restore_enrollment()` puts them back.
+`zigbee_runtime::ias_zone_store::IasZonePersistence` keeps the enrollments
+of a node's zones (at most `MAX_PERSISTED_IAS_ZONES`, two) in one record of
+a `SettingsStore`, bound to the extended PAN ID and to each zone's endpoint:
+
+- `restore(device, resumed, zones)` once after the stack started: only the
+  network the stack resumed from its security journal (`resumed`, read
+  before the start) gets its enrollments back, never a fresh join, even to
+  the same extended PAN ID;
+- `observe(device, event, zones)` for every `StackEvent`: a Write Attributes
+  or Zone Enroll Response from the CIE (by IEEE address) records its source
+  endpoint, where the zone then sends its frames (`IAS_CIE_Address` has no
+  endpoint; the device zoo uses endpoint 1 until it is known);
+- `sync(device, zones)` from the main loop: writes the record only when an
+  enrollment changed, and forgets every enrollment when the NWK layer's
+  extended PAN ID is cleared or replaced (Leave, factory reset, another
+  network; a rejoin keeps it).
+
+A Write of another `IAS_CIE_Address` (the CIE was replaced) un-enrolls the
+zone (`ZoneState` NotEnrolled, `ZoneID` 0xFF) and forgets the old CIE's
+endpoint, so the zone enrolls with the new CIE; the same address written
+again keeps the enrollment. A Basic Reset to Factory Defaults keeps it;
+`forget_enrollment()` is the Leave path.
+
 ---
 
 ## IAS ACE (0x0501)
