@@ -1254,11 +1254,14 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
                 return Err(error);
             }
             let elapsed = self.phy.monotonic_micros().wrapping_sub(started_at);
-            // A zero (or already elapsed) timeout still probes the radio
-            // once, without waiting: a non-blocking drain.
+            // A zero timeout (the caller's non-blocking drain) still
+            // probes the radio once, however much time has passed. A
+            // nonzero window that is over is over: a frame the radio queued
+            // after its deadline is not taken (a late poll or rejoin
+            // response stays with the radio).
             let remaining = match timeout_us.checked_sub(elapsed) {
                 Some(remaining) => remaining,
-                None if round == 0 => 0,
+                None if round == 0 && timeout_us == 0 => 0,
                 None => break,
             };
             if self.listen(remaining, Want::Retained).await?.is_none() {
@@ -1448,11 +1451,13 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
 
         for round in 0..MAX_RX_FRAMES {
             let elapsed = self.phy.monotonic_micros().wrapping_sub(started_at);
-            // The radio's queue is probed at least once, also when the
-            // window is zero or already over by the time it is read.
+            // A zero window (a non-blocking drain) probes the radio's queue
+            // once, also when the clock moved on before it is read. A
+            // nonzero window found over does not: what the radio queued
+            // after the deadline stays there.
             let remaining = match timeout_us.checked_sub(elapsed) {
                 Some(remaining) => remaining,
-                None if round == 0 => 0,
+                None if round == 0 && timeout_us == 0 => 0,
                 None => break,
             };
             let (ack, heard) = match self.phy.receive(remaining, self.pending_rx.rx_slot()).await {
@@ -4651,6 +4656,76 @@ mod tests {
     /// Frame Pending Imm-Ack for the first Data Request (DSN 1).
     fn pending_ack() -> PhyRxFrame {
         PhyRxFrame::from_slice(&[0x12, 0x00, 0x01], 255).unwrap()
+    }
+
+    /// A poll whose response window is already over when `listen` first
+    /// reads the clock (the task was preempted between the poll's own
+    /// deadline check and the listen): the late response is not probed
+    /// for, not acknowledged and not returned; it stays with the radio.
+    #[test]
+    fn an_expired_poll_response_window_leaves_the_late_response_with_the_radio() {
+        const STEP_US: u32 = 100;
+        let core_with_response = || {
+            let mut core = associated_core();
+            // Every clock read moves the clock on: time passes between the
+            // poll's deadline check and the listen's first read.
+            core.phy_mut().clock_step_us = STEP_US;
+            core.phy_mut().poll_wait_us = Some(900_000);
+            let rx = &mut core.phy_mut().rx_frames;
+            rx.push_back(Ok(Some(pending_ack()))).unwrap();
+            rx.push_back(Ok(Some(unicast_data(0x70, 0x0000, 0x5678, 0xEE))))
+                .unwrap();
+            core
+        };
+        // What the Data Request, its ACK and the listen's first clock step
+        // take on this clock: a long poll's response listen gets the budget
+        // minus that.
+        let mut core = core_with_response();
+        assert!(block_on(core.poll_within(500_000)).unwrap().is_some());
+        let spent_us = 500_000 - core.phy().rx_timeouts.last().unwrap();
+
+        // Half a clock step of window left at the poll's own deadline
+        // check: over by the listen's first read (one step later).
+        let mut core = core_with_response();
+        assert!(
+            block_on(core.poll_within(spent_us - STEP_US / 2))
+                .unwrap()
+                .is_none()
+        );
+        // Only the Data Request's ACK wait listened; no probe after it.
+        assert_eq!(core.phy().rx_timeouts.len(), 1);
+        assert!(core.phy().sent_acks.is_empty());
+        assert_eq!(core.phy().rx_frames.len(), 1, "the late response stays");
+    }
+
+    /// A rejoin response window (a nonzero
+    /// `MacDriver::mcps_data_indication_timeout`, i.e. `receive_data`)
+    /// found over at its first clock read does not probe the radio: the
+    /// late response is not taken. A zero-time drain still takes it.
+    #[test]
+    fn an_expired_rejoin_response_window_does_not_probe_the_radio() {
+        let mut core = associated_core();
+        core.phy_mut().clock_step_us = 1_000;
+        core.phy_mut()
+            .rx_frames
+            .push_back(Ok(Some(unicast_data(0x70, 0x0000, 0x5678, 0xEE))))
+            .unwrap();
+
+        assert_eq!(
+            block_on(core.receive_data(500)).map(|_| ()),
+            Err(MacError::NoData)
+        );
+        assert!(
+            core.phy().rx_timeouts.is_empty(),
+            "no probe after the deadline"
+        );
+        assert!(core.phy().sent_acks.is_empty());
+        assert_eq!(core.phy().rx_frames.len(), 1, "the late response stays");
+
+        // An explicit zero-time drain, on the same moving clock, probes once.
+        let indication = block_on(core.receive_data(0)).unwrap();
+        assert_eq!(indication.payload.as_slice(), [0xEE]);
+        assert_eq!(core.phy().rx_timeouts.as_slice(), [0]);
     }
 
     #[test]
