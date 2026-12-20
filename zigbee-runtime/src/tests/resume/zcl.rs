@@ -583,6 +583,152 @@ fn ias_zone_persistence_follows_a_cie_replacement() {
     );
 }
 
+/// A settings store holding the enrolment of zone 1 (ZoneID 0x17, CIE
+/// endpoint 2) made on `commissioned_state()`'s network.
+fn stored_ias_enrolment() -> crate::settings_journal::RamSettingsStore {
+    use crate::ias_zone_store::IasZonePersistence;
+    use crate::settings_journal::RamSettingsStore;
+    use zigbee_zcl::clusters::ias_zone::{IasZoneCluster, ZONE_TYPE_FIRE_SENSOR};
+
+    let cie = u64::from_le_bytes(COORDINATOR_IEEE);
+    let device = resumed_device(DeviceType::EndDevice);
+    let mut zone = IasZoneCluster::new(ZONE_TYPE_FIRE_SENSOR);
+    zone.set_cie_address(cie);
+    zone.set_cie_endpoint(2);
+    zone.handle_enroll_response_from(cie, &[0x00, 0x17])
+        .unwrap();
+    let mut persistence = IasZonePersistence::new(RamSettingsStore::new());
+    let resumed = Some(commissioned_state().extended_pan_id);
+    assert_eq!(
+        persistence.restore(&device, resumed, &mut [(1, &mut zone)]),
+        Ok(0)
+    );
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(true));
+    assert_eq!(persistence.store_mut().writes(), 1);
+    core::mem::take(persistence.store_mut())
+}
+
+/// A node rebooted into a pending secure rejoin: the stack holds the
+/// resumed network's credentials but is not joined, and the extended PAN
+/// ID the stack resumed.
+fn rejoin_pending_boot() -> (ZigbeeDevice<MockMac>, Option<zigbee_types::IeeeAddress>) {
+    let mut state = commissioned_state();
+    state.rejoin_pending = true;
+    let mut security = RamSecurityStateStore::new();
+    security.store(&state).unwrap();
+    let mut device = ZigbeeDevice::builder(MockMac::new(IEEE_ADDRESS)).build();
+    assert!(device.restore_security_state(&mut security).unwrap());
+    assert!(device.secure_rejoin_pending());
+    assert!(!device.is_joined());
+    (device, Some(state.extended_pan_id))
+}
+
+/// A node that boots into a pending secure rejoin keeps its stored IAS
+/// enrolment untouched while it is not joined, and gets it back when the
+/// rejoin to the same network succeeds, without rewriting the record.
+#[test]
+fn ias_zone_enrolment_waits_for_a_pending_secure_rejoin() {
+    use crate::ias_zone_store::IasZonePersistence;
+    use crate::settings_journal::SettingsStore;
+    use zigbee_zcl::clusters::ias_zone::{IasZoneCluster, ZONE_TYPE_FIRE_SENSOR};
+
+    let mut store = stored_ias_enrolment();
+    let stored = store.load().unwrap();
+    let (mut device, resumed) = rejoin_pending_boot();
+    let mut zone = IasZoneCluster::new(ZONE_TYPE_FIRE_SENSOR);
+    let mut persistence = IasZonePersistence::new(store);
+    assert_eq!(
+        persistence.restore(&device, resumed, &mut [(1, &mut zone)]),
+        Ok(0)
+    );
+    assert!(persistence.restore_pending());
+    assert!(!zone.is_enrolled());
+
+    // Rejoin attempts fail for a while: the record is never replaced.
+    for _ in 0..3 {
+        assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(false));
+    }
+    assert!(persistence.restore_pending());
+    assert_eq!(persistence.store_mut().writes(), 1);
+    assert_eq!(persistence.store_mut().load().unwrap(), stored);
+
+    // The rejoin to the same network succeeds: enrolled again, record kept.
+    device.bdb.zdo_mut().nwk_mut().set_joined(true);
+    assert!(device.is_joined());
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(false));
+    assert!(!persistence.restore_pending());
+    assert!(zone.is_enrolled());
+    assert_eq!(zone.get_zone_id(), 0x17);
+    assert!(zone.is_from_cie(u64::from_le_bytes(COORDINATOR_IEEE)));
+    assert_eq!(zone.cie_endpoint(), Some(2));
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(false));
+    assert_eq!(persistence.store_mut().writes(), 1);
+    assert_eq!(persistence.store_mut().load().unwrap(), stored);
+}
+
+/// A node that boots into a pending secure rejoin but ends up on another
+/// network (its NIB extended PAN ID replaced) drops the pending record:
+/// it is not applied, then or on a later return to the old network.
+#[test]
+fn ias_zone_pending_enrolment_is_dropped_on_another_network() {
+    use crate::ias_zone_store::{IAS_ZONE_RECORD_FORMAT, IasZonePersistence};
+    use crate::settings_journal::SettingsStore;
+    use zigbee_zcl::clusters::ias_zone::{IasZoneCluster, ZONE_TYPE_FIRE_SENSOR};
+
+    let (mut device, resumed) = rejoin_pending_boot();
+    let mut zone = IasZoneCluster::new(ZONE_TYPE_FIRE_SENSOR);
+    let mut persistence = IasZonePersistence::new(stored_ias_enrolment());
+    assert_eq!(
+        persistence.restore(&device, resumed, &mut [(1, &mut zone)]),
+        Ok(0)
+    );
+    assert!(persistence.restore_pending());
+
+    device.bdb.zdo_mut().nwk_mut().nib_mut().extended_pan_id = [2; 8];
+    device.bdb.zdo_mut().nwk_mut().set_joined(true);
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(true));
+    assert!(!persistence.restore_pending());
+    assert!(!zone.is_enrolled());
+    assert_eq!(zone.get_cie_address(), 0);
+    let record = persistence.store_mut().load().unwrap().unwrap();
+    assert_eq!(record.as_slice(), &[IAS_ZONE_RECORD_FORMAT]);
+
+    // Back on the old network's extended PAN ID: nothing comes back.
+    device.bdb.zdo_mut().nwk_mut().nib_mut().extended_pan_id = resumed.unwrap();
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(false));
+    assert!(!zone.is_enrolled());
+    assert_eq!(persistence.store_mut().writes(), 2);
+}
+
+/// A Leave while the rejoin is pending drops the pending record and
+/// erases the stored enrolment.
+#[test]
+fn ias_zone_pending_enrolment_is_dropped_on_leave() {
+    use crate::ias_zone_store::{IAS_ZONE_RECORD_FORMAT, IasZonePersistence};
+    use crate::settings_journal::SettingsStore;
+    use zigbee_zcl::clusters::ias_zone::{IasZoneCluster, ZONE_TYPE_FIRE_SENSOR};
+
+    let (mut device, resumed) = rejoin_pending_boot();
+    let mut zone = IasZoneCluster::new(ZONE_TYPE_FIRE_SENSOR);
+    let mut persistence = IasZonePersistence::new(stored_ias_enrolment());
+    assert_eq!(
+        persistence.restore(&device, resumed, &mut [(1, &mut zone)]),
+        Ok(0)
+    );
+    assert!(persistence.restore_pending());
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(false));
+
+    block_on(device.leave()).unwrap();
+    assert!(!device.bdb.is_on_network());
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(true));
+    assert!(!persistence.restore_pending());
+    assert!(!zone.is_enrolled());
+    let record = persistence.store_mut().load().unwrap().unwrap();
+    assert_eq!(record.as_slice(), &[IAS_ZONE_RECORD_FORMAT]);
+    assert_eq!(persistence.sync(&device, &mut [(1, &mut zone)]), Ok(false));
+    assert_eq!(persistence.store_mut().writes(), 2);
+}
+
 /// Store Scene captures the endpoint's On/Off state and Recall Scene
 /// restores it, for a group the endpoint joined over ZCL; a group the
 /// endpoint is not a member of is refused (ZCL r8 §3.7.2.4).

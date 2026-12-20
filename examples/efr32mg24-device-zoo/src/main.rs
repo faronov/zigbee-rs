@@ -374,6 +374,7 @@ fn resumable_network(app: &mut App) -> Option<[u8; 8]> {
 fn restore_zones(app: &mut App, ias: &mut IasStore, resumed: Option<[u8; 8]>) {
     let (device, zoo) = app.node_mut().device_and_profile_mut();
     match ias.restore(device, resumed, &mut zoo.ias_zones_mut()) {
+        Ok(0) if ias.restore_pending() => log::info!("[ZOO] IAS enrolment awaits the rejoin"),
         Ok(0) => {}
         Ok(zones) => log::info!("[ZOO] IAS enrolment restored: {zones} zone(s)"),
         Err(error) => log::warn!("[ZOO] IAS enrolment not restored: {error:?}"),

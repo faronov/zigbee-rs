@@ -248,7 +248,11 @@ a `SettingsStore`, bound to the extended PAN ID and to each zone's endpoint:
 - `restore(device, resumed, zones)` once after the stack started: only the
   network the stack resumed from its security journal (`resumed`, read
   before the start) gets its enrollments back, never a fresh join, even to
-  the same extended PAN ID;
+  the same extended PAN ID. If the node boots into a pending secure rejoin
+  (credentials resumed, not yet joined), the stored record stays pending
+  (`restore_pending()`): `sync` applies it the first time the node is
+  joined to that network, never overwrites it meanwhile, and drops it when
+  the node gives the network up (Leave, factory reset, another network);
 - `observe(device, event, zones)` for every `StackEvent`: a Write Attributes
   or Zone Enroll Response from the CIE (by IEEE address) records its source
   endpoint, where the zone then sends its frames (`IAS_CIE_Address` has no

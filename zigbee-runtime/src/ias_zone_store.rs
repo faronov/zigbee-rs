@@ -15,7 +15,14 @@
 //! - [`restore`](IasZonePersistence::restore), once at start-up, applies the
 //!   stored enrolments only when the stack resumed the network they were
 //!   made in from non-volatile state — never after a fresh join, even to
-//!   the same extended PAN ID;
+//!   the same extended PAN ID. When the stack resumed that network's
+//!   credentials but is not yet joined (a secure rejoin is pending), the
+//!   stored record is kept pending: [`sync`](IasZonePersistence::sync)
+//!   applies it the first time the node is joined to that network again,
+//!   never overwrites it meanwhile, and drops it only when the node gives
+//!   the network up (the NIB's extended PAN ID is cleared or replaced, or
+//!   the node is no longer commissioned: Leave, factory reset, another
+//!   network);
 //! - [`sync`](IasZonePersistence::sync), called from the main loop, forgets
 //!   every enrolment when the node leaves its network (the NWK layer's
 //!   extended PAN ID is cleared or replaced: Leave, factory reset, a fresh
@@ -146,6 +153,9 @@ pub struct IasZonePersistence<S> {
     saved: Option<Encoded>,
     /// The network the zones' enrolments belong to.
     network: Option<IeeeAddress>,
+    /// The resumed network whose stored record (`saved`) awaits the
+    /// node's rejoin before it is applied.
+    pending: Option<IeeeAddress>,
 }
 
 impl<S: SettingsStore> IasZonePersistence<S> {
@@ -154,6 +164,7 @@ impl<S: SettingsStore> IasZonePersistence<S> {
             store,
             saved: None,
             network: None,
+            pending: None,
         }
     }
 
@@ -165,9 +176,13 @@ impl<S: SettingsStore> IasZonePersistence<S> {
     /// started. `resumed` is the extended PAN ID of the network the stack
     /// resumed from its security journal (the commissioned
     /// `PersistentSecurityState` read before the start), `None` when it
-    /// joined afresh or is not on a network: only a resumed network that is
-    /// still joined gets its enrolments back. Returns the number of zones
-    /// restored.
+    /// joined afresh or is not on a network: only a resumed network gets its
+    /// enrolments back. Returns the number of zones restored.
+    ///
+    /// When the stack holds the resumed network's credentials but is not
+    /// joined yet (a secure rejoin is pending), nothing is applied now
+    /// (`Ok(0)`): the record stays [pending](Self::restore_pending) and
+    /// [`Self::sync`] applies it once the node is joined to that network.
     pub fn restore<M: MacDriver, R: DeviceRole>(
         &mut self,
         device: &ZigbeeDevice<M, R>,
@@ -187,24 +202,62 @@ impl<S: SettingsStore> IasZonePersistence<S> {
         } else {
             None
         };
-        let Some(network) = resumed.filter(|epid| device.joined_extended_pan_id() == Some(*epid))
-        else {
+        self.network = None;
+        self.pending = None;
+        let Some(network) = resumed else {
             return Ok(0);
         };
-        self.network = Some(network);
-        let mut restored = 0;
-        if let Some((epid, stored)) = decode(bytes)
-            && epid == network
+        if device.joined_extended_pan_id() == Some(network) {
+            self.network = Some(network);
+            return Ok(Self::apply(self.saved.as_deref(), network, zones));
+        }
+        // Resumed but not joined: keep the record for the rejoin while the
+        // stack still holds that network and the record is that network's.
+        if Self::holds_network(device, network)
+            && self
+                .saved
+                .as_deref()
+                .and_then(decode)
+                .is_some_and(|(epid, _)| epid == network)
         {
-            for record in stored.chunks_exact(ZONE_LEN) {
-                let (endpoint, enrollment) = decode_zone(record);
-                if let Some((_, zone)) = zones.iter_mut().find(|(ep, _)| *ep == endpoint) {
-                    zone.restore_enrollment(enrollment);
-                    restored += 1;
-                }
+            self.pending = Some(network);
+        }
+        Ok(0)
+    }
+
+    /// Whether a stored record awaits the node's rejoin to its network
+    /// (see [`Self::restore`]).
+    pub const fn restore_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Whether the stack still holds `network`'s commissioning (joined or
+    /// not): it is commissioned and the NIB keeps its extended PAN ID.
+    fn holds_network<M: MacDriver, R: DeviceRole>(
+        device: &ZigbeeDevice<M, R>,
+        network: IeeeAddress,
+    ) -> bool {
+        device.bdb().is_on_network() && device.bdb().zdo().nwk().nib().extended_pan_id == network
+    }
+
+    /// Apply the zones of the stored `record` when it is `network`'s;
+    /// returns the number of zones applied.
+    fn apply(record: Option<&[u8]>, network: IeeeAddress, zones: &mut [IasZoneSlot<'_>]) -> usize {
+        let Some((epid, stored)) = record.and_then(decode) else {
+            return 0;
+        };
+        if epid != network {
+            return 0;
+        }
+        let mut restored = 0;
+        for record in stored.chunks_exact(ZONE_LEN) {
+            let (endpoint, enrollment) = decode_zone(record);
+            if let Some((_, zone)) = zones.iter_mut().find(|(ep, _)| *ep == endpoint) {
+                zone.restore_enrollment(enrollment);
+                restored += 1;
             }
         }
-        Ok(restored)
+        restored
     }
 
     /// Learn the CIE's endpoint from a received frame: a Write Attributes
@@ -253,11 +306,33 @@ impl<S: SettingsStore> IasZonePersistence<S> {
     /// Forget the enrolments of a network the node left, and store the
     /// enrolments when they changed. Returns `true` when a record was
     /// written; a failed write is retried by the next call.
+    ///
+    /// A record left [pending](Self::restore_pending) by [`Self::restore`]
+    /// is applied here the first time the node is joined to its network,
+    /// and is never overwritten while it waits; it is dropped (and the
+    /// record then follows the zones as usual) once the node gives that
+    /// network up.
     pub fn sync<M: MacDriver, R: DeviceRole>(
         &mut self,
         device: &ZigbeeDevice<M, R>,
         zones: &mut [IasZoneSlot<'_>],
     ) -> Result<bool, IasZoneStoreError> {
+        if let Some(network) = self.pending {
+            if !Self::holds_network(device, network) {
+                // Leave / factory reset / another network: the stored
+                // enrolments are not this node's any more.
+                self.pending = None;
+            } else if device.joined_extended_pan_id() == Some(network) {
+                // The rejoin succeeded: the zones are enrolled again, and
+                // the record they encode is the stored one.
+                self.pending = None;
+                self.network = Some(network);
+                Self::apply(self.saved.as_deref(), network, zones);
+            } else {
+                // Still rejoining: keep the stored record as it is.
+                return Ok(false);
+            }
+        }
         let nib_epid = device.bdb().zdo().nwk().nib().extended_pan_id;
         if let Some(network) = self.network
             && nib_epid != network
