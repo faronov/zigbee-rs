@@ -71,3 +71,7 @@ pub use port::CoordinatorPort;
 pub use serve::{NcpClock, NcpHooks, NcpLoop};
 pub use status::NcpStatus;
 pub use transport::HostTransport;
+/// The host transport's wake-up of an idle receive wait: a platform's
+/// transport calls [`host_wake::signal`] when host bytes arrive (UART
+/// receive interrupt, an in-process pipe's bell); [`NcpLoop`] does the rest.
+pub use zigbee_runtime::host_wake;

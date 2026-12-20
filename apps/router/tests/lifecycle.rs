@@ -144,6 +144,7 @@ static POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: 3,
+    idle_maintenance_ms: 0,
 };
 
 static REJOIN_POLICY: RouterPolicy = RouterPolicy {
@@ -151,6 +152,7 @@ static REJOIN_POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: 2,
+    idle_maintenance_ms: 0,
 };
 
 static RUN_AGAIN_POLICY: RouterPolicy = RouterPolicy {
@@ -158,6 +160,7 @@ static RUN_AGAIN_POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: 3,
+    idle_maintenance_ms: 0,
 };
 
 static FAST_RETRY_POLICY: RouterPolicy = RouterPolicy {
@@ -165,6 +168,7 @@ static FAST_RETRY_POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 40,
     join_retry_max_ms: 80,
     secure_rejoin_failure_limit: 3,
+    idle_maintenance_ms: 0,
 };
 
 type TestProfile = DeviceProfile<RangeExtender>;
@@ -1636,6 +1640,12 @@ impl FaultTrustCenterStore {
 
     fn store_attempts(&self) -> u32 {
         self.state.borrow().store_attempts
+    }
+
+    /// The journal lost its state: the next load finds none.
+    #[cfg(feature = "idle-maintenance")]
+    fn forget(&self) {
+        self.state.borrow_mut().state = None;
     }
 }
 
@@ -5931,6 +5941,7 @@ static NEVER_RESET_POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 20_000,
     secure_rejoin_failure_limit: 0,
+    idle_maintenance_ms: 0,
 };
 
 #[test]
@@ -6858,6 +6869,7 @@ static PATIENT_REJOIN_POLICY: RouterPolicy = RouterPolicy {
     join_retry_initial_ms: 5_000,
     join_retry_max_ms: 60_000,
     secure_rejoin_failure_limit: u8::MAX,
+    idle_maintenance_ms: 0,
 };
 
 fn leave_frame(
@@ -7111,4 +7123,145 @@ fn leave_request_from_an_unrelated_router_is_ignored() {
     assert!(state.commissioned);
     assert!(!state.rejoin_pending);
     assert_eq!(factory_resets(&app.parts().diagnostics.events), 0);
+}
+
+/// The coordinator NCPs' idle policy: maintenance every 250 ms while idle.
+#[cfg(all(feature = "trust-center", feature = "idle-maintenance"))]
+static IDLE_POLICY: RouterPolicy = RouterPolicy {
+    idle_maintenance_ms: 250,
+    ..POLICY
+};
+
+/// An idle Trust Center coordinator reads the Trust Center's readiness at
+/// every step, not from the last step's quiescence: a Trust Center closed
+/// after it (a failed commit whose reload failed, as a journal compaction
+/// can) is initialized again by the very next step, not by the next
+/// maintenance an idle interval later.
+#[cfg(all(feature = "trust-center", feature = "idle-maintenance"))]
+#[test]
+fn an_idle_trust_center_coordinator_reopens_a_closed_trust_center_at_once() {
+    let trust_center_store = FaultTrustCenterStore::default();
+    let mut security = RamSecurityStateStore::new();
+    security.store(&commissioned_coordinator_state()).unwrap();
+    let mut profile = profile();
+    let mut device = coordinator_device(&mut profile);
+    let node = ZigbeeNode::new(&mut device, &mut security, &mut profile);
+    let mut app = TrustCenterCoordinatorApp::new(
+        node,
+        PersistentChildren::new(CountingChildStore::default()),
+        trust_center_store.clone(),
+        &IDLE_POLICY,
+        RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+    assert!(app.trust_center().is_initialized());
+    // Settled: an idle step, then the maintenance's step; the next step is
+    // idle again with a whole interval ahead.
+    let mut idle_seen = false;
+    let mut settled = false;
+    for _ in 0..200 {
+        block_on(app.step()).unwrap();
+        if app.last_step_idle() {
+            idle_seen = true;
+        } else if idle_seen {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "never idle: {:?}", app.maintenance_counters());
+
+    trust_center_store.forget();
+    trust_center_store.fail_next_store();
+    assert!(
+        app.provision_trust_center_link_key([0x80; 8], [0x90; 16])
+            .is_err()
+    );
+    assert!(!app.trust_center().is_initialized());
+
+    block_on(app.step()).unwrap();
+    assert!(!app.last_step_idle());
+    assert!(app.trust_center().is_initialized());
+}
+
+/// While a Trust Center deadline runs (here an install-code admission key
+/// ageing out), an idle coordinator's windows end at the Trust Center's
+/// next aging second (its own clock, not the stack tick's): the key ages
+/// on time, not at the next maintenance up to an idle interval later.
+#[cfg(all(feature = "trust-center", feature = "idle-maintenance"))]
+#[test]
+fn an_idle_trust_center_coordinator_ages_trust_center_deadlines_on_time() {
+    let trust_center_store = FaultTrustCenterStore::default();
+    let mut security = RamSecurityStateStore::new();
+    security.store(&commissioned_coordinator_state()).unwrap();
+    let mut profile = profile();
+    let mut device = coordinator_device(&mut profile);
+    let node = ZigbeeNode::new(&mut device, &mut security, &mut profile);
+    let mut app = TrustCenterCoordinatorApp::new(
+        node,
+        PersistentChildren::new(CountingChildStore::default()),
+        trust_center_store.clone(),
+        &IDLE_POLICY,
+        RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+    for _ in 0..40 {
+        block_on(app.step()).unwrap();
+    }
+    // Put the Trust Center's aging second out of step with the stack
+    // tick's: it re-initializes (closed by a failed commit) 400 ms later.
+    block_on(app.node_mut().device_mut().mac_mut().delay_micros(400_000));
+    trust_center_store.forget();
+    trust_center_store.fail_next_store();
+    assert!(
+        app.provision_trust_center_link_key([0x80; 8], [0x90; 16])
+            .is_err()
+    );
+    block_on(app.step()).unwrap();
+    assert!(app.trust_center().is_initialized());
+
+    const JOINER: [u8; 8] = [0x81; 8];
+    {
+        let (trust_center, device) = app.trust_center_and_device_mut();
+        trust_center
+            .set_install_key(device, JOINER, [0x42; 16], 4)
+            .unwrap();
+    }
+    macro_rules! now {
+        ($app:expr) => {
+            $app.node().device().mac().monotonic_micros()
+        };
+    }
+    macro_rules! remaining {
+        ($app:expr) => {
+            $app.trust_center()
+                .table()
+                .install_key(&JOINER)
+                .map_or(0, |entry| entry.remaining_secs)
+        };
+    }
+    let start = now!(app);
+    let mut boundary = start.wrapping_add(app.trust_center().next_aging_us(start).unwrap());
+    let mut last = remaining!(app);
+    let mut late = Vec::new();
+    while last != 0 && now!(app).wrapping_sub(start) < 6_000_000 {
+        block_on(app.step()).unwrap();
+        let current = remaining!(app);
+        if current != last {
+            late.push(now!(app).wrapping_sub(boundary));
+            boundary = boundary.wrapping_add(1_000_000);
+            last = current;
+        }
+    }
+    assert_eq!(last, 0, "aged out");
+    assert_eq!(late.len(), 4, "{late:?}");
+    // Each second aged within one 20 ms window of the Trust Center's.
+    assert!(
+        late.iter()
+            .all(|&us| us <= IDLE_POLICY.max_receive_slice_us),
+        "{late:?} us late"
+    );
 }

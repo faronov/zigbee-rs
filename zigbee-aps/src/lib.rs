@@ -998,6 +998,37 @@ impl<M: MacDriver> ApsLayer<M> {
         false
     }
 
+    /// Whether APS holds work with a sub-second deadline: an acknowledged
+    /// transmission waiting for its APS ACK (retries), a fragmented
+    /// transaction in either direction, an APS ACK or a tunnelled command
+    /// still to send, or received security state awaiting its commit.
+    ///
+    /// Duplicate-rejection entries do not count: lookups apply their
+    /// deadline themselves ([`Self::age_dup_table`] only reclaims slots).
+    pub fn has_timed_work(&self) -> bool {
+        #[cfg(feature = "fragmentation")]
+        let fragments = self.fragment_tx.is_some() || self.fragment_rx.active_sessions() != 0;
+        #[cfg(not(feature = "fragmentation"))]
+        let fragments = false;
+        #[cfg(any(feature = "router", test))]
+        let tunnel = self.pending_tunnel.is_some();
+        #[cfg(not(any(feature = "router", test)))]
+        let tunnel = false;
+        #[cfg(feature = "router")]
+        let indication = self.pending_security_indication.is_some()
+            || self.pending_security_indication_persistence;
+        #[cfg(not(feature = "router"))]
+        let indication = false;
+        fragments
+            || tunnel
+            || indication
+            || self.pending_aps_ack.is_some()
+            || self.pending_network_key_persistence
+            || self.pending_application_key_persistence
+            || self.pending_local_remove_device
+            || self.ack_table.iter().any(|entry| entry.active)
+    }
+
     /// Expire duplicate-rejection entries — and stale fragment reassembly
     /// sessions — by elapsed time.
     ///

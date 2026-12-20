@@ -216,6 +216,10 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         #[cfg(feature = "global-aps-counter")]
         self.maintain_global_aps_reservation(device)?;
         self.checkpoint_live_counters(device)?;
+        // Deadlines that expired since the last poll expire first: a
+        // Verify-Key (or any request) after its exchange's deadline meets
+        // the expired exchange, however rarely the coordinator polled.
+        self.age(device).await?;
         let mut policy = TrustCenterPolicy::from_attributes(device.bdb().attributes());
         policy.allow_joins &= device.aps().nwk().nib().permit_joining;
         self.end_closed_install_codes_window(device);
@@ -265,6 +269,30 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         self.end_closed_install_codes_window(device);
         self.expire_application_link_key(device)?;
         self.resume_pending(device, true).await?;
+        self.age(device).await
+    }
+
+    /// Microseconds until [`Self::poll`] next ages the table by a whole
+    /// second, while a deadline it ages is running
+    /// (`TrustCenterTable::has_running_deadline`); `None` otherwise. An
+    /// idle coordinator bounds its receive window by it, so key-exchange,
+    /// network-key delivery and install-key deadlines expire on time.
+    pub fn next_aging_us(&self, now_us: u32) -> Option<u32> {
+        if !self.live || !self.table.has_running_deadline() {
+            return None;
+        }
+        let pending = self
+            .residual_us
+            .saturating_add(u64::from(now_us.wrapping_sub(self.last_poll_us)));
+        Some(MICROS_PER_SECOND.saturating_sub(pending) as u32)
+    }
+
+    /// Age the table's deadlines by the whole seconds since the last aging
+    /// and act on what expired.
+    async fn age<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+    ) -> Result<(), TrustCenterRuntimeError> {
         let now = device.mac().monotonic_micros();
         let delta = u64::from(now.wrapping_sub(self.last_poll_us));
         self.last_poll_us = now;

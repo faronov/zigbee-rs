@@ -69,6 +69,9 @@ pub struct MockMac {
     poll_delay_us: u32,
     time_micros: u32,
     rx_delay_us: u32,
+    /// Receives with a timeout that end early, as `NoData`, before
+    /// anything else ([`Self::end_receives_early`]).
+    early_receive_ends: u8,
     random_state: u32,
     tx_failures: u32,
     poll_failures: u32,
@@ -166,6 +169,7 @@ impl MockMac {
             poll_delay_us: 0,
             time_micros: 0,
             rx_delay_us: 0,
+            early_receive_ends: 0,
             random_state: random_state.max(1),
             tx_failures: 0,
             poll_failures: 0,
@@ -274,6 +278,11 @@ impl MockMac {
     }
 
     /// Enqueue a frame that will be delivered via mcps_data_indication.
+    /// Data indications queued and not yet received.
+    pub fn queued_rx(&self) -> usize {
+        self.rx_queue.len()
+    }
+
     pub fn enqueue_rx(&mut self, ind: McpsDataIndication) {
         let _ = self.rx_queue.push(ind);
     }
@@ -283,6 +292,11 @@ impl MockMac {
         let _ = self.command_queue.push(event);
     }
 
+    /// Command events not yet taken by `mac_command_event`.
+    pub fn queued_command_events(&self) -> usize {
+        self.command_queue.len()
+    }
+
     /// What `MacDriver::rx_retransmissions_rejected` reports (`None`: a MAC
     /// that does not detect retransmissions, the default).
     pub fn set_rx_retransmissions_rejected(&mut self, rejected: Option<u32>) {
@@ -290,6 +304,13 @@ impl MockMac {
     }
 
     /// Set the simulated delay before the next direct data indication.
+    /// The next `count` receives with a timeout end at once as `NoData`
+    /// (a MAC that ended the wait early for something else, as a parent's
+    /// service window does for a queued MAC command).
+    pub fn end_receives_early(&mut self, count: u8) {
+        self.early_receive_ends = count;
+    }
+
     pub fn set_rx_delay_us(&mut self, delay_us: u32) {
         self.rx_delay_us = delay_us;
     }
@@ -721,7 +742,15 @@ impl MacDriver for MockMac {
         &mut self,
         timeout_us: u32,
     ) -> Result<McpsDataIndication, MacError> {
-        if self.rx_delay_us >= timeout_us {
+        if self.early_receive_ends != 0 {
+            self.early_receive_ends -= 1;
+            self.time_micros = self.time_micros.wrapping_add(1);
+            return Err(MacError::NoData);
+        }
+        // A frame already there (`rx_delay_us` 0) is returned also by a
+        // non-blocking receive (`timeout_us` 0), as a radio's queue is.
+        let arrived = self.rx_delay_us == 0 && !self.rx_queue.is_empty();
+        if self.rx_delay_us >= timeout_us && !arrived {
             self.time_micros = self.time_micros.wrapping_add(timeout_us);
             return Err(MacError::NoData);
         }
@@ -804,6 +833,11 @@ impl MacDriver for MockMac {
     #[cfg(feature = "timed-tx")]
     fn take_gp_reply_outcome(&mut self) -> Option<crate::gp_reply::GpReplyOutcome> {
         self.gp_reply.outcome.take()
+    }
+
+    /// The mock's receive wait completes in one poll; nothing to cut.
+    fn data_indication_wait_cancel_safe(&self) -> bool {
+        true
     }
 
     fn rx_retransmissions_rejected(&self) -> Option<u32> {

@@ -1176,6 +1176,9 @@ impl<M: MacDriver> NwkLayer<M> {
                     .await
                 {
                     Ok(indication) => indication.payload,
+                    // The window runs to its deadline: an early end (a MAC
+                    // that ended it for something else) listens again.
+                    Err(MacError::NoData) => continue,
                     Err(_) => break,
                 }
             };
@@ -2735,6 +2738,18 @@ mod tests {
         assert!(
             nwk.security().check_frame_counter(&PARENT_IEEE, 9),
             "a late indirect response must not be authenticated"
+        );
+
+        // A MAC that ends the response window early (for something else)
+        // does not end the rejoin: it listens again until
+        // aResponseWaitTime, and the response (still queued from the late
+        // run above) is taken.
+        nwk.set_rx_on_when_idle(true);
+        nwk.mac_mut().set_rx_delay_us(0);
+        nwk.mac_mut().end_receives_early(2);
+        assert_eq!(
+            block_on(nwk.nlme_join(&network, JoinMethod::Rejoin)).unwrap(),
+            LATE_ADDRESS
         );
     }
 

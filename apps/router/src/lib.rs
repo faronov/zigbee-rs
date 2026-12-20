@@ -84,7 +84,9 @@ mod policy;
 
 #[cfg(feature = "trust-center")]
 pub use app::TrustCenterCoordinatorApp;
-pub use app::{AlwaysOnEndDeviceApp, NoApsTables, PersistentApsTables, StepEvents};
+pub use app::{
+    AlwaysOnEndDeviceApp, MaintenanceCounters, NoApsTables, PersistentApsTables, StepEvents,
+};
 #[doc(hidden)]
 pub use app::{ApsRestore, ApsTableLifecycle};
 #[cfg(feature = "router")]
@@ -102,4 +104,4 @@ pub use indication::{Indication, IndicationStyle, Pattern, Rgb, StatusIndicator,
 pub use observer::RejoinRequest;
 pub use observer::{NoObserver, RouterObserver};
 pub use parts::RouterParts;
-pub use policy::RouterPolicy;
+pub use policy::{MAX_IDLE_MAINTENANCE_MS, RouterPolicy};

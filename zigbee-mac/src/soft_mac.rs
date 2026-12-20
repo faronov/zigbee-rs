@@ -319,8 +319,10 @@ pub trait MacRole: role_sealed::Sealed {
     ) {
     }
 
-    /// True (once) after a Data Request was queued: receive loops end early
-    /// so the runtime can service the child poll promptly.
+    /// True (once) after a parent command (Data, Beacon or Association
+    /// Request, Orphan Notification) was queued: the data-indication wait
+    /// ends early so the runtime services it promptly. MAC procedure
+    /// windows (`listen` for an ACK or a response) are not ended.
     #[doc(hidden)]
     fn take_service_request(&mut self) -> bool {
         false
@@ -1215,8 +1217,29 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
     }
 
     /// MCPS-DATA.indication: the next retained data frame, listening up to
-    /// `timeout_us` for one.
+    /// `timeout_us` for one. A procedure's window (a rejoin or join
+    /// response): MAC commands queued meanwhile do not end it.
     pub async fn receive_data(&mut self, timeout_us: u32) -> Result<McpsDataIndication, MacError> {
+        self.receive_data_in(timeout_us, false).await
+    }
+
+    /// [`Self::receive_data`] for a parent's service window (the runtime's
+    /// receive between two parent-command batches): it also ends, as
+    /// `MacError::NoData`, as soon as a parent command (a Data, Beacon or
+    /// Association Request, an Orphan Notification) is queued, so that it
+    /// is serviced at once.
+    pub async fn receive_data_serviced(
+        &mut self,
+        timeout_us: u32,
+    ) -> Result<McpsDataIndication, MacError> {
+        self.receive_data_in(timeout_us, true).await
+    }
+
+    async fn receive_data_in(
+        &mut self,
+        timeout_us: u32,
+        end_on_command: bool,
+    ) -> Result<McpsDataIndication, MacError> {
         let started_at = self.phy.monotonic_micros();
 
         for _ in 0..MAX_RX_FRAMES {
@@ -1224,15 +1247,24 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
             if let Some(indication) = self.take_pending_indication() {
                 return Ok(indication);
             }
-            if R::PARENT && self.role.take_service_request() {
+            if end_on_command && R::PARENT && self.role.take_service_request() {
                 return Err(MacError::NoData);
             }
             if let Some(error) = self.pending_error.take() {
                 return Err(error);
             }
             let elapsed = self.phy.monotonic_micros().wrapping_sub(started_at);
-            let Some(remaining) = timeout_us.checked_sub(elapsed) else {
-                break;
+            // A zero timeout (the caller's non-blocking drain) probes the
+            // radio without waiting, however much time has passed (until
+            // its queue is empty, at most MAX_RX_FRAMES rounds). A
+            // nonzero window is over at its deadline (`elapsed` equal to
+            // it included): a frame the radio queued at or after the
+            // deadline is not taken (a late poll or rejoin response stays
+            // with the radio).
+            let remaining = match (timeout_us, timeout_us.checked_sub(elapsed)) {
+                (0, _) => 0,
+                (_, Some(remaining)) if remaining != 0 => remaining,
+                _ => break,
             };
             if self.listen(remaining, Want::Retained).await?.is_none() {
                 break;
@@ -1421,8 +1453,15 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
 
         for _ in 0..MAX_RX_FRAMES {
             let elapsed = self.phy.monotonic_micros().wrapping_sub(started_at);
-            let Some(remaining) = timeout_us.checked_sub(elapsed) else {
-                break;
+            // A zero window (a non-blocking drain) probes the radio's queue
+            // until it is empty (at most MAX_RX_FRAMES rounds), also when
+            // the clock moved on before it is read. A
+            // nonzero window found at or past its deadline does not: what
+            // the radio queued then stays there.
+            let remaining = match (timeout_us, timeout_us.checked_sub(elapsed)) {
+                (0, _) => 0,
+                (_, Some(remaining)) if remaining != 0 => remaining,
+                _ => break,
             };
             let (ack, heard) = match self.phy.receive(remaining, self.pending_rx.rx_slot()).await {
                 Ok(true) => self.accept(&mut want),
@@ -1775,11 +1814,25 @@ macro_rules! soft_mac_driver_common {
             self.role.retransmissions_rejected()
         }
 
+        /// [`Self::receive_data`] awaits only the PHY's receive (which may
+        /// be dropped, [`RadioPhy::receive`]) and, on a PHY without hardware
+        /// auto-ACK, the software Imm-Ack, which must not be cut.
+        fn data_indication_wait_cancel_safe(&self) -> bool {
+            self.phy.capabilities().hardware_auto_ack
+        }
+
         fn mcps_data_indication_timeout(
             &mut self,
             timeout_us: u32,
         ) -> impl Future<Output = Result<McpsDataIndication, MacError>> {
             self.receive_data(timeout_us)
+        }
+
+        fn mcps_data_indication_service_timeout(
+            &mut self,
+            timeout_us: u32,
+        ) -> impl Future<Output = Result<McpsDataIndication, MacError>> {
+            self.receive_data_serviced(timeout_us)
         }
 
         #[cfg(feature = "timed-tx")]
@@ -1909,6 +1962,10 @@ mod tests {
         rx_timeouts: heapless::Vec<u32, 8>,
         /// Runtime data-poll response window, if overridden.
         poll_wait_us: Option<u32>,
+        /// Every clock read moves the clock on by this much (a real
+        /// clock: time passes between two reads).
+        clock_step_us: u32,
+        clock_moved_us: core::cell::Cell<u32>,
     }
 
     impl<T: TxOffload, const FALLBACK: bool, const POWER: i8, const REPORT: u8>
@@ -1943,6 +2000,8 @@ mod tests {
                 tx_duration_us: 0,
                 rx_timeouts: heapless::Vec::new(),
                 poll_wait_us: None,
+                clock_step_us: 0,
+                clock_moved_us: core::cell::Cell::new(0),
             }
         }
     }
@@ -2079,7 +2138,9 @@ mod tests {
         PlatformServices for TestPhy<T, FALLBACK, POWER, REPORT>
     {
         fn monotonic_micros(&self) -> u32 {
-            self.now_us
+            let moved = self.clock_moved_us.get().wrapping_add(self.clock_step_us);
+            self.clock_moved_us.set(moved);
+            self.now_us.wrapping_add(moved)
         }
 
         async fn delay_micros(&mut self, duration_us: u32) {
@@ -4303,6 +4364,99 @@ mod tests {
         assert!(core.phy().sent_acks.is_empty());
     }
 
+    /// Every queued parent command ends the data-indication wait (issue
+    /// #115): a joiner's Beacon Request, Association Request or Orphan
+    /// Notification is serviced at once, not after a long idle window.
+    #[test]
+    fn every_parent_command_ends_the_data_indication_wait() {
+        let association_request = build_association_request(
+            0x41,
+            &MacAddress::Short(PAN, ROUTER),
+            &CHILD,
+            &crate::CapabilityInfo {
+                allocate_address: true,
+                ..Default::default()
+            },
+        );
+        let commands: [&[u8]; 4] = [
+            &build_beacon_request(0x30),
+            &association_request,
+            &crate::frames::build_orphan_notification(0x31, &CHILD),
+            &extended_data_request(0x32),
+        ];
+        let data = build_data_frame(
+            0x40,
+            AddressMode::Short,
+            CHILD_SHORT,
+            &[0; 8],
+            &MacAddress::Short(PAN, ROUTER),
+            &[0xDA],
+            true,
+            false,
+        )
+        .unwrap();
+        for command in commands {
+            let mut core = parent_core();
+            rx(&mut core, command);
+            rx(&mut core, &data);
+            // The service window ends at the command: the data frame
+            // behind it is still in the radio, not listened for.
+            assert_eq!(
+                block_on(core.receive_data_serviced(250_000)).map(|_| ()),
+                Err(MacError::NoData)
+            );
+            assert_eq!(core.phy().rx_timeouts.len(), 1);
+            assert_eq!(core.phy().rx_frames.len(), 1);
+            assert!(block_on(core.command_event(0)).is_ok());
+            let indication = block_on(core.receive_data_serviced(250_000)).unwrap();
+            assert_eq!(indication.payload.as_slice(), [0xDA]);
+
+            // A procedure's window (a rejoin response) runs on past it.
+            let mut core = parent_core();
+            rx(&mut core, command);
+            rx(&mut core, &data);
+            let indication = block_on(core.receive_data(491_520)).unwrap();
+            assert_eq!(indication.payload.as_slice(), [0xDA]);
+            assert!(block_on(core.command_event(0)).is_ok(), "still queued");
+        }
+    }
+
+    /// A zero timeout is a non-blocking drain: with a clock that moves
+    /// between reads (as a real one does), the radio's queue is still
+    /// probed once, and a frame already there is returned.
+    #[test]
+    fn a_zero_timeout_still_probes_the_radio_once() {
+        let data = build_data_frame(
+            0x40,
+            AddressMode::Short,
+            CHILD_SHORT,
+            &[0; 8],
+            &MacAddress::Short(PAN, ROUTER),
+            &[0xDA],
+            true,
+            false,
+        )
+        .unwrap();
+        for serviced in [false, true] {
+            let mut core = parent_core();
+            core.phy_mut().clock_step_us = 7;
+            rx(&mut core, &data);
+            let received = if serviced {
+                block_on(core.receive_data_serviced(0))
+            } else {
+                block_on(core.receive_data(0))
+            };
+            assert_eq!(received.unwrap().payload.as_slice(), [0xDA]);
+            assert_eq!(core.phy().rx_timeouts.as_slice(), [0]);
+            // Nothing there: one probe, then NoData.
+            assert_eq!(
+                block_on(core.receive_data(0)).map(|_| ()),
+                Err(MacError::NoData)
+            );
+            assert_eq!(core.phy().rx_timeouts.as_slice(), [0, 0]);
+        }
+    }
+
     #[test]
     fn parent_reports_association_requests_and_keeps_data_for_mcps() {
         let mut core = parent_core();
@@ -4505,6 +4659,140 @@ mod tests {
     /// Frame Pending Imm-Ack for the first Data Request (DSN 1).
     fn pending_ack() -> PhyRxFrame {
         PhyRxFrame::from_slice(&[0x12, 0x00, 0x01], 255).unwrap()
+    }
+
+    /// A poll whose response window is already over when `listen` first
+    /// reads the clock (the task was preempted between the poll's own
+    /// deadline check and the listen): the late response is not probed
+    /// for, not acknowledged and not returned; it stays with the radio.
+    #[test]
+    fn an_expired_poll_response_window_leaves_the_late_response_with_the_radio() {
+        const STEP_US: u32 = 100;
+        let core_with_response = || {
+            let mut core = associated_core();
+            // Every clock read moves the clock on: time passes between the
+            // poll's deadline check and the listen's first read.
+            core.phy_mut().clock_step_us = STEP_US;
+            core.phy_mut().poll_wait_us = Some(900_000);
+            let rx = &mut core.phy_mut().rx_frames;
+            rx.push_back(Ok(Some(pending_ack()))).unwrap();
+            rx.push_back(Ok(Some(unicast_data(0x70, 0x0000, 0x5678, 0xEE))))
+                .unwrap();
+            core
+        };
+        // What the Data Request, its ACK and the listen's first clock step
+        // take on this clock: a long poll's response listen gets the budget
+        // minus that.
+        let mut core = core_with_response();
+        assert!(block_on(core.poll_within(500_000)).unwrap().is_some());
+        let spent_us = 500_000 - core.phy().rx_timeouts.last().unwrap();
+
+        // Half a clock step of window left at the poll's own deadline
+        // check: over by the listen's first read (one step later).
+        let mut core = core_with_response();
+        assert!(
+            block_on(core.poll_within(spent_us - STEP_US / 2))
+                .unwrap()
+                .is_none()
+        );
+        // Only the Data Request's ACK wait listened; no probe after it.
+        assert_eq!(core.phy().rx_timeouts.len(), 1);
+        assert!(core.phy().sent_acks.is_empty());
+        assert_eq!(core.phy().rx_frames.len(), 1, "the late response stays");
+
+        // The boundary: a window of exactly one clock step, so the
+        // listen's first read lands on its deadline. At the deadline is
+        // over too.
+        let mut core = core_with_response();
+        assert!(block_on(core.poll_within(spent_us)).unwrap().is_none());
+        assert_eq!(core.phy().rx_timeouts.len(), 1);
+        assert!(core.phy().sent_acks.is_empty());
+        assert_eq!(
+            core.phy().rx_frames.len(),
+            1,
+            "the response at the deadline stays"
+        );
+    }
+
+    /// A nonzero window is over when its first clock read lands exactly
+    /// on the deadline (`elapsed == timeout_us`): no zero-time probe then,
+    /// in `receive_data` (1 ms window) or in the `listen` it calls (2 ms:
+    /// the listen gets the 1 ms left and its first read is its deadline).
+    #[test]
+    fn a_nonzero_window_is_over_at_its_deadline() {
+        for timeout_us in [1_000, 2_000] {
+            let mut core = associated_core();
+            core.phy_mut().clock_step_us = 1_000;
+            core.phy_mut()
+                .rx_frames
+                .push_back(Ok(Some(unicast_data(0x70, 0x0000, 0x5678, 0xEE))))
+                .unwrap();
+
+            assert_eq!(
+                block_on(core.receive_data(timeout_us)).map(|_| ()),
+                Err(MacError::NoData),
+                "{timeout_us} us"
+            );
+            assert!(
+                core.phy().rx_timeouts.is_empty(),
+                "{timeout_us} us: no probe"
+            );
+            assert!(core.phy().sent_acks.is_empty());
+            assert_eq!(core.phy().rx_frames.len(), 1, "the response stays");
+        }
+    }
+
+    /// A zero-time drain on a moving clock goes on past a frame it drops
+    /// (one for another node) to the frame behind it, and stops at the
+    /// empty queue.
+    #[test]
+    fn a_zero_time_drain_goes_past_a_dropped_frame() {
+        let mut core = associated_core();
+        core.phy_mut().clock_step_us = 1_000;
+        let rx = &mut core.phy_mut().rx_frames;
+        rx.push_back(Ok(Some(unicast_data(0x71, 0x0000, 0x9999, 0xAA))))
+            .unwrap();
+        rx.push_back(Ok(Some(unicast_data(0x70, 0x0000, 0x5678, 0xEE))))
+            .unwrap();
+
+        let indication = block_on(core.receive_data(0)).unwrap();
+        assert_eq!(indication.payload.as_slice(), [0xEE]);
+        assert_eq!(core.phy().rx_timeouts.as_slice(), [0, 0]);
+        assert_eq!(
+            block_on(core.receive_data(0)).map(|_| ()),
+            Err(MacError::NoData)
+        );
+        assert_eq!(core.phy().rx_timeouts.as_slice(), [0, 0, 0]);
+    }
+
+    /// A rejoin response window (a nonzero
+    /// `MacDriver::mcps_data_indication_timeout`, i.e. `receive_data`)
+    /// found over at its first clock read does not probe the radio: the
+    /// late response is not taken. A zero-time drain still takes it.
+    #[test]
+    fn an_expired_rejoin_response_window_does_not_probe_the_radio() {
+        let mut core = associated_core();
+        core.phy_mut().clock_step_us = 1_000;
+        core.phy_mut()
+            .rx_frames
+            .push_back(Ok(Some(unicast_data(0x70, 0x0000, 0x5678, 0xEE))))
+            .unwrap();
+
+        assert_eq!(
+            block_on(core.receive_data(500)).map(|_| ()),
+            Err(MacError::NoData)
+        );
+        assert!(
+            core.phy().rx_timeouts.is_empty(),
+            "no probe after the deadline"
+        );
+        assert!(core.phy().sent_acks.is_empty());
+        assert_eq!(core.phy().rx_frames.len(), 1, "the late response stays");
+
+        // An explicit zero-time drain, on the same moving clock, probes once.
+        let indication = block_on(core.receive_data(0)).unwrap();
+        assert_eq!(indication.payload.as_slice(), [0xEE]);
+        assert_eq!(core.phy().rx_timeouts.as_slice(), [0]);
     }
 
     #[test]

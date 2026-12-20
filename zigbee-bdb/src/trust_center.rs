@@ -1036,6 +1036,28 @@ impl TrustCenterTable {
         Some(action)
     }
 
+    /// Whether a deadline [`Self::tick`] ages is running: a key exchange
+    /// (an initial admission still to start its link-key update, a
+    /// generated replacement awaiting Verify-Key), a network-key delivery
+    /// or an install-code admission key. A runtime that ages the table
+    /// less often than every second (an idle coordinator) wakes for the
+    /// table's next second while this holds.
+    pub fn has_running_deadline(&self) -> bool {
+        self.install_keys.iter().any(InstallKeyEntry::in_use)
+            || self
+                .network_key_deliveries
+                .iter()
+                .any(|delivery| delivery.secs != 0)
+            || self.devices.iter().enumerate().any(|(index, slot)| {
+                slot.as_ref().is_some_and(|device| {
+                    device.active
+                        && ((device.join_timeout_remaining_secs != 0
+                            && device.key_attributes == TrustCenterKeyAttributes::Provisional)
+                            || pending_bit(&self.pending_link_key_mask, index))
+                })
+            })
+    }
+
     /// Whether a generated replacement link key for `address` is still
     /// awaiting Verify-Key. Runtimes that mirror pending keys into the APS key
     /// table can use this after [`Self::tick`] to discard an abandoned one.

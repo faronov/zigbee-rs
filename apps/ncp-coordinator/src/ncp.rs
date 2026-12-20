@@ -324,6 +324,9 @@ pub struct Ncp<const LOG_N: usize> {
     tx_off: usize,
     tx_progress_us: u64,
     need_delimiter: bool,
+    /// The transport could not end the last burst yet (`end_burst` false:
+    /// USB's short packet); it is retried at the next pass.
+    burst_open: bool,
     identity: NcpIdentity,
     negotiated: bool,
     event_seq: [u16; Endpoint::COUNT],
@@ -373,6 +376,8 @@ pub struct Ncp<const LOG_N: usize> {
     route_records: RouteRecordLimiter,
     /// A `FW_FINISH`/`FW_ACTIVATE` the platform carries out in steps.
     fw_wait: Option<crate::firmware::FwWait>,
+    /// The host sent a message since [`Self::take_host_activity`].
+    host_activity: bool,
 }
 
 impl<const LOG_N: usize> Ncp<LOG_N> {
@@ -393,6 +398,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             tx_off: 0,
             tx_progress_us: now_us,
             need_delimiter: false,
+            burst_open: false,
             identity,
             negotiated: false,
             event_seq: [0; Endpoint::COUNT],
@@ -425,11 +431,28 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             child_polls: PollLimiter::new(),
             route_records: RouteRecordLimiter::new(),
             fw_wait: None,
+            host_activity: false,
         }
     }
 
     pub fn link(&self) -> &NcpLink {
         &self.link
+    }
+
+    /// Whether the host sent a message to the Zigbee, Tables or Bulk
+    /// endpoint (a request, a data frame) since the last call; clears it.
+    /// Such a request may change the stack outside its step, so the loop
+    /// then lets the stack run its maintenance.
+    pub fn take_host_activity(&mut self) -> bool {
+        core::mem::take(&mut self.host_activity)
+    }
+
+    /// Output the transport has not taken yet: a frame written only in
+    /// part (USB takes 64 bytes per write) or a burst it could not end.
+    /// Nothing signals when it can take more: the loop keeps servicing the
+    /// host link while this holds ([`crate::serve`]).
+    pub const fn tx_flush_pending(&self) -> bool {
+        self.tx_len != 0 || self.burst_open
     }
 
     /// Session established and negotiated.
@@ -827,6 +850,9 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     self.negotiated = false;
                 }
                 LinkEvent::Data { endpoint, payload } => {
+                    // System (session, config, diagnostics) and LOG
+                    // messages leave the stack alone.
+                    self.host_activity |= !matches!(endpoint, Endpoint::System | Endpoint::Log);
                     let held = &mut self.held_credits[endpoint as usize];
                     *held = held.saturating_add(1);
                     match Batch::parse(payload) {
@@ -851,6 +877,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                                 tx_power: self.tx_power,
                                 child_polls: &mut self.child_polls,
                                 route_records: &mut self.route_records,
+                                host_activity: &mut self.host_activity,
                             };
                             for message in batch.iter() {
                                 let header = message.header;
@@ -1322,6 +1349,17 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                         config::CONCENTRATOR => crate::concentrator::set_config(port, item.value.0),
                         _ => Status::UnsupportedCommand,
                     };
+                    // A setting the stack acts on (an immediate MTORR, the
+                    // Trust Center's key-exchange rule): the next step runs
+                    // its maintenance (System messages are not activity).
+                    if status == Status::Success
+                        && matches!(
+                            item.id,
+                            config::CONCENTRATOR | config::TC_REQUIRE_KEY_EXCHANGE
+                        )
+                    {
+                        *state.host_activity = true;
+                    }
                     if results
                         .push(ConfigStatus {
                             id: item.id,
@@ -2788,7 +2826,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     self.tx_progress_us = now_us;
                 }
                 None => {
-                    transport.end_burst();
+                    self.burst_open = !transport.end_burst();
                     return;
                 }
             }
@@ -2857,6 +2895,8 @@ struct DispatchState<'s> {
     tx_power: Option<i8>,
     child_polls: &'s mut PollLimiter,
     route_records: &'s mut RouteRecordLimiter,
+    /// [`Ncp::take_host_activity`]: a System request changed the stack.
+    host_activity: &'s mut bool,
 }
 
 fn next_seq(seqs: &mut [u16; Endpoint::COUNT], endpoint: Endpoint) -> u16 {
@@ -2965,6 +3005,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 tx_off: _,
                 tx_progress_us: _,
                 need_delimiter: _,
+                burst_open: _,
                 identity: _,
                 negotiated: _,
                 event_seq: _,
@@ -2997,6 +3038,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 child_polls: _,
                 route_records: _,
                 fw_wait: _,
+                host_activity: _,
             } = ncp;
         };
         let reason = match identity.reset_reason {
@@ -3018,6 +3060,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             addr_of_mut!((*slot).tx_off).write(0);
             addr_of_mut!((*slot).tx_progress_us).write(now_us);
             addr_of_mut!((*slot).need_delimiter).write(false);
+            addr_of_mut!((*slot).burst_open).write(false);
             addr_of_mut!((*slot).identity).write(identity);
             addr_of_mut!((*slot).negotiated).write(false);
             addr_of_mut!((*slot).event_seq).write([0; Endpoint::COUNT]);
@@ -3050,6 +3093,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             addr_of_mut!((*slot).child_polls).write(PollLimiter::new());
             addr_of_mut!((*slot).route_records).write(RouteRecordLimiter::new());
             addr_of_mut!((*slot).fw_wait).write(None);
+            addr_of_mut!((*slot).host_activity).write(false);
             let ncp = &mut *slot;
             ncp.link.open(now_us, reason);
             ncp

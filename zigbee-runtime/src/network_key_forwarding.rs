@@ -43,6 +43,12 @@ pub(crate) struct ParentNetworkKeyForwarding {
 }
 
 impl ParentNetworkKeyForwarding {
+    /// A distribution window is armed (it is serviced until it completes or
+    /// expires).
+    pub(crate) const fn is_armed(&self) -> bool {
+        self.armed
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             key: [0; 16],

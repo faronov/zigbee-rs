@@ -96,6 +96,15 @@ mod esp_rssi;
 ))]
 mod esp_phy_track;
 
+#[cfg(any(
+    test,
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
+mod rx_drain;
+
 #[cfg(any(test, feature = "nrf52840", feature = "nrf52833"))]
 mod nrf_aes;
 
@@ -356,6 +365,21 @@ pub trait MacDriver: PlatformServices {
         timeout_us: u32,
     ) -> Result<McpsDataIndication, MacError>;
 
+    /// [`Self::mcps_data_indication_timeout`] for a parent's service window
+    /// (the runtime's receive between two parent-command batches): a MAC
+    /// may also end it early, as [`MacError::NoData`], when a parent
+    /// command (a child's Data Request, a joiner's Beacon or Association
+    /// Request, an Orphan Notification) is queued, so that the caller
+    /// services it at once. A procedure's window (a rejoin or join
+    /// response) uses [`Self::mcps_data_indication_timeout`], which such
+    /// commands never end. Default: the same as it.
+    async fn mcps_data_indication_service_timeout(
+        &mut self,
+        timeout_us: u32,
+    ) -> Result<McpsDataIndication, MacError> {
+        self.mcps_data_indication_timeout(timeout_us).await
+    }
+
     /// Configure whether ACKs to Data Requests from `child` carry the Frame
     /// Pending bit.
     ///
@@ -455,6 +479,20 @@ pub trait MacDriver: PlatformServices {
     /// `None` when the backend does not detect them.
     fn rx_retransmissions_rejected(&self) -> Option<u32> {
         None
+    }
+
+    /// Whether a pending [`Self::mcps_data_indication_timeout`] future may be
+    /// dropped before it completes with nothing lost and no MAC timing cut:
+    /// it then only waits for a frame (an Imm-Ack is the radio's own; no
+    /// software ACK or other transmission is in progress inside it), a frame
+    /// already received stays queued for the next call, and the radio keeps
+    /// receiving.
+    ///
+    /// The stack ends an idle receive wait early this way when its owner
+    /// asks (an NCP's host link, `zigbee-runtime` `host-wake`); a backend
+    /// that answers `false` (the default) always runs its window to the end.
+    fn data_indication_wait_cancel_safe(&self) -> bool {
+        false
     }
 
     // ── Capability queries ──────────────────────────────────

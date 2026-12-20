@@ -189,6 +189,9 @@ pub struct ParentState {
     pub(crate) pending_child_leave_cascade: Option<bool>,
     /// A committed remove-children cascade is being serviced.
     pub(crate) child_leave_cascade_pending: bool,
+    /// MAC parent-command servicing handled at least one event since
+    /// [`ZigbeeDevice::take_parent_rx_activity`] last read it.
+    pub(crate) rx_activity: bool,
 }
 
 impl sealed::Sealed for ParentState {}
@@ -212,6 +215,7 @@ impl RoleState for ParentState {
             child_departure_remote_submitted: None,
             pending_child_leave_cascade: None,
             child_leave_cascade_pending: false,
+            rx_activity: false,
         }
     }
 }
@@ -233,6 +237,21 @@ pub trait DeviceRole: sealed::Sealed + Sized {
         _device: &mut ZigbeeDevice<M, Self>,
         _state: &crate::security_store::PersistentSecurityState,
     ) {
+    }
+    /// Role-owned work with a sub-second deadline
+    /// ([`ZigbeeDevice::has_timed_work`]): a parent's staged child-table
+    /// transactions, deferred Trust Center notifications and an armed
+    /// Network-Key distribution window.
+    #[doc(hidden)]
+    fn role_has_timed_work<M: MacDriver>(_device: &ZigbeeDevice<M, Self>) -> bool {
+        false
+    }
+
+    /// Take the parent's MAC-command activity flag
+    /// ([`ZigbeeDevice::take_parent_rx_activity`]).
+    #[doc(hidden)]
+    fn role_take_rx_activity<M: MacDriver>(_device: &mut ZigbeeDevice<M, Self>) -> bool {
+        false
     }
     /// Whether this role accepts and serves children (router/coordinator side).
     const IS_PARENT: bool;
@@ -813,6 +832,31 @@ impl DeviceRole for Router {
     ) {
         device.record_parent_network_key_snapshot(state);
     }
+
+    fn role_take_rx_activity<M: MacDriver>(device: &mut ZigbeeDevice<M, Self>) -> bool {
+        core::mem::take(&mut device.role_state.rx_activity)
+    }
+
+    fn role_has_timed_work<M: MacDriver>(device: &ZigbeeDevice<M, Self>) -> bool {
+        let state = &device.role_state;
+        #[cfg(feature = "router")]
+        let forwarding = state.network_key_forwarding.is_armed();
+        #[cfg(not(feature = "router"))]
+        let forwarding = false;
+        forwarding
+            || !state.pending_child_updates.is_empty()
+            || state.pending_child_removal
+            || state.delivered_child_leave.is_some()
+            || state.pending_child_reassignment.is_some()
+            || state.child_reassignment_pending
+            || state.delivered_child_reassignment.is_some()
+            || state.pending_child_departure.is_some()
+            || state.child_departure_pending
+            || state.child_departure_local_queued
+            || state.child_departure_remote_submitted.is_some()
+            || state.pending_child_leave_cascade.is_some()
+            || state.child_leave_cascade_pending
+    }
     const IS_PARENT: bool = true;
     const CAN_ROUTE: bool = true;
     const POLLS_PARENT: bool = false;
@@ -872,7 +916,10 @@ impl DeviceRole for Router {
         // the macro would only add a vtable and frame on the hot RX path.
         #[cfg(feature = "router")]
         {
-            let _ = device.service_parent_commands_inner().await;
+            let step = device.service_parent_commands_inner().await;
+            if step.processed != 0 || step.failures != 0 {
+                device.role_state.rx_activity = true;
+            }
         }
         #[cfg(not(feature = "router"))]
         let _ = device;

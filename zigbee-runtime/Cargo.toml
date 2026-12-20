@@ -76,6 +76,9 @@ global-aps-counter = ["trust-center", "zigbee-aps/global-aps-counter"]
 # their rollover, in owner-chosen quiet moments (`pre_erase_step`), instead
 # of inside the store. Off by default: images without it are unchanged.
 journal-pre-erase = []
+# An NCP's host transport ends an idle receive wait early (`host_wake`), so
+# the receive window can be long without adding host latency.
+host-wake = []
 ncp-capacity = [
     "global-aps-counter",
     "zigbee-aps/ncp-capacity",

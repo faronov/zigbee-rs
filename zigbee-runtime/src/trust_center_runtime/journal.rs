@@ -203,6 +203,24 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         self.live && !self.initialization_pending
     }
 
+    /// Whether a Trust Center transaction is under way with a deadline
+    /// finer than the table's one-second aging: initialisation, a key
+    /// delivery being paced or awaiting its confirm, a Network-Key rotation
+    /// or propagation, an application link-key exchange, or a revocation
+    /// whose replay tombstone is still owed.
+    ///
+    /// Retries of interrupted (crash-safe) per-device transactions do not
+    /// count: [`Self::poll`] resumes them whenever it runs.
+    pub fn has_timed_work(&self) -> bool {
+        self.initialization_pending
+            || self.pending_delivery.is_some()
+            || self.pending_device_replay_tombstone.is_some()
+            || !self.initial_key_attempts.is_empty()
+            || self.network_key_propagation_started.is_some()
+            || self.application_key_since.is_some()
+            || live_ref(&self.state, self.live).is_some_and(|state| state.rotation().is_some())
+    }
+
     /// Durably commit the live state after an in-place mutation. A failed
     /// store re-synchronises the live state from the journal
     /// ([`Self::discard`]), so RAM never runs ahead of flash.

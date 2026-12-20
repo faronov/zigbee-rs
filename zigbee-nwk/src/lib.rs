@@ -1158,6 +1158,40 @@ impl<M: MacDriver> NwkLayer<M> {
     pub fn clear_link_status_due(&mut self) {
         self.link_status_due = false;
     }
+    /// Whether NWK holds work with a deadline shorter than its
+    /// seconds-granular maintenance: queued relays and broadcast retries,
+    /// route discoveries, Route Replies/Requests/Network Status to send, a
+    /// due Link Status or MTORR, frames queued for children, a pending
+    /// address-conflict, PAN ID or channel change, or receive-side
+    /// lifecycle state awaiting its commit.
+    ///
+    /// A router whose NWK (and the layers above) holds none of these may run
+    /// its time-driven maintenance at a coarser idle rate: everything else
+    /// NWK maintains is aged in whole seconds from a monotonic clock. Cost:
+    /// one pass over the route-discovery and indirect tables.
+    pub fn has_timed_work(&self) -> bool {
+        #[cfg(feature = "router")]
+        let router_work = !self.broadcast_tx.entries.is_empty()
+            || self.pending_nwk_status.is_some()
+            || self.pending_lifecycle_relay.is_some();
+        #[cfg(not(feature = "router"))]
+        let router_work = false;
+        router_work
+            || self.link_status_due
+            || !self.pending_route_replies.is_empty()
+            || !self.pending_rreq_forwards.is_empty()
+            || !self.pending_route_errors.is_empty()
+            || !self.pending_conflicts.is_empty()
+            || self.pending_pan_id_update.is_some()
+            || self.pending_channel_change.is_some()
+            || self.pending_pan_id_broadcast.is_some()
+            || self.pending_lifecycle_replay.is_some()
+            || self.pending_lifecycle_btr.is_some()
+            || self.pending_command_outcome.is_some()
+            || self.concentrator.immediate_pending()
+            || self.routing.discoveries().next().is_some()
+            || self.indirect.pending_children().next().is_some()
+    }
 
     /// Read-only access to the indirect frame queue.
     pub fn indirect_queue(&self) -> &indirect::IndirectQueue {

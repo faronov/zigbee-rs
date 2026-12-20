@@ -789,6 +789,8 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
 /// Raw APS indications for an external host (declared last, see above).
 #[cfg(feature = "host-passthrough")]
 pub mod host_passthrough;
+#[cfg(feature = "host-wake")]
+pub mod host_wake;
 /// Small durable application settings (declared last: keeps the line
 /// numbers above, which panic locations embed, unchanged).
 pub mod settings_journal;

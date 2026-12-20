@@ -515,9 +515,15 @@ impl NcpHooks<Loop> for Hooks {
     /// The chip resets instead of stopping the loop.
     type Stop = Infallible;
 
+    /// The host transport's receive interrupt signals `host_wake` (the
+    /// product's `host::Host` registers it with `esp-serial-stream`).
+    const HOST_WAKE: bool = true;
+
     fn poll(&mut self, ncp: &mut Loop) -> ControlFlow<Infallible> {
         lab::tick(ncp.host);
         lab::stall(now_us());
+        #[cfg(feature = "cpu-lab")]
+        lab::cpu(now_us(), ncp.port.app().maintenance_counters().maintenance);
         radio_watch(now_us());
         radio_stats(now_us());
         phy_track_log(now_us());

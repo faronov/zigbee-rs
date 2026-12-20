@@ -392,6 +392,14 @@ the radio (`esp-idf-radio`'s `IdfRadioPhy` does).
 `apps/ncp-coordinator/tests/setup.rs` exercises that case on the host, and
 `apps/ncp-coordinator/README.md` describes the API.
 
+Idle cost: an in-process pipe rings its bell into `host_wake::signal()` (the
+ESP32 NCP signals from its USB-Serial-JTAG and UART receive interrupts), so
+host bytes end the stack's idle receive window at once and the window can
+last until the next maintenance, which runs once per
+`RouterPolicy::idle_maintenance_ms` while the network is idle. An NCP
+without such a signal keeps 2 ms windows (`ack_delay` 1 ms, 5.8) and still
+gets the idle maintenance (`apps/ncp-coordinator/README.md`, "Idle cost").
+
 ## 4. Transports
 
 ZRHP v1 needs one full-duplex, ordered, unreliable byte stream. "Unreliable"

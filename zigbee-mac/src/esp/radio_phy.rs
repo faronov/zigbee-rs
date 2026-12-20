@@ -86,6 +86,7 @@ use crate::ack_pending::{AckPendingError, AckPendingTable, PollAckLog, data_requ
 use crate::esp_entropy::Entropy;
 use crate::esp_phy_track::{Decision, PhyTrackStats, Tracker};
 use crate::pib::{MacPib, PibAttribute, PibValue};
+use crate::rx_drain::{RxTake, take_next};
 use crate::{
     AckResult, AckWaitTx, EndDevice, MAX_PHY_FRAME_LEN, MacError, PhyAddressFilter,
     PhyCapabilities, PhyError, PhyRxFrame, PlatformServices, RadioPhy, SoftMacCore,
@@ -318,8 +319,22 @@ const UNIT_BACKOFF_PERIOD_US: u64 = 320;
 /// Random backoff after a deferral: 0..2^macMinBE-1 (default macMinBE 3).
 const DEFER_BACKOFF_SLOT_MASK: u32 = (1 << 3) - 1;
 
-/// Sleep between radio-queue polls in [`RadioPhy::receive`].
+/// Sleep between radio-queue polls in [`RadioPhy::receive`] (waits shorter
+/// than [`RX_IRQ_WAIT_MIN_US`]).
 const RX_POLL_INTERVAL_US: u64 = 200;
+
+/// Receive waits at least this long (an idle coordinator's receive window)
+/// sleep until the radio's receive interrupt ([`on_rx_available`]) or the
+/// deadline instead of polling the queue every [`RX_POLL_INTERVAL_US`]:
+/// each poll wakes the executor and polls the whole root future (about a
+/// quarter of an ESP32-H2 core idle). Shorter waits (an ACK, a poll or
+/// association response window) keep the polling.
+const RX_IRQ_WAIT_MIN_US: u32 = 2_000;
+
+/// Longest sleep of such a wait: the queue (a frame queued without the
+/// callback, as by a quiesce) and the PHY tracking are checked at least
+/// this often.
+const RX_IRQ_RECHECK_US: u64 = 10_000;
 
 // ESP-IDF v5.5.1 `hal/<chip>/ieee802154_ll.h` IEEE802154_TXPOWER_VALUE_MIN/MAX.
 #[cfg(any(feature = "esp32c6", feature = "esp32c5"))]
@@ -373,6 +388,33 @@ pub fn phy_track_stats() -> PhyTrackStats {
 /// TX-done callback — called from radio ISR when TX finishes.
 fn on_tx_done() {
     TX_COMPLETE.store(true, Ordering::Release);
+}
+
+/// A frame was queued since [`RadioPhy::receive`] last cleared it: set by
+/// [`on_rx_available`] (radio interrupt).
+static RX_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+/// The receive waiting for [`RX_SIGNAL`].
+static RX_WAKER: embassy_sync::waitqueue::AtomicWaker = embassy_sync::waitqueue::AtomicWaker::new();
+
+/// RX-available callback — called from the radio ISR after it queued a
+/// received frame (after the automatic ACK, if any).
+fn on_rx_available() {
+    RX_SIGNAL.store(true, Ordering::Release);
+    RX_WAKER.wake();
+}
+
+/// Until [`on_rx_available`] runs or `at`, whichever is first.
+async fn rx_signal_or(at: Instant) {
+    let signalled = core::future::poll_fn(|cx| {
+        RX_WAKER.register(cx.waker());
+        if RX_SIGNAL.load(Ordering::Acquire) {
+            core::task::Poll::Ready(())
+        } else {
+            core::task::Poll::Pending
+        }
+    });
+    embassy_futures::select::select(signalled, Timer::at(at)).await;
 }
 
 /// FIFO of frames pulled out of the radio queue while sniffing for an ACK.
@@ -581,6 +623,7 @@ impl<'a> EspRadioPhy<'a> {
         apply_radio_policy(&mut config);
         ieee802154.set_config(config);
         ieee802154.set_tx_done_callback_fn(on_tx_done);
+        ieee802154.set_rx_available_callback_fn(on_rx_available);
         let mut this = Self {
             driver: ieee802154,
             config,
@@ -960,9 +1003,14 @@ impl<'a> EspRadioPhy<'a> {
             esp_hal::time::Instant::now() + esp_hal::time::Duration::from_micros(ACK_WINDOW_US);
         while !self.parked.is_full() && esp_hal::time::Instant::now() < deadline {
             let slot = self.parked.tail();
-            if !take_from_radio(&mut self.driver, slot, self.rssi_compensation_db) {
-                spin_micros(ACK_POLL_SPIN_US);
-                continue;
+            match take_from_radio(&mut self.driver, slot, self.rssi_compensation_db) {
+                RxTake::Frame => {}
+                // More may be queued behind it: look again at once.
+                RxTake::Discarded => continue,
+                RxTake::Empty => {
+                    spin_micros(ACK_POLL_SPIN_US);
+                    continue;
+                }
             }
             match crate::frames::ack_info(slot.as_slice()) {
                 Some((ack_sequence, frame_pending)) if ack_sequence == sequence => {
@@ -1021,16 +1069,16 @@ fn take_from_radio(
     driver: &mut Ieee802154<'_>,
     frame: &mut PhyRxFrame,
     rssi_compensation_db: i8,
-) -> bool {
+) -> RxTake {
     let Some(raw) = driver.raw_received() else {
-        return false;
+        return RxTake::Empty;
     };
     // raw.data[0] is the PHR: MAC frame length including the 2 FCS bytes.
     // The radio overwrites the FCS with RSSI (at len-1) and LQI (at len),
     // and only queues frames whose FCS checked out.
     let phr = usize::from(raw.data[0] & 0x7F);
     if phr < 3 || phr >= raw.data.len() {
-        return false;
+        return RxTake::Discarded;
     }
     // The raw RSSI byte needs the chip's compensation (10 dB on most
     // ESP32-H2 parts, `crate::esp_rssi`) before it is a received power.
@@ -1042,7 +1090,7 @@ fn take_from_radio(
     crate::rx_rssi!(frame, rssi_dbm);
     let lqi = crate::lqi::from_rssi_dbm(rssi_dbm);
     if frame.set(&raw.data[1..phr - 1], lqi).is_err() {
-        return false;
+        return RxTake::Discarded;
     }
     #[cfg(feature = "timed-tx")]
     {
@@ -1050,9 +1098,9 @@ fn take_from_radio(
     }
     #[cfg(feature = "esp-parent")]
     if !mark_poll_ack(frame) {
-        return false;
+        return RxTake::Discarded;
     }
-    true
+    RxTake::Frame
 }
 
 /// Convert the RX_DONE time stamp (`esp_hal::time::Instant` µs) into
@@ -1190,14 +1238,27 @@ impl RadioPhy for EspRadioPhy<'_> {
         self.start_receive();
         let deadline = Instant::now() + embassy_time::Duration::from_micros(timeout_us.into());
         loop {
-            if take_from_radio(&mut self.driver, frame, self.rssi_compensation_db) {
+            // Cleared before the queue is read: a frame queued after the
+            // read signals the wait below.
+            RX_SIGNAL.store(false, Ordering::Release);
+            // Past discarded records: the frames behind one are taken now,
+            // not after the next wake-up.
+            let compensation = self.rssi_compensation_db;
+            let driver = &mut self.driver;
+            if take_next(|| take_from_radio(driver, frame, compensation)) {
                 return Ok(true);
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Ok(false);
             }
             self.track_phy_if_due();
-            Timer::after_micros(RX_POLL_INTERVAL_US).await;
+            if deadline - now < embassy_time::Duration::from_micros(RX_IRQ_WAIT_MIN_US.into()) {
+                Timer::after_micros(RX_POLL_INTERVAL_US).await;
+            } else {
+                let recheck = now + embassy_time::Duration::from_micros(RX_IRQ_RECHECK_US);
+                rx_signal_or(deadline.min(recheck)).await;
+            }
         }
     }
 

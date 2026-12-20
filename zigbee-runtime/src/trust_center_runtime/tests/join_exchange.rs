@@ -931,3 +931,48 @@ fn application_key_allowlist_is_directional_and_durable() {
     block_on(runtime.handle_indication(&mut device, reverse)).unwrap();
     assert!(device.mac().tx_history().is_empty());
 }
+
+/// A Verify-Key after its exchange's deadline meets the expired exchange,
+/// also when the Trust Center was not polled in between (an idle
+/// coordinator polls it seldom): the deadlines that expired are aged
+/// before the request is handled, and the abandoned key is never
+/// committed.
+#[test]
+fn a_verify_key_after_the_deadline_does_not_commit_without_a_poll_between() {
+    let mut device = coordinator();
+    lenient(&mut device);
+    let short = add_child(&mut device, CHILD_A);
+    let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+    block_on(runtime.initialize(&mut device)).unwrap();
+    join(&mut runtime, &mut device, CHILD_A, short);
+    block_on(runtime.handle_indication(
+        &mut device,
+        ApsmeSecurityIndication::RequestKey(ApsmeRequestKeyIndication {
+            source_address: CHILD_A,
+            key_type: ApsRequestKeyType::TrustCenterLink,
+            partner_address: None,
+        }),
+    ))
+    .unwrap();
+    let pending = runtime
+        .live_state()
+        .unwrap()
+        .device(&CHILD_A)
+        .unwrap()
+        .pending_link_key
+        .unwrap();
+    // The 15 s deadline passes with no poll.
+    block_on(device.mac_mut().delay_micros(16_000_000));
+    let _ = block_on(runtime.handle_indication(
+        &mut device,
+        ApsmeSecurityIndication::VerifyKey(ApsmeVerifyKeyIndication {
+            source_address: CHILD_A,
+            key_type: 0x04,
+            hash: derive_verify_key_hash(&pending.key),
+        }),
+    ));
+    let entry = *runtime.table().device(&CHILD_A).unwrap();
+    assert_ne!(entry.link_key, pending.key, "the expired key was committed");
+    assert_ne!(entry.key_attributes, TrustCenterKeyAttributes::Verified);
+    assert!(!runtime.table().has_pending_link_key_for(&CHILD_A));
+}

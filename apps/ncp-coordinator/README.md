@@ -85,6 +85,67 @@ event loop's hooks; the rest is here.
   serviced after each, report dropped indications, then step the stack when
   it runs or idle until the next link deadline (at most 1 ms) when it does
   not. `run` returns when a hook stops it.
+* Idle cost (issue #115). A stack step is one receive window followed by
+  the stack's maintenance. Two things keep an idle coordinator cheap:
+  * **Idle maintenance** (`router_app` `idle-maintenance`,
+    `RouterPolicy::idle_maintenance_ms`, 250 ms on the NCP products): while
+    nothing is received, no MAC parent command is serviced, no host message
+    arrived since the last maintenance and the stack holds no timed work
+    (`ZigbeeDevice::has_timed_work`: APS ACK waits, fragments, relays and
+    broadcast retries, route discoveries, frames queued for children, staged
+    child and Trust Center transactions, pending responses), a step only
+    receives; the runtime tick (table aging, timers, security upkeep),
+    persistence checks, child and Trust Center services and the port's
+    follow-up (device events, ACK latching, journal pre-erase) run once per
+    interval, after the window of the step that finds them due. A received
+    frame, a parent command or a host message to the Zigbee, Tables or Bulk
+    endpoint (`Ncp::take_host_activity`, a queued operation) runs them at
+    once, and after every window while timed work remains. Steps with work
+    keep the policy's `max_receive_slice_us` (2 ms on the NCP products).
+    Every step reads the live state, not only the last step's verdict: the
+    stack's timed work, the Trust Center's readiness (initialized, no
+    durability barrier or timed work left) and the runtime tick's next
+    whole second, so second-granular timers (permit joining, the
+    Parent_annce window, aging) are aged on time; the Trust Center
+    coordinator also ends idle windows at the Trust Center's next aging
+    second while one of its deadlines runs (key exchange, network-key
+    delivery, install key), and ages them before it handles a request. With the host link due
+    now (`limit_next_wait(Some(0))`) a step still drains the radio and
+    services MAC parent commands without blocking. Stack settings over the
+    System endpoint (`SYS_SET_CONFIG` `concentrator`,
+    `tc_require_key_exchange`) are host activity too.
+  * **Host wake-up** (`host_wake`, zigbee-runtime `host-wake`): a transport
+    that signals received bytes (an in-process pipe's bell, a receive
+    interrupt) calls `host_wake::signal()` and its hooks set
+    `NcpHooks::HOST_WAKE`. The idle data-indication wait then ends at once
+    as a normal end of window, and the pass services the host; so an idle
+    window can last until the next maintenance or the host link's next
+    deadline (`TcPort::limit_next_wait`). Only that wait ends early: never a
+    MAC procedure window (ACK, poll response, association response) or
+    parent servicing, and only on a MAC whose wait may be dropped
+    (`MacDriver::data_indication_wait_cancel_safe`: a hardware auto-ACK soft
+    MAC). Every queued MAC parent command (a child's Data Request, a
+    joiner's Beacon or Association Request, an Orphan Notification) ends
+    that wait too (`MacDriver::mcps_data_indication_service_timeout`, the
+    runtime's service window only: a procedure's window, a rejoin
+    response, runs to its deadline). A zero window still probes the radio
+    once (a non-blocking drain). The loop calls `host_wake::clear()` at the top of the
+    pass, before the hooks and the transport. Without `HOST_WAKE`, and while
+    the transport has not taken a whole frame or burst yet
+    (`Ncp::tx_flush_pending`, `HostTransport::tx_backlog`), the loop bounds
+    windows to `HOST_POLL_US` (2 ms). The ESP32 NCP signals from its USB-Serial-JTAG and UART DMA
+    receive interrupts (`esp-serial-stream` `set_rx_notify`); the nRF52840,
+    CC26x2 and EFR32MG24 NCPs do not yet.
+  * **Radio wake-up**: a long idle window must not poll the radio either.
+    The ESP32-C6/H2 PHY (zigbee-mac `esp`, esp-radio) waits of 2 ms or more
+    sleep until the radio's receive interrupt (`rx_available`) or the
+    deadline, checking the queue at least every 10 ms; shorter waits (ACK,
+    poll and association response windows) keep the 200 µs queue polling.
+    A record it discards (a poll whose ACK decision is unknown) does not
+    end the drain: the frames behind it are taken at once.
+  `tests/idle_cost.rs` counts passes, steps and maintenance runs per idle
+  second (host benchmark: `cargo test --release --test idle_cost --
+  --include-ignored --nocapture`).
 * `NcpHooks<L>` — the chip side: `poll` at the top of every pass
   (diagnostics, fault checks, trial windows, watchdogs), `request` for a due
   `PlatformRequest` (`SYS_RESET`: drain the transport, then reboot or enter

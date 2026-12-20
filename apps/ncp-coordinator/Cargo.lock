@@ -121,6 +121,7 @@ name = "ncp-coordinator-app"
 version = "0.1.0"
 dependencies = [
  "critical-section",
+ "embedded-storage",
  "heapless",
  "log",
  "pollster",
