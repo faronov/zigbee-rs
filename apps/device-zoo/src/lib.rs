@@ -31,6 +31,7 @@ pub mod cover;
 use heapless::{Deque, Vec};
 use zigbee_mac::MacDriver;
 use zigbee_runtime::builder::EndpointBuilder;
+use zigbee_runtime::ias_zone_store::IasZoneSlot;
 use zigbee_runtime::profile::{
     ApplicationClusters, ApplicationProfile, ElectricalReading, ExpectedReportClusters,
     MAX_APPLICATION_CLUSTERS, ProfileComponent, ProfileError, SmartPlug, SmartPlugReporting,
@@ -46,7 +47,7 @@ use zigbee_zcl::clusters::fan_control::{
     ATTR_FAN_MODE, ATTR_FAN_MODE_SEQUENCE, FAN_MODE_OFF, FAN_SEQ_LOW_MED_HIGH, FanControlCluster,
 };
 use zigbee_zcl::clusters::ias_zone::{
-    ATTR_ZONE_STATUS, IasZoneCluster, ZONE_TYPE_CO_SENSOR, ZONE_TYPE_FIRE_SENSOR,
+    ATTR_ZONE_STATUS, IasZoneCluster, IasZoneEnrollment, ZONE_TYPE_CO_SENSOR, ZONE_TYPE_FIRE_SENSOR,
 };
 use zigbee_zcl::clusters::thermostat::{
     ATTR_LOCAL_TEMPERATURE, ATTR_OCCUPIED_COOLING_SETPOINT, ATTR_OCCUPIED_HEATING_SETPOINT,
@@ -201,17 +202,21 @@ pub enum To {
     /// The bindings of its cluster; the coordinator without any (a
     /// remote's presses).
     Bound,
-    /// Unicast to the node with this IEEE address at [`CIE_ENDPOINT`]: an
-    /// IAS zone's Enroll Request and Status Change Notifications go to its
-    /// CIE (`IAS_CIE_Address`), whatever its bindings.
-    Cie(u64),
+    /// Unicast to an IAS zone's CIE: its Enroll Request and Status Change
+    /// Notifications go to the node of `IAS_CIE_Address`, whatever its
+    /// bindings, at the endpoint the CIE wrote it or answered the enrolment
+    /// from ([`CIE_ENDPOINT`] until known).
+    Cie { ieee: u64, endpoint: u8 },
     /// The coordinator at [`CIE_ENDPOINT`]: a zone's notifications while no
     /// CIE has written `IAS_CIE_Address`.
     Coordinator,
 }
 
-/// The CIE's endpoint for the zones' frames: `IAS_CIE_Address` has no
-/// endpoint, and CIEs (zigbee-rs-hub, Zigbee2MQTT, ZHA) take them on 1.
+/// The CIE's endpoint for the zones' frames until the CIE's own is known
+/// (`IAS_CIE_Address` has no endpoint; `IasZonePersistence::observe` learns
+/// it from the CIE's write and enroll response), and the coordinator's
+/// while no CIE is set: CIEs (zigbee-rs-hub, Zigbee2MQTT, ZHA) take them
+/// on 1.
 pub const CIE_ENDPOINT: u8 = 1;
 
 struct Slot<T> {
@@ -236,9 +241,9 @@ struct Plug {
 struct Zone {
     cluster: IasZoneCluster,
     alarm: bool,
-    /// The status last notified, and to whom (a CIE that becomes known is
-    /// told the current status).
-    notified: Option<(u16, To)>,
+    /// The status last notified, to whom and with which ZoneID (a CIE that
+    /// becomes known, or enrolls the zone, is told the current status).
+    notified: Option<(u16, To, u8)>,
     enroll_in_ms: u32,
 }
 
@@ -420,6 +425,17 @@ impl Zoo {
 
     pub fn pop_outgoing(&mut self) -> Option<Outgoing> {
         self.outgoing.pop_front()
+    }
+
+    /// The IAS zones (smoke, CO) with their endpoints, for
+    /// `zigbee_runtime::ias_zone_store::IasZonePersistence`, which keeps
+    /// their enrolment across resets.
+    pub fn ias_zones_mut(&mut self) -> Vec<IasZoneSlot<'_>, 2> {
+        let mut zones = Vec::new();
+        for z in [&mut self.smoke, &mut self.co].into_iter().flatten() {
+            let _ = zones.push((z.ep, &mut z.c.cluster));
+        }
+        zones
     }
 
     /// Advance the simulation to `now_ms` (monotonic).
@@ -684,12 +700,16 @@ impl Zoo {
         }
         for (kind, z) in [(Kind::Smoke, &self.smoke), (Kind::CoAlarm, &self.co)] {
             if let Some(s) = z {
+                let e = s.c.cluster.enrollment();
                 log::info!(
-                    "[zoo] ep{} {} alarm {} enrolled {} zone status {:#06x}",
+                    "[zoo] ep{} {} alarm {} enrolled {} zone id {:?} cie {:016x} ep {:?} zone status {:#06x}",
                     s.ep,
                     kind.name(),
                     s.c.alarm,
                     s.c.cluster.is_enrolled(),
+                    e.zone_id,
+                    e.cie_address,
+                    e.cie_endpoint,
                     s.c.cluster.get_zone_status()
                 );
             }
@@ -719,7 +739,9 @@ impl Zoo {
 
     /// Enrolment (a request until the CIE answers) and alarm
     /// notifications, to the CIE; the notifications to the coordinator
-    /// while no CIE is known.
+    /// while no CIE is known. The current status goes out again whenever
+    /// its destination or the ZoneID changes, so an alarm raised before the
+    /// enrolment reaches the CIE with the assigned ZoneID.
     fn zones(&mut self, dt: u32) {
         let mut out: Vec<Outgoing, 4> = Vec::new();
         for z in [&mut self.smoke, &mut self.co].into_iter().flatten() {
@@ -727,10 +749,13 @@ impl Zoo {
             let status = u16::from(zone.alarm);
             zone.cluster.set_zone_status(status);
             let cie = zone.cluster.get_cie_address();
-            let to = if cie == 0 || cie == u64::MAX {
-                To::Coordinator
+            let to = if IasZoneEnrollment::is_valid_cie(cie) {
+                To::Cie {
+                    ieee: cie,
+                    endpoint: zone.cluster.cie_endpoint().unwrap_or(CIE_ENDPOINT),
+                }
             } else {
-                To::Cie(cie)
+                To::Coordinator
             };
             if to != To::Coordinator && !zone.cluster.is_enrolled() {
                 zone.enroll_in_ms = zone.enroll_in_ms.saturating_sub(dt);
@@ -749,8 +774,9 @@ impl Zoo {
                     });
                 }
             }
-            if zone.notified != Some((status, to)) {
-                zone.notified = Some((status, to));
+            let notified = (status, to, zone.cluster.get_zone_id());
+            if zone.notified != Some(notified) {
+                zone.notified = Some(notified);
                 let _ = out.push(Outgoing {
                     endpoint: z.ep,
                     cluster: ClusterId::IAS_ZONE.0,

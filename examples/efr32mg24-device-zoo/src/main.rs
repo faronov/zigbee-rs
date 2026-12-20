@@ -19,6 +19,11 @@
 //!   unlocks the lock (actuators); LED0 shows the plug or an alarm, LED1 the
 //!   lock locked or the covering moving.
 //!
+//! The IAS zones keep their enrolment (CIE, ZoneID, ZoneState and the
+//! CIE's endpoint) across resets in the router's settings journal
+//! (`products/efr32mg24` `ROUTER_SETTINGS`), for the network the stack
+//! resumes; a Leave forgets it.
+//!
 //! The rest is the router example's: the pure-Rust Series 2 radio as a
 //! parent MAC, `router_app::ParentRouterApp` with its journals, network
 //! steering at start and 5 min after a Leave (or at `join`), a fatal fault
@@ -56,10 +61,11 @@ use product::stores::{self, Opened};
 use router_app::{
     DiagnosticEvent, Diagnostics, NodeArchetype, ParentRouterApp, PersistentApsTables,
     PersistentChildren, RouterAppError, RouterParts, RouterStatus, StackEventSummary, StatusSink,
-    Supervisor,
+    StepEvents, Supervisor,
 };
 use static_cell::StaticCell;
 use zigbee_mac::efr32s2::{EFR32S2_ROUTER_PENDING_RX, Efr32s2RadioPhy, Efr32s2RouterMac};
+use zigbee_runtime::ias_zone_store::IasZonePersistence;
 use zigbee_runtime::{
     ZigbeeDevice, node::ZigbeeNode, power::PowerMode, profile::ApplicationProfile, role::Router,
 };
@@ -83,6 +89,10 @@ type App = ParentRouterApp<
     router_app::NoObserver,
     PersistentApsTables<stores::ApsTableStore>,
 >;
+
+/// The IAS zones' enrolments (CIE, ZoneID, ZoneState, CIE endpoint) in
+/// the router's settings journal, across resets (ZCL r8 §8.2.2.2.3).
+type IasStore = IasZonePersistence<stores::RouterSettingsStore>;
 
 #[cfg(feature = "actuators")]
 const KINDS: &[Kind] = &device_zoo::ACTUATORS;
@@ -283,10 +293,12 @@ async fn main(_spawner: Spawner) {
         halt()
     }
 
-    let app = compose(radio, flash);
+    let (app, ias) = compose(radio, flash);
+    let resumed = resumable_network(app);
     if let Err(error) = app.initialize().await {
         fatal(app.parts_mut(), error);
     }
+    restore_zones(app, ias, resumed);
     for (ep, kind) in app.node().profile().endpoints() {
         log::info!("[ZOO] endpoint {ep}: {}", kind.name());
     }
@@ -296,6 +308,7 @@ async fn main(_spawner: Spawner) {
     let (mut led0, mut led1) = leds.into_outputs();
     let mut lines = LineBuffer::default();
     let mut awaiting_since: Option<Instant> = None;
+    let mut ias_failed = false;
     let mut next_summary = Instant::now() + SUMMARY_PERIOD;
     loop {
         // Re-arm commissioning automatically some time after a Leave.
@@ -308,9 +321,11 @@ async fn main(_spawner: Spawner) {
         } else {
             awaiting_since = None;
         }
-        if let Err(error) = app.step().await {
-            fatal(app.parts_mut(), error);
-        }
+        let events = match app.step().await {
+            Ok(events) => events,
+            Err(error) => fatal(app.parts_mut(), error),
+        };
+        persist_zones(app, ias, &events, &mut ias_failed);
         if let Err(fault) = product::fatal::check_platform() {
             platform_fatal(app.parts_mut(), fault);
         }
@@ -339,6 +354,55 @@ async fn main(_spawner: Spawner) {
             next_summary += SUMMARY_PERIOD;
             log_summary(app);
         }
+    }
+}
+
+/// The network the stack resumes from its security journal, read before
+/// it starts: only that network's IAS enrolments are restored (never after
+/// a fresh join, even to the same extended PAN ID).
+#[inline(never)]
+fn resumable_network(app: &mut App) -> Option<[u8; 8]> {
+    app.node_mut()
+        .load_security_state()
+        .ok()
+        .flatten()
+        .filter(|state| state.commissioned)
+        .map(|state| state.extended_pan_id)
+}
+
+#[inline(never)]
+fn restore_zones(app: &mut App, ias: &mut IasStore, resumed: Option<[u8; 8]>) {
+    let (device, zoo) = app.node_mut().device_and_profile_mut();
+    match ias.restore(device, resumed, &mut zoo.ias_zones_mut()) {
+        Ok(0) if ias.restore_pending() => log::info!("[ZOO] IAS enrolment awaits the rejoin"),
+        Ok(0) => {}
+        Ok(zones) => log::info!("[ZOO] IAS enrolment restored: {zones} zone(s)"),
+        Err(error) => log::warn!("[ZOO] IAS enrolment not restored: {error:?}"),
+    }
+}
+
+/// Learn the CIE's endpoint from this step's frames, forget the
+/// enrolments after a Leave, and store them when they changed.
+#[inline(never)]
+fn persist_zones(app: &mut App, ias: &mut IasStore, events: &StepEvents, failed: &mut bool) {
+    let (device, zoo) = app.node_mut().device_and_profile_mut();
+    let mut zones = zoo.ias_zones_mut();
+    for event in events.iter() {
+        ias.observe(device, event, &mut zones);
+    }
+    match ias.sync(device, &mut zones) {
+        Ok(stored) => {
+            if stored {
+                log::info!("[ZOO] IAS enrolment stored");
+            }
+            *failed = false;
+        }
+        // Retried every step; logged once.
+        Err(error) if !*failed => {
+            log::warn!("[ZOO] IAS enrolment not stored: {error:?}");
+            *failed = true;
+        }
+        Err(_) => {}
     }
 }
 
@@ -407,15 +471,18 @@ async fn send_outgoing(app: &mut App) {
                     )
                     .await
             }
-            To::Cie(_) | To::Coordinator => {
-                let ieee = match out.to {
-                    To::Cie(ieee) => ieee,
-                    _ => u64::from_le_bytes(device.aps().aib().aps_trust_center_address),
+            To::Cie { .. } | To::Coordinator => {
+                let (ieee, endpoint) = match out.to {
+                    To::Cie { ieee, endpoint } => (ieee, endpoint),
+                    _ => (
+                        u64::from_le_bytes(device.aps().aib().aps_trust_center_address),
+                        CIE_ENDPOINT,
+                    ),
                 };
                 device
                     .send_cluster_command_to(
                         ieee,
-                        CIE_ENDPOINT,
+                        endpoint,
                         out.endpoint,
                         out.cluster,
                         out.server_to_client,
@@ -436,13 +503,13 @@ async fn send_outgoing(app: &mut App) {
     }
 }
 
-/// Build MAC, device (one endpoint per zoo kind), stores and app into
-/// static storage.
+/// Build MAC, device (one endpoint per zoo kind), stores, app and the IAS
+/// enrolment store into static storage.
 #[inline(never)]
 fn compose(
     radio: efr32s2_hal::radio::RadioToken,
     flash: efr32s2_hal::flash::Efr32s2Flash,
-) -> &'static mut App {
+) -> (&'static mut App, &'static mut IasStore) {
     let mac: Mac = Efr32s2RadioPhy::new(radio)
         .map_err(|error| log::error!("[ZOO] radio init failed: {error:?}"))
         .and_then(|phy| {
@@ -461,6 +528,7 @@ fn compose(
     static DEVICE: StaticCell<ZigbeeDevice<Mac, Router>> = StaticCell::new();
     static APP: StaticCell<App> = StaticCell::new();
     static GP_STORE: StaticCell<stores::GreenPowerStore> = StaticCell::new();
+    static IAS: StaticCell<IasStore> = StaticCell::new();
 
     let zoo = PROFILE.init(Zoo::new(KINDS).unwrap_or_else(|error| {
         log::error!("[ZOO] composition: {error:?}");
@@ -498,6 +566,7 @@ fn compose(
         green_power,
         aps_tables,
         identity: _,
+        settings,
     } = stores;
     let security = SECURITY.init(security);
     match device.reset_security_state_if_identity_changed(security, ieee) {
@@ -521,7 +590,7 @@ fn compose(
         halt()
     });
     app.set_green_power_store(GP_STORE.init(green_power));
-    APP.init(app)
+    (APP.init(app), IAS.init(IasZonePersistence::new(settings)))
 }
 
 #[inline(never)]

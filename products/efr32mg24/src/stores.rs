@@ -1,6 +1,7 @@
 //! The NV journals, each bound to its [`crate::layout`] window, and the
-//! opening policy. The router role uses the same windows (except the Trust
-//! Center stream, which only the NCP has).
+//! opening policy. The router role uses the same windows, except the Trust
+//! Center stream, which only the NCP has: the router keeps its application
+//! settings (`RouterSettingsStore`) at the start of that window instead.
 //!
 //! Opening policy (before the stack reads anything):
 //!
@@ -35,6 +36,8 @@ use zigbee_runtime::trust_center_stream::{
     TRUST_CENTER_STREAM_MIN_SECTOR_SIZE, TrustCenterStreamJournal,
 };
 
+#[cfg(feature = "router")]
+use crate::layout::ROUTER_SETTINGS;
 use crate::layout::{
     APS_TABLES, CHILDREN, GREEN_POWER, IDENTITY, NV_SIZE, NV_START, SECURITY, TRUST_CENTER,
 };
@@ -46,6 +49,8 @@ pub type ChildFlash = FlashPartition<{ CHILDREN.start }, { CHILDREN.size }>;
 pub type GreenPowerFlash = FlashPartition<{ GREEN_POWER.start }, { GREEN_POWER.size }>;
 pub type ApsTableFlash = FlashPartition<{ APS_TABLES.start }, { APS_TABLES.size }>;
 pub type IdentityFlash = FlashPartition<{ IDENTITY.start }, { IDENTITY.size }>;
+#[cfg(feature = "router")]
+pub type RouterSettingsFlash = FlashPartition<{ ROUTER_SETTINGS.start }, { ROUTER_SETTINGS.size }>;
 type NvFlash = FlashPartition<NV_START, NV_SIZE>;
 
 /// NWK/APS reservations, keys and replay floors: 2 x 16 KiB.
@@ -63,6 +68,11 @@ pub type ApsTableStore = ApsTableJournal<ApsTableFlash, { APS_TABLES.sector }>;
 /// `ncp_coordinator_app::boot`); IEEE override and persisted settings
 /// reserved.
 pub type IdentityStore = SettingsJournal<IdentityFlash, { IDENTITY.sector }>;
+/// Router role: application settings, e.g. the device zoo's IAS Zone
+/// enrolments (`zigbee_runtime::ias_zone_store`), 2 x 8 KiB at the start of
+/// the NCP's Trust Center window ([`ROUTER_SETTINGS`]).
+#[cfg(feature = "router")]
+pub type RouterSettingsStore = SettingsJournal<RouterSettingsFlash, { ROUTER_SETTINGS.sector }>;
 
 #[cfg(feature = "ncp")]
 const _: () = assert!(SecurityStore::NCP_SECTOR_FITS);
@@ -107,13 +117,19 @@ pub struct Stores {
     pub aps_tables: ApsTableStore,
     /// Opened after the policy above, which may erase it with the rest.
     pub identity: IdentityStore,
+    /// Erased with the Trust Center window: blank NV (no valid security
+    /// record), foreign data, a role change.
+    #[cfg(feature = "router")]
+    pub settings: RouterSettingsStore,
 }
 
 /// Open every journal of this role from the exclusive raw flash handle.
 pub fn open(flash: Flash, role_tag: u16) -> Result<(Stores, Opened), SecurityStoreError> {
     let _owned = flash;
     // SAFETY: the windows are disjoint from each other and from the
-    // application (layout.rs and the linker script assert it); the single
+    // application (layout.rs and the linker script assert it; the router
+    // settings overlap only the Trust Center window, which a router image
+    // does not open); the single
     // flash handle is consumed here, and every `NvFlash` minted by the
     // closure is a temporary dropped before the journals are used.
     let mut security = SecurityStore::new_with_sector_size(
@@ -151,6 +167,12 @@ pub fn open(flash: Flash, role_tag: u16) -> Result<(Stores, Opened), SecuritySto
                 APS_TABLES.sector as u32,
             ),
             identity: IdentityStore::new(IdentityFlash::new_unchecked(), 0, IDENTITY.sector as u32),
+            #[cfg(feature = "router")]
+            settings: RouterSettingsStore::new(
+                RouterSettingsFlash::new_unchecked(),
+                0,
+                ROUTER_SETTINGS.sector as u32,
+            ),
         }
     };
     Ok((stores, opened))
@@ -294,6 +316,12 @@ const _: () = assert!(
     efr32s2_hal::flash::FLASH_PAGE_SIZE
         .is_multiple_of(zigbee_runtime::trust_center_stream::TRUST_CENTER_STREAM_SLOT_SIZE)
 );
+
+// The router settings are erased with the Trust Center window: on blank or
+// foreign NV and on every role change.
+#[cfg(feature = "router")]
+const _: () =
+    assert!(ROUTER_SETTINGS.start >= APS_TABLES.start && ROUTER_SETTINGS.end() <= SECURITY.start);
 
 const _: () = {
     // The role-change erase range is contiguous: APS, GP, children, TC.

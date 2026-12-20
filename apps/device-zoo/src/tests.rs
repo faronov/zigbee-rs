@@ -202,7 +202,11 @@ fn zones_enrol_with_their_cie_and_notify_alarms() {
     assert_eq!(out[1].command, 0x00);
     assert_eq!(&out[1].payload[..2], &[0x01, 0x00], "alarm 1");
     assert!(
-        out.iter().all(|o| o.to == To::Cie(cie)),
+        out.iter().all(|o| o.to
+            == To::Cie {
+                ieee: cie,
+                endpoint: CIE_ENDPOINT
+            }),
         "the CIE, told the alarm again, whatever the bindings"
     );
 
@@ -223,6 +227,82 @@ fn zones_enrol_with_their_cie_and_notify_alarms() {
         out[0].payload.as_slice(),
         &[0x00, 0x00, 0x00, 0x05, 0x00, 0x00]
     );
+}
+
+/// An alarm raised before the enrolment reaches the CIE again with the
+/// ZoneID the enrolment assigned, at the endpoint the CIE uses.
+#[test]
+fn an_active_alarm_is_renotified_with_the_assigned_zone_id() {
+    let mut zoo = Zoo::new(&[Kind::Smoke]).unwrap();
+    zoo.set_auto(false);
+    zoo.set_alarm(Kind::Smoke, true);
+    let cie = 0x0011_2233_4455_6677;
+    {
+        let mut zones = zoo.ias_zones_mut();
+        let (ep, zone) = &mut zones[0];
+        assert_eq!(*ep, 1);
+        zone.set_cie_address(cie);
+        zone.set_cie_endpoint(3);
+    }
+    run(&mut zoo, 0, 1);
+    let to = To::Cie {
+        ieee: cie,
+        endpoint: 3,
+    };
+    let out = drain(&mut zoo);
+    assert_eq!(
+        out.iter()
+            .map(|o| (o.command, o.to, o.payload.get(3).copied()))
+            .collect::<std::vec::Vec<_>>(),
+        [(0x01, to, Some(0x00)), (0x00, to, Some(0xFF))],
+        "enroll request and the alarm, not enrolled yet"
+    );
+    zoo.ias_zones_mut()[0]
+        .1
+        .handle_command_from(Some(cie), CMD_ZONE_ENROLL_RESPONSE, &[0x00, 0x09])
+        .unwrap();
+    run(&mut zoo, 1, 2);
+    let out = drain(&mut zoo);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!((out[0].command, out[0].to), (0x00, to));
+    assert_eq!(
+        out[0].payload.as_slice(),
+        &[0x01, 0x00, 0x00, 0x09, 0x00, 0x00],
+        "the same alarm, now with ZoneID 9"
+    );
+    run(&mut zoo, 2, 30);
+    assert!(drain(&mut zoo).is_empty(), "enrolled: no more requests");
+}
+
+/// After a restart with the enrolment restored from flash the zone sends
+/// no Enroll Request: only its current status, to its CIE, with its ZoneID.
+#[test]
+fn a_restored_enrolment_needs_no_new_enrolment() {
+    use zigbee_zcl::clusters::ias_zone::IasZoneEnrollment;
+
+    let cie = 0x0011_2233_4455_6677;
+    let mut zoo = Zoo::new(&[Kind::Smoke, Kind::CoAlarm]).unwrap();
+    zoo.set_auto(false);
+    for (ep, zone) in zoo.ias_zones_mut() {
+        zone.restore_enrollment(IasZoneEnrollment {
+            cie_address: cie,
+            cie_endpoint: Some(1),
+            zone_id: Some(ep + 20),
+        });
+    }
+    run(&mut zoo, 0, 30);
+    let out = drain(&mut zoo);
+    assert_eq!(
+        out.iter()
+            .map(|o| (o.endpoint, o.command, o.payload[3]))
+            .collect::<std::vec::Vec<_>>(),
+        [(1, 0x00, 21), (2, 0x00, 22)]
+    );
+    assert!(out.iter().all(|o| o.to
+        == To::Cie {
+            ieee: cie,
+            endpoint: 1
+        }));
 }
 
 #[test]
