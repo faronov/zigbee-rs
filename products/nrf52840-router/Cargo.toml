@@ -18,6 +18,9 @@ green-power = ["router-app/green-power", "zigbee-runtime/green-power"]
 # Regulatory output cap and default output for the DK's AT2401C front-end
 # add-on (`nrf52840-dk/fem-at2401c`). Hardware-unverified.
 fem-at2401c = []
+# Bench opt-in: +18 dBm instead of +6. Above the EU spectral density limit:
+# for a cable or a dummy load, never with an antenna.
+fem-bench-power = ["fem-at2401c"]
 
 [dependencies]
 router-app = { path = "../../apps/router" }

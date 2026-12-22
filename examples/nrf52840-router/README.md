@@ -81,8 +81,10 @@ only. The same router code is hardware-tested on the nRF52833 DK
 (SKY66112-11-class) PA/LNA add-on wired as in devbis/nrf-ncp's DK overlay:
 CTX on P1.04, CRX on P1.02, both active high, PA 22 dB, LNA 5 dB. The RADIO
 events drive both lines through PPI 16–19 and GPIOTE 6/7. TX power is
-antenna-referred and capped at 18 dBm by the product
-(`products/nrf52840-router/src/fem.rs`). The MAC logs the effective split
+antenna-referred and capped at 6 dBm by the product
+(`products/nrf52840-router/src/fem.rs`), below the EU spectral density limit.
+`--features fem-bench-power` instead raises it to 18 dBm: for a cable or a
+dummy load, never with an antenna. The MAC logs the effective split
 whenever it applies a power. No board with a FEM has run this variant; see the
 "RF front-end modules" section of the nRF platform guide for the timing,
 the caveats and the open hardware gates.

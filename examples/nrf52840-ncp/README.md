@@ -21,7 +21,9 @@ watchdog and the fault record. See the platform guide,
 | `promicro` | nice!nano-compatible ProMicro / SuperMini | USB CDC-ACM | `.uf2` |
 
 `fem-at2401c` adds the DK's AT2401C front-end add-on (hardware-unverified);
-`gtw360` always drives its fitted one.
+`gtw360` always drives its fitted one. Both give at most +6 dBm at the antenna.
+`fem-bench-power` raises the add-on to +18 dBm: for a cable or a dummy load,
+never with an antenna.
 
 ```bash
 cargo +nightly-2026-03-23 build --release --locked

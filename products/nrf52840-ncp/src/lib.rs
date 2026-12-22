@@ -61,6 +61,8 @@ compile_error!(
 );
 #[cfg(all(feature = "transport-usb", feature = "gtw360"))]
 compile_error!("nrf52840-ncp-product: the GTW360's host link is its UART");
+#[cfg(all(feature = "fem-bench-power", feature = "gtw360"))]
+compile_error!("nrf52840-ncp-product: `fem-bench-power` is for the DK on a cable or a dummy load");
 #[cfg(all(feature = "fem-at2401c", not(any(feature = "dk", feature = "gtw360"))))]
 compile_error!("nrf52840-ncp-product: the AT2401C is described for the DK and the GTW360 only");
 
