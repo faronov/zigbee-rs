@@ -308,8 +308,9 @@ number. Two executor tasks bridge the endpoints to 4 KiB pipes: OUT
 packets wait for room (USB NAK flow control, nothing dropped), IN data
 goes out in 64-byte packets with a zero-length packet after a full one.
 Reported as transport 1, baud 0. **Lab-tested on the PCA10059**
-(2026-12-10, see [Validation](#validation)); not run on the DK's nRF USB
-port or the MDK and ProMicro dongles.
+(2026-12-10) and a **ProMicro** (2026-12-22, see
+[Validation](#validation)); not run on the DK's nRF USB port or the MDK
+dongles.
 
 ### Radio services
 
@@ -416,8 +417,8 @@ Lab: an nRF52840 DK (PCA10056, nRF52840 `AAD0`) on a Linux PC, every
 probe access through hwlab (`jlinknative`: flash backup read twice,
 programming through the NVMC registers, reset, memory reads). Level:
 **lab-tested** for the `dk` VCOM image (including a joined end device and
-a 2 h soak) and the `pca10059` image (below); the other USB images, the FEM
-and the MDK and ProMicro dongles are **build/layout-tested** only.
+a 2 h soak) and the `pca10059` and `promicro` images (below); the other USB
+images, the FEM and the MDK dongles are **build/layout-tested** only.
 
 | check | result |
 |---|---|
@@ -464,10 +465,28 @@ showed the NCP status ([Status LEDs](#status-leds-pca10059)). Before the
 RAM-origin fix (application RAM after the MBR's 8 reserved bytes) the same
 image never enumerated.
 
+ProMicro over USB CDC-ACM, 2026-12-22 (nice!nano-compatible board, Adafruit
+UF2 bootloader 0.10.0, S140 6.1.1; the NCP 0.1.11 `.uf2` of the
+`ncp-v0.1.11` release copied to the UF2 drive, SoftDevice and bootloader
+kept; zigbee-rs-hub 0.7.3 on Linux x86_64):
+
+| check | result |
+|---|---|
+| USB | enumerates as a CDC-ACM port on macOS and Linux |
+| detection | the hub finds the NCP with `backend = "auto"` (EZSP probe, then ZRHP) |
+| network | active scan, energy scan, formation, backup |
+| hub restart | the network resumed in 59 ms |
+| host link | 21,922 API-to-NCP requests in 30 min without an error (median 23 ms, p99 45 ms) |
+| sleepy device | an IKEA STYRBAR joined and was interviewed in about 16 s (its definition fetched on demand); its on/off and brightness buttons arrive |
+| USB unplug/re-plug | the port reopened after 3.8 s, session up and network resumed about 0.2 s later, the joined child kept; button presses arrived within seconds |
+
+Not tested on the ProMicro: range, many devices, a soak of more than a day,
+an NCP update through the hub, boards with S140 7.x (the image does not fit
+them, see [Build and install](#build-and-install)).
+
 Open hardware gates: USB CDC-ACM on the DK's nRF USB port and the MDK
-dongles, the MDK (Open Bootloader) DFU and the UF2 installs, an update
-through the PCA10059's DFU that keeps the journals, the ProMicro's S140
-hand-over, the AT2401C front end, a watchdog and a fatal-record reset, an
+dongles, the MDK dongle's DFU (Open Bootloader) and UF2 installs, an update
+through the PCA10059's DFU that keeps the journals, the AT2401C front end, a watchdog and a fatal-record reset, an
 NCP firmware update with a joined device, and a channel change with a
 sleepy child joined.
 
@@ -509,8 +528,11 @@ python3 ../../tools/ncp-release/nrf_release.py package --board pca10059 \
   network journals on the bootloader, `mdk-dongle-open` over the UF2
   bootloader leaves the journals where an update to the UF2 image would not
   find them.
-- **ProMicro:** double-tap RESET and copy the `.uf2` to the UF2 drive. A
-  host can also send `SYS_RESET` mode 1.
+- **ProMicro:** double-tap RESET and open `INFO_UF2.TXT` on the UF2 drive:
+  it must name SoftDevice **S140 6.x** (tested with 6.1.1). Then copy the
+  `.uf2` to the drive. **Do not install this image on a board with S140
+  7.x**: applications start at `0x27000` there, this image at `0x26000`. A
+  host can also send `SYS_RESET` mode 1 to enter the bootloader.
 - **Debug probe on an Open Bootloader board** (`pca10059`,
   `mdk-dongle-open`): program `*-probe.hex` (`nrfjprog --program
   FILE-probe.hex --sectorerase --verify --reset`), never the bare `.hex`.

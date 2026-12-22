@@ -43,6 +43,10 @@ an application only if its settings page (`0xFF000`) marks it valid with
 its CRC-32; a DFU writes it, a probe does not. With a probe, program the
 packaged `*-probe.hex` (application + settings page), not the `.hex`.
 
+**ProMicro: S140 6.x only.** Before copying the `.uf2`, check
+`INFO_UF2.TXT` on the UF2 drive: it must name S140 6.x. The image starts at
+`0x26000` and is not for boards with S140 7.x (applications from `0x27000`).
+
 **PCA10059 LEDs** (seen on hardware, 2026-12-10): LD2 red = no host session,
 blue = session without a network, green = network up, blinking white =
 joining permitted; LD1 flashes on radio frames received or transmitted
@@ -60,5 +64,8 @@ scans, reset/resume, the Linux hub, a CC2530 end device joined, interviewed
 and kept for a 2 h soak). The `pca10059` image is lab-tested on a PCA10059
 (installed through its Open DFU bootloader; as the USB-host NCP of a
 zigbee-rs-hub ESP32-S31: formation, resume after restarts and re-plug, a
-sleepy ESP32-C5 joined, status LEDs). The other USB images (`dk-usb`, MDK
-dongles, ProMicro) are build/layout-tested only.
+sleepy ESP32-C5 joined, status LEDs). The `promicro` image is lab-tested on
+a nice!nano-compatible board with S140 6.1.1 (2026-12-22, UF2 install, the
+Linux hub, a sleepy IKEA STYRBAR joined, resume after a hub restart and
+re-plug; details in the platform guide). The other USB images (`dk-usb`,
+MDK dongles) are build/layout-tested only.

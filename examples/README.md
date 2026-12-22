@@ -153,7 +153,7 @@ Trust Center and Green Power combo behind the
 |---|---|---|
 | [`esp32-ncp`](esp32-ncp/) | ESP32-H2 (Thread BR board, ZBBridge-PR2), ESP32-C6 | lab-tested (see the NCP README) |
 | [`esp32s31-ncp`](esp32s31-ncp/) | ESP32-S31-Function-CoreBoard-1 | lab-tested; firmware update disabled |
-| [`nrf52840-ncp`](nrf52840-ncp/) | nRF52840 DK, PCA10059, MDK dongle, ProMicro | DK and PCA10059 lab-tested; the others build-only |
+| [`nrf52840-ncp`](nrf52840-ncp/) | nRF52840 DK, PCA10059, MDK dongle, ProMicro | DK, PCA10059 and ProMicro lab-tested; the others build-only |
 | [`efr32mg24-ncp`](efr32mg24-ncp/) | RF-BM-MG24B1, SONOFF Dongle-M, BRD4187A | BRD4187A lab-tested; Dongle-M HIL runs reported by the hub |
 | [`cc26x2-ncp`](cc26x2-ncp/) | CC2652P7 dongle and gateways | build-only |
 
