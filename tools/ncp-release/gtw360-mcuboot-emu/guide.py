@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Run the UART installation of the GTW360 guide against the emulated board.
 
-    guide.py --release DIR --image FILE.bin --client mcumgr-client --openwrt default.config
+    guide.py --guide gtw360.md --release DIR --image FILE.bin --client mcumgr-client --openwrt default.config
 
-The shell blocks of section 2a are taken from the guide and run in busybox's
+The shell blocks of section 2a are taken from the guide (the English
+`docs/` page of the platform guides) and run in busybox's
 ash, with only the applets that the public OpenWrt image has
 (`default.config` of a release of mrnman66/gtw360-openwrt-build). Only two
 paths are replaced: /sys/class/gpio by a copy of its GPIO tree, /dev/ttymxc3
@@ -38,7 +39,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import emu  # noqa: E402
 
-GUIDE = HERE.parents[2] / "docs/book/src/platform-guides/gtw360.md"
 IMAGE_NAME = "zrhp-ncp-nrf52840-gtw360-mcuboot.bin"
 END = "--guide-block-done--"
 
@@ -174,9 +174,8 @@ def versions(output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for name in ("release", "image", "client", "openwrt"):
+    for name in ("guide", "release", "image", "client", "openwrt"):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--guide", type=Path, default=GUIDE)
     args = parser.parse_args()
     install, interrupted = blocks(args.guide)
     expect(len(install) == 5 and len(interrupted) == 1, f"the guide's shell blocks changed: {install} {interrupted}")
