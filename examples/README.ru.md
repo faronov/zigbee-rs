@@ -1,5 +1,5 @@
 [English](README.md) | **Русский**
-<!-- source: README.md sha256:c9c7bb64e9af -->
+<!-- source: README.md sha256:15fad92244c9 -->
 
 # Примеры
 
@@ -160,7 +160,7 @@ Trust Center и комбо Green Power за
 |---|---|---|
 | [`esp32-ncp`](esp32-ncp/) | ESP32-H2 (плата Thread BR, ZBBridge-PR2), ESP32-C6 | проверено в лаборатории (см. README NCP) |
 | [`esp32s31-ncp`](esp32s31-ncp/) | ESP32-S31-Function-CoreBoard-1 | проверено в лаборатории; обновление прошивки отключено |
-| [`nrf52840-ncp`](nrf52840-ncp/) | nRF52840 DK, PCA10059, MDK dongle, ProMicro | DK и PCA10059 проверены в лаборатории; остальные — только сборка |
+| [`nrf52840-ncp`](nrf52840-ncp/) | nRF52840 DK, PCA10059, MDK dongle, ProMicro | DK, PCA10059 и ProMicro проверены в лаборатории; остальные — только сборка |
 | [`efr32mg24-ncp`](efr32mg24-ncp/) | RF-BM-MG24B1, SONOFF Dongle-M, BRD4187A | BRD4187A проверен в лаборатории; Dongle-M — прогоны HIL по данным хаба |
 | [`cc26x2-ncp`](cc26x2-ncp/) | донгл и шлюзы на CC2652P7 | только сборка |
 
