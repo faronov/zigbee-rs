@@ -279,6 +279,12 @@ manifest = "products/nrf52840-router/Cargo.toml"
 workspace = "products/nrf52840-router"
 features = "fem-at2401c"
 
+[[include]]
+name = "nRF52840 router product (AT2401C, bench power)"
+manifest = "products/nrf52840-router/Cargo.toml"
+workspace = "products/nrf52840-router"
+features = "fem-bench-power"
+
 # ZRHP NCP product: layout, NV opening policy, transport policy,
 # TX power, fatal record and reset reasons per board variant.
 [[include]]
@@ -292,6 +298,12 @@ name = "nRF52840 NCP product (DK, USB, AT2401C)"
 manifest = "products/nrf52840-ncp/Cargo.toml"
 workspace = "products/nrf52840-ncp"
 features = "dk,transport-usb,fem-at2401c"
+
+[[include]]
+name = "nRF52840 NCP product (DK, AT2401C, bench power)"
+manifest = "products/nrf52840-ncp/Cargo.toml"
+workspace = "products/nrf52840-ncp"
+features = "dk,transport-uart,fem-bench-power"
 
 [[include]]
 name = "nRF52840 NCP product (GTW360, UART, AT2401C)"

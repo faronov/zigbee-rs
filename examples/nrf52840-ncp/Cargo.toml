@@ -58,6 +58,9 @@ log-info = ["log/release_max_level_info"]
 # AT2401C RF front end: fitted on the GTW360, an add-on on the DK (PA/LNA switched by RADIO events
 # through PPI 16..=19 + GPIOTE 6/7). Hardware-unverified.
 fem-at2401c = ["zigbee-mac/nrf-fem", "nrf52840-ncp-product/fem-at2401c"]
+# The DK's add-on at up to +18 dBm instead of +6: for a cable or a dummy load
+# only, above the EU limit with an antenna.
+fem-bench-power = ["fem-at2401c", "nrf52840-ncp-product/fem-bench-power"]
 
 [dependencies]
 cortex-m = { version = "0.7", features = ["inline-asm", "critical-section-single-core"] }

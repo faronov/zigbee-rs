@@ -55,6 +55,9 @@ fem-at2401c = [
     "nrf52840-dk/fem-at2401c",
     "nrf52840-router-product/fem-at2401c",
 ]
+# The add-on at +18 dBm instead of +6: for a cable or a dummy load only, above
+# the EU limit with an antenna.
+fem-bench-power = ["fem-at2401c", "nrf52840-router-product/fem-bench-power"]
 
 [dependencies]
 zigbee-types = { path = "../../zigbee-types" }

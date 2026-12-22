@@ -327,10 +327,10 @@ dongles.
   are about 0–2 dBi, which keeps +8 dBm conducted below EN 300 328's
   10 dBm/MHz EIRP density). With the AT2401C (the DK add-on `fem-at2401c`,
   the GTW360; hardware-unverified) the range is antenna-referred and starts
-  at its top. GTW360: −18, +2, +6 dBm, capped there until its radiated
-  spectrum has been measured (`GTW360_MAX_OUTPUT_DBM`, see
-  [Caveats](#caveats)). DK add-on: also +10, +14, +18. A request of 0 dBm
-  gives −18.
+  at its top: −18, +2, +6 dBm, capped there until the radiated spectrum has
+  been measured (`RADIATED_MAX_OUTPUT_DBM`, see [Caveats](#caveats)). The DK
+  add-on built with `fem-bench-power`, for a cable or a dummy load: also
+  +10, +14, +18. A request of 0 dBm gives −18.
 - `NWK_ENERGY_SCAN` and formation's channel choice use the PHY's energy
   detection (`EDSTART`, 128 µs iterations, `EDCNT`; `READY→EDSTART` and
   `EDEND→DISABLE` shorts, completion in the RADIO handler), reported as
@@ -655,7 +655,7 @@ Responsibilities follow the usual layering:
 |---|---|---|
 | part (`boards/at2401c`) | active levels, PA/LNA gain, settle times, shared by every board that fits it | active high, PA 22 dB, LNA 5 dB, CTX 23 µs, CRX 5 µs |
 | board (`nrf52840-gtw360`; `nrf52840-dk`, feature `fem-at2401c`) | pins | CTX P1.04, CRX P1.02 |
-| product (`nrf52840-router-product`, `nrf52840-ncp-product`) | regulatory output cap, default output | `MAX_OUTPUT_DBM = 18`; `DEFAULT_OUTPUT_DBM = 18`; GTW360: 6 for both |
+| product (`nrf52840-router-product`, `nrf52840-ncp-product`) | regulatory output cap, default output | `MAX_OUTPUT_DBM = 6`; `DEFAULT_OUTPUT_DBM = 6`; `fem-bench-power` (DK only): 18 for both |
 | composition (`src/fem.rs` of `examples/nrf52840-router` and `examples/nrf52840-ncp`) | GPIOTE/PPI channel reservation, wrapping | GPIOTE 6/7, PPI 16–19 |
 
 The example mirrors devbis/nrf-ncp's `nrf52840dk_nrf52840.overlay`
@@ -670,8 +670,8 @@ let fem = NrfFem::two_pin(
         rx_gain_db: 5,
         pa_settle_us: 23,
         lna_settle_us: 5,
-        max_output_dbm: 18,
-        default_output_dbm: 18,
+        max_output_dbm: 6,
+        default_output_dbm: 6,
     },
     FemLine::new(p.P1_04, true),   // CTX, active high
     FemLine::new(p.P1_02, true),   // CRX, active high
@@ -776,9 +776,9 @@ Imm-Ack after RX (ISR PHY):
 
   | requested | radio | antenna (AT2401C example) |
   |---:|---:|---:|
-  | 18 (default) | −4 | 18 |
-  | 20 | −4 (capped at 18) | 18 |
-  | 8 | −16 | 6 |
+  | 6 (default) | −16 | 6 |
+  | 20 | −16 (capped at 6) | 6 |
+  | 4 | −20 | 2 |
   | 0 | −40 | −18 (−20 would give +2) |
   | −30 | −40 | −18 (lowest achievable) |
 
@@ -800,9 +800,10 @@ Imm-Ack after RX (ISR PHY):
 - **Regulatory.** `max_output_dbm` is a product decision. In the EU the
   tighter limit of ETSI EN 300 328 (V2.2.2) is not the 20 dBm EIRP in all
   (4.3.2.2.3) but the 10 dBm EIRP in any 1 MHz (4.3.2.3.3), about 11.5 dBm
-  in all for the O-QPSK spectrum. The GTW360 is therefore capped at 6 dBm.
-  The add-on's 18 dBm exceeds that density: a bench setting for a cable or a
-  dummy load, not to be radiated. Re-derive the cap for the real antenna,
+  in all for the O-QPSK spectrum. The GTW360 and the DK's add-on are
+  therefore capped at 6 dBm. The feature `fem-bench-power` (DK add-on, NCP
+  and router example) raises cap and default to 18 dBm, which exceeds that
+  density: for a cable or a dummy load, never with an antenna. Re-derive the cap for the real antenna,
   cable loss and target market, and measure. The PA gain is a datasheet
   figure, not a calibration.
 - **Not driven.** SKY66112-11 CPS, CHL and ANT_SEL are not driven; strap
@@ -878,6 +879,7 @@ cargo +nightly-2026-03-23 build --release --locked --no-default-features --featu
 # AT2401C front-end add-on (hardware-unverified), either role:
 cargo +nightly-2026-03-23 build --release --locked --features fem-at2401c
 cargo +nightly-2026-03-23 build --release --locked --no-default-features --features router,fem-at2401c
+# On a cable or a dummy load only, up to +18 dBm: fem-bench-power instead of fem-at2401c
 
 cd ../nrf52840-sensor-uf2
 cargo +nightly-2026-03-23 build --release --locked   # board-promicro
