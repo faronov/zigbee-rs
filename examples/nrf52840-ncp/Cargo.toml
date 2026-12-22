@@ -11,6 +11,7 @@ autobins = false
 #   cargo build --release                                     # DK, J-Link VCOM UART
 #   cargo build --release --no-default-features --features dk-usb   --target-dir target/dk-usb
 #   cargo build --release --no-default-features --features gtw360   --target-dir target/gtw360
+#   cargo build --release --no-default-features --features gtw360-mcuboot --target-dir target/gtw360-mcuboot
 #   cargo build --release --no-default-features --features pca10059 --target-dir target/pca10059
 #   cargo build --release --no-default-features --features mdk-dongle --target-dir target/mdk-dongle
 #   cargo build --release --no-default-features --features mdk-dongle-open --target-dir target/mdk-dongle-open
@@ -23,26 +24,37 @@ path = "src/main.rs"
 [features]
 default = ["dk"]
 # nRF52840 DK, ZRHP on the J-Link OB virtual COM port (UARTE0).
-dk = ["nrf52840-ncp-product/dk", "nrf52840-ncp-product/transport-uart"]
+dk = ["nrf52840-ncp-product/dk", "nrf52840-ncp-product/transport-uart", "log-info"]
 # nRF52840 DK, ZRHP on the "nRF USB" connector (USB CDC-ACM).
-dk-usb = ["nrf52840-ncp-product/dk", "usb"]
+dk-usb = ["nrf52840-ncp-product/dk", "usb", "log-info"]
 # Geniatech GTW360 (i.MX6ULL gateway): ZRHP on its UART at 115200 baud, the
 # fitted AT2401C front end always driven. Hardware-unverified.
-gtw360 = [
+gtw360 = ["gtw360-board", "log-info"]
+# The same behind devbis/nrf-ncp's MCUboot (release 2.9.2-20251110), for an
+# upload over the gateway's own UART. Its slot is smaller than the image with
+# the informational log: warnings and errors only.
+gtw360-mcuboot = [
+    "gtw360-board",
+    "nrf52840-ncp-product/gtw360-mcuboot",
+    "log/release_max_level_warn",
+]
+# What both have in common; not a board to select.
+gtw360-board = [
     "nrf52840-ncp-product/gtw360",
     "nrf52840-ncp-product/transport-uart",
     "fem-at2401c",
 ]
 # Nordic nRF52840 Dongle (PCA10059), stock open USB bootloader.
-pca10059 = ["nrf52840-ncp-product/pca10059", "usb"]
+pca10059 = ["nrf52840-ncp-product/pca10059", "usb", "log-info"]
 # Makerdiary nRF52840 MDK USB Dongle, UF2 bootloader.
-mdk-dongle = ["nrf52840-ncp-product/mdk-dongle", "usb"]
+mdk-dongle = ["nrf52840-ncp-product/mdk-dongle", "usb", "log-info"]
 # Makerdiary nRF52840 MDK USB Dongle, Open Bootloader (nRF5 SDK, 0xE0000;
 # older units): the PCA10059 memory map, DFU zip.
-mdk-dongle-open = ["nrf52840-ncp-product/mdk-dongle-open", "usb"]
+mdk-dongle-open = ["nrf52840-ncp-product/mdk-dongle-open", "usb", "log-info"]
 # nice!nano-compatible ProMicro / SuperMini, Adafruit UF2 + S140.
-promicro = ["nrf52840-ncp-product/promicro", "usb"]
+promicro = ["nrf52840-ncp-product/promicro", "usb", "log-info"]
 usb = ["nrf52840-ncp-product/transport-usb", "dep:embassy-usb"]
+log-info = ["log/release_max_level_info"]
 # AT2401C RF front end: fitted on the GTW360, an add-on on the DK (PA/LNA switched by RADIO events
 # through PPI 16..=19 + GPIOTE 6/7). Hardware-unverified.
 fem-at2401c = ["zigbee-mac/nrf-fem", "nrf52840-ncp-product/fem-at2401c"]
@@ -56,7 +68,8 @@ embassy-executor = { version = "0.7", features = ["arch-cortex-m", "executor-thr
 embassy-nrf = { version = "0.3", features = ["nrf52840", "time-driver-rtc1"] }
 embassy-time = "0.4"
 embassy-usb = { version = "0.4", optional = true }
-log = { version = "0.4", features = ["max_level_info", "release_max_level_info"] }
+# The release level is the board feature's (`log-info` or the MCUboot variant).
+log = { version = "0.4", features = ["max_level_info"] }
 static_cell = "2"
 
 nrf52840-ncp-product = { path = "../../products/nrf52840-ncp", default-features = false }

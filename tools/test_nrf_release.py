@@ -43,7 +43,7 @@ def elf(segments):
 
 
 def firmware(start, board="dk", version="0.1.6-rc.1", size=1000, data_at=None):
-    body = bytearray(struct.pack("<II", 0x2004_0000, start + 0x101))
+    body = bytearray(struct.pack("<64I", 0x2004_0000, start + 0x101, *[0] * 62))
     body += bytes((i * 7) & 0xFF for i in range(size))
     body += image_info(version, board)
     segments = [(start, bytes(body))]
@@ -145,9 +145,10 @@ class PackageTest(unittest.TestCase):
         return NRF.package(board, path, f"zrhp-ncp-nrf52840-{board}", self.dir / "out", expect)
 
     def test_every_board_packages_its_formats(self):
-        starts = {"dk": 0, "dk-usb": 0, "gtw360": 0, "pca10059": 0x1000, "mdk-dongle": 0x1000,
-                  "mdk-dongle-open": 0x1000, "promicro": 0x26000}
+        starts = {"dk": 0, "dk-usb": 0, "gtw360": 0, "gtw360-mcuboot": 0xC200,
+                  "pca10059": 0x1000, "mdk-dongle": 0x1000, "mdk-dongle-open": 0x1000, "promicro": 0x26000}
         formats = {"dk": {"hex"}, "dk-usb": {"hex"}, "gtw360": {"hex"},
+                   "gtw360-mcuboot": {"mcuboot"},
                    "pca10059": {"hex", "dfu_zip", "probe_hex"},
                    "mdk-dongle": {"hex", "uf2"}, "mdk-dongle-open": {"hex", "dfu_zip", "probe_hex"},
                    "promicro": {"hex", "uf2"}}
@@ -157,6 +158,8 @@ class PackageTest(unittest.TestCase):
                 self.assertEqual(set(entry["files"]), formats[board])
                 self.assertEqual(entry["program"][0]["start"], f"0x{start:08x}")
                 self.assertEqual((entry["app_version"], entry["build_id"]), ("0.1.6-rc.1", "0001020304050607"))
+                if "mcuboot" in entry["files"]:
+                    continue  # McubootTest
                 hex_memory = NRF.parse_intel_hex((self.dir / "out" / entry["files"]["hex"]["name"]).read_text())
                 self.assertEqual(min(hex_memory), start)
                 # `.data`'s load image is part of every format.
@@ -189,6 +192,8 @@ class PackageTest(unittest.TestCase):
             ("pca10059", firmware(0x0000, "pca10059")),  # over the MBR
             ("dk", firmware(0, "dk", data_at=0xD8000)),  # into the NV journals
             ("gtw360", firmware(0, "dk")),  # the DK image: other UART pins, DC/DC on
+            ("gtw360-mcuboot", firmware(0xC200, "gtw360-mcuboot", data_at=0x7EE00)),  # over the TLVs
+            ("gtw360-mcuboot", firmware(0, "gtw360")),  # the SWD image
             ("gtw360", firmware(0x1000, "gtw360")),  # nothing would start it
             ("promicro", firmware(0x1000, "promicro")),  # over the S140
             ("mdk-dongle", firmware(0x1000, "dk")),  # another board's image
@@ -216,6 +221,59 @@ class PackageTest(unittest.TestCase):
         with self.assertRaises(NRF.ReleaseError):
             self.package("dk", twice)
         self.package("dk", image)
+
+
+class McubootTest(unittest.TestCase):
+    """The GTW360 image for devbis/nrf-ncp's MCUboot (mcuboot_image.py)."""
+
+    MCU = NRF.mcuboot_image
+
+    def app(self, start=0xC200, size=4000):
+        vectors = [0x2004_0000] + [start + 0x101 + 4 * i for i in range(63)]
+        return struct.pack("<64I", *vectors) + bytes(i & 0xFF for i in range(size))
+
+    def test_deterministic_signature_rfc6979(self):
+        key = 0xC9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721
+        digest = hashlib.sha256(b"sample").digest()
+        r, s = self.MCU.sign(key, digest)
+        self.assertEqual(r, 0xEFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716)
+        self.assertEqual(s, 0xF7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8)
+        public = self.MCU.public_key(key)
+        self.assertTrue(self.MCU.verify_signature(public, digest, r, s))
+        self.assertFalse(self.MCU.verify_signature(public, hashlib.sha256(b"test").digest(), r, s))
+
+    def test_image_round_trip(self):
+        app = self.app()
+        image = self.MCU.build(app, (0, 1, 11))
+        self.assertEqual(image, self.MCU.build(app, (0, 1, 11)))
+        self.assertEqual(image[0x200:0x200 + len(app)], app)
+        described = self.MCU.verify(image)
+        self.assertEqual((described["version"], described["reset"]), ("0.1.11+0", "0x0000c300"))
+        # The TLV order and types of imgtool and of devbis's own images.
+        tlvs = image[0x200 + len(app):]
+        self.assertEqual(struct.unpack_from("<HH", tlvs), (0x6907, len(tlvs)))
+        self.assertEqual((tlvs[4], tlvs[40], tlvs[76]), (0x10, 0x01, 0x22))
+
+    def test_what_the_bootloader_would_refuse_or_not_survive(self):
+        good = self.MCU.build(self.app(), (1, 0, 0))
+        flipped = bytearray(good)
+        flipped[0x300] ^= 1
+        signature = bytearray(good)
+        signature[-1] ^= 1
+        over = self.app(size=self.MCU.MAX_SIGNED_IMAGE - 0x200 - 256)
+        cases = {
+            "SHA-256": bytes(flipped),
+            "signature|DER": bytes(signature),
+            "does not hold": self.MCU.build(self.app(), (1, 0, 0), key=12345),
+            "TLV area": good + b"\xff" * 16,
+            "truncated": good[:0x400],
+            "magic": bytes(32) + good[32:],
+            "not linked for this slot": self.MCU.build(self.app(start=0), (1, 0, 0)),
+            "exceed the slot": self.MCU.build(over, (1, 0, 0)),
+        }
+        for message, image in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(self.MCU.McubootError, message):
+                self.MCU.verify(image)
 
 
 if __name__ == "__main__":

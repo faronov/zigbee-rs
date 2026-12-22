@@ -6,9 +6,15 @@
 Writes, from the linked ELF (its loadable segments at their load
 addresses, `.data` included):
 
-* every board: `STEM.hex` (Intel HEX of the application alone; J-Link,
+* every board but `gtw360-mcuboot`: `STEM.hex` (Intel HEX of the application alone; J-Link,
   nrfjprog, probe-rs for the DK; OpenOCD and an ST-Link for the GTW360; on
   a board with a bootloader see below);
+* `gtw360-mcuboot`: `STEM.bin`, an MCUboot image for the bootloader of
+  devbis/nrf-ncp release 2.9.2-20251110, uploaded over the gateway's UART
+  (`mcuboot_image.py`: header, SHA-256, and a signature with MCUboot's public
+  development key, the one that bootloader accepts; integrity, not
+  authenticity). The written file is parsed and verified again. That
+  bootloader is not part of a release;
 * `mdk-dongle`, `promicro`: `STEM.uf2` (UF2, family 0xADA52840, 256-byte
   payloads; copy it to the bootloader's drive);
 * `pca10059`, `mdk-dongle-open`: `STEM.zip`, an nRF5 SDK DFU package for
@@ -54,6 +60,9 @@ import zipfile
 import zlib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mcuboot_image  # noqa: E402
+
 FAMILY_NRF52840 = 0xADA52840
 UF2_MAGIC_START0 = 0x0A324655
 UF2_MAGIC_START1 = 0x9E5D5157
@@ -97,6 +106,19 @@ BOARDS = {
         "install": "SWD with an ST-Link (SWD, SWC, GND) and OpenOCD: back up the present firmware, then "
                    "nrf5 mass_erase (required once: it removes an MCUboot) and flash write_image FILE.hex. "
                    "Step by step, and the way back: "
+                   "https://faronov.github.io/zigbee-rs/platform-guides/gtw360.html",
+    },
+    "gtw360-mcuboot": {
+        "title": "Geniatech GTW360 gateway behind devbis/nrf-ncp's MCUboot (2.9.2-20251110): ZRHP NCP",
+        "window": (0x0C200, 0x7EE00), "nv": (0xCD000, 0xF5000),
+        "transport": "UART to the gateway's i.MX6ULL, 115 200 baud 8N1, no flow control",
+        "bootloader": "MCUboot of devbis/nrf-ncp release 2.9.2-20251110 (0x0..0xC000), not included; "
+                      "no other build of it",
+        "formats": ["mcuboot"],
+        "status": "untested",
+        "install": "From the gateway's shell with mcumgr-client over the radio's UART at 1 000 000 baud, no SWD, "
+                   "if that bootloader is on the chip. Signed with MCUboot's public development key: "
+                   "integrity, not authenticity. Step by step: "
                    "https://faronov.github.io/zigbee-rs/platform-guides/gtw360.html",
     },
     "pca10059": {
@@ -393,14 +415,24 @@ def package(board: str, elf: Path, stem: str, out: Path, expect_version: str | N
         raise ReleaseError(f"image version {info['version']} != release {expect_version}")
     out.mkdir(parents=True, exist_ok=True)
     files = {}
-    hex_path = out / f"{stem}.hex"
-    hex_path.write_text(intel_hex(memory))
-    files["hex"] = file_entry(hex_path)
+    if "hex" in spec["formats"]:
+        hex_path = out / f"{stem}.hex"
+        hex_path.write_text(intel_hex(memory))
+        files["hex"] = file_entry(hex_path)
     if "uf2" in spec["formats"]:
         uf2_path = out / f"{stem}.uf2"
         uf2_path.write_bytes(uf2(memory))
         files["uf2"] = file_entry(uf2_path)
     app = bytes(memory.get(a, 0xFF) for a in range(low, high))
+    if "mcuboot" in spec["formats"]:
+        bin_path = out / f"{stem}.bin"
+        word = version_word(info["version"])
+        bin_path.write_bytes(mcuboot_image.build(app, (word >> 16, word >> 8 & 0xFF, word & 0xFF)))
+        try:
+            mcuboot_image.verify(bin_path.read_bytes())
+        except mcuboot_image.McubootError as error:
+            raise ReleaseError(f"{board}: {error}") from error
+        files["mcuboot"] = file_entry(bin_path)
     if "zip" in spec["formats"]:
         zip_path = out / f"{stem}.zip"
         zip_path.write_bytes(dfu_zip(app, stem, version_word(info["version"])))

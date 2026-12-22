@@ -1,7 +1,8 @@
 //! zigbee-rs ZRHP v1 network co-processor for nRF52840 boards
 //! (composition root): the nRF52840 DK over its J-Link VCOM (default) or
 //! its "nRF USB" port (`dk-usb`), the Geniatech GTW360 gateway over the
-//! UART to its i.MX6ULL (`gtw360`), the Nordic PCA10059 dongle
+//! UART to its i.MX6ULL (`gtw360`; `gtw360-mcuboot` behind the MCUboot of
+//! devbis/nrf-ncp), the Nordic PCA10059 dongle
 //! (`pca10059`), the Makerdiary MDK dongle (`mdk-dongle`) and
 //! nice!nano-compatible ProMicro boards (`promicro`), the dongles over USB
 //! CDC-ACM.
@@ -72,6 +73,25 @@ bind_interrupts!(struct Irqs {
     CLOCK_POWER => embassy_nrf::usb::vbus_detect::InterruptHandler;
 });
 
+/// Behind MCUboot, which leaves VTOR at its own vector table: ours, before
+/// anything can fault.
+#[cfg(feature = "gtw360-mcuboot")]
+macro_rules! pre_init_vtor {
+    () => {
+        "ldr r0, =0xE000ED08
+         ldr r1, =__vector_table
+         str r1, [r0]
+         dsb
+         isb"
+    };
+}
+#[cfg(not(feature = "gtw360-mcuboot"))]
+macro_rules! pre_init_vtor {
+    () => {
+        ""
+    };
+}
+
 /// The end of `__pre_init`: with a front end, a tail call (no stack yet)
 /// that drives its control lines low (`fem_lines_low`, `fem.rs`).
 #[cfg(feature = "fem-at2401c")]
@@ -105,6 +125,7 @@ core::arch::global_asm!(
     "str r1, [r0, #0x60]",
     "str r1, [r0, #0x70]",
     "str r1, [r0, #0x80]",
+    pre_init_vtor!(),
     pre_init_tail!(),
 );
 
@@ -128,6 +149,8 @@ const BOARD_ID: &str = "dk";
 const BOARD_ID: &str = "dk-usb";
 #[cfg(feature = "gtw360")]
 const BOARD_ID: &str = "gtw360";
+#[cfg(feature = "gtw360-mcuboot")]
+const BOARD_ID: &str = "gtw360-mcuboot";
 #[cfg(feature = "pca10059")]
 const BOARD_ID: &str = "pca10059";
 #[cfg(feature = "mdk-dongle")]
@@ -245,6 +268,11 @@ fn clock_config() -> embassy_nrf::config::Config {
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
+    #[cfg(feature = "gtw360-mcuboot")]
+    // SAFETY: first thing in main; `__pre_init` has set VTOR.
+    unsafe {
+        product::mcuboot::take_over()
+    };
     // Keep the image identity record in the image.
     let _ = unsafe { core::ptr::read_volatile(&IMAGE_INFO.magic[0]) };
     let previous = product::fatal::take_previous();
@@ -265,9 +293,9 @@ async fn main(spawner: Spawner) {
 
     #[cfg(not(feature = "usb"))]
     let host = {
-        #[cfg(not(feature = "gtw360"))]
+        #[cfg(not(feature = "gtw360-board"))]
         let pins = product::board::vcom_pins(p.P0_06, p.P0_08, p.P0_05, p.P0_07);
-        #[cfg(feature = "gtw360")]
+        #[cfg(feature = "gtw360-board")]
         let pins = product::board::host_uart_pins(p.P0_14, p.P0_16);
         let line = product::transport::UART_DEFAULT;
         let uart = product::uarte::HostUart::new(

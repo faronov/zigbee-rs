@@ -3193,7 +3193,7 @@ jobs:
         run: |
           cargo build --release --locked
           cargo clippy --release --locked --target thumbv7em-none-eabihf -- -D warnings
-          for variant in dk-usb gtw360 pca10059 mdk-dongle mdk-dongle-open promicro; do
+          for variant in dk-usb gtw360 gtw360-mcuboot pca10059 mdk-dongle mdk-dongle-open promicro; do
             cargo build --release --locked --no-default-features --features "$variant" --target-dir "target/$variant"
             cargo clippy --release --locked --target thumbv7em-none-eabihf --no-default-features \
               --features "$variant" --target-dir "target/$variant" -- -D warnings
@@ -3208,12 +3208,12 @@ jobs:
           mkdir -p "$OUT"
           NM=$(find "$(rustc --print sysroot)" -name llvm-nm -print -quit)
           BASE=examples/nrf52840-ncp/target
-          for variant in dk dk-usb gtw360 pca10059 mdk-dongle mdk-dongle-open promicro dk-fem; do
+          for variant in dk dk-usb gtw360 gtw360-mcuboot pca10059 mdk-dongle mdk-dongle-open promicro dk-fem; do
             case "$variant" in
               dk) DIR="$BASE/thumbv7em-none-eabihf/release"; BOARD=dk; FLAGS=() ;;
               dk-fem) DIR="$BASE/dk-fem/thumbv7em-none-eabihf/release"; BOARD=dk; FLAGS=() ;;
               dk-usb) DIR="$BASE/dk-usb/thumbv7em-none-eabihf/release"; BOARD=dk; FLAGS=(--usb) ;;
-              gtw360) DIR="$BASE/gtw360/thumbv7em-none-eabihf/release"; BOARD=gtw360; FLAGS=() ;;
+              gtw360|gtw360-mcuboot) DIR="$BASE/$variant/thumbv7em-none-eabihf/release"; BOARD=$variant; FLAGS=() ;;
               *) DIR="$BASE/$variant/thumbv7em-none-eabihf/release"; BOARD=$variant; FLAGS=(--usb) ;;
             esac
             ELF="$DIR/nrf52840-ncp"
@@ -3234,7 +3234,7 @@ jobs:
             # The GTW360's front end is fitted: undriven, both its paths are
             # shut. Its lines go low before anything else runs.
             case "$variant" in
-              gtw360|dk-fem)
+              gtw360|gtw360-mcuboot|dk-fem)
                 for symbol in 'zigbee_mac::nrf::fem' fem_lines_low; do
                   if ! grep -q "$symbol" <<<"$SYMS"; then
                     echo "$ELF does not drive its RF front end ($symbol)" >&2
@@ -3251,7 +3251,16 @@ jobs:
             ./tools/firmware-size-report.sh "nrf52840-ncp-$variant" "$ELF" "$OUT/nrf52840-ncp-$variant.size.json"
           done
           cat "$OUT/nrf.json"
-          (cd "$OUT" && sha256sum ./*.hex ./*.uf2 ./*.zip > SHA256SUMS && cat SHA256SUMS)
+          (cd "$OUT" && sha256sum ./*.hex ./*.uf2 ./*.zip ./*.bin > SHA256SUMS && cat SHA256SUMS)
+      # nrf_release.py signs the MCUboot image itself (MCUboot's public
+      # development key, for devbis/nrf-ncp's bootloader); imgtool agrees.
+      - name: Cross-check the MCUboot image with imgtool
+        run: |
+          python3 -m venv "$RUNNER_TEMP/imgtool"
+          "$RUNNER_TEMP/imgtool/bin/pip" install --quiet "imgtool==${IMGTOOL_VERSION}"
+          python3 tools/ncp-release/mcuboot_image.py public-key > "$RUNNER_TEMP/dev.pub.pem"
+          "$RUNNER_TEMP/imgtool/bin/imgtool" verify -k "$RUNNER_TEMP/dev.pub.pem" \
+            target/nrf52840-ncp/zrhp-ncp-nrf52840-gtw360-mcuboot.bin
       - name: Cross-check the UF2 files with Microsoft's uf2conv
         run: |
           OUT=target/nrf52840-ncp
@@ -3273,6 +3282,7 @@ jobs:
             target/nrf52840-ncp/*.hex
             target/nrf52840-ncp/*.uf2
             target/nrf52840-ncp/*.zip
+            target/nrf52840-ncp/*.bin
             target/nrf52840-ncp/*.size.json
             target/nrf52840-ncp/nrf.json
             target/nrf52840-ncp/SHA256SUMS

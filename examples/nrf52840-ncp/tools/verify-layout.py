@@ -24,12 +24,16 @@ from pathlib import Path
 BOARDS = {
     "dk": (0x00000, 0xD8000, 0x100000, 0x20000000),
     "gtw360": (0x00000, 0xD8000, 0x100000, 0x20000000),
+    # Behind devbis/nrf-ncp's MCUboot: header, TLVs and slot tail around it.
+    "gtw360-mcuboot": (0x0C200, 0xCD000, 0xF5000, 0x20000000),
     "pca10059": (0x01000, 0xB8000, 0xE0000, 0x20000000),
     "mdk-dongle": (0x01000, 0xCC000, 0xF4000, 0x20000000),
     # The MDK dongle with the Open Bootloader at 0xE0000: the PCA10059 map.
     "mdk-dongle-open": (0x01000, 0xB8000, 0xE0000, 0x20000000),
     "promicro": (0x26000, 0xC8000, 0xF0000, 0x20002000),
 }
+# Where the application window ends before the NV journals start.
+APP_END = {"gtw360-mcuboot": 0x7EE00}
 RAM_END = 0x20040000
 MIN_STACK_BYTES = 32 * 1024
 # nRF52840: 48 external interrupts (PS 6.x, instantiation table).
@@ -82,6 +86,7 @@ def parse(data: bytes):
 
 def verify(data: bytes, board: str, usb: bool) -> list[str]:
     app_start, nv_start, nv_end, ram_start = BOARDS[board]
+    app_end = APP_END.get(board, nv_start)
     entry, sections, symbols = parse(data)
 
     def symbol(name: str) -> int:
@@ -105,7 +110,7 @@ def verify(data: bytes, board: str, usb: bool) -> list[str]:
     stack_start, stack_end, reset = symbol("_stack_start"), symbol("_stack_end"), symbol("Reset")
     if word(0) != stack_start or stack_start != RAM_END:
         fail(f"initial SP 0x{word(0):08X} is not the top of SRAM 0x{RAM_END:08X}")
-    if entry != reset or word(1) != reset or not (app_start <= (reset & ~1) < nv_start):
+    if entry != reset or word(1) != reset or not (app_start <= (reset & ~1) < app_end):
         fail(f"reset vector 0x{word(1):08X} / entry 0x{entry:08X} is not Reset in the image")
     require_handler(3, "HardFault")
     default = symbols.get("HardFault_")
@@ -132,9 +137,9 @@ def verify(data: bytes, board: str, usb: bool) -> list[str]:
             continue
         start, end = section["address"], section["address"] + section["size"]
         if start < 0x20000000:
-            if start < app_start or end > nv_start:
+            if start < app_start or end > app_end:
                 fail(f"{section['name']} 0x{start:05X}..0x{end:05X} leaves the application "
-                     f"window 0x{app_start:05X}..0x{nv_start:05X}")
+                     f"window 0x{app_start:05X}..0x{app_end:05X}")
             flash_end = max(flash_end, end)
         else:
             if start < ram_start or end > RAM_END:
@@ -148,11 +153,11 @@ def verify(data: bytes, board: str, usb: bool) -> list[str]:
     data_section = next((s for s in sections if s["name"] == ".data"), None)
     data_bytes = data_section["size"] if data_section else 0
     image_bytes = flash_end - app_start + data_bytes
-    if app_start + image_bytes > nv_start:
-        fail(f"image with .data ({image_bytes} B) overruns the NV journals at 0x{nv_start:05X}")
+    if app_start + image_bytes > app_end:
+        fail(f"image with .data ({image_bytes} B) overruns the application window at 0x{app_end:05X}")
     return [
         f"{board}{' usb' if usb else ' uart'}: flash 0x{app_start:05X}..0x{app_start + image_bytes:05X} "
-        f"({image_bytes} B of {nv_start - app_start} B, {nv_start - app_start - image_bytes} B free), "
+        f"({image_bytes} B of {app_end - app_start} B, {app_end - app_start - image_bytes} B free), "
         f"NV 0x{nv_start:05X}..0x{nv_end:05X} untouched",
         f"RAM static 0x{ram_low:08X}..0x{symbol('__euninit'):08X} "
         f"({symbol('__euninit') - ram_low} B), stack {stack_bytes} B",

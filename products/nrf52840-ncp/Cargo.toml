@@ -18,6 +18,10 @@ dk = ["dep:nrf52840-dk"]
 # Geniatech GTW360 (i.MX6ULL gateway): UART to the i.MX, AT2401C front end
 # always driven, no resident bootloader (SWD). Hardware-unverified.
 gtw360 = ["dep:nrf52840-gtw360", "fem-at2401c"]
+# The GTW360 image for the MCUboot that devbis/nrf-ncp release 2.9.2-20251110
+# installs: linked behind its header in the primary slot, updated over the
+# UART, the NV journals in the unused secondary slot. Hardware-unverified.
+gtw360-mcuboot = ["gtw360"]
 # Nordic nRF52840 Dongle (PCA10059) with its stock nRF5 SDK open USB
 # bootloader (MBR + bootloader at 0xE0000, DFU zip through nrfutil).
 pca10059 = ["dep:nrf52840-pca10059"]
