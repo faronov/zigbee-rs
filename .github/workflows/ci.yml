@@ -67,6 +67,10 @@ jobs:
       # stale translations are warnings.
       - name: Check the bilingual docs (pairs, links, stale translations)
         run: python3 tools/docs_i18n_check.py
+      # Its commands erase chips: never before the backup and the image are
+      # checked (a stub OpenOCD, every shell of the runner).
+      - name: Test the GTW360 backup, install and restore script
+        run: python3 -m unittest discover -s tools -p 'test_gtw360_swd.py' -v
       - name: Test the bilingual docs tooling
         run: python3 -m unittest discover -s tools -p 'test_docs_i18n.py' -v
       - name: Test the release web flasher site
