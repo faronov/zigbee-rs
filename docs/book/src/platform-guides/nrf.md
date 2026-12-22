@@ -776,10 +776,12 @@ Imm-Ack after RX (ISR PHY):
   blocking. Both PHYs do it in `nrf-fem` builds, before the RADIO is first
   enabled; where FICR has no trims nothing is written.
 - **`CCAIDLE→STOP`.** The product specification requires this short wherever
-  `CCAIDLE→TXEN` is used. `nrf-fem` builds set it, in both PHYs. It moves no
-  edge of the lines: no event the plan listens to comes from STOP. Builds
+  `CCAIDLE→TXEN` is used. The ISR PHY sets it in `nrf-fem` builds. It moves
+  no edge of the lines: no event the plan listens to comes from STOP. Builds
   without a front end keep the configuration they were proven with, which
-  lacks it, as Nordic's own `nrf_802154` driver does (issue #133).
+  lacks it, as Nordic's own `nrf_802154` driver does. So does the Embassy
+  PHY, with or without a front end: embassy's `try_send` writes the shorts
+  and starts the CCA in one go (issue #133).
 
 ### Size
 

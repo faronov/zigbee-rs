@@ -45,6 +45,8 @@ pub const SHORT_CCAIDLE_STOP: u32 = 1 << 17;
 /// always be used in conjunction with" it. The boards without a front end
 /// were proven on hardware without it, as Nordic's `nrf_802154` driver and
 /// embassy run too, and keep that value until the change is measured there.
+/// The Embassy PHY has no part in this: embassy's `Radio::try_send` writes
+/// SHORTS and starts the CCA in one go, with no place to add a short to.
 pub const fn cca_tx_shorts(front_end: bool) -> u32 {
     let shorts = 1 << 11 | 1 << 12 | 1 << 13 | 1 << 18 | 1 << 20;
     if front_end {
