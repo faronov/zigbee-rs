@@ -17,7 +17,7 @@ dependency.
 | Product: layout, NV stores, transport policy | `products/esp32-zigbee-ncp` |
 | Board (Thread BR, H2 side) | `boards/esp-thread-br-h2` |
 | Transports (USJ, UART + UHCI DMA) | `esp-serial-stream` |
-| Composition root (nRF52840 DK, PCA10059, MDK dongle, ProMicro) | `examples/nrf52840-ncp` (product `products/nrf52840-ncp`) |
+| Composition root (nRF52840 DK, GTW360 gateway, PCA10059, MDK dongle, ProMicro) | `examples/nrf52840-ncp` (product `products/nrf52840-ncp`) |
 | Composition root (EFR32MG24: RF-BM-MG24B1, Dongle-M, BRD4187A on a WSTK) | `examples/efr32mg24-ncp` (product `products/efr32mg24`, Gecko/GBL update path) |
 | Composition root (CC2652P7; build-only) | `examples/cc26x2-ncp` |
 | NCP dispatch, ports, composition, loop | this crate |
@@ -376,6 +376,10 @@ Per platform, in short (details in the platform guides and the
   zigbee-rs-hub; PCA10059 over USB CDC-ACM (2026-12-10): formation,
   resume after restarts and re-plug, a sleepy ESP32-C5 joined, status
   LEDs ([nRF guide](../../docs/book/src/platform-guides/nrf.md#validation)).
+* nRF52840 in the Geniatech GTW360 gateway (UART to its i.MX6ULL, 115 200;
+  AT2401C front end): **untested**, built and checked in CI only. Install by
+  SWD with an ST-Link, find the UART on the Linux side, tests and the way
+  back: [tester's guide](../../docs/book/src/platform-guides/gtw360.md).
 * EFR32MG24 BRD4187A (WSTK VCOM, 115 200): formation, a Router join with
   unique TCLK, interview, ZCL, backup/restore, reset/resume; Dongle-M:
   HIL runs reported by the hub (EmberZNet backup restored, a sleepy end

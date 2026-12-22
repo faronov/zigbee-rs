@@ -9,6 +9,7 @@
 //! ```text
 //! board           application              NV journals          kept above
 //! dk              0x00000..0xD8000 (864K)  0xD8000..0x100000   -
+//! gtw360          as dk
 //! pca10059        0x01000..0xB8000 (732K)  0xB8000..0xE0000    open USB bootloader 0xE0000.., MBR params, settings
 //! mdk-dongle      0x01000..0xCC000 (812K)  0xCC000..0xF4000    UF2 bootloader 0xF4000.., MBR params, settings
 //! mdk-dongle-open 0x01000..0xB8000 (732K)  0xB8000..0xE0000    open USB bootloader 0xE0000.., MBR params, settings
@@ -55,7 +56,7 @@ const fn below(end: u32, sector: usize) -> Window {
 }
 
 /// First byte of the application (after the MBR, or the MBR + S140).
-#[cfg(feature = "dk")]
+#[cfg(any(feature = "dk", feature = "gtw360"))]
 pub const APPLICATION_START: u32 = 0;
 #[cfg(any(
     feature = "pca10059",
@@ -67,7 +68,7 @@ pub const APPLICATION_START: u32 = 0x1000;
 pub const APPLICATION_START: u32 = 0x2_6000;
 
 /// End of the NV journals: the first byte the board keeps above them.
-#[cfg(feature = "dk")]
+#[cfg(any(feature = "dk", feature = "gtw360"))]
 pub const NV_END: u32 = FLASH_SIZE;
 #[cfg(any(feature = "pca10059", feature = "mdk-dongle-open"))]
 pub const NV_END: u32 = 0xE_0000;
@@ -110,7 +111,7 @@ const _: () = {
 };
 
 // link/memory-<board>.x
-#[cfg(feature = "dk")]
+#[cfg(any(feature = "dk", feature = "gtw360"))]
 const _: () = assert!(NV_START == 0xD_8000 && SECURITY.start == 0xF_8000);
 #[cfg(any(feature = "pca10059", feature = "mdk-dongle-open"))]
 const _: () = assert!(NV_START == 0xB_8000 && SECURITY.start == 0xD_8000);

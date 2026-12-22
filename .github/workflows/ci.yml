@@ -379,6 +379,8 @@ jobs:
           cargo fmt --manifest-path apps/nrf-sensor/Cargo.toml -- --check
           cargo fmt --manifest-path boards/nrf52840-dk/Cargo.toml -- --check
           cargo fmt --manifest-path boards/nrf52833-dk/Cargo.toml -- --check
+          cargo fmt --manifest-path boards/at2401c/Cargo.toml -- --check
+          cargo fmt --manifest-path boards/nrf52840-gtw360/Cargo.toml -- --check
           cargo fmt --manifest-path products/nrf52840-sensor/Cargo.toml -- --check
           cargo fmt --manifest-path products/nrf52833-sensor/Cargo.toml -- --check
           cargo fmt --manifest-path boards/lp-em-cc2340r5/Cargo.toml -- --check
@@ -3161,16 +3163,17 @@ jobs:
           if-no-files-found: error
 
   # nRF52840 ZRHP NCP (nRF52840 DK over the J-Link VCOM or its nRF USB port,
-  # Nordic PCA10059, Makerdiary MDK dongle with the UF2 or the Open
+  # Geniatech GTW360, Nordic PCA10059, Makerdiary MDK dongle with the UF2 or the Open
   # Bootloader, nice!nano-compatible ProMicro): every board variant built,
   # linted, checked against its memory map (application window below the NV
   # journals and the kept bootloader regions), the hardware-AES and handler
   # symbols, the static stack gate, and packaged as the release packages it
   # (HEX, UF2, DFU zip). The DK VCOM image ran on a PCA10056 (ZRHP sessions
   # at 1 Mbaud, formation, scans, reset/resume, the Linux hub, a CC2530 end
-  # device joined and a 2 h soak); the USB images have not run.
+  # device joined and a 2 h soak); the GTW360 image and the USB images other
+  # than the PCA10059's have not run.
   build-nrf52840-ncp:
-    name: Build nRF52840 ZRHP NCP (DK, PCA10059, MDK dongle UF2 and Open Bootloader, ProMicro)
+    name: Build nRF52840 ZRHP NCP (DK, GTW360, PCA10059, MDK dongle UF2 and Open Bootloader, ProMicro)
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.run), 'build-nrf52840-ncp')
     runs-on: ubuntu-latest
@@ -3190,7 +3193,7 @@ jobs:
         run: |
           cargo build --release --locked
           cargo clippy --release --locked --target thumbv7em-none-eabihf -- -D warnings
-          for variant in dk-usb pca10059 mdk-dongle mdk-dongle-open promicro; do
+          for variant in dk-usb gtw360 pca10059 mdk-dongle mdk-dongle-open promicro; do
             cargo build --release --locked --no-default-features --features "$variant" --target-dir "target/$variant"
             cargo clippy --release --locked --target thumbv7em-none-eabihf --no-default-features \
               --features "$variant" --target-dir "target/$variant" -- -D warnings
@@ -3205,11 +3208,12 @@ jobs:
           mkdir -p "$OUT"
           NM=$(find "$(rustc --print sysroot)" -name llvm-nm -print -quit)
           BASE=examples/nrf52840-ncp/target
-          for variant in dk dk-usb pca10059 mdk-dongle mdk-dongle-open promicro dk-fem; do
+          for variant in dk dk-usb gtw360 pca10059 mdk-dongle mdk-dongle-open promicro dk-fem; do
             case "$variant" in
               dk) DIR="$BASE/thumbv7em-none-eabihf/release"; BOARD=dk; FLAGS=() ;;
               dk-fem) DIR="$BASE/dk-fem/thumbv7em-none-eabihf/release"; BOARD=dk; FLAGS=() ;;
               dk-usb) DIR="$BASE/dk-usb/thumbv7em-none-eabihf/release"; BOARD=dk; FLAGS=(--usb) ;;
+              gtw360) DIR="$BASE/gtw360/thumbv7em-none-eabihf/release"; BOARD=gtw360; FLAGS=() ;;
               *) DIR="$BASE/$variant/thumbv7em-none-eabihf/release"; BOARD=$variant; FLAGS=(--usb) ;;
             esac
             ELF="$DIR/nrf52840-ncp"
@@ -3227,6 +3231,17 @@ jobs:
               echo "$ELF is missing the fatal-record reset path" >&2
               exit 1
             fi
+            # The GTW360's front end is fitted: undriven, both its paths are
+            # shut. Its lines go low before anything else runs.
+            case "$variant" in
+              gtw360|dk-fem)
+                for symbol in 'zigbee_mac::nrf::fem' fem_lines_low; do
+                  if ! grep -q "$symbol" <<<"$SYMS"; then
+                    echo "$ELF does not drive its RF front end ($symbol)" >&2
+                    exit 1
+                  fi
+                done ;;
+            esac
             LLVM_BIN_DIR="$(dirname "$NM")" python3 tools/esp32-ncp-stack-gate.py \
               "$ELF" @tools/nrf52840-ncp-stack-gate.args
             if [ "$variant" != dk-fem ]; then

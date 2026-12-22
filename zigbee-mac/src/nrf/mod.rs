@@ -93,7 +93,17 @@ const RADIO_DISABLE_SPIN_LIMIT: u32 = 10_000;
 /// Used where no Embassy `Radio` borrow can run (a dropped transmit future)
 /// and by [`NrfRadioPhy::enter_low_power_idle`]. Returns `false` if the state
 /// machine did not reach DISABLED within the spin budget.
+///
+/// A front end's PA and LNA are off afterwards (`nrf-fem`): a transmission
+/// cut short has no PHYEND to drop its PA.
 fn force_radio_disabled() -> bool {
+    let disabled = radio_disable();
+    #[cfg(feature = "nrf-fem")]
+    fem::lines_off();
+    disabled
+}
+
+fn radio_disable() -> bool {
     // SAFETY: fixed RADIO registers of the nRF52833/nRF52840 RADIO instance.
     // Callers either hold `&mut` access to the owning driver or are running
     // the drop glue of the future that held it, so no other code is driving
@@ -338,6 +348,8 @@ fn nrf_lqi(hardware: u8) -> u8 {
 #[cfg(feature = "nrf-fem")]
 mod fem;
 #[cfg(feature = "nrf-fem")]
-pub use fem::{FemGpioteChannel, FemLine, NrfFem, NrfFemHost, NrfFemPhy, NrfFemSoftMac};
+pub use fem::{
+    FemGpioteChannel, FemLine, NrfFem, NrfFemHost, NrfFemPhy, NrfFemSoftMac, nrf_fem_shutdown,
+};
 #[cfg(all(feature = "nrf-fem", feature = "nrf-isr-phy"))]
 pub use fem::{NrfFemIsrSoftMac, NrfFemRouterMac};

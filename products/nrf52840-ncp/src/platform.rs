@@ -20,16 +20,18 @@ pub const RADIO_TX_STEPS: [i8; 14] = [-40, -20, -16, -12, -8, -4, 0, 2, 3, 4, 5,
 /// antennas, about 0..2 dBi) +8 dBm conducted stays below the EU limit for
 /// 802.15.4 (EN 300 328, 10 dBm/MHz EIRP power spectral density, about
 /// 11.5 dBm EIRP for the 2 Mchip/s O-QPSK spectrum). With the AT2401C
-/// add-on (`fem-at2401c`): the radio steps plus its 22 dB PA, capped at
-/// [`fem::MAX_OUTPUT_DBM`].
+/// (`fem-at2401c`: the DK add-on, the GTW360): the radio steps plus its
+/// 22 dB PA, capped at [`fem::MAX_OUTPUT_DBM`], i.e. -18, +2, +6, +10, +14
+/// and +18 dBm (-40 and -20 dBm are neighbouring radio steps, so nothing
+/// lies between -18 and +2).
 #[cfg(not(feature = "fem-at2401c"))]
 pub const TX_POWER_RANGE_DBM: (i8, i8) = (-40, 8);
 #[cfg(feature = "fem-at2401c")]
 pub const TX_POWER_RANGE_DBM: (i8, i8) = (-40 + fem::TX_GAIN_DB as i8, fem::MAX_OUTPUT_DBM);
 
 /// Default `phyTransmitPower` until the host sets another with
-/// `NWK_SET_TX_POWER` (volatile; the host replays it after a reset): the
-/// top of the range, a radio step.
+/// `NWK_SET_TX_POWER` (volatile; the host replays it after a reset): a
+/// step of the range, its top except on the GTW360.
 #[cfg(not(feature = "fem-at2401c"))]
 pub const TX_POWER_DBM: i8 = 8;
 #[cfg(feature = "fem-at2401c")]
@@ -40,13 +42,20 @@ pub const TX_POWER_DBM: i8 = fem::DEFAULT_OUTPUT_DBM;
 /// radiated. **Hardware-unverified:** no FEM board has run the NCP.
 #[cfg(feature = "fem-at2401c")]
 pub mod fem {
-    /// AT2401C PA gain (dB), as described by `nrf52840-dk::fem_at2401c`.
-    pub const TX_GAIN_DB: u8 = 22;
+    /// AT2401C PA gain (dB), from the part's description.
+    pub use at2401c::TX_GAIN_DB;
     /// Regulatory cap on the conducted output at the antenna port (dBm):
     /// EN 300 328's 20 dBm EIRP with 2 dB left for the antenna gain.
     pub const MAX_OUTPUT_DBM: i8 = 18;
-    /// Output installed at start (antenna-referred).
-    pub const DEFAULT_OUTPUT_DBM: i8 = MAX_OUTPUT_DBM;
+    /// Output installed at start (antenna-referred). The GTW360 starts at
+    /// +6 dBm, the highest step up to +8 (what the radio reaches without a
+    /// PA), until its front end has been seen working: a host raises it to
+    /// the cap with `NWK_SET_TX_POWER`.
+    pub const DEFAULT_OUTPUT_DBM: i8 = if cfg!(feature = "gtw360") {
+        6
+    } else {
+        MAX_OUTPUT_DBM
+    };
     const _: () = assert!(DEFAULT_OUTPUT_DBM <= MAX_OUTPUT_DBM && MAX_OUTPUT_DBM <= 20);
 }
 
@@ -188,6 +197,25 @@ mod tests {
         assert_eq!(tx_power_step(-1), -4);
         assert_eq!(tx_power_step(-30), -40);
         assert_eq!(TX_POWER_DBM, 8);
+    }
+
+    #[test]
+    #[cfg(feature = "fem-at2401c")]
+    fn front_end_output_steps_and_range() {
+        let mut steps: Vec<i8> = (i8::MIN..=i8::MAX).map(tx_power_step).collect();
+        steps.dedup();
+        assert_eq!(steps, [-18, 2, 6, 10, 14, 18]);
+        // What the host sees as the range, and typical requests.
+        assert_eq!(TX_POWER_RANGE_DBM, (-18, 18));
+        assert_eq!(tx_power_step(20), 18);
+        assert_eq!(tx_power_step(8), 6);
+        assert_eq!(tx_power_step(0), -18);
+    }
+
+    #[test]
+    #[cfg(feature = "gtw360")]
+    fn the_gtw360_starts_gently() {
+        assert_eq!(TX_POWER_DBM, 6);
     }
 
     #[test]

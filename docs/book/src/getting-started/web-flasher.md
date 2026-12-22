@@ -597,6 +597,7 @@ recommended version is the newest signed stable release.
     "id": "nrf52840-pca10059-ncp", "board": "pca10059", "title": "…", "chip_family": "nRF52840",
     "transport": "USB CDC-ACM", "bootloader": "nRF5 SDK open USB bootloader (stock, 0xE0000)",
     "install": "…", "app_version": "0.1.7", "build_id": "<16 hex>",
+    // "status": "untested" on a board without a hardware run (gtw360)
     "program": [{"start": "0x00001000", "end": "0x00074e40"}],
     "nv": {"start": "0x000b8000", "end": "0x000e0000"},   // kept by every update path
     "files": {"hex": {"name": "….hex", "size": …, "sha256": "…"},

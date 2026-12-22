@@ -8,8 +8,9 @@
 //! to sleep.
 //!
 //! [`NrfFemPhy`] attaches a FEM to either nRF PHY (`NrfRadioPhy`,
-//! `NrfIsrRadioPhy`) as a [`RadioPhy`] decorator, so the PHYs themselves stay
-//! unchanged without the feature. Through it
+//! `NrfIsrRadioPhy`) through the platform-independent decorator
+//! [`crate::fem_phy::FemPhy`], so the PHYs themselves stay unchanged without
+//! the feature. Through it
 //!
 //! * `phyTransmitPower` is antenna-referred: the radio is programmed with
 //!   [`crate::fem::split_tx_power`]; the result is available from
@@ -18,10 +19,14 @@
 //!   removed before the IEEE mapping, inside the PHY's receive path); the ISR
 //!   PHY's energy CCA threshold is raised by the LNA gain, and its Imm-Ack
 //!   switches the PA on at the TXEN instant (FORK of PPI channel 20);
-//! * a transmission that fails or is cancelled drops PA and LNA in software
-//!   ([`abort`]), so the PA is never left on without a PHYEND;
+//! * every forced disable inside a PHY (cancelled or timed-out transmission,
+//!   stalled Imm-Ack, channel change) drops PA and LNA in software once the
+//!   RADIO is DISABLED ([`lines_off`]), so the PA is never left on without a
+//!   PHYEND;
 //! * `sleep()` drops both lines and releases PDN; `wake()` and every
-//!   transmit/receive assert PDN again.
+//!   transmit/receive assert PDN again;
+//! * [`nrf_fem_shutdown`] is the fatal-path shutdown (panic, HardFault,
+//!   before a software reset).
 //!
 //! **Hardware status:** register plan host-tested; not yet run on a board
 //! with a FEM. See `docs/book/src/platform-guides/nrf.md`.
@@ -32,23 +37,21 @@ use super::embassy_nrf::gpio::{AnyPin, Pin, Port};
 use super::embassy_nrf::ppi::{AnyConfigurableChannel, Channel as _};
 use super::embassy_nrf::{Peripheral, PeripheralRef, into_ref, peripherals};
 use super::{NRF_PENDING_RX, NrfRadioPhy, RadioInstance, RngInstance};
-use crate::fem::{FemConfigError, FemParams, TxPowerSplit, rx_level_at_antenna, split_tx_power};
+use crate::fem::{FemConfigError, FemParams, TxPowerSplit, rx_level_at_antenna};
+use crate::fem_phy::{FemControl, FemPhy};
 use crate::nrf_fem::{
     FemLayout, FemPin, FemPlan, NRF_ED_UNITS_PER_DB, NRF_FEM_TIMING, NRF_TX_POWER_STEPS,
-    PIN_CNF_OUTPUT, PPI_CHENCLR, PPI_CHENSET, plan,
+    PIN_CNF_OUTPUT, PPI_CHENCLR, PPI_CHENSET, plan, shutdown_writes,
 };
-use crate::pib::MacPib;
-use crate::{
-    AckResult, EndDevice, MacError, PhyAddressFilter, PhyCapabilities, PhyError, PhyRxFrame,
-    PibAttribute, PibValue, PlatformServices, RadioPhy, SoftMacCore, TxParams,
-};
+use crate::{EndDevice, MacError, PhyError, PlatformServices, RadioPhy, SoftMacCore};
 use zigbee_crypto::ForwardAesProvider;
-use zigbee_types::{IeeeAddress, MacAddress};
 
 /// GPIOTE task that drops the PA (0 = no FEM attached).
 static PA_OFF_TASK: AtomicU32 = AtomicU32::new(0);
 /// GPIOTE task that drops the LNA (0 = none).
 static LNA_OFF_TASK: AtomicU32 = AtomicU32::new(0);
+/// PPI channels of the attached FEM (0 = no FEM attached).
+static PPI_MASK: AtomicU32 = AtomicU32::new(0);
 /// LNA gain removed from received levels.
 static RX_GAIN_DB: AtomicU8 = AtomicU8::new(0);
 /// One FEM per RADIO.
@@ -62,15 +65,40 @@ fn write(address: u32, value: u32) {
     unsafe { core::ptr::write_volatile(address as *mut u32, value) }
 }
 
-/// Drop PA and LNA now (software): after a transmission that did not end
-/// with PHYEND (error, cancellation) and on sleep. A no-op without an
-/// attached FEM.
-pub(super) fn abort() {
+/// Drop PA and LNA now (software). A no-op without an attached FEM.
+///
+/// Called by both PHYs once a forced disable has put the RADIO in DISABLED,
+/// before anything starts it again: a transmission cut short has no PHYEND
+/// to drop its PA. Never called while the receiver runs or ramps up: PPI
+/// raises the LNA only at RXREADY, so the receiver would stay behind a shut
+/// FEM until its next start.
+pub(super) fn lines_off() {
     for task in [&PA_OFF_TASK, &LNA_OFF_TASK] {
         let address = task.load(Ordering::Relaxed);
         if address != 0 {
             write(address, 1);
         }
+    }
+}
+
+/// Fatal-path shutdown: detach the FEM lines from the RADIO's events, drop
+/// PA and LNA, and disable the RADIO ([`shutdown_writes`]). A no-op without
+/// an attached FEM.
+///
+/// For panic and HardFault handlers and before a software reset: call it
+/// with interrupts masked, and do not use the radio afterwards. It takes no
+/// lock and waits for nothing.
+pub fn nrf_fem_shutdown() {
+    let mask = PPI_MASK.load(Ordering::Relaxed);
+    if mask == 0 {
+        return;
+    }
+    for (address, value) in shutdown_writes(
+        mask,
+        PA_OFF_TASK.load(Ordering::Relaxed),
+        LNA_OFF_TASK.load(Ordering::Relaxed),
+    ) {
+        write(address, value);
     }
 }
 
@@ -244,6 +272,7 @@ impl<'d> NrfFem<'d> {
         }
         PA_OFF_TASK.store(plan.pa.off, Ordering::Relaxed);
         LNA_OFF_TASK.store(plan.lna.map_or(0, |lna| lna.off), Ordering::Relaxed);
+        PPI_MASK.store(plan.channel_mask, Ordering::Relaxed);
         RX_GAIN_DB.store(params.rx_gain_db, Ordering::Relaxed);
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
         write(PPI_CHENSET, plan.channel_mask);
@@ -256,7 +285,7 @@ impl<'d> NrfFem<'d> {
             _lines: lines.map(|line| line.map(|line| line.pin)),
             _ppi: ppi,
         };
-        fem.power_up();
+        fem.assert_pdn();
         log::info!(
             "[nRF FEM] PA +{} dB, LNA +{} dB, cap {} dBm, PPI mask {:#010x}",
             params.tx_gain_db,
@@ -281,24 +310,7 @@ impl<'d> NrfFem<'d> {
         self.params.output_range(NRF_TX_POWER_STEPS)
     }
 
-    /// Split the antenna-referred request; the caller programs `radio_dbm`.
-    pub(super) fn apply_tx_power(&mut self, requested_dbm: i8) -> TxPowerSplit {
-        let split = split_tx_power(requested_dbm, &self.params, NRF_TX_POWER_STEPS);
-        self.tx_power = Some(split);
-        log::info!(
-            "[nRF FEM] TX power requested {} dBm{} -> radio {} dBm + PA {} dB = {} dBm at antenna",
-            split.requested_dbm,
-            if split.capped { " (capped)" } else { "" },
-            split.radio_dbm,
-            self.params.tx_gain_db,
-            split.antenna_dbm
-        );
-        split
-    }
-
-    /// Assert the PDN / chip-enable line (radio about to be used). The PA
-    /// and LNA lines stay under PPI control. Idempotent.
-    pub(super) fn power_up(&mut self) {
+    fn assert_pdn(&mut self) {
         if !self.powered {
             if let Some(pdn) = self.plan.pdn {
                 write(pdn.active_register(), pdn.mask());
@@ -307,10 +319,8 @@ impl<'d> NrfFem<'d> {
         }
     }
 
-    /// Radio idle for sleep: PA and LNA off, PDN released. The RADIO must
-    /// already be DISABLED.
-    pub(super) fn power_down(&mut self) {
-        abort();
+    fn release(&mut self) {
+        lines_off();
         if let Some(pdn) = self.plan.pdn {
             write(pdn.inactive_register(), pdn.mask());
         }
@@ -321,7 +331,7 @@ impl<'d> NrfFem<'d> {
 impl Drop for NrfFem<'_> {
     fn drop(&mut self) {
         write(PPI_CHENCLR, self.plan.channel_mask);
-        self.power_down();
+        self.release();
         for link in &self.plan.links {
             write(link.eep_register(), 0);
             write(link.tep_register(), 0);
@@ -334,8 +344,50 @@ impl Drop for NrfFem<'_> {
         }
         PA_OFF_TASK.store(0, Ordering::Relaxed);
         LNA_OFF_TASK.store(0, Ordering::Relaxed);
+        PPI_MASK.store(0, Ordering::Relaxed);
         RX_GAIN_DB.store(0, Ordering::Relaxed);
         ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+impl<P: NrfFemHost> FemControl<P> for NrfFem<'_> {
+    const TX_POWER_STEPS: &'static [i8] = NRF_TX_POWER_STEPS;
+    const ED_UNITS_PER_DB: u8 = NRF_ED_UNITS_PER_DB;
+
+    fn params(&self) -> &FemParams {
+        &self.params
+    }
+
+    fn attach(&mut self, phy: &mut P) {
+        phy.arm_fem(&self.plan, self.params.rx_gain_db);
+    }
+
+    fn detach(&mut self, phy: &mut P) {
+        phy.disarm_fem();
+    }
+
+    fn tx_power_split(&mut self, split: TxPowerSplit) {
+        self.tx_power = Some(split);
+        log::info!(
+            "[nRF FEM] TX power requested {} dBm{} -> radio {} dBm + PA {} dB = {} dBm at antenna",
+            split.requested_dbm,
+            if split.capped { " (capped)" } else { "" },
+            split.radio_dbm,
+            self.params.tx_gain_db,
+            split.antenna_dbm
+        );
+    }
+
+    /// Assert the PDN / chip-enable line (radio about to be used). The PA
+    /// and LNA lines stay under PPI control. Idempotent.
+    fn power_up(&mut self) {
+        self.assert_pdn();
+    }
+
+    /// Radio idle for sleep: PA and LNA off, PDN released. The RADIO must
+    /// already be DISABLED.
+    fn power_down(&mut self) {
+        self.release();
     }
 }
 
@@ -366,10 +418,7 @@ impl<R: RngInstance> NrfFemHost for super::NrfIsrRadioPhy<'_, R> {}
 /// Wrap the PHY after installing its AES engine and before building the
 /// MAC; `into_soft_mac` / `into_parent_mac` start the MAC at the FEM's
 /// [`FemParams::default_output_dbm`].
-pub struct NrfFemPhy<'d, P: NrfFemHost> {
-    phy: P,
-    fem: NrfFem<'d>,
-}
+pub type NrfFemPhy<'d, P> = FemPhy<P, NrfFem<'d>>;
 
 /// End-device MAC on the Embassy PHY with a FEM.
 pub type NrfFemSoftMac<'a, T, R> =
@@ -391,36 +440,6 @@ pub type NrfFemIsrSoftMac<'a, R> = SoftMacCore<
     { super::NRF_ROUTER_PENDING_RX },
 >;
 
-impl<'d, P: NrfFemHost> NrfFemPhy<'d, P> {
-    pub fn new(mut phy: P, fem: NrfFem<'d>) -> Self {
-        phy.arm_fem(&fem.plan, fem.params.rx_gain_db);
-        Self { phy, fem }
-    }
-
-    pub fn inner(&self) -> &P {
-        &self.phy
-    }
-
-    pub fn inner_mut(&mut self) -> &mut P {
-        &mut self.phy
-    }
-
-    pub fn fem(&self) -> &NrfFem<'d> {
-        &self.fem
-    }
-
-    /// MAC PIB starting at the FEM's default (antenna-referred) output.
-    fn initial_pib(&self, ieee: IeeeAddress, seed: u32) -> Result<MacPib, MacError> {
-        let mut pib = MacPib::new(ieee, seed as u8, (seed >> 8) as u8);
-        pib.set(
-            PibAttribute::PhyTransmitPower,
-            PibValue::I8(self.fem.params.default_output_dbm),
-        )
-        .map_err(|_| MacError::InvalidParameter)?;
-        Ok(pib)
-    }
-}
-
 impl<'a, T: RadioInstance, R: RngInstance> NrfFemPhy<'a, NrfRadioPhy<'a, T, R>> {
     /// Build the end-device MAC (see `NrfRadioPhy::into_soft_mac`).
     #[inline(never)]
@@ -433,7 +452,7 @@ impl<'a, T: RadioInstance, R: RngInstance> NrfFemPhy<'a, NrfRadioPhy<'a, T, R>> 
     /// `NrfRadioPhy::enter_low_power_idle` plus PA/LNA off and PDN release.
     pub fn enter_low_power_idle(&mut self) -> Result<(), PhyError> {
         let result = self.phy.enter_low_power_idle();
-        self.fem.power_down();
+        self.fem.release();
         result
     }
 }
@@ -459,214 +478,5 @@ impl<'a, R: RngInstance> NrfFemPhy<'a, super::NrfIsrRadioPhy<'a, R>> {
     /// The RADIO handler's diagnostic counters.
     pub fn counters(&self) -> super::NrfRadioCounters {
         self.phy.counters()
-    }
-}
-
-impl<P: NrfFemHost> Drop for NrfFemPhy<'_, P> {
-    fn drop(&mut self) {
-        self.phy.disarm_fem();
-    }
-}
-
-/// Drops PA and LNA if a transmission future is cancelled or fails.
-struct TxAbortGuard {
-    armed: bool,
-}
-
-impl TxAbortGuard {
-    fn finish<T>(mut self, result: &Result<T, PhyError>) {
-        self.armed = result.is_err();
-    }
-}
-
-impl Drop for TxAbortGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            abort();
-        }
-    }
-}
-
-impl<P: NrfFemHost> RadioPhy for NrfFemPhy<'_, P> {
-    type Tx = P::Tx;
-
-    const POLL_RESPONSE_WAIT_US: u32 = P::POLL_RESPONSE_WAIT_US;
-    const POLL_EXTENDED_FALLBACK: bool = P::POLL_EXTENDED_FALLBACK;
-    const DEFAULT_TX_POWER_DBM: i8 = P::DEFAULT_TX_POWER_DBM;
-    #[cfg(feature = "timed-tx")]
-    const TIMED_TX: bool = P::TIMED_TX;
-
-    fn poll_response_wait_us(&self) -> u32 {
-        self.phy.poll_response_wait_us()
-    }
-
-    /// The PHY's capabilities with the antenna-referred TX power range.
-    fn capabilities(&self) -> PhyCapabilities {
-        let (tx_power_min, tx_power_max) = self.fem.output_range();
-        PhyCapabilities {
-            tx_power_min,
-            tx_power_max,
-            ..self.phy.capabilities()
-        }
-    }
-
-    fn default_tx_power_dbm(&self) -> i8 {
-        self.fem.params.default_output_dbm
-    }
-
-    async fn try_transmit(&mut self, frame: &[u8]) -> Result<(), PhyError> {
-        self.fem.power_up();
-        let guard = TxAbortGuard { armed: true };
-        let result = self.phy.try_transmit(frame).await;
-        guard.finish(&result);
-        result
-    }
-
-    async fn send_ack(&mut self, sequence: u8, frame_pending: bool) -> Result<(), PhyError> {
-        self.fem.power_up();
-        let guard = TxAbortGuard { armed: true };
-        let result = self.phy.send_ack(sequence, frame_pending).await;
-        guard.finish(&result);
-        result
-    }
-
-    async fn receive(&mut self, timeout_us: u32, frame: &mut PhyRxFrame) -> Result<bool, PhyError> {
-        self.fem.power_up();
-        self.phy.receive(timeout_us, frame).await
-    }
-
-    fn set_channel(&mut self, channel: u8) -> Result<(), PhyError> {
-        self.phy.set_channel(channel)
-    }
-
-    /// `dbm` is the antenna output: capped and split between radio and PA.
-    fn set_tx_power(&mut self, dbm: i8) -> Result<(), PhyError> {
-        let split = self.fem.apply_tx_power(dbm);
-        self.phy.set_tx_power(split.radio_dbm)
-    }
-
-    /// Energy on the IEEE 0..=255 scale (`ED_RSSISCALE` = 4 per dB),
-    /// antenna-referred. Saturated readings (255) stay saturated.
-    async fn energy_detect(&mut self, duration_us: u32) -> Result<u8, PhyError> {
-        self.fem.power_up();
-        let energy = self.phy.energy_detect(duration_us).await?;
-        if energy == u8::MAX {
-            return Ok(energy);
-        }
-        Ok(energy.saturating_sub(
-            self.fem
-                .params
-                .rx_gain_db
-                .saturating_mul(NRF_ED_UNITS_PER_DB),
-        ))
-    }
-
-    fn set_address_filter(&mut self, filter: Option<PhyAddressFilter>) -> Result<(), PhyError> {
-        self.phy.set_address_filter(filter)
-    }
-
-    async fn try_transmit_acknowledged(
-        &mut self,
-        frame: &[u8],
-    ) -> Result<Option<AckResult>, PhyError> {
-        self.fem.power_up();
-        let guard = TxAbortGuard { armed: true };
-        let result = self.phy.try_transmit_acknowledged(frame).await;
-        guard.finish(&result);
-        result
-    }
-
-    async fn transmit_offloaded(
-        &mut self,
-        frame: &[u8],
-        ack_requested: bool,
-        params: TxParams,
-    ) -> Result<Option<AckResult>, PhyError> {
-        self.fem.power_up();
-        let guard = TxAbortGuard { armed: true };
-        let result = self
-            .phy
-            .transmit_offloaded(frame, ack_requested, params)
-            .await;
-        guard.finish(&result);
-        result
-    }
-
-    fn set_ack_frame_pending(
-        &mut self,
-        source: &MacAddress,
-        pending: bool,
-    ) -> Result<(), PhyError> {
-        self.phy.set_ack_frame_pending(source, pending)
-    }
-
-    fn clear_ack_frame_pending(&mut self) {
-        self.phy.clear_ack_frame_pending();
-    }
-
-    #[cfg(feature = "timed-tx")]
-    async fn transmit_at(&mut self, frame: &[u8], at_us: u32) -> Result<(), PhyError> {
-        self.fem.power_up();
-        let guard = TxAbortGuard { armed: true };
-        let result = self.phy.transmit_at(frame, at_us).await;
-        guard.finish(&result);
-        result
-    }
-
-    #[cfg(feature = "timed-tx")]
-    fn arm_gp_reply(&mut self, src_id: u32, frame: &[u8], offset_us: u32) -> Result<(), PhyError> {
-        self.phy.arm_gp_reply(src_id, frame, offset_us)
-    }
-
-    #[cfg(feature = "timed-tx")]
-    fn disarm_gp_reply(&mut self) {
-        self.phy.disarm_gp_reply();
-    }
-
-    #[cfg(feature = "timed-tx")]
-    fn take_gp_reply_outcome(&mut self) -> Option<crate::gp_reply::GpReplyOutcome> {
-        self.phy.take_gp_reply_outcome()
-    }
-
-    fn set_rx_on_when_idle(&mut self, enabled: bool) {
-        self.fem.power_up();
-        self.phy.set_rx_on_when_idle(enabled);
-    }
-
-    /// The PHY's sleep, then PA/LNA off and PDN released.
-    fn sleep(&mut self) -> Result<(), PhyError> {
-        let result = self.phy.sleep();
-        self.fem.power_down();
-        result
-    }
-
-    /// PDN asserted before the PHY restarts the receiver (its ≥ 40 µs RX
-    /// ramp-up covers the FEM's power-up settle time).
-    fn wake(&mut self) -> Result<(), PhyError> {
-        self.fem.power_up();
-        self.phy.wake()
-    }
-}
-
-impl<P: NrfFemHost> ForwardAesProvider for NrfFemPhy<'_, P> {
-    fn forward_cipher(
-        &mut self,
-        key: &zigbee_crypto::AesKey,
-    ) -> impl zigbee_crypto::Aes128Forward + '_ {
-        self.phy.forward_cipher(key)
-    }
-}
-
-impl<P: NrfFemHost> PlatformServices for NrfFemPhy<'_, P> {
-    fn monotonic_micros(&self) -> u32 {
-        self.phy.monotonic_micros()
-    }
-
-    async fn delay_micros(&mut self, duration_us: u32) {
-        self.phy.delay_micros(duration_us).await;
-    }
-
-    fn fill_random(&mut self, output: &mut [u8]) -> Result<(), MacError> {
-        self.phy.fill_random(output)
     }
 }

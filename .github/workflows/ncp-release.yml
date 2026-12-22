@@ -15,7 +15,8 @@ name: NCP release
 # web flasher, which cannot reach that chip), the CC2652P7 NCP for
 # RF-BM-2652P4I gateways (HamGeek HMG-01 Plus, ZigStar UZG-01 v0.2+: Intel
 # HEX and full flash image for the TI ROM bootloader, listed under
-# `ti_images`), the nRF52840 images (Intel HEX for the DK through J-Link,
+# `ti_images`), the nRF52840 images (Intel HEX for the DK through J-Link
+# and for the GTW360 through an ST-Link,
 # UF2 for the MDK dongle (UF2 bootloader) and ProMicro boards, an nRF5 SDK
 # DFU zip for the PCA10059 dongle and for the MDK dongle with the Open
 # Bootloader; listed under `nrf_images`, not in the web flasher
@@ -313,7 +314,7 @@ jobs:
                   if-no-files-found: error
 
     nrf:
-        # nRF52840 boards: J-Link (DK), UF2 (MDK dongle, ProMicro) and nRF5
+        # nRF52840 boards: J-Link (DK), ST-Link (GTW360, untested), UF2 (MDK dongle, ProMicro) and nRF5
         # SDK DFU (PCA10059) images; not for the web flasher.
         name: nRF52840 images
         needs: meta
@@ -334,12 +335,12 @@ jobs:
                   export ZRHP_BUILD_ID="${ZRHP_BUILD_ID:0:16}"
                   NM=$(find "$(rustc +"$NRF_RUST_TOOLCHAIN" --print sysroot)" -name llvm-nm -print -quit)
                   cd examples/nrf52840-ncp
-                  for board in dk dk-usb pca10059 mdk-dongle mdk-dongle-open promicro; do
+                  for board in dk dk-usb gtw360 pca10059 mdk-dongle mdk-dongle-open promicro; do
                     cargo +"$NRF_RUST_TOOLCHAIN" build --release --locked --no-default-features \
                       --features "$board" --target-dir "target/$board"
                     elf="target/$board/thumbv7em-none-eabihf/release/nrf52840-ncp"
                     case "$board" in
-                      dk) python3 tools/verify-layout.py --board dk "$elf" ;;
+                      dk|gtw360) python3 tools/verify-layout.py --board "$board" "$elf" ;;
                       dk-usb) python3 tools/verify-layout.py --board dk --usb "$elf" ;;
                       *) python3 tools/verify-layout.py --board "$board" --usb "$elf" ;;
                     esac

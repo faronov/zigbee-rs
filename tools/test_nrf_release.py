@@ -145,9 +145,10 @@ class PackageTest(unittest.TestCase):
         return NRF.package(board, path, f"zrhp-ncp-nrf52840-{board}", self.dir / "out", expect)
 
     def test_every_board_packages_its_formats(self):
-        starts = {"dk": 0, "dk-usb": 0, "pca10059": 0x1000, "mdk-dongle": 0x1000,
+        starts = {"dk": 0, "dk-usb": 0, "gtw360": 0, "pca10059": 0x1000, "mdk-dongle": 0x1000,
                   "mdk-dongle-open": 0x1000, "promicro": 0x26000}
-        formats = {"dk": {"hex"}, "dk-usb": {"hex"}, "pca10059": {"hex", "dfu_zip", "probe_hex"},
+        formats = {"dk": {"hex"}, "dk-usb": {"hex"}, "gtw360": {"hex"},
+                   "pca10059": {"hex", "dfu_zip", "probe_hex"},
                    "mdk-dongle": {"hex", "uf2"}, "mdk-dongle-open": {"hex", "dfu_zip", "probe_hex"},
                    "promicro": {"hex", "uf2"}}
         for board, start in starts.items():
@@ -187,6 +188,8 @@ class PackageTest(unittest.TestCase):
         cases = [
             ("pca10059", firmware(0x0000, "pca10059")),  # over the MBR
             ("dk", firmware(0, "dk", data_at=0xD8000)),  # into the NV journals
+            ("gtw360", firmware(0, "dk")),  # the DK image: other UART pins, DC/DC on
+            ("gtw360", firmware(0x1000, "gtw360")),  # nothing would start it
             ("promicro", firmware(0x1000, "promicro")),  # over the S140
             ("mdk-dongle", firmware(0x1000, "dk")),  # another board's image
             # The UF2 image's journals (0xCC000..) overlap the Open Bootloader's
@@ -198,6 +201,14 @@ class PackageTest(unittest.TestCase):
         for board, image in cases:
             with self.subTest(board), self.assertRaises(NRF.ReleaseError):
                 self.package(board, image)
+
+    def test_a_board_without_a_hardware_run_says_so(self):
+        self.assertEqual(self.package("gtw360", firmware(0, "gtw360"))["status"], "untested")
+        self.assertNotIn("status", self.package("dk", firmware(0, "dk")))
+
+    def test_the_promicro_install_names_the_softdevice_it_needs(self):
+        self.assertIn("Check INFO_UF2.TXT on the UF2 drive first: SoftDevice S140 6.x only, not 7.x.",
+                      self.package("promicro", firmware(0x26000, "promicro"))["install"])
 
     def test_one_identity_record(self):
         image = firmware(0, "dk") + image_info()

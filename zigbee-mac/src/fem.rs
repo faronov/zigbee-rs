@@ -109,14 +109,13 @@ impl FemParams {
     }
 
     /// Antenna-referred transmit power range `(min, max)` in dBm, for
-    /// `PhyCapabilities`. Requires validated parameters.
+    /// `PhyCapabilities`: outputs the radio steps really produce, so the
+    /// maximum is the highest step within the cap, not the cap itself.
+    /// Requires validated parameters.
     pub fn output_range(&self, steps: &[i8]) -> (i8, i8) {
-        let gain = i16::from(self.tx_gain_db);
-        let lowest = steps.first().map_or(0, |&s| i16::from(s)) + gain;
-        let highest = steps.last().map_or(0, |&s| i16::from(s)) + gain;
         (
-            saturate_i8(lowest),
-            saturate_i8(highest.min(i16::from(self.max_output_dbm))),
+            split_tx_power(i8::MIN, self, steps).antenna_dbm,
+            split_tx_power(i8::MAX, self, steps).antenna_dbm,
         )
     }
 }
@@ -193,8 +192,7 @@ fn saturate_i8(value: i16) -> i8 {
 mod tests {
     use super::*;
 
-    /// nRF52833/nRF52840 RADIO TXPOWER steps (dBm).
-    const NRF: &[i8] = &[-40, -30, -20, -16, -12, -8, -4, 0, 2, 3, 4, 5, 6, 7, 8];
+    const NRF: &[i8] = crate::nrf_fem::NRF_TX_POWER_STEPS;
     const TIMING: FemTimingLimits = FemTimingLimits {
         max_pa_settle_us: 40,
         max_lna_settle_us: 16,
@@ -229,9 +227,10 @@ mod tests {
         let split = split_tx_power(22, &params, NRF);
         assert!(split.capped);
         assert_eq!((split.radio_dbm, split.antenna_dbm), (-4, 18));
-        // 0 dBm requested: -22 -> -30 step -> -8 dBm.
+        // 0 dBm requested: -22 -> -40 step -> -18 dBm (the next step up,
+        // -20, would be 2 dBm).
         let split = split_tx_power(0, &params, NRF);
-        assert_eq!((split.radio_dbm, split.antenna_dbm), (-30, -8));
+        assert_eq!((split.radio_dbm, split.antenna_dbm), (-40, -18));
         for requested in i8::MIN..=i8::MAX {
             let split = split_tx_power(requested, &params, NRF);
             assert!(NRF.contains(&split.radio_dbm));
@@ -260,7 +259,8 @@ mod tests {
         assert_eq!((split.radio_dbm, split.antenna_dbm), (8, 30));
         assert!(split.capped);
         assert_eq!(params.output_range(NRF), (-18, 30));
-        assert_eq!(at2401c().output_range(NRF), (-18, 20));
+        // The cap (20) lies between two steps: 18 is what is reachable.
+        assert_eq!(at2401c().output_range(NRF), (-18, 18));
     }
 
     #[test]

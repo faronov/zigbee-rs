@@ -28,6 +28,8 @@ extern crate alloc;
 pub mod ack_pending;
 #[cfg(any(test, feature = "fem"))]
 pub mod fem;
+#[cfg(any(test, feature = "fem"))]
+pub mod fem_phy;
 pub mod frames;
 #[cfg(feature = "timed-tx")]
 pub mod gp_reply;

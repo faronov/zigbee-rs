@@ -23,6 +23,7 @@ from pathlib import Path
 # (application start, NV start, NV end, RAM origin)
 BOARDS = {
     "dk": (0x00000, 0xD8000, 0x100000, 0x20000000),
+    "gtw360": (0x00000, 0xD8000, 0x100000, 0x20000000),
     "pca10059": (0x01000, 0xB8000, 0xE0000, 0x20000000),
     "mdk-dongle": (0x01000, 0xCC000, 0xF4000, 0x20000000),
     # The MDK dongle with the Open Bootloader at 0xE0000: the PCA10059 map.

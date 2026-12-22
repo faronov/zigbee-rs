@@ -221,7 +221,7 @@ products/nrf52840-ncp: layout, NV windows (partial erase), stores,
   UARTE0 ring / USB CDC-ACM transport, TX power, fatal record, WDT,
   status LEDs (PCA10059)
         ↓
-boards/nrf52840-dk (VCOM pins, AT2401C) / pca10059 / mdk-usb-dongle / promicro
+boards/nrf52840-dk (VCOM pins, AT2401C) / gtw360 (UART, AT2401C) / pca10059 / mdk-usb-dongle / promicro
         ↓
 zigbee_mac::nrf::NrfIsrRadioPhy (+ energy detection) / embassy-nrf
 ```
@@ -232,6 +232,7 @@ zigbee_mac::nrf::NrfIsrRadioPhy (+ energy detection) / embassy-nrf
 |---|---|---|---|---|---|---|
 | `dk` (default) | nRF52840 DK (PCA10056) | UARTE0 on the J-Link VCOM, 1 Mbaud, no flow control | nothing (J-Link) | `0x00000..0xD8000` | `0xD8000..0x100000` | `.hex` |
 | `dk-usb` | nRF52840 DK, "nRF USB" connector | USB CDC-ACM | nothing | `0x00000..0xD8000` | `0xD8000..0x100000` | `.hex` |
+| `gtw360` | Geniatech GTW360 gateway (i.MX6ULL + nRF52840 + AT2401C); **untested**, [tester's guide](gtw360.md) | UARTE0 to the i.MX6ULL, 115 200 baud, no flow control | nothing (SWD) | `0x00000..0xD8000` | `0xD8000..0x100000` | `.hex` |
 | `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | MBR, nRF5 SDK open USB bootloader `0xE0000..`, MBR params, settings | `0x01000..0xB8000` | `0xB8000..0xE0000` | DFU `.zip`; probe: `-probe.hex` (+ `.hex`, application only) |
 | `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle with the UF2 bootloader | USB CDC-ACM | MBR, UF2 bootloader `0xF4000..` | `0x01000..0xCC000` | `0xCC000..0xF4000` | `.uf2` (+ `.hex`) |
 | `mdk-dongle-open` | Makerdiary nRF52840 MDK USB Dongle with the Open Bootloader (older units) | USB CDC-ACM | MBR, Makerdiary Open Bootloader (nRF5 SDK open USB bootloader) `0xE0000..`, MBR params, settings | `0x01000..0xB8000` | `0xB8000..0xE0000` | DFU `.zip`; probe: `-probe.hex` (+ `.hex`, application only) |
@@ -302,6 +303,12 @@ SYS_ECHO floods (64-byte echoes, 16 in flight, 64-byte host writes): 38.5
 KiB/s each way at 1 Mbaud with and without RTS/CTS, 17.3 KiB/s at 460 800
 with RTS/CTS, no retransmission, no bad frame.
 
+**UART (GTW360, untested).** The same driver on P0.14 (TX) and P0.16 (RX),
+115 200 baud. RTS/CTS are not wired, so `SYS_SET_UART` with flow control
+answers `UNSUPPORTED_COMMAND` instead of waiting for a CTS that never comes.
+On the DK those two pins are LED2 and LED4; the image drives no LED and
+leaves every pin it does not know as reset left it.
+
 **USB CDC-ACM (`dk-usb` and the dongles).** `embassy-usb` on the USBD with
 VBUS detection, pid.codes test VID/PID `1209:0001`, the EUI-64 as serial
 number. Two executor tasks bridge the endpoints to 4 KiB pipes: OUT
@@ -317,8 +324,10 @@ dongles.
 - `NWK_SET_TX_POWER`: the `RADIO.TXPOWER` steps −40, −20…−4 (4 dB), 0,
   +2…+8 dBm, rounded down; default +8 dBm (the boards' PCB/chip antennas
   are about 0–2 dBi, which keeps +8 dBm conducted below EN 300 328's
-  10 dBm/MHz EIRP density). With the AT2401C add-on (`fem-at2401c`, DK,
-  hardware-unverified) the range is antenna-referred, −18…+18 dBm.
+  10 dBm/MHz EIRP density). With the AT2401C (the DK add-on `fem-at2401c`,
+  the GTW360; hardware-unverified) the range is antenna-referred, −18…+18
+  dBm, with the steps −18, +2, +6, +10, +14, +18: a request of 0 dBm gives
+  −18. The GTW360 starts at +6 dBm, the DK add-on at +18.
 - `NWK_ENERGY_SCAN` and formation's channel choice use the PHY's energy
   detection (`EDSTART`, 128 µs iterations, `EDCNT`; `READY→EDSTART` and
   `EDEND→DISABLE` shorts, completion in the RADIO handler), reported as
@@ -372,7 +381,7 @@ LD2 pulses red as the bootloader sets it.
   pin or debugger 7. A resident bootloader may clear it first (reported as
   power-on).
 - The WDT (4 s, paused while a debugger halts the CPU) runs on the DK, the
-  PCA10059 and the MDK dongle with the Open Bootloader, fed by an executor
+  GTW360, the PCA10059 and the MDK dongle with the Open Bootloader, fed by an executor
   task every 500 ms and by the flash windows between pages. The UF2 boards
   run without it: `SYS_RESET` mode 1 soft-resets into their UF2 bootloader
   (`GPREGRET` `0x57`), which a running WDT would reset again. The open
@@ -514,6 +523,9 @@ python3 ../../tools/ncp-release/nrf_release.py package --board pca10059 \
   storage once: J-Link Commander (`JLinkExe`), `MSDDisable`, then
   power-cycle the DK; the "JLINK" drive disappears and transfers of any
   length pass. `MSDEnable` restores it.
+- **GTW360:** an ST-Link and OpenOCD, after a backup and a mass erase (it
+  removes devbis's MCUboot): the [tester's guide](gtw360.md), with the way
+  back. The regulators stay LDO: the board does not start with the DC/DC on.
 - **PCA10059:** press the side RESET button (red LED pulses), then
   `nrfutil dfu usb-serial -pkg FILE.zip -p PORT` (or nRF Connect
   Programmer). The package is unsigned, for the stock open bootloader.
@@ -573,8 +585,10 @@ under `nrf_images`.
 
 ## RF front-end modules (PA/LNA)
 
-> **Status: hardware-unverified.** The register plan, power split and level
-> correction are host-tested, and both nRF52840 role images build with a FEM
+> **Status: hardware-unverified.** The register plan, its event sequences
+> (transmit, receive, Imm-Ack turnaround, CCA, energy detection, forced
+> disable, shutdown), the power split and the level correction are
+> host-tested; both nRF52840 role images and the GTW360 NCP build with a FEM
 > in CI. No board with a FEM has run this code. Do not treat it as a
 > supported radio configuration until the hardware gates below pass.
 
@@ -586,10 +600,11 @@ chip-enable) can be added. A PA-only single-pin variant is also available.
 `NrfFemPhy` wraps either nRF PHY (`NrfRadioPhy` or `NrfIsrRadioPhy`). Each
 PHY changes in one line: the LQI of a received frame goes through
 `nrf_lqi`, which is the unchanged `lqi::nrf_from_hardware` without the
-feature. The ISR PHY also gets FEM-only hooks (`arm_fem`, `disarm_fem`)
-appended at the end of its file. With the feature off, every nRF image is
-byte-identical to master. Edits in front of panic locations keep their line
-count, so even the `file:line` constants do not move.
+feature. The ISR PHY also gets FEM-only hooks (`arm_fem`, `disarm_fem`), and
+both PHYs drop the FEM's lines where they force the RADIO to DISABLED. With
+the feature off none of it is compiled. The decorator itself is
+platform-independent (`zigbee_mac::fem_phy::FemPhy` over the `FemControl`
+trait) and host-tested with a mock PHY.
 
 ### Configuration
 
@@ -597,9 +612,10 @@ Responsibilities follow the usual layering:
 
 | layer | owns | AT2401C example |
 |---|---|---|
-| board (`nrf52840-dk`, feature `fem-at2401c`) | pins, active levels, PA/LNA gain, settle times | CTX P1.04, CRX P1.02, active high, PA 22 dB, LNA 5 dB, CTX 23 µs, CRX 5 µs |
-| product (`nrf52840-router-product`, feature `fem-at2401c`) | regulatory output cap, default output | `MAX_OUTPUT_DBM = 18`, `DEFAULT_OUTPUT_DBM = 18` |
-| composition (`examples/nrf52840-router/src/fem.rs`) | GPIOTE/PPI channel reservation, wrapping | GPIOTE 6/7, PPI 16–19, both role bins |
+| part (`boards/at2401c`) | active levels, PA/LNA gain, settle times, shared by every board that fits it | active high, PA 22 dB, LNA 5 dB, CTX 23 µs, CRX 5 µs |
+| board (`nrf52840-gtw360`; `nrf52840-dk`, feature `fem-at2401c`) | pins | CTX P1.04, CRX P1.02 |
+| product (`nrf52840-router-product`, `nrf52840-ncp-product`) | regulatory output cap, default output | `MAX_OUTPUT_DBM = 18`; `DEFAULT_OUTPUT_DBM = 18`, GTW360: 6 |
+| composition (`src/fem.rs` of `examples/nrf52840-router` and `examples/nrf52840-ncp`) | GPIOTE/PPI channel reservation, wrapping | GPIOTE 6/7, PPI 16–19 |
 
 The example mirrors devbis/nrf-ncp's `nrf52840dk_nrf52840.overlay`
 (`skyworks,sky66112-11` with `rx-gain-db = <5>`). The values that overlay
@@ -672,13 +688,16 @@ Imm-Ack after RX (ISR PHY):
   TXEN compare. That gives 40 µs before the first preamble symbol with the
   ISR PHY's fast ramp-up, and 130 µs with Embassy's default ramp-up. Both
   exceed the SKY66112-11 `ctx-settle-time-us` default of 23 µs.
-- **PA off.** CTX falls at PHYEND or RXREADY. `NrfFemPhy` also drops both
-  lines in software when a transmission returns an error, when its future
-  is cancelled, and on sleep. CTX does not fall at DISABLED: the RX→TX
-  switch of a CCA transmission passes through DISABLED after CCAIDLE, and
-  the ISR PHY already handles that intermediate DISABLED event. If the ISR
-  PHY recovers a stalled Imm-Ack (a hardware anomaly), CTX stays on until
-  the next RXREADY or sleep.
+- **PA off.** CTX falls at PHYEND or RXREADY. It does not fall at DISABLED:
+  the RX→TX switch of a CCA transmission passes through DISABLED after
+  CCAIDLE, and the ISR PHY already handles that intermediate DISABLED event.
+  A transmission cut short (cancelled, timed out, a stalled Imm-Ack) has no
+  PHYEND: both PHYs drop both lines in software wherever they force the
+  RADIO to DISABLED, after it is DISABLED and before it starts again.
+  Nothing drops the lines after a transmission that merely failed: on a busy
+  channel the ISR PHY is receiving again before the task sees the error, and
+  the LNA rises only at RXREADY, so a drop at that point left the receiver
+  deaf until its next start (up to 2026-12, found by review).
 - **LNA lead.** CRX rises at RXREADY, which is also when the receiver starts
   listening (`RXREADY→START`, `RXREADY→CCASTART`), so the lead is zero.
   During the CRX settle time (5 µs default, 16 µs accepted), a frame whose
@@ -689,6 +708,12 @@ Imm-Ack after RX (ISR PHY):
   through the CCAIDLE fork, and TX→RX through the RXREADY fork. Both
   directions also pass through DISABLED or PHYEND. CTX and CRX are never
   driven active together.
+- **Reset, panic, halt** (NCP images). Both lines are driven low by the
+  last instructions of `__pre_init`, microseconds after any reset and before
+  the stack painting, the clocks and the UICR; until then the pins float.
+  A panic, a HardFault, a halt and a host's `SYS_RESET` call
+  `nrf_fem_shutdown` first: PPI channels off, PA and LNA off, RADIO
+  disabled.
 - **Sleep.** `NrfFemPhy::sleep` (and `enter_low_power_idle` on the
   Embassy PHY) lets the wrapped PHY disable the RADIO, then drives both
   lines inactive and releases PDN. PDN is asserted again by `wake()` or by
@@ -699,10 +724,12 @@ Imm-Ack after RX (ISR PHY):
 
 - **TX power.** `phyTransmitPower` is the requested antenna output. The PHY
   caps it at `max_output_dbm` and programs the highest radio step that does
-  not exceed `requested − tx_gain_db`, as Nordic MPSL's power split does. It
+  not exceed `requested − tx_gain_db`, as Nordic MPSL's power split does (−30
+  is not a step: Nordic deprecated it as an alias of −40). It
   then reports `{requested, radio, antenna, capped}` through `NrfFem::tx_power()`
-  and in the log. `PhyCapabilities` advertises the antenna-referred range.
-  The MAC starts at `default_output_dbm`, and MLME-RESET restores it
+  and in the log. `PhyCapabilities` advertises the antenna-referred range,
+  up to the highest step within the cap.
+  From the attachment on the radio is at the default's split; the MAC starts at `default_output_dbm`, and MLME-RESET restores it
   (`RadioPhy::default_tx_power_dbm`, which defaults to the
   `DEFAULT_TX_POWER_DBM` constant for every other PHY).
 
@@ -710,7 +737,8 @@ Imm-Ack after RX (ISR PHY):
   |---:|---:|---:|
   | 18 (default) | −4 | 18 |
   | 20 | −4 (capped at 18) | 18 |
-  | 0 | −30 | −8 |
+  | 8 | −16 | 6 |
+  | 0 | −40 | −18 (−20 would give +2) |
   | −30 | −40 | −18 (lowest achievable) |
 
 - **LQI.** The Nordic ED/LQI byte (1 dB per unit,
@@ -719,10 +747,10 @@ Imm-Ack after RX (ISR PHY):
 - **CCA.** The ISR PHY's energy-detect CCA threshold (0x14) is raised by the
   LNA gain, so the busy level at the antenna does not change. The Embassy
   PHY uses carrier-sense CCA, which has no threshold.
-- **RSSI and ED.** Neither nRF PHY measures per-frame RSSI (`rx-rssi`
-  reports −128) or ED scans (`Unsupported`), so today there is nothing else
-  to correct. `NrfFemPhy::energy_detect` already subtracts `4 × rx_gain_db`
-  from a future ED result on the IEEE scale (a saturated 255 stays 255).
+- **ED.** `NrfFemPhy::energy_detect` subtracts `4 × rx_gain_db` from the
+  ISR PHY's result on the IEEE scale (a saturated 255 stays 255). The LNA is
+  on for the whole measurement (RXREADY to EDEND).
+- **RSSI.** Neither nRF PHY measures per-frame RSSI (`rx-rssi` reports −128).
   `zigbee_mac::fem::rssi_at_antenna` is the RSSI correction to use when
   per-frame RSSI is added.
 
@@ -765,10 +793,9 @@ the path-dependent crate hashes change symbol order.
 
 ### Hardware gates still open
 
-1. Capture CTX and CRX against a RADIO event GPIO with a logic analyser for
-   a CCA TX, an Imm-Ack after RX, an ACK RX after TX, a busy CCA, a
-   cancelled TX and sleep. Check the ≥ 23 µs PA lead and that CTX and CRX
-   are never both active.
+1. A tester's run on a GTW360 ([guide](gtw360.md)): energy scan (LNA), active
+   scan (PA and LNA), a device joining at 1 m (Imm-Ack turnaround), range at
+   +6 and +18 dBm, against the previous firmware or a second stick.
 2. Measure conducted output power and the adjacent-channel spectrum at the
    default and capped settings.
 3. Measure RSSI/LQI and receive sensitivity against a reference, with and
