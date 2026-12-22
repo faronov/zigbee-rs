@@ -33,6 +33,27 @@ pub const MIN_SCHEDULE_MARGIN_US: u32 = 3;
 /// frame's last bit by [`RX_END_LATENCY_US`].
 pub const ACK_TXEN_DELAY_US: u32 = TURNAROUND_US - TX_RAMP_UP_US - RX_END_LATENCY_US;
 
+/// RADIO SHORTS of `CCAIDLE` → `STOP`.
+pub const SHORT_CCAIDLE_STOP: u32 = 1 << 17;
+
+/// RADIO SHORTS of a CCA-gated transmission: `RXREADY` → `CCASTART`,
+/// `CCAIDLE` → `TXEN`, `CCABUSY` → `DISABLE`, `TXREADY` → `START`, `PHYEND` →
+/// `DISABLE`.
+///
+/// Behind a front end also `CCAIDLE` → `STOP`: the product specification
+/// (RADIO, "Clear channel assessment") says that `CCAIDLE` → `TXEN` "must
+/// always be used in conjunction with" it. The boards without a front end
+/// were proven on hardware without it, as Nordic's `nrf_802154` driver and
+/// embassy run too, and keep that value until the change is measured there.
+pub const fn cca_tx_shorts(front_end: bool) -> u32 {
+    let shorts = 1 << 11 | 1 << 12 | 1 << 13 | 1 << 18 | 1 << 20;
+    if front_end {
+        shorts | SHORT_CCAIDLE_STOP
+    } else {
+        shorts
+    }
+}
+
 /// Hardware Frame Pending source-match capacity.
 ///
 /// The parent role arms one entry per child with queued indirect data and

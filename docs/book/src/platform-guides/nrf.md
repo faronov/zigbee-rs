@@ -325,9 +325,11 @@ dongles.
   +2…+8 dBm, rounded down; default +8 dBm (the boards' PCB/chip antennas
   are about 0–2 dBi, which keeps +8 dBm conducted below EN 300 328's
   10 dBm/MHz EIRP density). With the AT2401C (the DK add-on `fem-at2401c`,
-  the GTW360; hardware-unverified) the range is antenna-referred, −18…+18
-  dBm, with the steps −18, +2, +6, +10, +14, +18: a request of 0 dBm gives
-  −18. The GTW360 starts at +6 dBm, the DK add-on at +18.
+  the GTW360; hardware-unverified) the range is antenna-referred and starts
+  at its top. GTW360: −18, +2, +6 dBm, capped there until its radiated
+  spectrum has been measured (`GTW360_MAX_OUTPUT_DBM`, see
+  [Caveats](#caveats)). DK add-on: also +10, +14, +18. A request of 0 dBm
+  gives −18.
 - `NWK_ENERGY_SCAN` and formation's channel choice use the PHY's energy
   detection (`EDSTART`, 128 µs iterations, `EDCNT`; `READY→EDSTART` and
   `EDEND→DISABLE` shorts, completion in the RADIO handler), reported as
@@ -614,7 +616,7 @@ Responsibilities follow the usual layering:
 |---|---|---|
 | part (`boards/at2401c`) | active levels, PA/LNA gain, settle times, shared by every board that fits it | active high, PA 22 dB, LNA 5 dB, CTX 23 µs, CRX 5 µs |
 | board (`nrf52840-gtw360`; `nrf52840-dk`, feature `fem-at2401c`) | pins | CTX P1.04, CRX P1.02 |
-| product (`nrf52840-router-product`, `nrf52840-ncp-product`) | regulatory output cap, default output | `MAX_OUTPUT_DBM = 18`; `DEFAULT_OUTPUT_DBM = 18`, GTW360: 6 |
+| product (`nrf52840-router-product`, `nrf52840-ncp-product`) | regulatory output cap, default output | `MAX_OUTPUT_DBM = 18`; `DEFAULT_OUTPUT_DBM = 18`; GTW360: 6 for both |
 | composition (`src/fem.rs` of `examples/nrf52840-router` and `examples/nrf52840-ncp`) | GPIOTE/PPI channel reservation, wrapping | GPIOTE 6/7, PPI 16–19 |
 
 The example mirrors devbis/nrf-ncp's `nrf52840dk_nrf52840.overlay`
@@ -756,18 +758,28 @@ Imm-Ack after RX (ISR PHY):
 
 ### Caveats
 
-- **Regulatory.** `max_output_dbm` is a product decision. The example's
-  18 dBm conducted output assumes an antenna gain of 2 dBi or less under the
-  ETSI EN 300 328 limit of 20 dBm EIRP. Re-derive it for the real antenna,
-  cable loss and target market, and measure the conducted power. The PA
-  gain is a datasheet figure, not a calibration.
+- **Regulatory.** `max_output_dbm` is a product decision. In the EU the
+  tighter limit of ETSI EN 300 328 (V2.2.2) is not the 20 dBm EIRP in all
+  (4.3.2.2.3) but the 10 dBm EIRP in any 1 MHz (4.3.2.3.3), about 11.5 dBm
+  in all for the O-QPSK spectrum. The GTW360 is therefore capped at 6 dBm.
+  The add-on's 18 dBm exceeds that density: a bench setting for a cable or a
+  dummy load, not to be radiated. Re-derive the cap for the real antenna,
+  cable loss and target market, and measure. The PA gain is a datasheet
+  figure, not a calibration.
 - **Not driven.** SKY66112-11 CPS, CHL and ANT_SEL are not driven; strap
   them in hardware. nRF21540 needs SPI/GPIO gain control and PDN timing, so
   it is not supported.
-- **Unchanged.** The ISR PHY's CCA TX does not use the
-  `CCAIDLE→STOP` short that the product specification recommends together
-  with `CCAIDLE→TXEN`. This is existing behaviour, and the FEM plan does not
-  rely on it.
+- **Factory trims.** From date code 2139 on, the nRF52840 needs its trims
+  for a front end copied from FICR into the RADIO after every power cycle
+  (Nordic's configuration \[254\]; \[255\] on the nRF52833). Without them the
+  adjacent-channel emissions may be too high and the LNA may worsen
+  blocking. Both PHYs do it in `nrf-fem` builds, before the RADIO is first
+  enabled; where FICR has no trims nothing is written.
+- **`CCAIDLE→STOP`.** The product specification requires this short wherever
+  `CCAIDLE→TXEN` is used. `nrf-fem` builds set it, in both PHYs. It moves no
+  edge of the lines: no event the plan listens to comes from STOP. Builds
+  without a front end keep the configuration they were proven with, which
+  lacks it, as Nordic's own `nrf_802154` driver does (issue #133).
 
 ### Size
 
@@ -795,7 +807,7 @@ the path-dependent crate hashes change symbol order.
 
 1. A tester's run on a GTW360 ([guide](gtw360.md)): energy scan (LNA), active
    scan (PA and LNA), a device joining at 1 m (Imm-Ack turnaround), range at
-   +6 and +18 dBm, against the previous firmware or a second stick.
+   +6 dBm, against the previous firmware or a second stick.
 2. Measure conducted output power and the adjacent-channel spectrum at the
    default and capped settings.
 3. Measure RSSI/LQI and receive sensitivity against a reference, with and

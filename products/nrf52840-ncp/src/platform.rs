@@ -21,8 +21,8 @@ pub const RADIO_TX_STEPS: [i8; 14] = [-40, -20, -16, -12, -8, -4, 0, 2, 3, 4, 5,
 /// 802.15.4 (EN 300 328, 10 dBm/MHz EIRP power spectral density, about
 /// 11.5 dBm EIRP for the 2 Mchip/s O-QPSK spectrum). With the AT2401C
 /// (`fem-at2401c`: the DK add-on, the GTW360): the radio steps plus its
-/// 22 dB PA, capped at [`fem::MAX_OUTPUT_DBM`], i.e. -18, +2, +6, +10, +14
-/// and +18 dBm (-40 and -20 dBm are neighbouring radio steps, so nothing
+/// 22 dB PA, capped at [`fem::MAX_OUTPUT_DBM`], i.e. -18, +2 and +6 dBm on the
+/// GTW360, on the DK also +10, +14 and +18 (-40 and -20 dBm are neighbouring radio steps, so nothing
 /// lies between -18 and +2).
 #[cfg(not(feature = "fem-at2401c"))]
 pub const TX_POWER_RANGE_DBM: (i8, i8) = (-40, 8);
@@ -30,8 +30,8 @@ pub const TX_POWER_RANGE_DBM: (i8, i8) = (-40, 8);
 pub const TX_POWER_RANGE_DBM: (i8, i8) = (-40 + fem::TX_GAIN_DB as i8, fem::MAX_OUTPUT_DBM);
 
 /// Default `phyTransmitPower` until the host sets another with
-/// `NWK_SET_TX_POWER` (volatile; the host replays it after a reset): a
-/// step of the range, its top except on the GTW360.
+/// `NWK_SET_TX_POWER` (volatile; the host replays it after a reset): the top
+/// of the range.
 #[cfg(not(feature = "fem-at2401c"))]
 pub const TX_POWER_DBM: i8 = 8;
 #[cfg(feature = "fem-at2401c")]
@@ -44,18 +44,24 @@ pub const TX_POWER_DBM: i8 = fem::DEFAULT_OUTPUT_DBM;
 pub mod fem {
     /// AT2401C PA gain (dB), from the part's description.
     pub use at2401c::TX_GAIN_DB;
-    /// Regulatory cap on the conducted output at the antenna port (dBm):
-    /// EN 300 328's 20 dBm EIRP with 2 dB left for the antenna gain.
-    pub const MAX_OUTPUT_DBM: i8 = 18;
-    /// Output installed at start (antenna-referred). The GTW360 starts at
-    /// +6 dBm, the highest step up to +8 (what the radio reaches without a
-    /// PA), until its front end has been seen working: a host raises it to
-    /// the cap with `NWK_SET_TX_POWER`.
-    pub const DEFAULT_OUTPUT_DBM: i8 = if cfg!(feature = "gtw360") {
-        6
+    /// Limit of the GTW360, at the antenna port (dBm). It may not radiate more
+    /// than 10 dBm in any 1 MHz (EN 300 328 V2.2.2, 4.3.2.3.3), about
+    /// 11.5 dBm in all for this modulation, long before the 20 dBm total of
+    /// 4.3.2.2.3. Neither the front end's real gain nor the gain of the
+    /// gateway's antenna has been measured, so +6 dBm it is, one step below
+    /// +10; raise it after a measurement of the radiated spectrum.
+    pub const GTW360_MAX_OUTPUT_DBM: i8 = 6;
+    /// Cap on the output at the antenna port (dBm), the advertised maximum.
+    /// The DK's add-on module: +18, for a bench with a cable or a dummy load.
+    /// It is above the EN 300 328 spectral density limit named above; do not
+    /// radiate it in the EU.
+    pub const MAX_OUTPUT_DBM: i8 = if cfg!(feature = "gtw360") {
+        GTW360_MAX_OUTPUT_DBM
     } else {
-        MAX_OUTPUT_DBM
+        18
     };
+    /// Output installed at start.
+    pub const DEFAULT_OUTPUT_DBM: i8 = MAX_OUTPUT_DBM;
     const _: () = assert!(DEFAULT_OUTPUT_DBM <= MAX_OUTPUT_DBM && MAX_OUTPUT_DBM <= 20);
 }
 
@@ -204,18 +210,18 @@ mod tests {
     fn front_end_output_steps_and_range() {
         let mut steps: Vec<i8> = (i8::MIN..=i8::MAX).map(tx_power_step).collect();
         steps.dedup();
-        assert_eq!(steps, [-18, 2, 6, 10, 14, 18]);
         // What the host sees as the range, and typical requests.
-        assert_eq!(TX_POWER_RANGE_DBM, (-18, 18));
-        assert_eq!(tx_power_step(20), 18);
+        if cfg!(feature = "gtw360") {
+            assert_eq!(steps, [-18, 2, 6]);
+            assert_eq!(TX_POWER_RANGE_DBM, (-18, 6));
+            assert_eq!(tx_power_step(20), 6);
+        } else {
+            assert_eq!(steps, [-18, 2, 6, 10, 14, 18]);
+            assert_eq!(TX_POWER_RANGE_DBM, (-18, 18));
+            assert_eq!(tx_power_step(20), 18);
+        }
         assert_eq!(tx_power_step(8), 6);
         assert_eq!(tx_power_step(0), -18);
-    }
-
-    #[test]
-    #[cfg(feature = "gtw360")]
-    fn the_gtw360_starts_gently() {
-        assert_eq!(TX_POWER_DBM, 6);
     }
 
     #[test]

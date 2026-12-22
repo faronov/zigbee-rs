@@ -107,11 +107,8 @@ const RADIO_CCACTRL: usize = RADIO + 0x66C;
 const RADIO_POWER: usize = RADIO + 0xFFC;
 
 const SHORT_END_DISABLE: u32 = 1 << 1;
-const SHORT_RXREADY_CCASTART: u32 = 1 << 11;
 const SHORT_READY_EDSTART: u32 = 1 << 15;
 const SHORT_EDEND_DISABLE: u32 = 1 << 16;
-const SHORT_CCAIDLE_TXEN: u32 = 1 << 12;
-const SHORT_CCABUSY_DISABLE: u32 = 1 << 13;
 const SHORT_TXREADY_START: u32 = 1 << 18;
 const SHORT_RXREADY_START: u32 = 1 << 19;
 const SHORT_PHYEND_DISABLE: u32 = 1 << 20;
@@ -119,11 +116,7 @@ const SHORT_PHYEND_DISABLE: u32 = 1 << 20;
 const SHORTS_RX: u32 = SHORT_RXREADY_START | SHORT_END_DISABLE;
 const SHORTS_TX_ACK: u32 = SHORT_TXREADY_START | SHORT_PHYEND_DISABLE;
 const SHORTS_ED: u32 = SHORT_READY_EDSTART | SHORT_EDEND_DISABLE;
-const SHORTS_CCA_TX: u32 = SHORT_RXREADY_CCASTART
-    | SHORT_CCABUSY_DISABLE
-    | SHORT_CCAIDLE_TXEN
-    | SHORT_TXREADY_START
-    | SHORT_PHYEND_DISABLE;
+const SHORTS_CCA_TX: u32 = crate::nrf_ack::cca_tx_shorts(cfg!(feature = "nrf-fem"));
 
 const INT_DISABLED: u32 = 1 << 4;
 
@@ -763,6 +756,8 @@ impl<'a, R: RngInstance> NrfIsrRadioPhy<'a, R> {
 
         write(RADIO_POWER, 0);
         write(RADIO_POWER, 1);
+        #[cfg(feature = "nrf-fem")]
+        super::fem::apply_fem_trims();
         write(RADIO_MODE, MODE_IEEE802154);
         write(RADIO_MODECNF0, MODECNF0_FAST_RAMP_UP);
         write(RADIO_CRCCNF, CRCCNF_IEEE802154);

@@ -151,6 +151,29 @@ impl Drop for TxCancelGuard {
     }
 }
 
+/// Behind a front end, complete the shorts `Radio::try_send` has just written
+/// as the product specification requires ([`crate::nrf_ack::cca_tx_shorts`]).
+///
+/// `try_send` offers no other place: it writes SHORTS and starts RXEN in its
+/// first poll, and the CCA ends 258 µs later (130 µs of ramp-up, 128 µs of
+/// CCA), so the short is there long before it acts. A task held up for longer
+/// than that transmits without it, as embassy does.
+#[cfg(feature = "nrf-fem")]
+fn add_ccaidle_stop_short() {
+    const CCAIDLE_TXEN: u32 = 1 << 12;
+    // SAFETY: SHORTS of the RADIO whose driver the caller borrows; embassy's
+    // interrupt handler does not write it.
+    unsafe {
+        let shorts = core::ptr::read_volatile(RADIO_SHORTS as *const u32);
+        if shorts & CCAIDLE_TXEN != 0 {
+            core::ptr::write_volatile(
+                RADIO_SHORTS as *mut u32,
+                shorts | crate::nrf_ack::SHORT_CCAIDLE_STOP,
+            );
+        }
+    }
+}
+
 /// Transmit `packet` (CCA-gated) without leaving EasyDMA pointed at a freed
 /// buffer if this future is dropped before completion.
 ///
@@ -163,7 +186,20 @@ async fn send_packet_cancel_safe<T: RadioInstance>(
     packet: &mut Packet,
 ) -> Result<(), RadioError> {
     let guard = TxCancelGuard { armed: true };
+    #[cfg(not(feature = "nrf-fem"))]
     let result = radio.try_send(packet).await;
+    #[cfg(feature = "nrf-fem")]
+    let result = {
+        let mut send = core::pin::pin!(radio.try_send(packet));
+        core::future::poll_fn(|cx| {
+            let poll = send.as_mut().poll(cx);
+            if poll.is_pending() {
+                add_ccaidle_stop_short();
+            }
+            poll
+        })
+        .await
+    };
     guard.disarm();
     result
 }

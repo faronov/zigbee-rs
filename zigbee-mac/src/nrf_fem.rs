@@ -39,6 +39,34 @@ pub const RADIO_EVENTS_RXREADY: u32 = RADIO + 0x158;
 /// RADIO EVENTS_PHYEND.
 pub const RADIO_EVENTS_PHYEND: u32 = RADIO + 0x16C;
 
+/// `(FICR word, RADIO register)` of Nordic's configuration \[254\] of the
+/// nRF52840 (\[255\] on the nRF52833), "External PAs, FEMs, and LNAs need
+/// additional Radio configuration". The registers are undocumented; the
+/// values are factory trims.
+const FEM_TRIMS: [(u32, u32); 3] = [
+    (0x1000_0330, RADIO + 0x74C),
+    (0x1000_0334, RADIO + 0x584),
+    (0x1000_0338, RADIO + 0x588),
+];
+
+/// RADIO writes of Nordic's configuration \[254\] / \[255\], for a RADIO behind
+/// an external PA or LNA in IEEE 802.15.4 mode.
+///
+/// Without them a transmission may exceed the adjacent-channel limits and the
+/// LNA may worsen blocking, on chips of date code 2139 and later. Those carry
+/// the trims in FICR; on every other chip a word is erased and its write is
+/// left out, each word on its own, as in Nordic's `nrf_802154` driver
+/// (`device_config_254_apply_tx`).
+///
+/// A RADIO power cycle (`POWER` 0 → 1) loses them: apply them after each one,
+/// before the first `RXEN` or `TXEN`.
+pub fn fem_trim_writes(read_ficr: impl Fn(u32) -> u32) -> impl Iterator<Item = (u32, u32)> {
+    FEM_TRIMS.into_iter().filter_map(move |(ficr, register)| {
+        let trim = read_ficr(ficr);
+        (trim != u32::MAX).then_some((register, trim))
+    })
+}
+
 const GPIOTE: u32 = 0x4000_6000;
 const GPIOTE_TASKS_SET: u32 = GPIOTE + 0x030;
 const GPIOTE_TASKS_CLR: u32 = GPIOTE + 0x060;
@@ -667,6 +695,99 @@ mod tests {
                 previous = pa;
             }
             on.expect("the PA was never on")
+        }
+    }
+
+    /// Configuration \[254\]: each FICR word decides on its own write.
+    #[test]
+    fn factory_trims_are_applied_only_where_ficr_has_them() {
+        let writes = |ficr: [u32; 3]| -> std::vec::Vec<(u32, u32)> {
+            fem_trim_writes(|address| match address {
+                0x1000_0330 => ficr[0],
+                0x1000_0334 => ficr[1],
+                0x1000_0338 => ficr[2],
+                other => panic!("read of {other:#x}"),
+            })
+            .collect()
+        };
+        assert_eq!(writes([u32::MAX; 3]), []);
+        assert_eq!(
+            writes([0x11, 0x22, 0x33]),
+            [
+                (0x4000_174C, 0x11),
+                (0x4000_1584, 0x22),
+                (0x4000_1588, 0x33)
+            ]
+        );
+        assert_eq!(writes([u32::MAX, 0, u32::MAX]), [(0x4000_1584, 0)]);
+    }
+
+    /// The RADIO as the product specification draws it (RADIO, "Radio
+    /// states"), stepped by a SHORTS value alone.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Disabled,
+        RxIdle,
+        TxRu,
+        TxIdle,
+        Tx,
+    }
+
+    /// Follow a CCA transmission from RXREADY through nothing but its shorts,
+    /// with the front end's PPI plan attached. `stop_first`: which of the two
+    /// tasks CCAIDLE triggers acts first. A STOP is given the worst it could
+    /// raise, an END.
+    fn cca_transmission(shorts: u32, stop_first: bool) -> Bench {
+        const END_DISABLE: u32 = 1 << 1;
+        const RXREADY_CCASTART: u32 = 1 << 11;
+        const CCAIDLE_TXEN: u32 = 1 << 12;
+        const TXREADY_START: u32 = 1 << 18;
+        const PHYEND_DISABLE: u32 = 1 << 20;
+        let on = |short: u32| shorts & short != 0;
+
+        let mut bench = Bench::new();
+        bench.event(RAMP_UP, RADIO_EVENTS_RXREADY);
+        assert!(on(RXREADY_CCASTART));
+        let mut state = State::RxIdle;
+        bench.event(128, RADIO_EVENTS_CCAIDLE);
+        for stop in [stop_first, !stop_first] {
+            if stop && on(crate::nrf_ack::SHORT_CCAIDLE_STOP) {
+                if on(END_DISABLE) {
+                    state = State::Disabled;
+                }
+            } else if !stop && on(CCAIDLE_TXEN) && state == State::RxIdle {
+                state = State::TxRu;
+            }
+        }
+        assert_eq!(state, State::TxRu);
+        // Seen on hardware: the turnaround passes through DISABLED.
+        bench.event(5, RADIO_EVENTS_DISABLED);
+        assert!(bench.pa && !bench.lna, "ramp-up without the PA");
+        bench.now += RAMP_UP;
+        state = State::TxIdle;
+        if on(TXREADY_START) {
+            state = State::Tx;
+        }
+        assert_eq!(state, State::Tx);
+        assert!(bench.pa && !bench.lna, "first symbol without the PA");
+        bench.event(4_000, RADIO_EVENTS_PHYEND);
+        assert!(on(PHYEND_DISABLE));
+        bench.event(6, RADIO_EVENTS_DISABLED);
+        assert!(!bench.pa && !bench.lna);
+        bench
+    }
+
+    /// The `CCAIDLE` → `STOP` short changes neither the way to TX nor a single
+    /// edge of the PA or the LNA, whichever of STOP and TXEN acts first.
+    #[test]
+    fn the_ccaidle_stop_short_leaves_ramp_up_and_lines_alone() {
+        let plain = crate::nrf_ack::cca_tx_shorts(false);
+        let front_end = crate::nrf_ack::cca_tx_shorts(true);
+        assert_eq!(plain, 0x0014_3800);
+        assert_eq!(front_end, 0x0016_3800);
+        let reference = cca_transmission(plain, true).trace;
+        for stop_first in [true, false] {
+            assert_eq!(cca_transmission(front_end, stop_first).trace, reference);
         }
     }
 

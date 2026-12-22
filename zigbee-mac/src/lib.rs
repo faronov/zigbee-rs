@@ -110,7 +110,7 @@ mod rx_drain;
 #[cfg(any(test, feature = "nrf52840", feature = "nrf52833"))]
 mod nrf_aes;
 
-#[cfg(any(test, feature = "nrf-isr-phy"))]
+#[cfg(any(test, feature = "nrf-isr-phy", feature = "nrf-fem"))]
 pub mod nrf_ack;
 
 #[cfg(any(test, feature = "nrf-fem"))]

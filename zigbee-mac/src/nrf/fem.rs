@@ -25,6 +25,9 @@
 //!   PHYEND;
 //! * `sleep()` drops both lines and releases PDN; `wake()` and every
 //!   transmit/receive assert PDN again;
+//! * the RADIO gets Nordic's factory trims for a front end (configuration
+//!   \[254\] / \[255\], [`crate::nrf_fem::fem_trim_writes`]) as soon as a PHY
+//!   takes it over;
 //! * [`nrf_fem_shutdown`] is the fatal-path shutdown (panic, HardFault,
 //!   before a software reset).
 //!
@@ -41,7 +44,7 @@ use crate::fem::{FemConfigError, FemParams, TxPowerSplit, rx_level_at_antenna};
 use crate::fem_phy::{FemControl, FemPhy};
 use crate::nrf_fem::{
     FemLayout, FemPin, FemPlan, NRF_ED_UNITS_PER_DB, NRF_FEM_TIMING, NRF_TX_POWER_STEPS,
-    PIN_CNF_OUTPUT, PPI_CHENCLR, PPI_CHENSET, plan, shutdown_writes,
+    PIN_CNF_OUTPUT, PPI_CHENCLR, PPI_CHENSET, fem_trim_writes, plan, shutdown_writes,
 };
 use crate::{EndDevice, MacError, PhyError, PlatformServices, RadioPhy, SoftMacCore};
 use zigbee_crypto::ForwardAesProvider;
@@ -63,6 +66,18 @@ fn write(address: u32, value: u32) {
     // nRF52833/nRF52840; the addresses come from a validated `FemPlan` whose
     // pins and channels are owned by the `NrfFem` (Embassy singletons).
     unsafe { core::ptr::write_volatile(address as *mut u32, value) }
+}
+
+/// Nordic's configuration \[254\] / \[255\] ([`fem_trim_writes`]): the RADIO's
+/// factory trims for a front end, where the chip has them. Both PHYs call it
+/// when they take the RADIO over, which is after its only power cycle and
+/// before it is first enabled.
+pub(super) fn apply_fem_trims() {
+    // SAFETY: `fem_trim_writes` reads three fixed, always-mapped FICR words.
+    let read_ficr = |address: u32| unsafe { core::ptr::read_volatile(address as *const u32) };
+    for (register, trim) in fem_trim_writes(read_ficr) {
+        write(register, trim);
+    }
 }
 
 /// Drop PA and LNA now (software). A no-op without an attached FEM.
