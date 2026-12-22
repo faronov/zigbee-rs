@@ -16,7 +16,8 @@ name: NCP release
 # RF-BM-2652P4I gateways (HamGeek HMG-01 Plus, ZigStar UZG-01 v0.2+: Intel
 # HEX and full flash image for the TI ROM bootloader, listed under
 # `ti_images`), the nRF52840 images (Intel HEX for the DK through J-Link
-# and for the GTW360 through an ST-Link,
+# and for the GTW360 through an ST-Link, an MCUboot image for the GTW360
+# with devbis/nrf-ncp's bootloader,
 # UF2 for the MDK dongle (UF2 bootloader) and ProMicro boards, an nRF5 SDK
 # DFU zip for the PCA10059 dongle and for the MDK dongle with the Open
 # Bootloader; listed under `nrf_images`, not in the web flasher
@@ -335,12 +336,12 @@ jobs:
                   export ZRHP_BUILD_ID="${ZRHP_BUILD_ID:0:16}"
                   NM=$(find "$(rustc +"$NRF_RUST_TOOLCHAIN" --print sysroot)" -name llvm-nm -print -quit)
                   cd examples/nrf52840-ncp
-                  for board in dk dk-usb gtw360 pca10059 mdk-dongle mdk-dongle-open promicro; do
+                  for board in dk dk-usb gtw360 gtw360-mcuboot pca10059 mdk-dongle mdk-dongle-open promicro; do
                     cargo +"$NRF_RUST_TOOLCHAIN" build --release --locked --no-default-features \
                       --features "$board" --target-dir "target/$board"
                     elf="target/$board/thumbv7em-none-eabihf/release/nrf52840-ncp"
                     case "$board" in
-                      dk|gtw360) python3 tools/verify-layout.py --board "$board" "$elf" ;;
+                      dk|gtw360|gtw360-mcuboot) python3 tools/verify-layout.py --board "$board" "$elf" ;;
                       dk-usb) python3 tools/verify-layout.py --board dk --usb "$elf" ;;
                       *) python3 tools/verify-layout.py --board "$board" --usb "$elf" ;;
                     esac

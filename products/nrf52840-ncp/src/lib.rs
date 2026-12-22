@@ -8,6 +8,7 @@
 //! |---|---|---|---|---|
 //! | `dk` | nRF52840 DK (PCA10056) | UARTE0 on the J-Link VCOM, or USB CDC-ACM on "nRF USB" | none (J-Link) | `.hex` |
 //! | `gtw360` | Geniatech GTW360 gateway | UARTE0 to its i.MX6ULL, 115200 baud | none (SWD) | `.hex` |
+//! | `gtw360-mcuboot` | the same, behind devbis/nrf-ncp's MCUboot | as `gtw360` | MCUboot at `0x0..0xC000` | signed `.bin` (UART) |
 //! | `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | nRF5 SDK open USB bootloader at `0xE0000` | DFU `.zip` |
 //! | `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle | USB CDC-ACM | UF2 bootloader at `0xF4000` | `.uf2` |
 //! | `promicro` | nice!nano-compatible ProMicro / SuperMini | USB CDC-ACM | Adafruit UF2 at `0xF4000`, S140 below `0x26000` | `.uf2` |
@@ -67,6 +68,8 @@ pub mod fatal;
 #[cfg(target_os = "none")]
 pub mod flash;
 pub mod layout;
+#[cfg(all(target_os = "none", feature = "gtw360-mcuboot"))]
+pub mod mcuboot;
 pub mod platform;
 pub mod reset;
 #[cfg(target_os = "none")]
@@ -162,7 +165,7 @@ pub struct ImageInfo {
     pub build_id: [u8; 8],
     /// `CARGO_PKG_VERSION`, NUL padded.
     pub version: [u8; 24],
-    /// Release board ID (`dk`, `dk-usb`, `gtw360`, `pca10059`, `mdk-dongle`,
+    /// Release board ID (`dk`, `dk-usb`, `gtw360`, `gtw360-mcuboot`, `pca10059`, `mdk-dongle`,
     /// `mdk-dongle-open`, `promicro`), NUL padded.
     pub board: [u8; 16],
 }

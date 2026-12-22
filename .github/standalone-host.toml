@@ -300,6 +300,12 @@ workspace = "products/nrf52840-ncp"
 features = "gtw360,transport-uart"
 
 [[include]]
+name = "nRF52840 NCP product (GTW360 behind MCUboot)"
+manifest = "products/nrf52840-ncp/Cargo.toml"
+workspace = "products/nrf52840-ncp"
+features = "gtw360-mcuboot,transport-uart"
+
+[[include]]
 name = "nRF52840 NCP product (PCA10059)"
 manifest = "products/nrf52840-ncp/Cargo.toml"
 workspace = "products/nrf52840-ncp"

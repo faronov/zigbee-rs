@@ -84,7 +84,8 @@ pub fn feed_watchdog() {
 ///   pin reset only (`NRF_BL_DFU_ENTER_METHOD_GPREGRET` is 0): press the
 ///   dongle's side RESET button; the MDK's, hold its button while plugging
 ///   it in. A GPREGRET entry is not assumed for either.
-/// * DK, GTW360: no resident bootloader.
+/// * DK, GTW360: no resident bootloader. The MCUboot of `gtw360-mcuboot` is
+///   entered by a pin alone (P0.22 low at a pin reset or power-on)
 pub const fn bootloader_gpregret() -> Option<u8> {
     if cfg!(any(feature = "mdk-dongle", feature = "promicro")) {
         Some(0x57)

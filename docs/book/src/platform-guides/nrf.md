@@ -233,6 +233,7 @@ zigbee_mac::nrf::NrfIsrRadioPhy (+ energy detection) / embassy-nrf
 | `dk` (default) | nRF52840 DK (PCA10056) | UARTE0 on the J-Link VCOM, 1 Mbaud, no flow control | nothing (J-Link) | `0x00000..0xD8000` | `0xD8000..0x100000` | `.hex` |
 | `dk-usb` | nRF52840 DK, "nRF USB" connector | USB CDC-ACM | nothing | `0x00000..0xD8000` | `0xD8000..0x100000` | `.hex` |
 | `gtw360` | Geniatech GTW360 gateway (i.MX6ULL + nRF52840 + AT2401C); **untested**, [tester's guide](gtw360.md) | UARTE0 to the i.MX6ULL, 115 200 baud, no flow control | nothing (SWD) | `0x00000..0xD8000` | `0xD8000..0x100000` | `.hex` |
+| `gtw360-mcuboot` | the same with the MCUboot of devbis/nrf-ncp release 2.9.2-20251110; **untested** | as `gtw360` | MCUboot `0x0..0xC000`; `0xF5000..` (slot trailer, that firmware's NVRAM) | `0x0C200..0x7EE00` | `0xCD000..0xF5000` | MCUboot `.bin` |
 | `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | MBR, nRF5 SDK open USB bootloader `0xE0000..`, MBR params, settings | `0x01000..0xB8000` | `0xB8000..0xE0000` | DFU `.zip`; probe: `-probe.hex` (+ `.hex`, application only) |
 | `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle with the UF2 bootloader | USB CDC-ACM | MBR, UF2 bootloader `0xF4000..` | `0x01000..0xCC000` | `0xCC000..0xF4000` | `.uf2` (+ `.hex`) |
 | `mdk-dongle-open` | Makerdiary nRF52840 MDK USB Dongle with the Open Bootloader (older units) | USB CDC-ACM | MBR, Makerdiary Open Bootloader (nRF5 SDK open USB bootloader) `0xE0000..`, MBR params, settings | `0x01000..0xB8000` | `0xB8000..0xE0000` | DFU `.zip`; probe: `-probe.hex` (+ `.hex`, application only) |
@@ -528,6 +529,8 @@ python3 ../../tools/ncp-release/nrf_release.py package --board pca10059 \
 - **GTW360:** an ST-Link and OpenOCD, after a backup and a mass erase (it
   removes devbis's MCUboot): the [tester's guide](gtw360.md), with the way
   back. The regulators stay LDO: the board does not start with the DC/DC on.
+  Or, with devbis's MCUboot on the chip, the `gtw360-mcuboot` `.bin` over the
+  gateway's own UART, without a probe (below).
 - **PCA10059:** press the side RESET button (red LED pulses), then
   `nrfutil dfu usb-serial -pkg FILE.zip -p PORT` (or nRF Connect
   Programmer). The package is unsigned, for the stock open bootloader.
@@ -561,6 +564,42 @@ python3 ../../tools/ncp-release/nrf_release.py package --board pca10059 \
   `mergehex` (`V`: the release as `0xMMmmpp`, as in the DFU package).
   Sector erase keeps the bootloader and the network journals. Not yet run
   on hardware.
+
+#### GTW360 behind devbis's MCUboot (`gtw360-mcuboot`)
+
+`tools/ncp-release/mcuboot_image.py` builds the image that bootloader
+accepts: a 512-byte header, SHA-256, key hash and an ECDSA-P256 signature with
+MCUboot's public development key `root-ec-p256.pem`. That is integrity, not
+authenticity, and no substitute for the release signature. The bootloader
+itself is not in our releases.
+
+- **Flash map** (compiled into that bootloader; the partitions in the
+  repository's `mcuboot.overlay` are not what was built): MCUboot
+  `0x0..0xC000`, primary slot `0xC000..0x81000`, secondary `0x81000..0xF6000`,
+  then the ZBOSS NVRAM and settings. The application may take 470 016 B: the
+  slot minus the header, 512 B of TLVs, the trailer sector and the sector
+  swap-using-move needs. The full NCP is larger, so this variant compiles
+  informational log messages out.
+- **The journals lie in the secondary slot**, `0xCD000..0xF5000`, below its
+  trailer sector. MCUboot decides on a swap by the 16-byte magic at the ends
+  of the slots alone (`boot_swap_type_multi`); without it the secondary slot
+  is neither validated nor erased, whatever is in it. An upload through the
+  serial recovery writes the slot it names, the primary one by default. The
+  ZBOSS NVRAM above stays intact for the way back.
+- **Hand-over** (`mcuboot.rs`): that MCUboot starts the image with interrupts
+  masked, VTOR at its own table, LFCLK running, `DCDCEN0` set and the DK's
+  UART0 pins configured. The image sets VTOR in `__pre_init` and undoes the
+  rest before `embassy-nrf` starts.
+- **Checked in an emulator** (`tools/ncp-release/gtw360-mcuboot-emu`,
+  Unicorn): the bootloader's own binary boots the image, which reaches its
+  first ZRHP frame at 115 200 baud; random bytes over the whole secondary
+  slot and the ZBOSS areas; every byte value over the journals; uploads through the real
+  serial recovery there and back; a power cut early and late in an upload;
+  the entry pin ignored after a software reset; the front-end trims copied from
+  FICR right after the RADIO's power cycle. `guide.py` there types the
+  commands of the tester's guide into busybox's shell, with a power cut in the
+  middle of the upload. The radio, timing and
+  electrical behaviour are not covered, and neither is a real gateway.
 
 #### Which bootloader? (MDK dongle)
 

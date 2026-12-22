@@ -378,7 +378,7 @@ Per platform, in short (details in the platform guides and the
   LEDs ([nRF guide](../../docs/book/src/platform-guides/nrf.md#validation)).
 * nRF52840 in the Geniatech GTW360 gateway (UART to its i.MX6ULL, 115 200;
   AT2401C front end): **untested**, built and checked in CI only. Install by
-  SWD with an ST-Link, find the UART on the Linux side, tests and the way
+  SWD with an ST-Link, or over the UART through devbis/nrf-ncp's MCUboot, find the UART on the Linux side, tests and the way
   back: [tester's guide](../../docs/book/src/platform-guides/gtw360.md).
 * EFR32MG24 BRD4187A (WSTK VCOM, 115 200): formation, a Router join with
   unique TCLK, interview, ZCL, backup/restore, reset/resume; Dongle-M:

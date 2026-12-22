@@ -1,5 +1,5 @@
 [English](README.md) | **Русский**
-<!-- source: README.md sha256:3bb7b6465540 -->
+<!-- source: README.md sha256:6d022293f389 -->
 
 # Сетевой сопроцессор ZRHP на nRF52840
 
@@ -16,6 +16,7 @@ Power», которая общается с хостом по ZRHP v1 (адап�
 | `dk` (по умолчанию) | nRF52840 DK (PCA10056) | J-Link VCOM, 1 000 000 baud, без управления потоком | `.hex` (J-Link) |
 | `dk-usb` | nRF52840 DK | USB CDC-ACM на порту «nRF USB» | `.hex` (J-Link) |
 | `gtw360` | шлюз Geniatech GTW360 (i.MX6ULL), усилитель AT2401C; **не проверено**: [руководство тестировщика](../../docs/book/src/platform-guides/gtw360.ru.md) | UART к i.MX6ULL, 115 200 baud, без управления потоком | `.hex` (ST-Link, OpenOCD) |
+| `gtw360-mcuboot` | то же за MCUboot из devbis/nrf-ncp (2.9.2-20251110); **не проверено** | как у `gtw360` | `.bin` для MCUboot (UART шлюза, `mcumgr-client`) |
 | `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | DFU `.zip` (штатный открытый загрузчик); отладочный пробник: `-probe.hex` |
 | `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle, загрузчик UF2 | USB CDC-ACM | `.uf2` |
 | `mdk-dongle-open` | Makerdiary nRF52840 MDK USB Dongle, Open Bootloader (старые экземпляры) | USB CDC-ACM | DFU `.zip` (`nrfutil dfu usb-serial`); отладочный пробник: `-probe.hex` |
