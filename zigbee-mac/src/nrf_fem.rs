@@ -18,7 +18,7 @@
 //! dropped on DISABLED because the RX→TX switch of a CCA transmission
 //! passes through DISABLED (observed by the ISR PHY) after CCAIDLE; it is
 //! dropped on PHYEND, on RXREADY, and in software by every forced-disable
-//! path of both nRF PHYs. The LNA is enabled at RXREADY (zero lead: the
+//! path of both nRF PHYs, after DISABLED and before the RADIO starts again. The LNA is enabled at RXREADY (zero lead: the
 //! receiver starts listening at RXREADY) and dropped at DISABLED, CCAIDLE
 //! and PHY sleep.
 //!
@@ -28,6 +28,8 @@
 use crate::fem::{FemConfigError, FemTimingLimits};
 
 const RADIO: u32 = 0x4000_1000;
+const RADIO_TASKS_DISABLE: u32 = RADIO + 0x010;
+const RADIO_SHORTS: u32 = RADIO + 0x200;
 /// RADIO EVENTS_DISABLED.
 pub const RADIO_EVENTS_DISABLED: u32 = RADIO + 0x110;
 /// RADIO EVENTS_CCAIDLE.
@@ -36,6 +38,34 @@ pub const RADIO_EVENTS_CCAIDLE: u32 = RADIO + 0x144;
 pub const RADIO_EVENTS_RXREADY: u32 = RADIO + 0x158;
 /// RADIO EVENTS_PHYEND.
 pub const RADIO_EVENTS_PHYEND: u32 = RADIO + 0x16C;
+
+/// `(FICR word, RADIO register)` of Nordic's configuration \[254\] of the
+/// nRF52840 (\[255\] on the nRF52833), "External PAs, FEMs, and LNAs need
+/// additional Radio configuration". The registers are undocumented; the
+/// values are factory trims.
+const FEM_TRIMS: [(u32, u32); 3] = [
+    (0x1000_0330, RADIO + 0x74C),
+    (0x1000_0334, RADIO + 0x584),
+    (0x1000_0338, RADIO + 0x588),
+];
+
+/// RADIO writes of Nordic's configuration \[254\] / \[255\], for a RADIO behind
+/// an external PA or LNA in IEEE 802.15.4 mode.
+///
+/// Without them a transmission may exceed the adjacent-channel limits and the
+/// LNA may worsen blocking, on chips of date code 2139 and later. Those carry
+/// the trims in FICR; on every other chip a word is erased and its write is
+/// left out, each word on its own, as in Nordic's `nrf_802154` driver
+/// (`device_config_254_apply_tx`).
+///
+/// A RADIO power cycle (`POWER` 0 → 1) loses them: apply them after each one,
+/// before the first `RXEN` or `TXEN`.
+pub fn fem_trim_writes(read_ficr: impl Fn(u32) -> u32) -> impl Iterator<Item = (u32, u32)> {
+    FEM_TRIMS.into_iter().filter_map(move |(ficr, register)| {
+        let trim = read_ficr(ficr);
+        (trim != u32::MAX).then_some((register, trim))
+    })
+}
 
 const GPIOTE: u32 = 0x4000_6000;
 const GPIOTE_TASKS_SET: u32 = GPIOTE + 0x030;
@@ -81,8 +111,9 @@ pub const NRF_FEM_TIMING: FemTimingLimits = FemTimingLimits {
 /// LQI are `4 × value` where `P[dBm] = ED_RSSIOFFS + value`.
 pub const NRF_ED_UNITS_PER_DB: u8 = 4;
 
-/// nRF52833/nRF52840 RADIO TXPOWER steps (dBm), ascending.
-pub const NRF_TX_POWER_STEPS: &[i8] = &[-40, -30, -20, -16, -12, -8, -4, 0, 2, 3, 4, 5, 6, 7, 8];
+/// nRF52833/nRF52840 RADIO TXPOWER steps (dBm), ascending. `-30` (0xE2) is
+/// not one: Nordic deprecated it as an alias of -40 dBm.
+pub const NRF_TX_POWER_STEPS: &[i8] = &[-40, -20, -16, -12, -8, -4, 0, 2, 3, 4, 5, 6, 7, 8];
 
 /// One FEM control line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +257,26 @@ impl FemPlan {
     }
 }
 
+/// Register writes of the fatal-path shutdown, in order: the PPI channels of
+/// the plan and the Imm-Ack's TXEN off (no event raises a line again), PA
+/// off, LNA off, RADIO shortcuts off, RADIO disabled. `lna_off == 0` (a
+/// PA-only plan) is skipped.
+pub fn shutdown_writes(
+    channel_mask: u32,
+    pa_off: u32,
+    lna_off: u32,
+) -> impl Iterator<Item = (u32, u32)> {
+    [
+        (PPI_CHENCLR, channel_mask | 1 << PPI_CH_ACK_TXEN),
+        (pa_off, 1),
+        (lna_off, 1),
+        (RADIO_SHORTS, 0),
+        (RADIO_TASKS_DISABLE, 1),
+    ]
+    .into_iter()
+    .filter(|&(address, _)| address != 0)
+}
+
 const fn line_tasks(channel: u8, active_high: bool) -> LineTasks {
     let set = GPIOTE_TASKS_SET + 4 * channel as u32;
     let clr = GPIOTE_TASKS_CLR + 4 * channel as u32;
@@ -363,6 +414,8 @@ pub fn plan(layout: FemLayout, pdn: Option<FemPin>) -> Result<FemPlan, FemConfig
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     const CTX: FemPin = FemPin {
@@ -556,5 +609,319 @@ mod tests {
             active_high: true,
         };
         assert_eq!(reject(at2401c(), Some(bad_port)), err);
+    }
+
+    // ── The plan against the RADIO's event sequences ─────────
+
+    /// GPIOTE outputs and the PPI channels, driven by RADIO events and by
+    /// the PHYs' software writes. Times in µs.
+    struct Bench {
+        plan: FemPlan,
+        enabled: u32,
+        pa: bool,
+        lna: bool,
+        now: u32,
+        /// (time, PA, LNA) after every change.
+        trace: std::vec::Vec<(u32, bool, bool)>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let plan = plan(at2401c(), None).unwrap();
+            Self {
+                enabled: plan.channel_mask,
+                plan,
+                pa: false,
+                lna: false,
+                now: 0,
+                trace: std::vec::Vec::new(),
+            }
+        }
+
+        fn write(&mut self, address: u32, value: u32) {
+            let lna = self.plan.lna.unwrap();
+            match address {
+                0 => {}
+                PPI_CHENCLR => self.enabled &= !value,
+                a if a == self.plan.pa.on => self.pa = true,
+                a if a == self.plan.pa.off => self.pa = false,
+                a if a == lna.on => self.lna = true,
+                a if a == lna.off => self.lna = false,
+                _ => {}
+            }
+        }
+
+        fn settle(&mut self) {
+            assert!(!(self.pa && self.lna), "PA and LNA on at {} us", self.now);
+            self.trace.push((self.now, self.pa, self.lna));
+        }
+
+        /// `event`, `after` µs later: TEP and FORK of a channel fire in the
+        /// same PPI cycle.
+        fn event(&mut self, after: u32, event: u32) {
+            self.now += after;
+            let links = self.plan.links.clone();
+            for link in links {
+                if link.eep == event && self.enabled & (1 << link.channel) != 0 {
+                    self.write(link.tep, 1);
+                    self.write(link.fork, 1);
+                }
+            }
+            self.settle();
+        }
+
+        /// TIMER0 COMPARE[0]: TXEN, and the PA through the channel's FORK.
+        fn ack_txen(&mut self, after: u32) {
+            self.now += after;
+            self.write(self.plan.ack_txen_fork(), 1);
+            self.settle();
+        }
+
+        /// A PHY's forced disable: DISABLED, then both lines in software.
+        fn forced_disable(&mut self) {
+            self.event(6, RADIO_EVENTS_DISABLED);
+            self.write(self.plan.pa.off, 1);
+            self.write(self.plan.lna.unwrap().off, 1);
+            self.settle();
+        }
+
+        fn last_pa_on(&self) -> u32 {
+            let mut on = None;
+            let mut previous = false;
+            for &(time, pa, _) in &self.trace {
+                if pa && !previous {
+                    on = Some(time);
+                }
+                previous = pa;
+            }
+            on.expect("the PA was never on")
+        }
+    }
+
+    /// Configuration \[254\]: each FICR word decides on its own write.
+    #[test]
+    fn factory_trims_are_applied_only_where_ficr_has_them() {
+        let writes = |ficr: [u32; 3]| -> std::vec::Vec<(u32, u32)> {
+            fem_trim_writes(|address| match address {
+                0x1000_0330 => ficr[0],
+                0x1000_0334 => ficr[1],
+                0x1000_0338 => ficr[2],
+                other => panic!("read of {other:#x}"),
+            })
+            .collect()
+        };
+        assert_eq!(writes([u32::MAX; 3]), []);
+        assert_eq!(
+            writes([0x11, 0x22, 0x33]),
+            [
+                (0x4000_174C, 0x11),
+                (0x4000_1584, 0x22),
+                (0x4000_1588, 0x33)
+            ]
+        );
+        assert_eq!(writes([u32::MAX, 0, u32::MAX]), [(0x4000_1584, 0)]);
+    }
+
+    /// The RADIO as the product specification draws it (RADIO, "Radio
+    /// states"), stepped by a SHORTS value alone.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Disabled,
+        RxIdle,
+        TxRu,
+        TxIdle,
+        Tx,
+    }
+
+    /// Follow a CCA transmission from RXREADY through nothing but its shorts,
+    /// with the front end's PPI plan attached. `stop_first`: which of the two
+    /// tasks CCAIDLE triggers acts first. A STOP is given the worst it could
+    /// raise, an END.
+    fn cca_transmission(shorts: u32, stop_first: bool) -> Bench {
+        const END_DISABLE: u32 = 1 << 1;
+        const RXREADY_CCASTART: u32 = 1 << 11;
+        const CCAIDLE_TXEN: u32 = 1 << 12;
+        const TXREADY_START: u32 = 1 << 18;
+        const PHYEND_DISABLE: u32 = 1 << 20;
+        let on = |short: u32| shorts & short != 0;
+
+        let mut bench = Bench::new();
+        bench.event(RAMP_UP, RADIO_EVENTS_RXREADY);
+        assert!(on(RXREADY_CCASTART));
+        let mut state = State::RxIdle;
+        bench.event(128, RADIO_EVENTS_CCAIDLE);
+        for stop in [stop_first, !stop_first] {
+            if stop && on(crate::nrf_ack::SHORT_CCAIDLE_STOP) {
+                if on(END_DISABLE) {
+                    state = State::Disabled;
+                }
+            } else if !stop && on(CCAIDLE_TXEN) && state == State::RxIdle {
+                state = State::TxRu;
+            }
+        }
+        assert_eq!(state, State::TxRu);
+        // Seen on hardware: the turnaround passes through DISABLED.
+        bench.event(5, RADIO_EVENTS_DISABLED);
+        assert!(bench.pa && !bench.lna, "ramp-up without the PA");
+        bench.now += RAMP_UP;
+        state = State::TxIdle;
+        if on(TXREADY_START) {
+            state = State::Tx;
+        }
+        assert_eq!(state, State::Tx);
+        assert!(bench.pa && !bench.lna, "first symbol without the PA");
+        bench.event(4_000, RADIO_EVENTS_PHYEND);
+        assert!(on(PHYEND_DISABLE));
+        bench.event(6, RADIO_EVENTS_DISABLED);
+        assert!(!bench.pa && !bench.lna);
+        bench
+    }
+
+    /// The `CCAIDLE` → `STOP` short changes neither the way to TX nor a single
+    /// edge of the PA or the LNA, whichever of STOP and TXEN acts first.
+    #[test]
+    fn the_ccaidle_stop_short_leaves_ramp_up_and_lines_alone() {
+        let plain = crate::nrf_ack::cca_tx_shorts(false);
+        let front_end = crate::nrf_ack::cca_tx_shorts(true);
+        assert_eq!(plain, 0x0014_3800);
+        assert_eq!(front_end, 0x0016_3800);
+        let reference = cca_transmission(plain, true).trace;
+        for stop_first in [true, false] {
+            assert_eq!(cca_transmission(front_end, stop_first).trace, reference);
+        }
+    }
+
+    const RAMP_UP: u32 = crate::nrf_ack::TX_RAMP_UP_US;
+    /// AT2401C (SKY66112-11 binding default) PA settle time.
+    const CTX_SETTLE: u32 = 23;
+
+    #[test]
+    fn cca_transmission_and_its_ack_reception() {
+        let mut bench = Bench::new();
+        // RXEN -> RXREADY: CCA with the LNA on.
+        bench.event(RAMP_UP, RADIO_EVENTS_RXREADY);
+        assert!(bench.lna && !bench.pa);
+        bench.event(128, RADIO_EVENTS_CCAIDLE);
+        assert!(bench.pa && !bench.lna);
+        // The RX -> TX switch passes through DISABLED: the PA stays.
+        bench.event(5, RADIO_EVENTS_DISABLED);
+        assert!(bench.pa);
+        let first_symbol = bench.last_pa_on() + RAMP_UP;
+        assert!(first_symbol - bench.last_pa_on() >= CTX_SETTLE);
+        bench.event(4_000, RADIO_EVENTS_PHYEND);
+        assert!(!bench.pa && !bench.lna);
+        let frame_end = bench.now;
+        bench.event(6, RADIO_EVENTS_DISABLED);
+        // The handler restarts RX: listening before the ACK's first symbol.
+        bench.event(10 + RAMP_UP, RADIO_EVENTS_RXREADY);
+        assert!(bench.lna && !bench.pa);
+        assert!(bench.now + 5 <= frame_end + crate::nrf_ack::TURNAROUND_US);
+    }
+
+    #[test]
+    fn imm_ack_turnaround() {
+        let mut bench = Bench::new();
+        bench.event(RAMP_UP, RADIO_EVENTS_RXREADY);
+        // The frame's last bit; END lags it, the END -> DISABLE short.
+        let last_bit = bench.now + 1_000;
+        bench.event(1_000 + 23, RADIO_EVENTS_DISABLED);
+        assert!(!bench.lna && !bench.pa);
+        bench.ack_txen(crate::nrf_ack::ACK_TXEN_DELAY_US);
+        assert!(bench.pa && !bench.lna);
+        // On air one ramp-up after TXEN: 192 us after the last bit, with the
+        // PA settled.
+        let first_symbol = bench.now + RAMP_UP;
+        assert_eq!(first_symbol, last_bit + crate::nrf_ack::TURNAROUND_US);
+        assert!(first_symbol - bench.last_pa_on() >= CTX_SETTLE);
+        bench.event(RAMP_UP + 352, RADIO_EVENTS_PHYEND);
+        assert!(!bench.pa);
+        bench.event(6, RADIO_EVENTS_DISABLED);
+        bench.event(RAMP_UP, RADIO_EVENTS_RXREADY);
+        assert!(bench.lna && !bench.pa);
+    }
+
+    #[test]
+    fn busy_cca_never_raises_the_pa_and_reception_resumes() {
+        let mut bench = Bench::new();
+        bench.event(RAMP_UP, RADIO_EVENTS_RXREADY);
+        // CCABUSY -> DISABLE short.
+        bench.event(130, RADIO_EVENTS_DISABLED);
+        assert!(!bench.lna && !bench.pa);
+        bench.event(RAMP_UP, RADIO_EVENTS_RXREADY);
+        assert!(bench.lna);
+        assert!(bench.trace.iter().all(|&(_, pa, _)| !pa));
+    }
+
+    /// Energy detection (READY -> EDSTART, EDEND -> DISABLE) measures
+    /// through the LNA; stopping a reception for it, or for a channel
+    /// change, shuts the LNA and the restart raises it again.
+    #[test]
+    fn energy_detection_and_channel_changes_listen_through_the_lna() {
+        let mut bench = Bench::new();
+        bench.event(RAMP_UP, RADIO_EVENTS_RXREADY);
+        bench.forced_disable();
+        assert!(!bench.lna);
+        bench.event(RAMP_UP, RADIO_EVENTS_RXREADY);
+        assert!(bench.lna, "ED samples from here");
+        bench.event(8 * 128, RADIO_EVENTS_DISABLED);
+        assert!(!bench.lna);
+        bench.event(RAMP_UP, RADIO_EVENTS_RXREADY);
+        assert!(bench.lna);
+        assert!(bench.trace.iter().all(|&(_, pa, _)| !pa));
+    }
+
+    /// DISABLED alone does not drop the PA (it must survive the RX -> TX
+    /// switch): a transmission cut short needs the software write.
+    #[test]
+    fn a_cancelled_transmission_needs_the_forced_disables_software_off() {
+        let mut bench = Bench::new();
+        bench.event(RAMP_UP, RADIO_EVENTS_RXREADY);
+        bench.event(128, RADIO_EVENTS_CCAIDLE);
+        bench.event(500, RADIO_EVENTS_DISABLED);
+        assert!(bench.pa, "stuck without the software write");
+        bench.forced_disable();
+        assert!(!bench.pa && !bench.lna);
+        // The same for an Imm-Ack that never ended.
+        bench.ack_txen(100);
+        bench.forced_disable();
+        assert!(!bench.pa && !bench.lna);
+    }
+
+    #[test]
+    fn shutdown_is_final_in_every_state() {
+        for prepare in [
+            (|_: &mut Bench| {}) as fn(&mut Bench),
+            |bench| bench.event(40, RADIO_EVENTS_RXREADY),
+            |bench| bench.event(128, RADIO_EVENTS_CCAIDLE),
+            |bench| bench.ack_txen(129),
+        ] {
+            let mut bench = Bench::new();
+            prepare(&mut bench);
+            let (mask, pa, lna) = (
+                bench.plan.channel_mask,
+                bench.plan.pa.off,
+                bench.plan.lna.unwrap().off,
+            );
+            for (address, value) in shutdown_writes(mask, pa, lna) {
+                bench.write(address, value);
+            }
+            assert!(!bench.pa && !bench.lna);
+            // A late RADIO event moves nothing any more.
+            for event in [
+                RADIO_EVENTS_CCAIDLE,
+                RADIO_EVENTS_RXREADY,
+                RADIO_EVENTS_PHYEND,
+                RADIO_EVENTS_DISABLED,
+            ] {
+                bench.event(1, event);
+                assert!(!bench.pa && !bench.lna);
+            }
+        }
+        // The Imm-Ack's TXEN is disarmed too; a PA-only plan has no LNA
+        // write.
+        let writes: std::vec::Vec<_> = shutdown_writes(0b111, 0x4000_6060, 0).collect();
+        assert_eq!(writes[0], (0x4001_F508, 0b111 | 1 << 20));
+        assert_eq!(writes[1], (0x4000_6060, 1));
+        assert_eq!(writes[2..], [(0x4000_1200, 0), (0x4000_1010, 1)]);
     }
 }

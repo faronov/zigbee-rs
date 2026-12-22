@@ -1,0 +1,10 @@
+[package]
+name = "at2401c"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "AT2401C 2.4 GHz front end (PA/LNA): gains, settle times and control levels"
+repository = "https://github.com/faronov/zigbee-rs"
+publish = false
+
+[workspace]

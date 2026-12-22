@@ -1,6 +1,7 @@
 //! zigbee-rs ZRHP v1 network co-processor for nRF52840 boards
 //! (composition root): the nRF52840 DK over its J-Link VCOM (default) or
-//! its "nRF USB" port (`dk-usb`), the Nordic PCA10059 dongle
+//! its "nRF USB" port (`dk-usb`), the Geniatech GTW360 gateway over the
+//! UART to its i.MX6ULL (`gtw360`), the Nordic PCA10059 dongle
 //! (`pca10059`), the Makerdiary MDK dongle (`mdk-dongle`) and
 //! nice!nano-compatible ProMicro boards (`promicro`), the dongles over USB
 //! CDC-ACM.
@@ -21,8 +22,8 @@
 //! (`product::fatal`), so the next `EVT_NCP_READY` reports `reset_reason`
 //! 6. `SYS_RESET` mode 1 reboots into the board's resident bootloader when
 //! it has a software entry (`product::system`). `FW_*` is not built in:
-//! images are installed by J-Link (DK), UF2 or nRF5 SDK DFU (dongles). On the
-//! PCA10059 the LEDs show the NCP status and radio activity
+//! images are installed by J-Link (DK), SWD (GTW360), UF2 or nRF5 SDK DFU
+//! (dongles). On the PCA10059 the LEDs show the NCP status and radio activity
 //! (`product::status_led`; seen on a PCA10059).
 
 #![no_std]
@@ -71,6 +72,21 @@ bind_interrupts!(struct Irqs {
     CLOCK_POWER => embassy_nrf::usb::vbus_detect::InterruptHandler;
 });
 
+/// The end of `__pre_init`: with a front end, a tail call (no stack yet)
+/// that drives its control lines low (`fem_lines_low`, `fem.rs`).
+#[cfg(feature = "fem-at2401c")]
+macro_rules! pre_init_tail {
+    () => {
+        "b fem_lines_low"
+    };
+}
+#[cfg(not(feature = "fem-at2401c"))]
+macro_rules! pre_init_tail {
+    () => {
+        "bx lr"
+    };
+}
+
 // POWER keeps RAM-bank power settings across a soft reset: power every
 // bank before cortex-m-rt initialises .data/.bss (as the nRF52840 router).
 core::arch::global_asm!(
@@ -89,7 +105,7 @@ core::arch::global_asm!(
     "str r1, [r0, #0x60]",
     "str r1, [r0, #0x70]",
     "str r1, [r0, #0x80]",
-    "bx lr",
+    pre_init_tail!(),
 );
 
 type Phy = radio::Phy;
@@ -110,6 +126,8 @@ type Host = product::usb::UsbHost;
 const BOARD_ID: &str = "dk";
 #[cfg(feature = "dk-usb")]
 const BOARD_ID: &str = "dk-usb";
+#[cfg(feature = "gtw360")]
+const BOARD_ID: &str = "gtw360";
 #[cfg(feature = "pca10059")]
 const BOARD_ID: &str = "pca10059";
 #[cfg(feature = "mdk-dongle")]
@@ -151,6 +169,7 @@ impl NcpClock for Clock {
 /// boot failures the NCP cannot report (the LOG endpoint needs a session).
 /// The watchdog, where it runs, then resets the chip.
 fn halt() -> ! {
+    radio::shutdown();
     cortex_m::interrupt::disable();
     loop {
         cortex_m::asm::wfi();
@@ -159,11 +178,13 @@ fn halt() -> ! {
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    radio::shutdown();
     product::fatal::reset(Fatal::Panic)
 }
 
 #[cortex_m_rt::exception]
 unsafe fn HardFault(_frame: &cortex_m_rt::ExceptionFrame) -> ! {
+    radio::shutdown();
     product::fatal::reset(Fatal::HardFault)
 }
 
@@ -244,17 +265,17 @@ async fn main(spawner: Spawner) {
 
     #[cfg(not(feature = "usb"))]
     let host = {
+        #[cfg(not(feature = "gtw360"))]
         let pins = product::board::vcom_pins(p.P0_06, p.P0_08, p.P0_05, p.P0_07);
+        #[cfg(feature = "gtw360")]
+        let pins = product::board::host_uart_pins(p.P0_14, p.P0_16);
         let line = product::transport::UART_DEFAULT;
         let uart = product::uarte::HostUart::new(
             p.UARTE0,
             p.TIMER1,
             p.PPI_CH0,
             Irqs,
-            pins.txd,
-            pins.rxd,
-            pins.rts,
-            pins.cts,
+            pins.into(),
             product::uarte::LineConfig {
                 baud: line.baud,
                 flow_control: line.flow_control,
@@ -535,9 +556,12 @@ impl<'r> NcpHooks<Loop<'r>> for Hooks {
         // The response went out with the request; let it drain. USB: the
         // pump task needs the executor, so yield while waiting.
         let started = Instant::now();
-        while !ncp.host.tx_idle() && started.elapsed().as_millis() < 50 {
+        while !ncp.host.tx_idle()
+            && started.elapsed().as_millis() < product::transport::RESET_DRAIN_MS
+        {
             Timer::after_micros(200).await;
         }
+        radio::shutdown();
         if mode == 1 {
             product::system::reboot_to_bootloader();
         }
@@ -575,6 +599,18 @@ mod radio {
     pub fn install_aes(phy: &mut Phy, aes: NrfEcbToken) -> Result<(), NrfAesError> {
         phy.inner_mut().install_aes_engine(aes)
     }
+
+    /// Before every reset and halt: the front end's PA and LNA off and the
+    /// RADIO disabled, whatever it was doing. The radio is unusable
+    /// afterwards.
+    #[cfg(feature = "fem-at2401c")]
+    pub fn shutdown() {
+        cortex_m::interrupt::disable();
+        zigbee_mac::nrf::nrf_fem_shutdown();
+    }
+
+    #[cfg(not(feature = "fem-at2401c"))]
+    pub fn shutdown() {}
 }
 
 /// Without a front end: the radio at the product's default output.

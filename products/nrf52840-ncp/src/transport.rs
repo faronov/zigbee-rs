@@ -27,17 +27,32 @@
 //!     stream) or dropped by the probe. Hosts on this VCOM write at most
 //!     64 bytes per write (`tools/zrhp-host --write-chunk 64`), or the
 //!     probe's mass storage is disabled (J-Link Commander `MSDDisable`).
+//! * GTW360, `transport-uart`: UARTE0 to the gateway's i.MX6ULL (TXD
+//!   P0.14, RXD P0.16), 115 200 baud; RTS/CTS are not wired, so
+//!   `SYS_SET_UART` with flow control is refused.
 //! * `transport-usb`: native USB CDC-ACM; line coding is ignored, flow
 //!   control is USB NAK (spec 4.2). Reported as transport 1, baud 0.
 
 use ncp_coordinator_app::transport::{TransportInfo, UartChangeError};
 
 /// Product default line (volatile `SYS_SET_UART` changes revert to it on
-/// reboot): 1 Mbaud without RTS/CTS (see the module documentation).
+/// reboot), without RTS/CTS: 1 Mbaud on the DK, 115 200 baud on the GTW360
+/// (see the module documentation).
 pub const UART_DEFAULT: Line = Line {
-    baud: 1_000_000,
+    baud: if cfg!(feature = "gtw360") {
+        115_200
+    } else {
+        1_000_000
+    },
     flow_control: false,
 };
+
+/// Whether RTS/CTS reach the host.
+pub const FLOW_CONTROL_WIRED: bool = !cfg!(feature = "gtw360");
+
+/// Longest wait for queued output before a host-requested reset. A full 4 KiB
+/// transmit ring takes 360 ms at 115 200 baud.
+pub const RESET_DRAIN_MS: u64 = if cfg!(feature = "gtw360") { 400 } else { 50 };
 
 /// A UART line setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,8 +68,12 @@ pub const fn uart_rate_supported(baud: u32) -> bool {
 }
 
 /// Check a `SYS_SET_UART` request. RTS/CTS is wired on the DK (to the
-/// interface MCU), so both settings are accepted at every supported rate.
-pub const fn check_uart_change(baud: u32, _flow_control: bool) -> Result<(), UartChangeError> {
+/// interface MCU), so both settings are accepted at every supported rate;
+/// not on the GTW360, where waiting for CTS would silence the NCP.
+pub const fn check_uart_change(baud: u32, flow_control: bool) -> Result<(), UartChangeError> {
+    if flow_control && !FLOW_CONTROL_WIRED {
+        return Err(UartChangeError::Unsupported);
+    }
     if !uart_rate_supported(baud) {
         return Err(UartChangeError::InvalidRate);
     }
@@ -144,6 +163,7 @@ mod uart {
                 .set_line(LineConfig { baud, flow_control })
                 .map_err(|error| match error {
                     HostUartError::Baud => UartChangeError::InvalidRate,
+                    HostUartError::FlowControl => UartChangeError::Unsupported,
                     HostUartError::Busy | HostUartError::Hardware => UartChangeError::Busy,
                 })
         }
@@ -158,13 +178,23 @@ mod tests {
     fn uart_policy() {
         assert!(check_uart_change(UART_DEFAULT.baud, UART_DEFAULT.flow_control).is_ok());
         assert!(check_uart_change(115_200, false).is_ok());
+        assert!(check_uart_change(460_800, false).is_ok());
+        #[cfg(not(feature = "gtw360"))]
         assert!(check_uart_change(460_800, true).is_ok());
+        #[cfg(feature = "gtw360")]
+        {
+            assert_eq!(UART_DEFAULT.baud, 115_200);
+            assert_eq!(
+                check_uart_change(115_200, true),
+                Err(UartChangeError::Unsupported)
+            );
+        }
         assert_eq!(
             check_uart_change(921_600, false),
             Err(UartChangeError::InvalidRate)
         );
         assert_eq!(
-            check_uart_change(2_000_000, true),
+            check_uart_change(2_000_000, false),
             Err(UartChangeError::InvalidRate)
         );
     }

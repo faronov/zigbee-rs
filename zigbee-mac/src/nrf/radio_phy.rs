@@ -38,6 +38,9 @@ pub type NrfSoftMac<'a, T, R> = SoftMacCore<NrfRadioPhy<'a, T, R>, EndDevice, NR
 
 impl<'a, T: RadioInstance, R: RngInstance> NrfRadioPhy<'a, T, R> {
     pub fn new(radio: Radio<'a, T>, rng: Rng<'a, R>) -> Self {
+        // `radio` was power-cycled and configured by embassy, not yet enabled.
+        #[cfg(feature = "nrf-fem")]
+        super::fem::apply_fem_trims();
         Self {
             radio,
             rng,

@@ -7,7 +7,8 @@ Writes, from the linked ELF (its loadable segments at their load
 addresses, `.data` included):
 
 * every board: `STEM.hex` (Intel HEX of the application alone; J-Link,
-  nrfjprog, probe-rs for the DK; on a board with a bootloader see below);
+  nrfjprog, probe-rs for the DK; OpenOCD and an ST-Link for the GTW360; on
+  a board with a bootloader see below);
 * `mdk-dongle`, `promicro`: `STEM.uf2` (UF2, family 0xADA52840, 256-byte
   payloads; copy it to the bootloader's drive);
 * `pca10059`, `mdk-dongle-open`: `STEM.zip`, an nRF5 SDK DFU package for
@@ -33,6 +34,9 @@ image identity record (`ZRHPNRF1`: version, build ID, board) is read from
 the image and checked against `--board` and `--expect-version`; every byte
 must lie in the board's application window (products/nrf52840-ncp
 `layout.rs`), never in the NV journals or the kept bootloader regions.
+
+A board without a hardware run carries `"status": "untested"` in its
+entry (`BOARDS[...]["status"]`), and the release notes say so.
 
 The web flasher installs ESP images only and ignores `nrf_images`.
 """
@@ -84,6 +88,17 @@ BOARDS = {
         "bootloader": None, "formats": ["hex"],
         "install": "J-Link as for the VCOM image; the host then uses the nRF USB port.",
     },
+    "gtw360": {
+        "title": "Geniatech GTW360 gateway (nRF52840 + AT2401C on an i.MX6ULL): ZRHP NCP",
+        "window": (0x00000, 0xD8000), "nv": (0xD8000, 0x100000),
+        "transport": "UART to the gateway's i.MX6ULL, 115 200 baud 8N1, no flow control",
+        "bootloader": None, "formats": ["hex"],
+        "status": "untested",
+        "install": "SWD with an ST-Link (SWD, SWC, GND) and OpenOCD: back up the present firmware, then "
+                   "nrf5 mass_erase (required once: it removes an MCUboot) and flash write_image FILE.hex. "
+                   "Step by step, and the way back: "
+                   "https://faronov.github.io/zigbee-rs/platform-guides/gtw360.html",
+    },
     "pca10059": {
         "title": "Nordic nRF52840 Dongle (PCA10059): ZRHP NCP",
         "window": (0x01000, 0xB8000), "nv": (0xB8000, 0xE0000),
@@ -124,7 +139,8 @@ BOARDS = {
         "transport": "USB CDC-ACM",
         "bootloader": "Adafruit nRF52 UF2 bootloader with S140 v6 (0xF4000, SoftDevice below 0x26000)",
         "formats": ["hex", "uf2"],
-        "install": "Double-tap RESET (UF2 drive appears), copy FILE.uf2 to it.",
+        "install": "Double-tap RESET (UF2 drive appears). Check INFO_UF2.TXT on the UF2 drive first: "
+                   "SoftDevice S140 6.x only, not 7.x. Then copy FILE.uf2 to it.",
     },
 }
 
@@ -413,6 +429,8 @@ def package(board: str, elf: Path, stem: str, out: Path, expect_version: str | N
         "nv": {"start": f"0x{spec['nv'][0]:08x}", "end": f"0x{spec['nv'][1]:08x}"},
         "files": files,
     }
+    if "status" in spec:
+        entry["status"] = spec["status"]
     listing = out / "nrf.json"
     entries = json.loads(listing.read_text()) if listing.exists() else []
     entries = [e for e in entries if e["id"] != entry["id"]] + [entry]

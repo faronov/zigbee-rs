@@ -27,6 +27,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "at2401c"
+version = "0.1.0"
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -710,6 +714,15 @@ dependencies = [
 name = "nrf52840-dk"
 version = "0.1.0"
 dependencies = [
+ "at2401c",
+ "embassy-nrf",
+]
+
+[[package]]
+name = "nrf52840-gtw360"
+version = "0.1.0"
+dependencies = [
+ "at2401c",
  "embassy-nrf",
 ]
 
@@ -747,6 +760,7 @@ dependencies = [
 name = "nrf52840-ncp-product"
 version = "0.1.11"
 dependencies = [
+ "at2401c",
  "cortex-m",
  "embassy-nrf",
  "embassy-sync 0.7.2",
@@ -754,6 +768,7 @@ dependencies = [
  "embedded-storage",
  "ncp-coordinator-app",
  "nrf52840-dk",
+ "nrf52840-gtw360",
  "nrf52840-mdk-usb-dongle",
  "nrf52840-pca10059",
  "nrf52840-promicro",

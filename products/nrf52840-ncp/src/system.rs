@@ -13,7 +13,7 @@
 //! ([`reboot_to_bootloader`]), which is not known to feed a watchdog the
 //! application started: a running WDT would reset it out of its update
 //! mode after [`WATCHDOG_TIMEOUT_MS`]. Those boards therefore run without
-//! the WDT. The DK has no bootloader, and the open USB bootloader
+//! the WDT. The DK and the GTW360 have no bootloader, and the open USB bootloader
 //! (PCA10059, MDK dongle with the Open Bootloader) is entered by a pin
 //! reset (or a power-on with the button held), which stops the WDT.
 
@@ -23,11 +23,18 @@ use embassy_nrf::wdt::{Config, HaltConfig, SleepConfig, Watchdog, WatchdogHandle
 /// DC/DC regulators `(REG0, REG1)` (VDDH→VDD, VDD→core). Only the DK's
 /// inductors are known (the nRF52840 router and sensor images run on it
 /// with both on); the dongles keep the LDOs, which work without inductors
-/// (an NCP is USB powered).
+/// (an NCP is USB powered). The GTW360 does not start with REG1's DC/DC on
+/// (devbis/nrf-ncp): both stay LDO, the reset state.
 pub const DCDC: (bool, bool) = if cfg!(feature = "dk") {
     (true, true)
 } else {
     (false, false)
+};
+
+#[cfg(feature = "gtw360")]
+const _: () = {
+    let (reg0, reg1) = crate::board::DCDC_FITTED;
+    assert!(DCDC.0 == reg0 && DCDC.1 == reg1);
 };
 
 /// Whether this board runs the WDT (see the module documentation).
@@ -77,7 +84,7 @@ pub fn feed_watchdog() {
 ///   pin reset only (`NRF_BL_DFU_ENTER_METHOD_GPREGRET` is 0): press the
 ///   dongle's side RESET button; the MDK's, hold its button while plugging
 ///   it in. A GPREGRET entry is not assumed for either.
-/// * DK: no resident bootloader.
+/// * DK, GTW360: no resident bootloader.
 pub const fn bootloader_gpregret() -> Option<u8> {
     if cfg!(any(feature = "mdk-dongle", feature = "promicro")) {
         Some(0x57)

@@ -1,5 +1,5 @@
 [English](README.md) | **Русский**
-<!-- source: README.md sha256:3dc90d27e53f -->
+<!-- source: README.md sha256:3bb7b6465540 -->
 
 # Сетевой сопроцессор ZRHP на nRF52840
 
@@ -15,13 +15,14 @@ Power», которая общается с хостом по ZRHP v1 (адап�
 |---|---|---|---|
 | `dk` (по умолчанию) | nRF52840 DK (PCA10056) | J-Link VCOM, 1 000 000 baud, без управления потоком | `.hex` (J-Link) |
 | `dk-usb` | nRF52840 DK | USB CDC-ACM на порту «nRF USB» | `.hex` (J-Link) |
+| `gtw360` | шлюз Geniatech GTW360 (i.MX6ULL), усилитель AT2401C; **не проверено**: [руководство тестировщика](../../docs/book/src/platform-guides/gtw360.ru.md) | UART к i.MX6ULL, 115 200 baud, без управления потоком | `.hex` (ST-Link, OpenOCD) |
 | `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | DFU `.zip` (штатный открытый загрузчик); отладочный пробник: `-probe.hex` |
 | `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle, загрузчик UF2 | USB CDC-ACM | `.uf2` |
 | `mdk-dongle-open` | Makerdiary nRF52840 MDK USB Dongle, Open Bootloader (старые экземпляры) | USB CDC-ACM | DFU `.zip` (`nrfutil dfu usb-serial`); отладочный пробник: `-probe.hex` |
 | `promicro` | ProMicro / SuperMini, совместимые с nice!nano | USB CDC-ACM | `.uf2` |
 
 `fem-at2401c` добавляет поддержку модуля-расширения DK с фронтендом AT2401C
-(на железе не проверено).
+(на железе не проверено); `gtw360` всегда управляет своим.
 
 ```bash
 cargo +nightly-2026-03-23 build --release --locked

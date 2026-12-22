@@ -7,6 +7,7 @@
 //! | Feature | Board | Transport | Bootloader kept | Image |
 //! |---|---|---|---|---|
 //! | `dk` | nRF52840 DK (PCA10056) | UARTE0 on the J-Link VCOM, or USB CDC-ACM on "nRF USB" | none (J-Link) | `.hex` |
+//! | `gtw360` | Geniatech GTW360 gateway | UARTE0 to its i.MX6ULL, 115200 baud | none (SWD) | `.hex` |
 //! | `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | nRF5 SDK open USB bootloader at `0xE0000` | DFU `.zip` |
 //! | `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle | USB CDC-ACM | UF2 bootloader at `0xF4000` | `.uf2` |
 //! | `promicro` | nice!nano-compatible ProMicro / SuperMini | USB CDC-ACM | Adafruit UF2 at `0xF4000`, S140 below `0x26000` | `.uf2` |
@@ -16,7 +17,7 @@
 //! * identity ([`MANUFACTURER`], [`MODEL`], [`CHIP`], [`ROLE_TAG`]);
 //! * the memory map ([`layout`], `link/memory-<board>.x`): the NV journals
 //!   sit directly below the resident bootloader (or at the top of flash on
-//!   the DK), outside every application image;
+//!   the DK and the GTW360), outside every application image;
 //! * the journals and their opening policy ([`stores`]) over a bounded NVMC
 //!   window driver with partial page erase (`flash`), so interrupts (radio
 //!   Imm-Ack, UART DMA) keep running while a journal page is erased;
@@ -34,14 +35,15 @@
 
 /// Board variants enabled (exactly one).
 const BOARD_VARIANTS: usize = cfg!(feature = "dk") as usize
+    + cfg!(feature = "gtw360") as usize
     + cfg!(feature = "pca10059") as usize
     + cfg!(feature = "mdk-dongle") as usize
     + cfg!(feature = "mdk-dongle-open") as usize
     + cfg!(feature = "promicro") as usize;
 const _: () = assert!(
     BOARD_VARIANTS == 1,
-    "nrf52840-ncp-product: enable exactly one board variant (`dk`, `pca10059`, `mdk-dongle`, \
-     `mdk-dongle-open` or `promicro`)"
+    "nrf52840-ncp-product: enable exactly one board variant (`dk`, `gtw360`, `pca10059`, \
+     `mdk-dongle`, `mdk-dongle-open` or `promicro`)"
 );
 #[cfg(all(feature = "transport-uart", feature = "transport-usb"))]
 compile_error!("nrf52840-ncp-product: enable exactly one host transport");
@@ -49,10 +51,17 @@ compile_error!("nrf52840-ncp-product: enable exactly one host transport");
 compile_error!(
     "nrf52840-ncp-product: enable a host transport (`transport-uart` or `transport-usb`)"
 );
-#[cfg(all(feature = "transport-uart", not(feature = "dk")))]
-compile_error!("nrf52840-ncp-product: only the DK wires a UART to its host (the J-Link VCOM)");
-#[cfg(all(feature = "fem-at2401c", not(feature = "dk")))]
-compile_error!("nrf52840-ncp-product: the AT2401C front end is described for the DK only");
+#[cfg(all(
+    feature = "transport-uart",
+    not(any(feature = "dk", feature = "gtw360"))
+))]
+compile_error!(
+    "nrf52840-ncp-product: only the DK (J-Link VCOM) and the GTW360 wire a UART to their host"
+);
+#[cfg(all(feature = "transport-usb", feature = "gtw360"))]
+compile_error!("nrf52840-ncp-product: the GTW360's host link is its UART");
+#[cfg(all(feature = "fem-at2401c", not(any(feature = "dk", feature = "gtw360"))))]
+compile_error!("nrf52840-ncp-product: the AT2401C is described for the DK and the GTW360 only");
 
 pub mod fatal;
 #[cfg(target_os = "none")]
@@ -73,6 +82,8 @@ pub mod usb;
 
 #[cfg(all(target_os = "none", feature = "dk"))]
 pub use nrf52840_dk as board;
+#[cfg(all(target_os = "none", feature = "gtw360"))]
+pub use nrf52840_gtw360 as board;
 #[cfg(all(
     target_os = "none",
     any(feature = "mdk-dongle", feature = "mdk-dongle-open")
@@ -87,6 +98,8 @@ pub const MANUFACTURER: &str = "Zigbee-RS";
 /// Basic `ModelIdentifier` of the coordinator.
 #[cfg(feature = "dk")]
 pub const MODEL: &str = "nRF52840-DK-NCP";
+#[cfg(feature = "gtw360")]
+pub const MODEL: &str = "nRF52840-GTW360-NCP";
 #[cfg(feature = "pca10059")]
 pub const MODEL: &str = "nRF52840-Dongle-NCP";
 #[cfg(any(feature = "mdk-dongle", feature = "mdk-dongle-open"))]
@@ -96,6 +109,8 @@ pub const MODEL: &str = "nRF52840-ProMicro-NCP";
 /// `SYS_GET_INFO.board`.
 #[cfg(feature = "dk")]
 pub const BOARD_NAME: &str = "nRF52840 DK (PCA10056)";
+#[cfg(feature = "gtw360")]
+pub const BOARD_NAME: &str = "Geniatech GTW360 (nRF52840)";
 #[cfg(feature = "pca10059")]
 pub const BOARD_NAME: &str = "nRF52840 Dongle (PCA10059)";
 #[cfg(feature = "mdk-dongle")]
@@ -147,7 +162,7 @@ pub struct ImageInfo {
     pub build_id: [u8; 8],
     /// `CARGO_PKG_VERSION`, NUL padded.
     pub version: [u8; 24],
-    /// Release board ID (`dk`, `dk-usb`, `pca10059`, `mdk-dongle`,
+    /// Release board ID (`dk`, `dk-usb`, `gtw360`, `pca10059`, `mdk-dongle`,
     /// `mdk-dongle-open`, `promicro`), NUL padded.
     pub board: [u8; 16],
 }

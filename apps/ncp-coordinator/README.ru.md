@@ -18,7 +18,7 @@
 | Продукт: раскладка, NV-хранилища, политика транспорта | `products/esp32-zigbee-ncp` |
 | Плата (Thread BR, сторона H2) | `boards/esp-thread-br-h2` |
 | Транспорты (USJ, UART + UHCI DMA) | `esp-serial-stream` |
-| Корень композиции (nRF52840 DK, PCA10059, MDK dongle, ProMicro) | `examples/nrf52840-ncp` (продукт `products/nrf52840-ncp`) |
+| Корень композиции (nRF52840 DK, шлюз GTW360, PCA10059, MDK dongle, ProMicro) | `examples/nrf52840-ncp` (продукт `products/nrf52840-ncp`) |
 | Корень композиции (EFR32MG24: RF-BM-MG24B1, Dongle-M, BRD4187A на WSTK) | `examples/efr32mg24-ncp` (продукт `products/efr32mg24`, путь обновления Gecko/GBL) |
 | Корень композиции (CC2652P7; только сборка) | `examples/cc26x2-ncp` |
 | Диспетчеризация NCP, порты, композиция, цикл | этот крейт |
@@ -402,6 +402,10 @@ ACK больше ~6 с для спящих получателей с более
   CDC-ACM (2026-12-10): формирование сети, возобновление после перезапусков
   и переподключения USB, подключился спящий ESP32-C5, светодиоды статуса
   ([руководство по nRF](../../docs/book/src/platform-guides/nrf.ru.md#проверка)).
+* nRF52840 в шлюзе Geniatech GTW360 (UART к его i.MX6ULL, 115 200; усилитель
+  AT2401C): **не проверено**, образ только собирается и проверяется в CI.
+  Установка по SWD через ST-Link, поиск UART со стороны Linux, проверки и путь
+  назад: [руководство тестировщика](../../docs/book/src/platform-guides/gtw360.ru.md).
 * EFR32MG24 BRD4187A (WSTK VCOM, 115 200): формирование сети, подключение
   роутера с уникальным TCLK, интервью, ZCL, бэкап/восстановление,
     сброс/возобновление; Dongle-M: прогоны HIL по данным хаба (восстановлен

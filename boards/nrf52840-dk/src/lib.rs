@@ -138,36 +138,18 @@ pub fn vcom_pins(
     VcomPins { txd, rxd, rts, cts }
 }
 
-/// AT2401C RF front-end add-on (two control pins, SKY66112-11-compatible)
-/// wired as in devbis/nrf-ncp's `nrf52840dk_nrf52840.overlay`:
-///
-/// ```text
-/// compatible = "skyworks,sky66112-11", "generic-fem-two-ctrl-pins";
-/// ctx-gpios = <&gpio1 4 GPIO_ACTIVE_HIGH>;   // PA enable (TXEN)
-/// crx-gpios = <&gpio1 2 GPIO_ACTIVE_HIGH>;   // LNA enable (RXEN)
-/// rx-gain-db = <5>;
-/// ```
-///
-/// Values the overlay does not override are the `skyworks,sky66112-11`
-/// binding defaults (`tx-gain-db` 22, `ctx-settle-time-us` 23,
-/// `crx-settle-time-us` 5). The add-on has no CSD/PDN line: both enables low
-/// is its shutdown state. **Hardware-unverified** in zigbee-rs.
+/// AT2401C RF front-end add-on, wired as on the Geniatech GTW360 (CTX P1.04,
+/// CRX P1.02, active high; devbis/nrf-ncp's `nrf52840dk_nrf52840.overlay`).
+/// The part itself is `at2401c`. The add-on has no CSD/PDN line: both
+/// enables low is its shutdown state. **Hardware-unverified** in zigbee-rs.
 #[cfg(feature = "fem-at2401c")]
 pub mod fem_at2401c {
+    pub use at2401c::*;
     use embassy_nrf::peripherals;
 
-    /// CTX (PA enable) is active high.
-    pub const CTX_ACTIVE_HIGH: bool = true;
-    /// CRX (LNA enable) is active high.
-    pub const CRX_ACTIVE_HIGH: bool = true;
-    /// PA gain (dB), SKY66112-11 binding default kept by the overlay.
-    pub const TX_GAIN_DB: u8 = 22;
-    /// LNA gain (dB), `rx-gain-db = <5>` in the overlay.
-    pub const RX_GAIN_DB: u8 = 5;
-    /// CTX assertion to first transmitted symbol (µs).
-    pub const CTX_SETTLE_US: u8 = 23;
-    /// CRX assertion to start of reception (µs).
-    pub const CRX_SETTLE_US: u8 = 5;
+    /// CTX and CRX in the P1 registers: both are driven low from reset
+    /// until the FEM driver takes them.
+    pub const P1_LINES: u32 = 1 << 4 | 1 << 2;
 
     /// The add-on's control pins; the signature fixes the board wiring.
     pub struct Pins {

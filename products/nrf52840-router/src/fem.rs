@@ -8,9 +8,11 @@
 
 /// Regulatory cap on the conducted output at the antenna port (dBm).
 ///
-/// ETSI EN 300 328 limits 2.4 GHz wideband transmitters to 20 dBm EIRP;
-/// 18 dBm conducted leaves 2 dB for the antenna gain. The radio is never
-/// programmed so that `radio + PA gain` exceeds this value.
+/// 18 dBm conducted leaves 2 dB for the antenna gain under the 20 dBm EIRP of
+/// ETSI EN 300 328, but not under its spectral density limit of 10 dBm/MHz
+/// EIRP (4.3.2.3.3), about 11.5 dBm in all for this modulation: for a bench
+/// with a cable or a dummy load, not to be radiated in the EU. The radio is
+/// never programmed so that `radio + PA gain` exceeds this value.
 pub const MAX_OUTPUT_DBM: i8 = 18;
 
 /// `phyTransmitPower` installed at start and restored by MLME-RESET

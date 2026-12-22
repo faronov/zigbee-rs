@@ -13,12 +13,14 @@ watchdog and the fault record. See the platform guide,
 |---|---|---|---|
 | `dk` (default) | nRF52840 DK (PCA10056) | J-Link VCOM, 1 000 000 baud, no flow control | `.hex` (J-Link) |
 | `dk-usb` | nRF52840 DK | USB CDC-ACM on "nRF USB" | `.hex` (J-Link) |
+| `gtw360` | Geniatech GTW360 gateway (i.MX6ULL), AT2401C front end; **untested**: [tester's guide](../../docs/book/src/platform-guides/gtw360.md) | UART to the i.MX6ULL, 115 200 baud, no flow control | `.hex` (ST-Link, OpenOCD) |
 | `pca10059` | Nordic nRF52840 Dongle | USB CDC-ACM | DFU `.zip` (stock open bootloader); debug probe: `-probe.hex` |
 | `mdk-dongle` | Makerdiary nRF52840 MDK USB Dongle, UF2 bootloader | USB CDC-ACM | `.uf2` |
 | `mdk-dongle-open` | Makerdiary nRF52840 MDK USB Dongle, Open Bootloader (older units) | USB CDC-ACM | DFU `.zip` (`nrfutil dfu usb-serial`); debug probe: `-probe.hex` |
 | `promicro` | nice!nano-compatible ProMicro / SuperMini | USB CDC-ACM | `.uf2` |
 
-`fem-at2401c` adds the DK's AT2401C front-end add-on (hardware-unverified).
+`fem-at2401c` adds the DK's AT2401C front-end add-on (hardware-unverified);
+`gtw360` always drives its fitted one.
 
 ```bash
 cargo +nightly-2026-03-23 build --release --locked

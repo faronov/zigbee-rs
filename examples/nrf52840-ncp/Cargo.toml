@@ -10,6 +10,7 @@ autobins = false
 # combo) for nRF52840 boards. One board feature per build:
 #   cargo build --release                                     # DK, J-Link VCOM UART
 #   cargo build --release --no-default-features --features dk-usb   --target-dir target/dk-usb
+#   cargo build --release --no-default-features --features gtw360   --target-dir target/gtw360
 #   cargo build --release --no-default-features --features pca10059 --target-dir target/pca10059
 #   cargo build --release --no-default-features --features mdk-dongle --target-dir target/mdk-dongle
 #   cargo build --release --no-default-features --features mdk-dongle-open --target-dir target/mdk-dongle-open
@@ -25,6 +26,13 @@ default = ["dk"]
 dk = ["nrf52840-ncp-product/dk", "nrf52840-ncp-product/transport-uart"]
 # nRF52840 DK, ZRHP on the "nRF USB" connector (USB CDC-ACM).
 dk-usb = ["nrf52840-ncp-product/dk", "usb"]
+# Geniatech GTW360 (i.MX6ULL gateway): ZRHP on its UART at 115200 baud, the
+# fitted AT2401C front end always driven. Hardware-unverified.
+gtw360 = [
+    "nrf52840-ncp-product/gtw360",
+    "nrf52840-ncp-product/transport-uart",
+    "fem-at2401c",
+]
 # Nordic nRF52840 Dongle (PCA10059), stock open USB bootloader.
 pca10059 = ["nrf52840-ncp-product/pca10059", "usb"]
 # Makerdiary nRF52840 MDK USB Dongle, UF2 bootloader.
@@ -35,7 +43,7 @@ mdk-dongle-open = ["nrf52840-ncp-product/mdk-dongle-open", "usb"]
 # nice!nano-compatible ProMicro / SuperMini, Adafruit UF2 + S140.
 promicro = ["nrf52840-ncp-product/promicro", "usb"]
 usb = ["nrf52840-ncp-product/transport-usb", "dep:embassy-usb"]
-# AT2401C RF front end on the DK header (PA/LNA switched by RADIO events
+# AT2401C RF front end: fitted on the GTW360, an add-on on the DK (PA/LNA switched by RADIO events
 # through PPI 16..=19 + GPIOTE 6/7). Hardware-unverified.
 fem-at2401c = ["zigbee-mac/nrf-fem", "nrf52840-ncp-product/fem-at2401c"]
 

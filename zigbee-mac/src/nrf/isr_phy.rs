@@ -107,11 +107,8 @@ const RADIO_CCACTRL: usize = RADIO + 0x66C;
 const RADIO_POWER: usize = RADIO + 0xFFC;
 
 const SHORT_END_DISABLE: u32 = 1 << 1;
-const SHORT_RXREADY_CCASTART: u32 = 1 << 11;
 const SHORT_READY_EDSTART: u32 = 1 << 15;
 const SHORT_EDEND_DISABLE: u32 = 1 << 16;
-const SHORT_CCAIDLE_TXEN: u32 = 1 << 12;
-const SHORT_CCABUSY_DISABLE: u32 = 1 << 13;
 const SHORT_TXREADY_START: u32 = 1 << 18;
 const SHORT_RXREADY_START: u32 = 1 << 19;
 const SHORT_PHYEND_DISABLE: u32 = 1 << 20;
@@ -119,11 +116,7 @@ const SHORT_PHYEND_DISABLE: u32 = 1 << 20;
 const SHORTS_RX: u32 = SHORT_RXREADY_START | SHORT_END_DISABLE;
 const SHORTS_TX_ACK: u32 = SHORT_TXREADY_START | SHORT_PHYEND_DISABLE;
 const SHORTS_ED: u32 = SHORT_READY_EDSTART | SHORT_EDEND_DISABLE;
-const SHORTS_CCA_TX: u32 = SHORT_RXREADY_CCASTART
-    | SHORT_CCABUSY_DISABLE
-    | SHORT_CCAIDLE_TXEN
-    | SHORT_TXREADY_START
-    | SHORT_PHYEND_DISABLE;
+const SHORTS_CCA_TX: u32 = crate::nrf_ack::cca_tx_shorts(cfg!(feature = "nrf-fem"));
 
 const INT_DISABLED: u32 = 1 << 4;
 
@@ -388,6 +381,8 @@ impl Shared {
                     // waiting for PHYEND.
                     return false;
                 } else {
+                    // Ended without PHYEND, which drops a FEM's PA.
+                    fem_lines_off();
                     TxOutcome::Busy
                 };
                 match outcome {
@@ -549,6 +544,7 @@ impl Shared {
             && read(RADIO_EVENTS_TXREADY) == 0
         {
             write(PPI_CHENCLR, PPI_CH_TIMER0_CC0_TXEN);
+            fem_lines_off();
             self.counters.acks_late = self.counters.acks_late.wrapping_add(1);
             return false;
         }
@@ -634,8 +630,17 @@ impl Shared {
     }
 }
 
+/// Front-end PA and LNA off (`nrf-fem`; nothing without it). Only while the
+/// RADIO is DISABLED, or refuses to be: PPI raises the LNA only at RXREADY.
+#[inline(always)]
+fn fem_lines_off() {
+    #[cfg(feature = "nrf-fem")]
+    super::fem::lines_off();
+}
+
 /// Force the RADIO to DISABLED (bounded) and clear the DISABLED event so the
-/// handler does not process it.
+/// handler does not process it. A front end's PA and LNA are off afterwards:
+/// a transmission cut short has no PHYEND to drop its PA.
 fn force_disabled() -> bool {
     write(RADIO_SHORTS, 0);
     if read(RADIO_STATE) != STATE_DISABLED {
@@ -646,11 +651,13 @@ fn force_disabled() -> bool {
         while read(RADIO_STATE) != STATE_DISABLED {
             spins += 1;
             if spins >= DISABLE_SPIN_LIMIT {
+                fem_lines_off();
                 return false;
             }
             core::hint::spin_loop();
         }
     }
+    fem_lines_off();
     clear_event(RADIO_EVENTS_DISABLED);
     // EasyDMA may have been accessing a buffer; order that before reuse.
     compiler_fence(Ordering::SeqCst);
@@ -749,6 +756,8 @@ impl<'a, R: RngInstance> NrfIsrRadioPhy<'a, R> {
 
         write(RADIO_POWER, 0);
         write(RADIO_POWER, 1);
+        #[cfg(feature = "nrf-fem")]
+        super::fem::apply_fem_trims();
         write(RADIO_MODE, MODE_IEEE802154);
         write(RADIO_MODECNF0, MODECNF0_FAST_RAMP_UP);
         write(RADIO_CRCCNF, CRCCNF_IEEE802154);

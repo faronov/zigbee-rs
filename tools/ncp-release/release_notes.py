@@ -72,8 +72,8 @@ def notes(m: dict, manifest: pathlib.Path) -> None:
                   f"`BL_CONFIG {c['bl_config']}`, backdoor DIO{c['backdoor_dio']} active low |")
     nrf = m.get("nrf_images", [])
     if nrf:
-        print("\n**nRF52840 (DK, PCA10059, MDK dongle, ProMicro):** not in the web flasher. "
-              "J-Link for the DK (`.hex`), UF2 drag-and-drop for the MDK dongle and ProMicro boards (`.uf2`), "
+        print("\n**nRF52840 (DK, GTW360, PCA10059, MDK dongle, ProMicro):** not in the web flasher. "
+              "J-Link for the DK (`.hex`), an ST-Link for the GTW360 (`.hex`), UF2 drag-and-drop for the MDK dongle and ProMicro boards (`.uf2`), "
               "`nrfutil dfu usb-serial -pkg FILE.zip -p PORT` for the PCA10059 and the MDK dongle with the Open Bootloader (`.zip`); "
               "with a debug probe on those two, `*-probe.hex` (application + bootloader settings page), not the `.hex`. "
               "The NV journals (the network) stay where they are.\n")
@@ -81,7 +81,8 @@ def notes(m: dict, manifest: pathlib.Path) -> None:
         print("|---|---|---|---|")
         for n in nrf:
             files = ", ".join(f"`{f['name']}`" for f in n["files"].values())
-            print(f"| {n['title']} | {n['transport']} | {files} | {n['install']} |")
+            title = n["title"] + (f" (**{n['status']}**)" if "status" in n else "")
+            print(f"| {title} | {n['transport']} | {files} | {n['install']} |")
     print("\nVerify downloads with `SHA256SUMS`. `release-manifest.json` describes every image (offsets, layout, versions).\n")
 
 

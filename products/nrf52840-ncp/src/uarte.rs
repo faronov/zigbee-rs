@@ -10,7 +10,7 @@
 //! they arrive, not at the end of a chunk.
 //!
 //! * The interrupt has a whole chunk time to queue the next pointer
-//!   (82 ms at 1 Mbaud, 178 ms at 460 800); the journal flash windows erase
+//!   (82 ms at 1 Mbaud, 711 ms at 115 200); the journal flash windows erase
 //!   in 2 ms slices, so it is never that late. If it ever is
 //!   (the count shows the active chunk already ended), the mapping can no
 //!   longer be trusted: the stream is dropped, reception restarts and the
@@ -32,7 +32,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, compiler_fence};
 
-use embassy_nrf::gpio::{Pin, Port};
+use embassy_nrf::gpio::{AnyPin, Pin, Port};
 use embassy_nrf::interrupt::Priority;
 use embassy_nrf::interrupt::typelevel::{self, Interrupt as _};
 use embassy_nrf::peripherals::{PPI_CH0, TIMER1, UARTE0};
@@ -278,6 +278,41 @@ pub enum HostUartError {
     Busy,
     /// A stop handshake did not complete.
     Hardware,
+    /// RTS/CTS requested on a board that does not wire them.
+    FlowControl,
+}
+
+/// `PSEL` value of an unconnected signal.
+const PSEL_DISCONNECTED: u32 = u32::MAX;
+
+/// The pins of the host link, as the board wires them.
+pub struct HostPins {
+    pub txd: AnyPin,
+    pub rxd: AnyPin,
+    /// RTS (out) and CTS (in), where the board wires them.
+    pub flow: Option<(AnyPin, AnyPin)>,
+}
+
+#[cfg(feature = "dk")]
+impl From<crate::board::VcomPins> for HostPins {
+    fn from(pins: crate::board::VcomPins) -> Self {
+        Self {
+            txd: pins.txd.degrade(),
+            rxd: pins.rxd.degrade(),
+            flow: Some((pins.rts.degrade(), pins.cts.degrade())),
+        }
+    }
+}
+
+#[cfg(feature = "gtw360")]
+impl From<crate::board::HostUartPins> for HostPins {
+    fn from(pins: crate::board::HostUartPins) -> Self {
+        Self {
+            txd: pins.txd.degrade(),
+            rxd: pins.rxd.degrade(),
+            flow: None,
+        }
+    }
 }
 
 /// The host UART (owner side).
@@ -286,6 +321,7 @@ pub struct HostUart {
     _timer: TIMER1,
     _ppi: PPI_CH0,
     line: LineConfig,
+    flow_wired: bool,
     /// Bytes consumed by the reader (wrapping, same origin as the count).
     read_total: u32,
 }
@@ -312,29 +348,33 @@ fn psel(pin: &impl Pin, output: bool) -> u32 {
 }
 
 impl HostUart {
-    /// Configure UARTE0 on `txd`/`rxd` (and `rts`/`cts`, used when
-    /// `line.flow_control`), start reception and enable the interrupt at
+    /// Configure UARTE0 on `pins` (RTS/CTS used when `line.flow_control`;
+    /// without them no other pin is touched), start reception and enable
+    /// the interrupt at
     /// [`Priority::P3`] (below the radio and the time driver).
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         uarte: UARTE0,
         timer: TIMER1,
         ppi: PPI_CH0,
         _irq: impl typelevel::Binding<typelevel::UARTE0, HostUartIrq>,
-        txd: impl Pin,
-        rxd: impl Pin,
-        rts: impl Pin,
-        cts: impl Pin,
+        pins: HostPins,
         line: LineConfig,
     ) -> Result<Self, HostUartError> {
         let baud = baudrate_register(line.baud).ok_or(HostUartError::Baud)?;
+        if line.flow_control && pins.flow.is_none() {
+            return Err(HostUartError::FlowControl);
+        }
         typelevel::UARTE0::disable();
         write(ENABLE, 0);
         write(INTENCLR, u32::MAX);
-        write(PSEL_TXD, psel(&txd, true));
-        write(PSEL_RXD, psel(&rxd, false));
-        write(PSEL_RTS, psel(&rts, true));
-        write(PSEL_CTS, psel(&cts, false));
+        write(PSEL_TXD, psel(&pins.txd, true));
+        write(PSEL_RXD, psel(&pins.rxd, false));
+        let (rts, cts) = match &pins.flow {
+            Some((rts, cts)) => (psel(rts, true), psel(cts, false)),
+            None => (PSEL_DISCONNECTED, PSEL_DISCONNECTED),
+        };
+        write(PSEL_RTS, rts);
+        write(PSEL_CTS, cts);
         write(BAUDRATE, baud);
         write(CONFIG, if line.flow_control { CONFIG_HWFC } else { 0 });
 
@@ -352,6 +392,7 @@ impl HostUart {
             _timer: timer,
             _ppi: ppi,
             line,
+            flow_wired: pins.flow.is_some(),
             read_total: 0,
         };
         write(ENABLE, ENABLE_UARTE);
@@ -503,6 +544,9 @@ impl HostUart {
     /// whatever was received and not read is dropped.
     pub fn set_line(&mut self, line: LineConfig) -> Result<(), HostUartError> {
         let baud = baudrate_register(line.baud).ok_or(HostUartError::Baud)?;
+        if line.flow_control && !self.flow_wired {
+            return Err(HostUartError::FlowControl);
+        }
         if !self.tx_idle() {
             return Err(HostUartError::Busy);
         }

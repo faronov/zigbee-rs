@@ -14,6 +14,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "at2401c"
+version = "0.1.0"
+
+[[package]]
 name = "autocfg"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -631,6 +635,7 @@ dependencies = [
 name = "nrf52840-dk"
 version = "0.1.0"
 dependencies = [
+ "at2401c",
  "embassy-nrf",
 ]
 
