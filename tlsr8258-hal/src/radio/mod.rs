@@ -25,6 +25,34 @@ enum IdleRxState {
     Armed,
 }
 
+/// The receiver as a CSMA-CA backoff restarts it.
+#[cfg(any(target_arch = "tc32", test))]
+trait BackoffReceiver {
+    type Buffer;
+
+    /// Take a frame that is complete or still arriving. This hands its buffer
+    /// to the software and makes the other one active.
+    fn finish_reception(&mut self);
+    fn stop(&mut self);
+    /// The buffer the next completed frame will be read from.
+    fn active_buffer(&self) -> Self::Buffer;
+    fn receive_into(&mut self, buffer: Self::Buffer);
+}
+
+/// Receive during a backoff.
+///
+/// The buffer is chosen after `finish_reception`, which may have switched it.
+/// Chosen before, the DMA wrote the next frame into one buffer while the
+/// software read the other, and the frame was lost without an ACK.
+#[cfg(any(target_arch = "tc32", test))]
+#[inline(always)]
+fn restart_reception(receiver: &mut impl BackoffReceiver) {
+    receiver.finish_reception();
+    receiver.stop();
+    let buffer = receiver.active_buffer();
+    receiver.receive_into(buffer);
+}
+
 /// Whether the shared interrupt vector may service a completed reception.
 ///
 /// The radio's own CPU sources are masked for exactly as long as a synchronous
@@ -1462,6 +1490,63 @@ mod tests {
     fn ack_frame_pending_changes_only_the_pending_bit() {
         assert_eq!(ack_frame_control(false), 0x02);
         assert_eq!(ack_frame_control(true), 0x12);
+    }
+
+    /// Two buffers, a DMA pointer and an active index, as on the chip.
+    #[derive(Default)]
+    struct TwoBuffers {
+        frames: [Option<u8>; 2],
+        active: usize,
+        dma: usize,
+        complete: bool,
+        read: [Option<u8>; 6],
+        reads: usize,
+    }
+
+    impl TwoBuffers {
+        fn arrive(&mut self, frame: u8) {
+            self.frames[self.dma] = Some(frame);
+            self.complete = true;
+        }
+    }
+
+    impl BackoffReceiver for TwoBuffers {
+        type Buffer = usize;
+
+        fn finish_reception(&mut self) {
+            if core::mem::take(&mut self.complete) {
+                let frame = self.frames[self.active].take();
+                self.read[self.reads] = frame;
+                self.reads += 1;
+                self.active ^= 1;
+                self.dma = self.active;
+            }
+        }
+
+        fn stop(&mut self) {
+            self.complete = false;
+        }
+
+        fn active_buffer(&self) -> usize {
+            self.active
+        }
+
+        fn receive_into(&mut self, buffer: usize) {
+            self.dma = buffer;
+        }
+    }
+
+    /// A frame completes as a backoff begins, and another arrives during it.
+    #[test]
+    fn a_backoff_receives_into_the_buffer_the_software_reads() {
+        let mut receiver = TwoBuffers::default();
+        for (at_entry, during_backoff) in [(1, 2), (3, 4), (5, 6)] {
+            receiver.arrive(at_entry);
+            restart_reception(&mut receiver);
+            receiver.arrive(during_backoff);
+            receiver.finish_reception();
+        }
+        assert_eq!(receiver.read, [1, 2, 3, 4, 5, 6].map(Some));
     }
 
     /// A timer interrupt during an ACK wait enters the shared vector with the
@@ -3384,13 +3469,40 @@ mod hw {
         counters
     }
 
+    struct CsmaReceiver;
+
+    impl super::BackoffReceiver for CsmaReceiver {
+        type Buffer = *mut u8;
+
+        #[inline(always)]
+        fn finish_reception(&mut self) {
+            finish_reception();
+        }
+
+        #[inline(always)]
+        fn stop(&mut self) {
+            phy::set_trx_off();
+            set_rx_armed(false);
+            phy::rx_done_clear();
+        }
+
+        #[inline(always)]
+        fn active_buffer(&self) -> *mut u8 {
+            active_rx_ptr()
+        }
+
+        #[inline(always)]
+        fn receive_into(&mut self, buffer: *mut u8) {
+            rearm_rx(buffer);
+        }
+    }
+
     fn perform_csma_ca(csma: CsmaParams) -> bool {
         let mut backoffs = 0u8;
         let mut backoff_exponent = csma.min_be;
 
         loop {
             let slots = next_random() & ((1u32 << backoff_exponent) - 1);
-            let rx_ptr = active_rx_ptr();
 
             #[cfg(feature = "lab-radio-log")]
             lab_radio_log::record(
@@ -3402,13 +3514,7 @@ mod hw {
             // Never turn the transceiver off under a frame being received
             // (see `finish_reception`). Only the CCA below decides whether
             // the channel is busy, as before.
-            finish_reception();
-            phy::set_trx_off();
-            set_rx_armed(false);
-            phy::rx_done_clear();
-            prepare_rx_dma(rx_ptr);
-            phy::set_rx_mode();
-            set_rx_armed(true);
+            super::restart_reception(&mut CsmaReceiver);
             if wait_while_receiving(CCA_RX_SETTLE_TICKS)
                 || (slots != 0 && wait_while_receiving(slots * UNIT_BACKOFF_TICKS))
             {
