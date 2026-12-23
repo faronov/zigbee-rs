@@ -25,6 +25,16 @@ enum IdleRxState {
     Armed,
 }
 
+/// Whether the shared interrupt vector may service a completed reception.
+///
+/// The radio's own CPU sources are masked for exactly as long as a synchronous
+/// operation owns the receiver.
+#[cfg(any(target_arch = "tc32", test))]
+#[inline(always)]
+const fn irq_owns_rx(irq_mask: u32, radio_sources: u32) -> bool {
+    irq_mask & radio_sources != 0
+}
+
 /// State to restore after a bounded RX/TX/CCA operation finishes.
 ///
 /// A sleepy end device keeps the historical bounded-window behavior. A
@@ -1454,6 +1464,19 @@ mod tests {
         assert_eq!(ack_frame_control(true), 0x12);
     }
 
+    /// A timer interrupt during an ACK wait enters the shared vector with the
+    /// radio's own sources masked; the frame must stay with the ACK wait.
+    #[test]
+    fn a_foreign_interrupt_leaves_reception_to_the_synchronous_operation() {
+        use crate::irq::IrqSource;
+        let radio = IrqSource::Dma.mask() | IrqSource::ZbRt.mask();
+        let timer = IrqSource::Timer1.mask();
+        assert!(irq_owns_rx(radio, radio));
+        assert!(irq_owns_rx(radio | timer, radio));
+        assert!(!irq_owns_rx(timer, radio));
+        assert!(!irq_owns_rx(0, radio));
+    }
+
     #[test]
     fn router_restores_rx_after_every_bounded_operation_exit() {
         for _exit in [
@@ -2641,15 +2664,24 @@ mod hw {
 
     /// RF/DMA interrupt entry used by the always-on router application.
     ///
-    /// The handler owns RX completion only while no synchronous radio
-    /// operation has masked the CPU RF sources. It ACKs immediately, rotates
-    /// DMA ownership, queues the frame, and restores continuous RX.
+    /// The handler owns RX completion only while the CPU RF sources are
+    /// enabled. A synchronous radio operation masks them, but the shared vector
+    /// still runs for every other source (a timer, a GPIO), and must then leave
+    /// the received frame to that operation: draining it here would hide the
+    /// ACK a transmission waits for, or preempt a half-finished DMA rotation.
+    ///
+    /// As the owner it ACKs immediately, rotates DMA ownership, queues the
+    /// frame, and restores continuous RX.
     #[inline(never)]
     #[unsafe(link_section = ".ram_code")]
     pub fn handle_irq() {
         #[cfg(feature = "lab-rx-trace")]
         lab_rx_trace::set_in_irq(true);
-        if rx_on_when_idle() {
+        let owns_rx = super::irq_owns_rx(
+            unsafe { crate::mmio::r32(crate::mmio::REG_IRQ_MASK) },
+            CPU_RX_IRQ_MASK,
+        );
+        if owns_rx && rx_on_when_idle() {
             // A second frame can finish while the first ACK and queue copy
             // are in progress. Drain a small fixed burst; if more remains,
             // preserve the pending source and let the CPU vector again.
@@ -2661,7 +2693,7 @@ mod hw {
                 increment_counter(core::ptr::addr_of_mut!(RX_SERVICED_IRQ_COUNT));
             }
         }
-        if !phy::rx_done() {
+        if owns_rx && !phy::rx_done() {
             clear_cpu_rx_irq_sources();
         }
         #[cfg(feature = "lab-rx-trace")]
@@ -2960,8 +2992,9 @@ mod hw {
     /// Queue mutation is limited to this function and [`pop_irq_rx`], and
     /// those two can never run concurrently: every producer path other than
     /// [`handle_irq`] already sits behind [`begin_radio_operation`]'s
-    /// `mask_cpu_rx_irq()`, and the single consumer
-    /// ([`rx_raw_window_until`]) runs entirely inside that same mask.
+    /// `mask_cpu_rx_irq()`, the single consumer ([`rx_raw_window_until`]) runs
+    /// entirely inside that same mask, and [`handle_irq`] stays out while the
+    /// mask is set, whichever interrupt entered the vector.
     /// [`irq_rx_queue_counters`] briefly takes the same mask for a coherent
     /// read-only snapshot. The `compiler_fence`s keep queue stores from being
     /// reordered across the mask/unmask boundary.
