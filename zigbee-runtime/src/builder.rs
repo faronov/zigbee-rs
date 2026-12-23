@@ -187,8 +187,8 @@ fn node_server_mask(device_type: DeviceType) -> u16 {
     )
 }
 
-/// A device could not be built because the requested logical role and the
-/// configured [`DeviceType`] disagree.
+/// A device could not be built, usually because the requested logical role and
+/// the configured [`DeviceType`] disagree.
 ///
 /// This makes an otherwise silent misconfiguration explicit: e.g. asking for an
 /// end-device build ([`build`](DeviceBuilder::build)) while
@@ -208,6 +208,11 @@ pub enum BuildError {
         role: &'static str,
         device_type: DeviceType,
     },
+    /// The application endpoints fill the ZDO endpoint table
+    /// ([`zigbee_zdo::MAX_LOCAL_ENDPOINTS`]), so a Green Power router cannot
+    /// declare endpoint 242.
+    #[cfg(feature = "green-power")]
+    NoGreenPowerEndpointSlot,
 }
 
 /// Whether logical role `R` may run as `device_type`.
@@ -258,6 +263,24 @@ const fn ergonomic_device_type<R: DeviceRole>(
 #[inline(never)]
 fn build_panic() -> ! {
     panic!("build(): device_type conflicts with the build method's role")
+}
+
+/// Declare the Green Power endpoint of a routing device in the ZDO, so
+/// `Active_EP`, `Simple_Desc` and `Match_Desc` answer for it.
+///
+/// Only the ZDO needs it: `green_power` handles the endpoint's frames before
+/// the ZCL dispatcher, so it takes no slot of the runtime's own endpoint table.
+/// An endpoint 242 the application declared itself is kept.
+#[cfg(feature = "green-power")]
+#[inline(never)]
+fn declare_green_power_endpoint<M: MacDriver>(zdo: &mut ZdoLayer<M>) {
+    if zdo.find_endpoint(zigbee_gp::GP_ENDPOINT).is_none()
+        && zdo
+            .register_endpoint(crate::green_power::endpoint_descriptor())
+            .is_err()
+    {
+        panic!("build(): no endpoint slot left for Green Power endpoint 242")
+    }
 }
 
 /// Fluent builder for creating a ZigbeeDevice.
@@ -315,6 +338,16 @@ impl<M: MacDriver> DeviceBuilder<M> {
     /// the caller set explicitly.
     #[inline]
     fn resolve_device_type<R: DeviceRole>(&self) -> Result<DeviceType, BuildError> {
+        #[cfg(feature = "green-power")]
+        if R::CAN_ROUTE
+            && self.endpoints.len() >= zigbee_zdo::MAX_LOCAL_ENDPOINTS
+            && !self
+                .endpoints
+                .iter()
+                .any(|ep| ep.endpoint == zigbee_gp::GP_ENDPOINT)
+        {
+            return Err(BuildError::NoGreenPowerEndpointSlot);
+        }
         match self.device_type {
             Some(dt) if role_accepts::<R>(dt) => Ok(dt),
             Some(dt) => Err(BuildError::RoleRejectsDeviceType {
@@ -613,6 +646,10 @@ let _ = ZigbeeDevice::builder(MockMac::new([0; 8])).build_router();
             };
             let _ = zdo.register_endpoint(desc);
         }
+        #[cfg(feature = "green-power")]
+        if R::CAN_ROUTE {
+            declare_green_power_endpoint(&mut zdo);
+        }
 
         // Set IEEE address from MAC layer — deferred to start() since mlme_get is async.
         // For now, leave as default; it will be updated after join.
@@ -855,6 +892,10 @@ let _ = ZigbeeDevice::builder(MockMac::new([0; 8])).build_router();
                         output_clusters,
                     };
                     let _ = zdo.register_endpoint(desc);
+                }
+                #[cfg(feature = "green-power")]
+                if R::CAN_ROUTE {
+                    declare_green_power_endpoint(zdo);
                 }
 
                 let logical_type = match device_type {

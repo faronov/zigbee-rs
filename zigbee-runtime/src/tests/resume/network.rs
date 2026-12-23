@@ -433,10 +433,24 @@ fn late_rebroadcast_does_not_break_secured_active_ep_or_on_off_responses() {
         assert_eq!(aps.cluster_id, Some(zigbee_zdo::ACTIVE_EP_RSP));
         assert_eq!(aps.src_endpoint, Some(0));
         assert_eq!(aps.dst_endpoint, Some(0));
+        // A Green Power router also lists endpoint 242.
+        let endpoints: &[u8] = if cfg!(feature = "green-power") {
+            &[1, 242]
+        } else {
+            &[1]
+        };
+        let response = &response[consumed..];
         assert_eq!(
-            &response[consumed..],
-            &[0x41, 0x00, OUR_SHORT as u8, (OUR_SHORT >> 8) as u8, 1, 1]
+            response[..5],
+            [
+                0x41,
+                0x00,
+                OUR_SHORT as u8,
+                (OUR_SHORT >> 8) as u8,
+                endpoints.len() as u8
+            ]
         );
+        assert_eq!(&response[5..], endpoints);
     }
     device.mac_mut().clear_tx_history();
 
@@ -506,6 +520,56 @@ fn late_rebroadcast_does_not_break_secured_active_ep_or_on_off_responses() {
         zigbee_zcl::ClusterDirection::ServerToClient
     );
     assert_eq!(zcl.payload.as_slice(), &[0x00, 0x00]);
+}
+
+/// The interview's Simple_Desc_req for endpoint 242: a Green Power router
+/// answers with its proxy or combo role, any other router has no such endpoint.
+#[cfg(feature = "router")]
+#[test]
+fn simple_desc_for_endpoint_242_describes_the_green_power_role() {
+    let mut device = resumed_router();
+    device.mac_mut().clear_tx_history();
+    let request = aps_unicast_payload(
+        0,
+        0,
+        zigbee_zdo::SIMPLE_DESC_REQ,
+        zigbee_zdo::ZDP_PROFILE_ID,
+        0x20,
+        &[0x42, OUR_SHORT as u8, (OUR_SHORT >> 8) as u8, 242],
+    );
+    let frame = nwk_frame(
+        zigbee_nwk::frames::NwkFrameType::Data,
+        ShortAddress(OUR_SHORT),
+        request.as_slice(),
+        1,
+        true,
+    );
+    assert!(block_on(device.process_incoming(&indication(frame), &mut [])).is_none());
+    let response = decrypt_outbound_nwk_payload(&device.mac().tx_history().last().unwrap().payload);
+    let (aps, consumed) = zigbee_aps::frames::ApsHeader::parse(&response).unwrap();
+    assert_eq!(aps.cluster_id, Some(zigbee_zdo::SIMPLE_DESC_RSP));
+
+    // status, length, then endpoint, profile, device, version, clusters.
+    let (status, descriptor): (u8, &[u8]) = if cfg!(feature = "green-power-sink") {
+        let combo = &[242, 0xE0, 0xA1, 0x66, 0x00, 0, 1, 0x21, 0x00, 1, 0x21, 0x00];
+        (0x00, combo)
+    } else if cfg!(feature = "green-power") {
+        (0x00, &[242, 0xE0, 0xA1, 0x61, 0x00, 0, 0, 1, 0x21, 0x00])
+    } else {
+        (0x82, &[])
+    };
+    let response = &response[consumed..];
+    assert_eq!(
+        response[..5],
+        [
+            0x42,
+            status,
+            OUR_SHORT as u8,
+            (OUR_SHORT >> 8) as u8,
+            descriptor.len() as u8
+        ]
+    );
+    assert_eq!(&response[5..], descriptor);
 }
 
 #[cfg(feature = "router")]

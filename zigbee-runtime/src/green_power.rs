@@ -56,6 +56,32 @@ pub const GP_PROXY_TABLE_ENTRIES: usize = 8;
 /// Scheduled GP Notification / Commissioning Notification transmissions.
 pub const GP_TX_QUEUE_DEPTH: usize = 4;
 
+/// Device ID of the Green Power endpoint: GP Proxy Basic, or GP Combo Basic
+/// when the router is also a sink. The experimental `green-power-full-proxy`
+/// still declares the Basic role.
+pub const GP_DEVICE_ID: u16 = if cfg!(feature = "green-power-sink") {
+    0x0066
+} else {
+    0x0061
+};
+
+/// Simple Descriptor of the Green Power endpoint: the GP cluster as client,
+/// and as server too on a combo.
+pub(crate) fn endpoint_descriptor() -> zigbee_zdo::descriptors::SimpleDescriptor {
+    let mut descriptor = zigbee_zdo::descriptors::SimpleDescriptor {
+        endpoint: GP_ENDPOINT,
+        profile_id: GP_PROFILE_ID,
+        device_id: GP_DEVICE_ID,
+        device_version: 0,
+        input_clusters: heapless::Vec::new(),
+        output_clusters: heapless::Vec::new(),
+    };
+    #[cfg(feature = "green-power-sink")]
+    let _ = descriptor.input_clusters.push(GP_CLUSTER_ID);
+    let _ = descriptor.output_clusters.push(GP_CLUSTER_ID);
+    descriptor
+}
+
 /// The router's Green Power proxy.
 pub type GpProxy = Proxy<GP_PROXY_TABLE_ENTRIES, GP_TX_QUEUE_DEPTH>;
 
