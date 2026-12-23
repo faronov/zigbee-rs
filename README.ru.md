@@ -1,5 +1,5 @@
 [English](README.md) | **Русский**
-<!-- source: README.md sha256:fd2e96e4c5b9 -->
+<!-- source: README.md sha256:b46d5d51c303 -->
 
 # zigbee-rs
 
@@ -348,4 +348,6 @@ ESP32 и PHY6222 используют `nightly-2026-08-01`. TLSR8258 испол�
 
 ## Лицензия
 
-Крейты рабочего пространства объявляют лицензию `MIT OR Apache-2.0`.
+На ваш выбор: [Apache License, Version 2.0](LICENSE-APACHE) или
+[лицензия MIT](LICENSE-MIT) (`MIT OR Apache-2.0`). У кода в `vendor/` свои
+файлы лицензий.
