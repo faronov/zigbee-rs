@@ -27,6 +27,12 @@
 //! - leaving exact writes the current counter as batched, so the restore
 //!   floor `counter + stride - 1` covers the frames that follow unwritten.
 //!
+//! Events beyond the budget do not stay batched: once the GPDs of the table
+//! are quiet for [`SETTLE_MS`], their counters are written exactly as the
+//! budget refills ([`ExactBudget::settle_due`]), and a clean stop writes them
+//! all. What a restart can still reject is a press after a power loss during
+//! such a burst or shortly after it. The ceiling on exact writes is the same.
+//!
 //! The persistence layer stores the mode next to each counter; journals
 //! without it restore as batched, which is always safe.
 //!
@@ -40,6 +46,10 @@ pub const DEFAULT_EXACT_COUNTER_BURST: u8 = 16;
 /// Default [`CounterPolicy::exact_refill_ms`]: one exact write per minute
 /// sustained (at most 1,440 a day per table).
 pub const DEFAULT_EXACT_COUNTER_REFILL_MS: u32 = 60_000;
+
+/// Events beyond the budget are written exactly after this long without
+/// another one.
+pub const SETTLE_MS: u32 = 5_000;
 
 /// Whether a GPD command is an *event* (switch, level, scene, door lock,
 /// generic switch, ... below 0xA0) rather than a report, request or
@@ -78,6 +88,7 @@ pub struct ExactBudget {
     tokens: u8,
     refilled_ms: u32,
     started: bool,
+    settle_ms: Option<u32>,
 }
 
 impl Default for ExactBudget {
@@ -93,7 +104,19 @@ impl ExactBudget {
             tokens: 0,
             refilled_ms: 0,
             started: false,
+            settle_ms: None,
         }
+    }
+
+    /// When counters are to be settled ([`settle`]), if any are.
+    pub const fn settle_due(&self) -> Option<u32> {
+        self.settle_ms
+    }
+
+    /// The counters were settled at `now_ms`; `left`: some have to wait for
+    /// the budget.
+    pub fn settled(&mut self, left: bool, policy: &CounterPolicy) {
+        self.settle_ms = left.then(|| self.refilled_ms.wrapping_add(policy.exact_refill_ms.max(1)));
     }
 
     /// Take one exact write at `now_ms`, if the budget allows it.
@@ -129,29 +152,55 @@ impl ExactBudget {
     }
 }
 
-/// Record an accepted protected `counter` of an entry whose last write was
-/// `persisted` in mode `exact`. Returns whether the entry must be written
-/// now; `persisted` and `exact` then describe that write.
-pub fn on_accepted(
-    persisted: &mut u32,
-    exact: &mut bool,
-    counter: u32,
-    event: bool,
-    budget: &mut ExactBudget,
-    policy: &CounterPolicy,
-    now_ms: u32,
-) -> bool {
-    if event && budget.take(now_ms, policy) {
-        *exact = true;
-    } else if *exact {
-        // Leave exact mode with a write, so the batched restore floor covers
-        // the frames that follow unwritten.
-        *exact = false;
-    } else if counter.wrapping_sub(*persisted) < policy.stride.max(1) {
-        return false;
+/// What an entry's last write said about its counter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Persisted {
+    /// The counter written.
+    pub counter: u32,
+    /// Written exactly, else batched.
+    pub exact: bool,
+    /// An event was accepted without an exact write: to be settled.
+    pub unsettled: bool,
+}
+
+impl Persisted {
+    /// Record an accepted protected `counter`. Returns whether the entry must
+    /// be written now; `self` then describes that write.
+    pub fn on_accepted(
+        &mut self,
+        counter: u32,
+        event: bool,
+        budget: &mut ExactBudget,
+        policy: &CounterPolicy,
+        now_ms: u32,
+    ) -> bool {
+        if event && budget.take(now_ms, policy) {
+            self.write_exactly(counter);
+            return true;
+        }
+        if event && policy.exact_burst != 0 {
+            self.unsettled = true;
+            budget.settle_ms = Some(now_ms.wrapping_add(SETTLE_MS));
+        }
+        if self.exact {
+            // Leave exact mode with a write, so the batched restore floor
+            // covers the frames that follow unwritten.
+            self.exact = false;
+        } else if counter.wrapping_sub(self.counter) < policy.stride.max(1) {
+            return false;
+        }
+        self.counter = counter;
+        true
     }
-    *persisted = counter;
-    true
+
+    /// The write that follows stores `counter` exactly.
+    pub fn write_exactly(&mut self, counter: u32) {
+        *self = Self {
+            counter,
+            exact: true,
+            unsettled: false,
+        };
+    }
 }
 
 #[cfg(test)]
@@ -168,8 +217,7 @@ mod tests {
     /// holds (counter, exact).
     struct Entry {
         live: u32,
-        persisted: u32,
-        exact: bool,
+        persisted: Persisted,
         stored: (u32, bool),
     }
 
@@ -177,8 +225,11 @@ mod tests {
         fn new(counter: u32, exact: bool) -> Self {
             Self {
                 live: counter,
-                persisted: counter,
-                exact,
+                persisted: Persisted {
+                    counter,
+                    exact,
+                    unsettled: false,
+                },
                 stored: (counter, exact),
             }
         }
@@ -189,16 +240,11 @@ mod tests {
                 return false;
             }
             self.live = counter;
-            if on_accepted(
-                &mut self.persisted,
-                &mut self.exact,
-                counter,
-                event,
-                budget,
-                &POLICY,
-                now,
-            ) {
-                self.stored = (self.live, self.exact);
+            if self
+                .persisted
+                .on_accepted(counter, event, budget, &POLICY, now)
+            {
+                self.stored = (self.live, self.persisted.exact);
             }
             true
         }
@@ -207,8 +253,11 @@ mod tests {
             let floor = POLICY.restore_floor(self.stored.0, self.stored.1);
             Self {
                 live: floor,
-                persisted: self.stored.0,
-                exact: self.stored.1,
+                persisted: Persisted {
+                    counter: self.stored.0,
+                    exact: self.stored.1,
+                    unsettled: false,
+                },
                 stored: self.stored,
             }
         }
@@ -356,5 +405,29 @@ mod tests {
         assert!(e.rx(150, false, &mut budget, 0));
         assert_eq!(e.stored, (102, false));
         assert_eq!(e.reboot().live, 102 + 63);
+    }
+
+    /// A burst beyond the budget, then silence: the counter is written
+    /// exactly once the budget allows, and a restart loses no press.
+    #[test]
+    fn a_quiet_table_settles_within_the_budget() {
+        let mut budget = ExactBudget::new();
+        let mut e = Entry::new(100, true);
+        for i in 1..=10 {
+            assert!(e.rx(100 + i, true, &mut budget, i));
+        }
+        assert_eq!(e.stored, (105, false), "4 exact writes, then batched");
+        assert_eq!(budget.settle_due(), Some(10 + SETTLE_MS));
+        // Another press keeps it waiting.
+        assert!(e.rx(111, true, &mut budget, 600));
+        assert_eq!(budget.settle_due(), Some(600 + SETTLE_MS));
+        assert!(budget.take(600 + SETTLE_MS, &POLICY));
+        e.persisted.write_exactly(e.live);
+        budget.settled(false, &POLICY);
+        assert_eq!(budget.settle_due(), None);
+        // Reports are never settled.
+        let mut e = Entry::new(0, false);
+        assert!(e.rx(1, false, &mut budget, 9_000));
+        assert_eq!((e.persisted.unsettled, budget.settle_due()), (false, None));
     }
 }

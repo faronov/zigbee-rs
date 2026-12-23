@@ -523,6 +523,13 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             &mut self.pending_reset,
             now_us,
         );
+        // A reset is due shortly: what the stack writes until then is what
+        // it starts with. Changes nothing when it is written already.
+        if matches!(self.pending_reset, Some((0 | 1, _)))
+            && let Some(gp) = port.gp()
+        {
+            gp.settle_counters();
+        }
         self.service_uart_switch(now_us, transport);
         self.flush_deferred();
         if self.host_ready() {

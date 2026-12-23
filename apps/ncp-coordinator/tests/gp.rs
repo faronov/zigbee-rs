@@ -1120,6 +1120,19 @@ fn the_sink_table_resumes_with_the_network_after_a_reboot() {
         assert_eq!(host.response(put).status(), 0);
         // The next step journals the table.
         steps(&mut port, 2);
+        // More presses than are written one by one, then a reset by the
+        // host: it loses none of the next ones.
+        for counter in 78..=107 {
+            let press = gpdf_of(0x0055_0003, SecurityLevel::Encrypted, counter, 0x22, &[]);
+            receive(&mut port, press);
+        }
+        let reset = host.request(&zigbee_zrhp::msg::system::SysReset {
+            mode: 0,
+            confirm: 0,
+        });
+        exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now);
+        assert_eq!(host.response(reset).status(), 0);
+        steps(&mut port, 2);
     }
     assert!(gp_store.writes > 0, "Sink Table journaled");
 
@@ -1158,12 +1171,12 @@ fn the_sink_table_resumes_with_the_network_after_a_reboot() {
         panic!("not R_GP_SINK");
     };
     assert_eq!(row.gpd_id, zigbee_zrhp::records::GpdId::SrcId(0x0055_0003));
-    assert_eq!((row.key, row.frame_counter), (Some(GPD_KEY), 77));
+    assert_eq!((row.key, row.frame_counter), (Some(GPD_KEY), 107));
     // A replay of the last accepted counter stays rejected; the next one
     // is reported.
     receive(
         &mut port,
-        gpdf_of(0x0055_0003, SecurityLevel::Encrypted, 77, 0x22, &[]),
+        gpdf_of(0x0055_0003, SecurityLevel::Encrypted, 107, 0x22, &[]),
     );
     exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now);
     assert!(
@@ -1172,14 +1185,14 @@ fn the_sink_table_resumes_with_the_network_after_a_reboot() {
     );
     receive(
         &mut port,
-        gpdf_of(0x0055_0003, SecurityLevel::Encrypted, 78, 0x22, &[]),
+        gpdf_of(0x0055_0003, SecurityLevel::Encrypted, 108, 0x22, &[]),
     );
     exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now);
     let next = host
         .event(ids::EVT_GP_FRAME)
         .expect("fresh frame after the reboot");
     let next: EvtGpFrame = next.event();
-    assert_eq!((next.frame_counter, next.command_id), (78, 0x22));
+    assert_eq!((next.frame_counter, next.command_id), (108, 0x22));
 }
 
 /// The NCP's newest NWK data frame (not a NWK command such as its

@@ -87,6 +87,8 @@ pub trait GpPort {
     /// Remove a Sink Table entry; GP Pairing (RemoveGPD) only with
     /// `announce`.
     fn remove(&mut self, gpd: &GpdId, announce: bool) -> bool;
+    /// The NCP is about to restart: write the frame counters exactly.
+    fn settle_counters(&mut self);
     /// Next report, sink event or local proxy copy.
     fn take_event(&mut self) -> Option<GpNcpEvent>;
     /// A host GP client command for the local proxy.
@@ -141,6 +143,10 @@ impl<A: TcApp> GpPort for TcPort<A> {
 
     fn remove(&mut self, gpd: &GpdId, announce: bool) -> bool {
         self.app_mut().device_mut().gp_ncp_remove(gpd, announce)
+    }
+
+    fn settle_counters(&mut self) {
+        self.app_mut().device_mut().gp_settle_counters();
     }
 
     fn set_shared_key(&mut self, key_type: KeyType, key: [u8; 16]) {

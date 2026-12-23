@@ -335,6 +335,14 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         self.green_power.proxy.take_dirty()
     }
 
+    /// Before a restart that is known ahead: the next save writes every
+    /// GPD's counter exactly ([`zigbee_gp::counter`]).
+    pub fn gp_settle_counters(&mut self) {
+        self.green_power.proxy.settle_all();
+        #[cfg(feature = "green-power-sink")]
+        self.green_power.sink.settle_all();
+    }
+
     /// Request the Proxy Table be persisted again (a failed write).
     pub(crate) fn gp_mark_dirty(&mut self) {
         self.green_power.proxy.mark_dirty();
