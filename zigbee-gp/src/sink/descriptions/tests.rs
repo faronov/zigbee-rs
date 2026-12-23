@@ -67,6 +67,17 @@ fn direct(
     command: u8,
     payload: &[u8],
 ) -> SinkOutcome {
+    direct_rx(s, level, counter, false, command, payload)
+}
+
+fn direct_rx(
+    s: &mut S,
+    level: SecurityLevel,
+    counter: u32,
+    rx_after_tx: bool,
+    command: u8,
+    payload: &[u8],
+) -> SinkOutcome {
     let mut raw = [0u8; 127];
     let params = GpdfParams {
         frame_type: FrameType::Data,
@@ -74,7 +85,7 @@ fn direct(
         src_id: Some(SRC),
         security_level: level,
         individual_key: level.is_protected(),
-        rx_after_tx: false,
+        rx_after_tx,
         to_gpd: false,
         frame_counter: counter,
     };
@@ -637,4 +648,112 @@ fn the_reply_after_the_last_report_provides_the_key() {
         (s.entries()[0].key, s.entries()[0].key_type),
         (Some(shared), KeyType::GpdGroupKey)
     );
+}
+
+/// A sink that cannot answer by itself hears the last report before a
+/// proxy's copy comes: the collection waits for the copy.
+#[test]
+fn a_last_report_heard_directly_waits_for_a_temp_master() {
+    let mut s = sink();
+    let plain = SecurityLevel::None;
+    direct(&mut s, plain, 1, cmd::COMMISSIONING, &commissioning());
+    events(&mut s);
+    let both = adcf(2, &[&TEMPERATURE, &HUMIDITY]);
+    assert_eq!(
+        direct_rx(&mut s, plain, 2, true, cmd::APPLICATION_DESCRIPTION, &both),
+        SinkOutcome::Dropped(SinkDrop::NoTempMaster)
+    );
+    assert_eq!(s.collecting_application_description(), Some(GPD));
+    assert_eq!(
+        tunnelled(&mut s, 2, true, cmd::APPLICATION_DESCRIPTION, &both),
+        SinkOutcome::CommissioningReplySent
+    );
+    // Reported once.
+    assert_eq!(
+        events(&mut s).as_slice(),
+        &[reports(2, 2, &[&TEMPERATURE, &HUMIDITY])]
+    );
+    assert_eq!(
+        direct(&mut s, SecurityLevel::Encrypted, 11, cmd::SUCCESS, &[]),
+        SinkOutcome::Commissioned
+    );
+    assert_eq!(s.entries()[0].key, Some(KEY));
+}
+
+/// The GPD's frames while its reports are collected count: the pairing
+/// that follows does not go back to the counter it was announced with.
+#[test]
+fn a_press_while_reports_are_collected_keeps_its_counter() {
+    let mut s = sink();
+    let both = adcf(2, &[&TEMPERATURE, &HUMIDITY]);
+    let plain = SecurityLevel::None;
+    direct(&mut s, plain, 1, cmd::COMMISSIONING, &commissioning());
+    direct(&mut s, plain, 2, cmd::APPLICATION_DESCRIPTION, &both);
+    assert_eq!(s.entries().len(), 1);
+    s.enter_commissioning(300, false).unwrap();
+    assert_eq!(
+        direct(&mut s, plain, 3, cmd::COMMISSIONING, &commissioning()),
+        SinkOutcome::CommissioningStep
+    );
+    assert_eq!(
+        direct(&mut s, SecurityLevel::Encrypted, 50, cmd::TOGGLE, &[]),
+        SinkOutcome::PassedThrough
+    );
+    assert_eq!(
+        direct(&mut s, plain, 51, cmd::APPLICATION_DESCRIPTION, &both),
+        SinkOutcome::Commissioned
+    );
+    assert_eq!(s.entries()[0].frame_counter, 50);
+}
+
+#[test]
+fn removing_a_gpd_ends_the_collection_of_its_reports() {
+    let mut s = sink();
+    let both = adcf(2, &[&TEMPERATURE, &HUMIDITY]);
+    let plain = SecurityLevel::None;
+    direct(&mut s, plain, 1, cmd::COMMISSIONING, &commissioning());
+    direct(&mut s, plain, 2, cmd::APPLICATION_DESCRIPTION, &both);
+    s.enter_commissioning(300, false).unwrap();
+    direct(&mut s, plain, 3, cmd::COMMISSIONING, &commissioning());
+    assert!(s.remove(&GPD));
+    assert_eq!(s.collecting_application_description(), None);
+    assert_eq!(
+        direct(&mut s, plain, 4, cmd::APPLICATION_DESCRIPTION, &both),
+        SinkOutcome::Dropped(SinkDrop::NoEntry)
+    );
+    assert!(s.entries().is_empty());
+}
+
+/// The same for a GPD that is paired already: the key of the reply
+/// replaces its own only with its Success, never without a reply.
+#[cfg(feature = "key-provisioning")]
+#[test]
+fn a_paired_gpd_gets_its_key_after_the_last_report() {
+    let shared = [0x3C; 16];
+    let both = adcf(2, &[&TEMPERATURE, &HUMIDITY]);
+    for answered in [true, false] {
+        let mut s = sink();
+        tunnelled(&mut s, 1, false, cmd::COMMISSIONING, &commissioning());
+        tunnelled(&mut s, 2, false, cmd::APPLICATION_DESCRIPTION, &both);
+        assert_eq!(s.entries()[0].key, Some(KEY));
+        s.enter_commissioning(300, false).unwrap();
+        s.set_shared_key(KeyType::GpdGroupKey, shared);
+        let mut p = CommissioningPayload::decode(&commissioning()).unwrap();
+        p.security_key_request = true;
+        let mut b = [0u8; 64];
+        let n = p.encode(&mut b).unwrap();
+        assert_eq!(
+            tunnelled(&mut s, 3, false, cmd::COMMISSIONING, &b[..n]),
+            SinkOutcome::CommissioningStep
+        );
+        assert_eq!(
+            tunnelled(&mut s, 4, answered, cmd::APPLICATION_DESCRIPTION, &both),
+            if answered {
+                SinkOutcome::CommissioningReplySent
+            } else {
+                SinkOutcome::Dropped(SinkDrop::SecurityMismatch)
+            }
+        );
+        assert_eq!(s.entries()[0].key, Some(KEY));
+    }
 }

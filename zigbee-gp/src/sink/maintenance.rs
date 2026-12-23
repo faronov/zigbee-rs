@@ -14,10 +14,11 @@
 //! answers tunnelled requests at any time; proxies forward them only in
 //! commissioning mode), and the same answer for the same TempMaster is not
 //! repeated within [`REPEAT_SUPPRESSION_MS`] (a GPD sends several Channel
-//! Requests per channel; one queued GP Response serves them all).
+//! Requests per channel; one queued GP Response serves them all). The
+//! TempMaster is elected as for a Commissioning Reply (`temp_master`).
 
+use super::temp_master::{Candidate, TempMaster};
 use super::{Out, Sink, SinkDrop, SinkOutcome};
-use crate::cluster::ProxyInfo;
 use crate::frame::{FrameType, Gpdf};
 use crate::types::{GpdId, SecurityLevel, cmd};
 
@@ -27,6 +28,27 @@ pub const REPEAT_SUPPRESSION_MS: u32 = 1_000;
 
 /// Channel Configuration payload: operational channel - 11, Basic bit.
 const BASIC: u8 = 0x10;
+
+/// The answer to the GPD that asks for a channel (GPDs that ask have no ID
+/// yet: one at a time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChannelAnswer {
+    pub temp_master: TempMaster,
+    /// GPD receive channel - 11.
+    tx_channel: u8,
+    /// Last answer queued: (channel byte, ms).
+    last: Option<(u8, u32)>,
+}
+
+impl ChannelAnswer {
+    pub const fn new() -> Self {
+        Self {
+            temp_master: TempMaster::new(),
+            tx_channel: 0,
+            last: None,
+        }
+    }
+}
 
 impl<const N: usize, const Q: usize> Sink<N, Q> {
     /// A Maintenance GPDF without a GPD ID heard directly (combo device).
@@ -49,8 +71,16 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         }
         // This combo's own proxy is the TempMaster; it needs timed
         // transmission (`set_direct_bidirectional`).
-        let temp_master = self.direct_bidirectional.then_some(self.own_nwk);
-        self.channel_request(temp_master, payload, now_ms)
+        let temp_master = self
+            .direct_bidirectional
+            .then(|| Candidate::own(self.own_nwk));
+        let counter = u32::from(frame.mac_seq);
+        let outcome = self.channel_request(temp_master, counter, payload, now_ms);
+        if outcome == SinkOutcome::Dropped(SinkDrop::NoTempMaster) {
+            // A proxy's copy of this GPDF may name a TempMaster.
+            self.dup.forget(&GpdId::SrcId(0));
+        }
+        outcome
     }
 
     /// A Channel Request tunnelled in a GP Notification or GP
@@ -59,7 +89,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         &mut self,
         gpd: &GpdId,
         rx_after_tx: bool,
-        proxy_info: ProxyInfo,
+        temp_master: Option<Candidate>,
         payload: Option<&[u8]>,
         counter: u32,
         now_ms: u32,
@@ -72,25 +102,23 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         let Some(payload) = payload else {
             return SinkOutcome::Dropped(SinkDrop::Invalid);
         };
-        let temp_master = match proxy_info {
-            ProxyInfo::Link { gpp_short, .. } | ProxyInfo::Distance { gpp_short, .. }
-                if rx_after_tx =>
-            {
-                Some(gpp_short)
-            }
-            _ => None,
-        };
+        let temp_master = temp_master.filter(|_| rx_after_tx);
         if self.dup.check_and_record(gpd, counter, now_ms) {
+            if let Some(c) = temp_master {
+                self.channel_answer.temp_master.consider(counter, c);
+            }
             return SinkOutcome::Dropped(SinkDrop::Duplicate);
         }
-        self.channel_request(temp_master, payload, now_ms)
+        self.channel_request(temp_master, counter, payload, now_ms)
     }
 
-    /// Queue the Channel Configuration for `temp_master` (gecko_sdk
-    /// `handleChannelRequest`).
+    /// Answer with a Channel Configuration (gecko_sdk
+    /// `handleChannelRequest`) through the TempMaster elected among
+    /// `temp_master` and the other forwarders.
     fn channel_request(
         &mut self,
-        temp_master: Option<u16>,
+        temp_master: Option<Candidate>,
+        counter: u32,
         payload: &[u8],
         now_ms: u32,
     ) -> SinkOutcome {
@@ -108,23 +136,34 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         }
         // The GPD listens next on the channel of the low nibble.
         let tx_channel = request & 0x0F;
-        if let Some((tm, ch, at)) = self.last_channel_configuration
-            && tm == temp_master
-            && ch == tx_channel
-            && now_ms.wrapping_sub(at) < REPEAT_SUPPRESSION_MS
+        let answer = &mut self.channel_answer;
+        if answer.temp_master.deadline().is_some()
+            || answer.last.is_some_and(|(ch, at)| {
+                ch == tx_channel && now_ms.wrapping_sub(at) < REPEAT_SUPPRESSION_MS
+            })
         {
             return SinkOutcome::ChannelConfigurationSent;
         }
-        let config = (self.operational_channel - 11) | BASIC;
-        if !self.queue(Out::ChannelConfiguration {
+        answer.tx_channel = tx_channel;
+        answer.temp_master.request(counter, temp_master, now_ms);
+        SinkOutcome::ChannelConfigurationSent
+    }
+
+    /// Queue the Channel Configuration once its TempMaster is elected.
+    pub(super) fn send_channel_configuration(&mut self, now_ms: u32) {
+        if self.tx.is_full() {
+            return;
+        }
+        let Some(temp_master) = self.channel_answer.temp_master.elected(now_ms) else {
+            return;
+        };
+        let tx_channel = self.channel_answer.tx_channel;
+        self.channel_answer.last = Some((tx_channel, now_ms));
+        self.queue(Out::ChannelConfiguration {
             temp_master,
             tx_channel,
-            config,
-        }) {
-            return SinkOutcome::Dropped(SinkDrop::QueueFull);
-        }
-        self.last_channel_configuration = Some((temp_master, tx_channel, now_ms));
-        SinkOutcome::ChannelConfigurationSent
+            config: self.operational_channel.wrapping_sub(11) | BASIC,
+        });
     }
 }
 

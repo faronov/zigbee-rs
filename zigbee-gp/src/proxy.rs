@@ -1920,6 +1920,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             _ => return Err(Error::Unsupported),
         }
         let new_entry = before.is_none();
+        let old_counter = before.as_ref().map(|b| b.frame_counter);
         if before.is_none_or(|b| !e.same_except_counter(&b))
             || e.frame_counter.wrapping_sub(e.persisted_counter) >= stride
         {
@@ -1929,6 +1930,12 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             if new_entry && self.config.exact_counter_burst != 0 {
                 e.counter_exact = true;
             }
+            self.dirty = true;
+        } else if e.counter_exact && old_counter != Some(e.frame_counter) {
+            // An exact counter is written with every change: this one is no
+            // event, so it leaves the exact mode.
+            e.persisted_counter = e.frame_counter;
+            e.counter_exact = false;
             self.dirty = true;
         }
         Ok(())
@@ -1951,7 +1958,8 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
     /// Its queued GPDF is the combo's own commissioning reply to a GPD it
     /// heard directly; a concurrent commissioning by another sink (zigpy
     /// answers every Commissioning Notification and appoints the TempMaster
-    /// it prefers) must not cancel or replace it. Seen on hardware
+    /// it prefers) must not cancel or replace it; the own sink appointing
+    /// another proxy does. Seen on hardware
     /// 2026-11-17: zigpy appointed a proxy that could not transmit, which
     /// cancelled the combo's queued reply for every attempt of the GPD.
     fn on_response(&mut self, r: &Response<'_>, _now_ms: u32) -> Result<()> {
@@ -1964,11 +1972,12 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         #[cfg(feature = "proxy-bidirectional")]
         {
             #[cfg(feature = "sink")]
-            if self
-                .bidi
-                .tx_queue
-                .iter()
-                .any(|e| e.local && e.gpd_id.matches(&r.gpd_id))
+            if !self.response_from_own_sink
+                && self
+                    .bidi
+                    .tx_queue
+                    .iter()
+                    .any(|e| e.local && e.gpd_id.matches(&r.gpd_id))
             {
                 return Ok(());
             }
@@ -1986,6 +1995,21 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             self.table[i].first_to_forward = false;
         }
         Ok(())
+    }
+
+    /// Drop the replies of this node's own sink whose commissioning is no
+    /// longer in progress (`pending`: [`Sink::is_pending`]): the GPD was
+    /// removed, or the commissioning window closed. Returns whether one was
+    /// queued; the radio may still have it armed.
+    ///
+    /// [`Sink::is_pending`]: crate::sink::Sink::is_pending
+    #[cfg(all(feature = "proxy-bidirectional", feature = "sink"))]
+    pub fn retain_own_replies(&mut self, pending: impl Fn(&GpdId) -> bool) -> bool {
+        let q = &mut self.bidi.tx_queue;
+        let before = q.len();
+        // A Channel Configuration (SrcID 0) belongs to no GPD yet.
+        q.retain(|e| !e.local || e.gpd_id == GpdId::SrcId(0) || pending(&e.gpd_id));
+        q.len() != before
     }
 
     #[cfg(feature = "proxy-bidirectional")]
@@ -3371,6 +3395,25 @@ mod tests {
         pair(&mut p, &b[..n]);
         let p3 = reboot(p.config, &journal(&p));
         assert_eq!(p3.entries()[0].frame_counter, 7);
+    }
+
+    #[test]
+    fn a_counter_a_pairing_raises_survives_a_reboot() {
+        // An exact counter, as after a press.
+        let mut p = paired_proxy(10);
+        assert!(p.entries()[0].counter_exact());
+        pair(&mut p, &zha_pairing(40));
+        assert!(p.take_dirty());
+        let mut r = reboot(p.config, &journal(&p));
+        for fc in [30, 40] {
+            assert_eq!(
+                gpdf(&mut r, fc, 1_000),
+                GpdfOutcome::Dropped(DropReason::Stale)
+            );
+        }
+        // From here on the stride counts.
+        pair(&mut p, &zha_pairing(41));
+        assert!(!p.take_dirty());
     }
 
     #[test]

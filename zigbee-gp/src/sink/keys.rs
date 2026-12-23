@@ -174,16 +174,26 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         self.keys.oob.len() != before
     }
 
+    /// `gpd` is paired with `key`: an out-of-band key has served, unless
+    /// the GPD announced (`announced`) another one itself.
+    pub(super) fn used_key(&mut self, gpd: &GpdId, key: Option<AesKey>, announced: bool) {
+        self.keys
+            .oob
+            .retain(|(g, k)| !g.matches(gpd) || announced && Some(*k) != key);
+    }
+
     /// The link key protecting GPD keys (gpLinkKey).
     pub(super) fn gp_link_key(&self) -> &AesKey {
         &self.keys.link_key
     }
 
-    /// A key for a protected GPD that sent none: its out-of-band key (used
-    /// once), else its Sink Table entry's key of the same kind.
-    pub(super) fn stored_key(&mut self, gpd: &GpdId, key_type: KeyType) -> Option<AesKey> {
-        if let Some(i) = self.keys.oob.iter().position(|(g, _)| g.matches(gpd)) {
-            return Some(self.keys.oob.swap_remove(i).1);
+    /// A key for a protected GPD that sent none: its out-of-band key, which
+    /// stays until the pairing completes ([`Self::used_key`]) because the
+    /// GPD repeats its Commissioning, else its Sink Table entry's key of the
+    /// same kind.
+    pub(super) fn stored_key(&self, gpd: &GpdId, key_type: KeyType) -> Option<AesKey> {
+        if let Some((_, key)) = self.keys.oob.iter().find(|(g, _)| g.matches(gpd)) {
+            return Some(*key);
         }
         self.table
             .iter()

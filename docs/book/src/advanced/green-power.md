@@ -428,8 +428,10 @@ accepted frame, frequent ones (sensors) stay batched.
 - Checkpointed lazily: when it has advanced by `counter_persist_stride`
   (`N`, default 64) since the last written value, or with any other table
   change. GPDFs and GP Pairings share the stride.
-- A GP Pairing that changes nothing but the counter, and does not complete
-  the stride, is not written. A counter decrease (a re-commissioned GPD) is
+- A GP Pairing or a repeated commissioning that changes nothing but the
+  counter, and does not complete the stride, is not written; if the counter
+  was exact, the first one is, and leaves the exact mode. A counter
+  decrease (a GP Pairing of another sink, or a GPD that got a new key) is
   always written, so the stored value never exceeds the live one.
 - Skip-ahead on restore: every counter accepted since the last write is
   below `stored + N`, so `Proxy::restore` sets a protected entry's counter
@@ -764,8 +766,49 @@ built-in GPD → ZCL map. `zigbee-runtime` (`green-power-sink`) owns a
 - Protected GPDs must send their key (TC-LK wrapped or clear): this sink
   provisions none. Security level, key type and frame counter are checked
   for direct GPDFs and for Notifications (gecko_sdk
-  `emberAfGreenPowerClusterGpNotificationCallback`); unprotected entries
-  rely on the 2 s duplicate filter, as gecko_sdk and zigpy do.
+  `emberAfGreenPowerClusterGpNotificationCallback`).
+- **Unprotected entries have a longer duplicate memory**
+  (`dup::RecentFrames`) besides the 2 s filter of gecko_sdk and zigpy: a
+  proxy may forward a frame again minutes later
+  (Koenkk/zigbee2mqtt#33661). A frame is a copy if its MAC sequence number
+  and its content equal those of one of the last 16 frames (4 if the GPD
+  did not announce incremental sequence numbers), until the GPD sent
+  nothing new for 10 minutes. The command and up to three bytes of payload
+  are compared as they are; a longer payload by its length and a 24-bit
+  digest. This is no replay protection, and three
+  things cannot be told apart: a new, identical frame with a number that
+  is still remembered is dropped (a GPD that restarts its numbers, or in
+  about 1 of 64 presses one that picks them at random); a copy that comes
+  after the original was displaced, after the silence or after a restart is
+  accepted; so is a forged frame.
+- **A Commissioning GPDF for a protected GPD that is already paired** is
+  not authenticated, so it is held against the pairing. It is refused with
+  `Stale` if it would lower the frame counter,
+  and with `SecurityMismatch` if it brings another key, a lower security
+  level or no security (`SinkEvent::CommissioningFailed`; not for a counter
+  less than 64 behind). A key that the user entered out of band is
+  accepted, and one that the sink hands out counts once the GPD has proved
+  it with its Success. A GPD that was reset to a new key or an older
+  counter must be **removed from the sink first**. A command that names no
+  outgoing counter leaves the known one as it is: its MAC sequence number
+  says nothing about it. All this is checked again when the commissioning
+  completes (after the Success or the last Application Description), since
+  the GPD may have been in use meanwhile; until then its frames under the
+  present key are ordinary traffic and complete nothing. Removing the GPD
+  ends its commissioning in progress.
+- **TempMaster election** (`sink::temp_master`, A.3.6.2.3): the sink
+  collects the forwarders of a GPDF for Dmax (100 ms) and appoints itself,
+  else a proxy with the bidirectional capability bit, else the best
+  GPP-GPD link, else the lowest address. This node, or a capable proxy with
+  an Excellent link, is appointed at once. The capability bit is a
+  preference only, because Silicon Labs' Basic Proxy clears it and still
+  delivers the reply (§6.9). A GPD that keeps asking after its next frame
+  was not reached: the next reply goes through another proxy. Appointing
+  another node also withdraws the reply still queued in this one; another
+  sink's GP Response does not. So do removing the GPD and the end of the
+  commissioning window, also from the radio that holds the reply armed.
+- Bytes after the last field a Commissioning command announces are ignored:
+  batteryless switches in the field send them.
 - GP Notification Response is sent to unicast GP Notifications: for full
   unicast pairings with FirstToForward for the proxy whose copy arrived
   first, and with NoPairing for a GPD without a pairing. gecko_sdk's sink
@@ -1048,13 +1091,13 @@ commissions on that channel.
   TX); without it the request is dropped with `NoTempMaster`.
 - **Through proxies:** a Channel Request tunnelled in a GP Commissioning
   Notification (or GP Notification) must come from SrcID 0 with rxAfterTx
-  set; the TempMaster is the forwarding proxy (its `ProxyInfo` short
-  address), as gecko_sdk `handleChannelRequest` does. Any other GPD ID is
-  `Invalid`, a missing receive window is `NoTempMaster`.
+  set; the TempMaster is elected among the forwarding proxies (their
+  `ProxyInfo` short addresses) as for a Commissioning Reply (§3.7). Any
+  other GPD ID is `Invalid`, a missing receive window is `NoTempMaster`.
 - **Policy:** only in sink commissioning mode (gecko_sdk answers tunnelled
   requests at any time; proxies forward them only in commissioning mode).
   A GPD repeats its request several times per channel: the same answer for
-  the same TempMaster and channel is not queued again within 1 s
+  the same channel is not queued again within 1 s
   (`REPEAT_SUPPRESSION_MS`).
 - **Delivery off the operational channel:** the TempMaster must switch to
   the GPD's receive channel (`proxy-full`, A.3.9.1 step 8). The combo light
@@ -1128,7 +1171,8 @@ module `keys`, following gecko_sdk `sendCommissioningReply`,
   uses ZigBeeAlliance09).
 - **Out-of-band keys.** `Sink::provision_oob_key` holds up to 4 keys of
   GPDs whose key is known out of band (label, QR code); a protected GPD
-  that commissions without sending a key uses it once. A GPD that
+  that commissions without sending a key uses it, and it stays until the
+  pairing completes, however often the GPD repeats its request. A GPD that
   re-commissions without a key keeps its Sink Table entry's key. On the
   NCP the host imports such a GPD directly with `GP_SINK_TABLE_PUT`.
 - Vectors: the GP spec vectors of gecko_sdk

@@ -137,7 +137,10 @@ fn a_direct_channel_request_gets_the_operational_channel_through_the_own_proxy()
         direct(&mut s, 5, 11, 1_300),
         SinkOutcome::ChannelConfigurationSent
     );
-    assert_eq!(responses(&mut s, 1_300)[..], [answer(OWN, 11, 0x14)]);
+    // The GPD was not served twice, so the proxies get their chance to
+    // forward this request before the own proxy is used again.
+    assert!(responses(&mut s, 1_300).is_empty());
+    assert_eq!(responses(&mut s, 1_400)[..], [answer(OWN, 11, 0x14)]);
 }
 
 #[test]

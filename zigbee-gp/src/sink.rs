@@ -54,12 +54,12 @@ use zigbee_crypto::{AesKey, ForwardAesProvider};
 
 use crate::cluster::{
     CommissioningNotification, GP_CLUSTER_REVISION, Notification, NotificationResponse, Pairing,
-    PairingSink, ProxyCommissioningMode, ProxyInfo, Response, attr, client_cmd, exit_mode,
-    functionality, server_cmd, status,
+    PairingSink, ProxyCommissioningMode, Response, attr, client_cmd, exit_mode, functionality,
+    server_cmd, status,
 };
 use crate::codec::{Reader, Writer};
 use crate::commissioning::{CommissioningPayload, CommissioningReply};
-use crate::dup::DuplicateFilter;
+use crate::dup::{DuplicateFilter, RecentFrames};
 use crate::frame::{FrameType, Gpdf, GpdfHeader, GpdfParams, MIC_LEN, write_header};
 use crate::proxy::{
     BROADCAST_RX_ON_WHEN_IDLE, DestAddr, GpTx, GroupChange, MAX_GP_COMMAND_LEN, MAX_SINK_GROUPS,
@@ -298,6 +298,8 @@ pub struct SinkEntry {
     persisted_counter: u32,
     /// The last write stored the counter exactly ([`crate::counter`]).
     counter_exact: bool,
+    /// Last frames of an unprotected GPD (volatile).
+    recent: RecentFrames,
 }
 
 impl SinkEntry {
@@ -321,6 +323,7 @@ impl SinkEntry {
             paired_endpoints: crate::translation_table::PairedEndpoints::Default,
             persisted_counter: 0,
             counter_exact: false,
+            recent: RecentFrames::new(),
         }
     }
 
@@ -335,6 +338,54 @@ impl SinkEntry {
     pub fn with_counter_exact(mut self, exact: bool) -> Self {
         self.counter_exact = exact;
         self
+    }
+
+    /// What a Commissioning command may change of this paired GPD: the
+    /// frame counter to start from, or why it is refused and whether the
+    /// application is told.
+    ///
+    /// The command itself is not authenticated: anyone may repeat an old
+    /// one, or make one up, while the commissioning window is open. So for a
+    /// protected GPD it lowers neither the frame counter nor the level, and
+    /// only a key vouched for otherwise (`key_vouched`) replaces the known
+    /// one. A GPD that lost its key or counter is removed first, which is
+    /// the user's decision.
+    ///
+    /// `security`: level and key it would have. `counter`: what is known of
+    /// the counter it would start from.
+    fn recommission(
+        &self,
+        security: Option<(SecurityLevel, AesKey)>,
+        key_vouched: bool,
+        counter: StartCounter,
+    ) -> core::result::Result<u32, (SinkDrop, bool)> {
+        if !self.security_level.is_protected() {
+            return Ok(counter.value());
+        }
+        let Some((_, key)) = security.filter(|(l, _)| *l as u8 >= self.security_level as u8) else {
+            return Err((SinkDrop::SecurityMismatch, true));
+        };
+        if self.key != Some(key) {
+            return if key_vouched {
+                Ok(counter.value())
+            } else {
+                Err((SinkDrop::SecurityMismatch, true))
+            };
+        }
+        let counter = match counter {
+            StartCounter::Announced(c) => c,
+            StartCounter::Seen(c) => return Ok(c.max(self.frame_counter)),
+            StartCounter::MacSequence(_) => return Ok(self.frame_counter),
+        };
+        match self.frame_counter.checked_sub(counter) {
+            None | Some(0) => Ok(counter),
+            // Slightly behind: copies of one commissioning out of order, or
+            // the restore's skip-ahead. Not worth an alarm.
+            Some(behind) => Err((
+                SinkDrop::Stale,
+                behind >= DEFAULT_SINK_COUNTER_PERSIST_STRIDE,
+            )),
+        }
     }
 
     /// NWK alias of the GPD.
@@ -643,13 +694,17 @@ pub enum SinkDrop {
     NotCommissioning,
     /// No Sink Table entry for the GPD.
     NoEntry,
-    /// Security level or key type differ from the Sink Table entry.
+    /// Security level or key type differ from the Sink Table entry, or a
+    /// Commissioning command would replace a paired GPD's key or lower its
+    /// security level (the GPD must be removed first).
     SecurityMismatch,
     /// MIC verification or key unwrapping failed, or no key is known.
     AuthFailed,
-    /// Frame counter not above the last accepted one.
+    /// Frame counter not above the last accepted one, or a Commissioning
+    /// command announcing a counter below it.
     Stale,
-    /// Duplicate within gpDuplicateTimeout.
+    /// Duplicate within gpDuplicateTimeout, or a late copy of one of the
+    /// last frames of an unprotected GPD ([`RecentFrames`]).
     Duplicate,
     /// Commissioning refused by gpsSecurityLevel.
     SecurityPolicy,
@@ -878,11 +933,63 @@ struct ReplyParams {
     /// Key handed to the GPD and whether it is protected with gpLinkKey.
     #[cfg(feature = "key-provisioning")]
     provided: Option<(AesKey, bool)>,
+    /// See [`SinkEntry::recommission`]. A key of the reply is vouched for by
+    /// the GPD's Success only.
+    key_vouched: bool,
+}
+
+impl ReplyParams {
+    /// `key_vouched` when the commissioning ends without a reply.
+    fn vouched_without_reply(&self) -> bool {
+        #[cfg(feature = "key-provisioning")]
+        let provided = self.provided.is_some();
+        #[cfg(not(feature = "key-provisioning"))]
+        let provided = false;
+        self.key_vouched && !provided
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pending {
     entry: SinkEntry,
+    /// The key may replace the one known when the commissioning completes.
+    key_vouched: bool,
+    /// The Commissioning Reply, sent once its TempMaster is elected.
+    reply: [u8; MAX_REPLY_LEN],
+    reply_len: u8,
+    temp_master: TempMaster,
+}
+
+impl Pending {
+    fn new(entry: SinkEntry, key_vouched: bool) -> Self {
+        Self {
+            entry,
+            key_vouched,
+            reply: [0; MAX_REPLY_LEN],
+            reply_len: 0,
+            temp_master: TempMaster::new(),
+        }
+    }
+}
+
+/// The frame counter a commissioning would start from.
+#[derive(Debug, Clone, Copy)]
+enum StartCounter {
+    /// The GPD named its outgoing counter in a Commissioning command, which
+    /// is not authenticated.
+    Announced(u32),
+    /// The counter of an authenticated frame.
+    Seen(u32),
+    /// Only the MAC sequence number is known: nothing about the counter.
+    MacSequence(u32),
+}
+
+impl StartCounter {
+    fn value(self) -> u32 {
+        match self {
+            Self::Announced(c) | Self::Seen(c) | Self::MacSequence(c) => c,
+        }
+    }
 }
 
 /// Where a GPD command came from: this node, a GP Notification or a GP Commissioning Notification.
@@ -898,9 +1005,12 @@ struct Received<'a> {
     gpd: GpdId,
     level: SecurityLevel,
     key_type: Option<KeyType>,
+    /// The key this sink authenticated the frame with; `None` for an
+    /// unprotected one and for one a proxy authenticated.
+    key: Option<AesKey>,
     counter: u32,
     rx_after_tx: bool,
-    temp_master: Option<u16>,
+    temp_master: Option<Candidate>,
     command_id: u8,
     payload: &'a [u8],
     source: Source,
@@ -935,9 +1045,8 @@ pub struct Sink<const N: usize, const Q: usize> {
     stats: SinkStats,
     #[cfg(feature = "translation-table")]
     translations: configuration::SinkTranslationTable,
-    /// Last Channel Configuration queued: (TempMaster, channel byte, ms).
     #[cfg(feature = "channel-request")]
-    last_channel_configuration: Option<(u16, u8, u32)>,
+    channel_answer: maintenance::ChannelAnswer,
     /// This node is the network's Trust Center (`involve-tc`).
     #[cfg(feature = "involve-tc")]
     trust_center: bool,
@@ -975,7 +1084,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             #[cfg(feature = "translation-table")]
             translations: configuration::SinkTranslationTable::new(),
             #[cfg(feature = "channel-request")]
-            last_channel_configuration: None,
+            channel_answer: maintenance::ChannelAnswer::new(),
             #[cfg(feature = "involve-tc")]
             trust_center: false,
             #[cfg(feature = "key-provisioning")]
@@ -1108,9 +1217,38 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         !self.tx.is_empty()
     }
 
-    /// Next timer deadline (commissioning window), if any.
+    /// Next timer deadline (commissioning window, TempMaster election), if
+    /// any.
     pub fn next_deadline(&self) -> Option<u32> {
-        self.description_deadline(self.commissioning.and_then(|c| c.deadline_ms))
+        let elections = self.pending.iter().filter_map(|p| p.temp_master.deadline());
+        #[cfg(feature = "channel-request")]
+        let elections = elections.chain(self.channel_answer.temp_master.deadline());
+        elections
+            .chain(self.description_deadline(self.commissioning.and_then(|c| c.deadline_ms)))
+            .reduce(|a, b| if due(b, a) { a } else { b })
+    }
+
+    /// Queue the GP Responses whose TempMaster election ended.
+    fn send_elected(&mut self, now_ms: u32) {
+        for i in 0..self.pending.len() {
+            if self.tx.is_full() {
+                return;
+            }
+            let p = &mut self.pending[i];
+            let Some(temp_master) = p.temp_master.elected(now_ms) else {
+                continue;
+            };
+            let out = Out::Response {
+                gpd_id: p.entry.gpd_id,
+                temp_master,
+                tx_channel: self.operational_channel.wrapping_sub(11),
+                reply: p.reply,
+                reply_len: p.reply_len,
+            };
+            self.queue(out);
+        }
+        #[cfg(feature = "channel-request")]
+        self.send_channel_configuration(now_ms);
     }
 
     /// Process timers and return the next network frame, if any. Call
@@ -1121,6 +1259,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         {
             self.leave_commissioning(SinkCommissioningExit::Timeout);
         }
+        self.send_elected(now_ms);
         while let Some(out) = self.tx.pop_front() {
             if let Some(tx) = self.encode(&out) {
                 return Some(tx);
@@ -1215,6 +1354,8 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
                 reply,
                 reply_len,
             } => {
+                // Its commissioning may have ended since.
+                self.pending_index(&gpd_id)?;
                 let r = Response {
                     gpd_id,
                     transmit_on_endpoint_match: false,
@@ -1403,6 +1544,10 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             return;
         };
         self.pending.clear();
+        #[cfg(feature = "channel-request")]
+        {
+            self.channel_answer = maintenance::ChannelAnswer::new();
+        }
         // Proxies time out on their own when they were given the window.
         if c.involve_proxies && !(reason == SinkCommissioningExit::Timeout && c.proxies_have_window)
         {
@@ -1555,20 +1700,36 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         self.config.security_level & security_level_attr::INVOLVE_TC != 0 && !trust_center
     }
 
-    /// Key for a protected GPDF of `gpd`: the Sink Table entry's or a
-    /// pending commissioning's, when level and key kind match.
-    fn key_for(&self, gpd: &GpdId, level: SecurityLevel, individual: bool) -> Option<AesKey> {
+    /// Keys for a protected GPDF of `gpd`: the Sink Table entry's and a
+    /// pending commissioning's, when level and key kind match. A GPD that
+    /// gets a new key uses either until its commissioning completes.
+    fn keys_for(&self, gpd: &GpdId, level: SecurityLevel, individual: bool) -> [Option<AesKey>; 2] {
         let matching = |e: &SinkEntry| {
             (e.security_level == level && e.key_type.is_individual() == individual)
                 .then_some(e.key)
                 .flatten()
         };
-        self.find(gpd)
-            .and_then(|i| matching(&self.table[i]))
-            .or_else(|| {
-                self.pending_index(gpd)
-                    .and_then(|i| matching(&self.pending[i].entry))
-            })
+        let paired = self.find(gpd).and_then(|i| matching(&self.table[i]));
+        let pending = self
+            .pending_index(gpd)
+            .and_then(|i| matching(&self.pending[i].entry));
+        [paired, pending.filter(|_| pending != paired)]
+    }
+
+    /// Whether `rx` was protected with the paired GPD's present key although
+    /// the pending commissioning `i` replaces it: ordinary traffic, no proof
+    /// that the GPD has the new key.
+    fn uses_replaced_key(&self, i: usize, rx: &Received<'_>) -> bool {
+        let new = &self.pending[i].entry;
+        rx.level.is_protected()
+            && match rx.key {
+                Some(key) => new.key != Some(key),
+                // A proxy authenticated it with the key it knows.
+                None => self.find(&rx.gpd).is_some_and(|i| {
+                    let paired = &self.table[i];
+                    paired.key != new.key && rx.key_type == Some(paired.key_type)
+                }),
+            }
     }
 
     /// Process a GPDF this node received directly (combo device). The GPDF
@@ -1596,14 +1757,21 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             return SinkOutcome::Dropped(Invalid);
         }
         let protected = h.security_level.is_protected();
+        let mut opened_with = None;
         let clear = if protected {
-            let Some(key) = self.key_for(&gpd, h.security_level, h.individual_key) else {
+            let opened = self
+                .keys_for(&gpd, h.security_level, h.individual_key)
+                .into_iter()
+                .flatten()
+                .find_map(|key| {
+                    let clear = security::open(aes, &key, frame, Direction::FromGpd).ok()?;
+                    opened_with = Some(key);
+                    Some(clear)
+                });
+            let Some(clear) = opened else {
                 return SinkOutcome::Dropped(AuthFailed);
             };
-            match security::open(aes, &key, frame, Direction::FromGpd) {
-                Ok(clear) => clear,
-                Err(_) => return SinkOutcome::Dropped(AuthFailed),
-            }
+            clear
         } else {
             let mut clear = GpdPayload::new();
             if clear.extend_from_slice(frame.payload).is_err() {
@@ -1626,15 +1794,22 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             gpd,
             level: h.security_level,
             key_type: None,
+            key: opened_with,
             counter,
             rx_after_tx: h.rx_after_tx,
-            temp_master: (h.rx_after_tx && self.direct_bidirectional).then_some(self.own_nwk),
+            temp_master: (h.rx_after_tx && self.direct_bidirectional)
+                .then(|| Candidate::own(self.own_nwk)),
             command_id,
             payload,
             source: Source::Direct,
             now_ms,
         };
-        self.process(aes, &rx)
+        let outcome = self.process(aes, &rx);
+        if outcome == SinkOutcome::Dropped(NoTempMaster) {
+            // A proxy's copy of this GPDF may name a TempMaster.
+            self.dup.forget(&gpd);
+        }
+        outcome
     }
 
     /// Process a Green Power cluster command sent to the GP server
@@ -1760,7 +1935,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             return self.on_tunnelled_channel_request(
                 &n.gpd_id,
                 n.rx_after_tx,
-                n.proxy_info,
+                Candidate::proxy(n.proxy_info, n.bidirectional_cap),
                 n.payload,
                 n.frame_counter,
                 now_ms,
@@ -1803,6 +1978,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             gpd: n.gpd_id,
             level: n.security_level,
             key_type: Some(n.key_type),
+            key: None,
             counter: n.frame_counter,
             rx_after_tx: n.rx_after_tx,
             temp_master: None,
@@ -1829,7 +2005,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             return self.on_tunnelled_channel_request(
                 &n.gpd_id,
                 n.rx_after_tx,
-                n.proxy_info,
+                Candidate::proxy(n.proxy_info, n.bidirectional_cap),
                 n.payload,
                 n.frame_counter,
                 now_ms,
@@ -1842,6 +2018,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             return SinkOutcome::Dropped(Invalid);
         };
         let mut clear = GpdPayload::new();
+        let mut opened_with = None;
         if let Some(mic) = n.security_failed {
             // The proxy had no key: verify (and decrypt) with the key of the
             // pending commissioning, rebuilding the GPDF header as gecko_sdk
@@ -1866,7 +2043,10 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
                 raw,
                 mic,
             ) {
-                Ok(pt) => clear = pt,
+                Ok(pt) => {
+                    clear = pt;
+                    opened_with = Some(key);
+                }
                 Err(_) => return SinkOutcome::Dropped(AuthFailed),
             }
         } else if clear.push(n.command_id).is_err() || clear.extend_from_slice(raw).is_err() {
@@ -1875,22 +2055,23 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         let Some((&command_id, payload)) = clear.split_first() else {
             return SinkOutcome::Dropped(Invalid);
         };
+        let temp_master =
+            Candidate::proxy(n.proxy_info, n.bidirectional_cap).filter(|_| n.rx_after_tx);
         if self
             .dup
             .check_and_record(&n.gpd_id, n.frame_counter, now_ms)
         {
+            // Another proxy's copy: a candidate for the election.
+            if let (Some(i), Some(c)) = (self.pending_index(&n.gpd_id), temp_master) {
+                self.pending[i].temp_master.consider(n.frame_counter, c);
+            }
             return SinkOutcome::Dropped(Duplicate);
         }
-        let temp_master = match n.proxy_info {
-            ProxyInfo::Link { gpp_short, .. } | ProxyInfo::Distance { gpp_short, .. } => {
-                n.rx_after_tx.then_some(gpp_short)
-            }
-            ProxyInfo::None => None,
-        };
         let rx = Received {
             gpd: n.gpd_id,
             level: n.security_level,
             key_type: Some(n.key_type),
+            key: opened_with,
             counter: n.frame_counter,
             rx_after_tx: n.rx_after_tx,
             temp_master,
@@ -1899,7 +2080,12 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             source: Source::Commissioning,
             now_ms,
         };
-        self.process(aes, &rx)
+        let outcome = self.process(aes, &rx);
+        if outcome == SinkOutcome::Dropped(NoTempMaster) {
+            // Another proxy's copy may name a TempMaster.
+            self.dup.forget(&n.gpd_id);
+        }
+        outcome
     }
 
     fn process<P: ForwardAesProvider>(&mut self, aes: &mut P, rx: &Received<'_>) -> SinkOutcome {
@@ -1916,7 +2102,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
                 let Some(i) = self.find(&rx.gpd) else {
                     return SinkOutcome::Dropped(NoEntry);
                 };
-                if let Err(drop) = self.check_operational(i, rx) {
+                if let Err(drop) = self.accept(i, rx) {
                     return SinkOutcome::Dropped(drop);
                 }
                 self.remove(&rx.gpd);
@@ -1928,7 +2114,11 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             cmd::CHANNEL_REQUEST | cmd::APPLICATION_DESCRIPTION => {
                 self.on_application_description(aes, rx)
             }
-            _ if self.commissioning.is_some() && self.completable_index(&rx.gpd).is_some() => {
+            _ if self.commissioning.is_some()
+                && self
+                    .completable_index(&rx.gpd)
+                    .is_some_and(|i| !self.uses_replaced_key(i, rx)) =>
+            {
                 self.complete_pending(rx)
             }
             cmd::SUCCESS => SinkOutcome::Dropped(NoEntry),
@@ -1950,9 +2140,13 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         if pending.frame_counter > rx.counter {
             return SinkOutcome::Dropped(SinkDrop::Stale);
         }
-        let mut entry = self.pending.swap_remove(i).entry;
+        let Pending {
+            mut entry,
+            key_vouched,
+            ..
+        } = self.pending.swap_remove(i);
         entry.frame_counter = rx.counter;
-        self.finalize(entry)
+        self.finalize(entry, key_vouched)
     }
 
     /// Security and freshness of an operational frame against entry `i`
@@ -1975,11 +2169,30 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         Ok(())
     }
 
+    /// [`check_operational`](Self::check_operational), and for an
+    /// unprotected GPD, which has no counter to check, its last frames.
+    fn accept(&mut self, i: usize, rx: &Received<'_>) -> core::result::Result<(), SinkDrop> {
+        self.check_operational(i, rx)?;
+        let e = &mut self.table[i];
+        if !e.security_level.is_protected()
+            && e.recent.check_and_record(
+                e.mac_seq_cap,
+                rx.counter as u8,
+                rx.command_id,
+                rx.payload,
+                rx.now_ms,
+            )
+        {
+            return Err(SinkDrop::Duplicate);
+        }
+        Ok(())
+    }
+
     fn operational(&mut self, rx: &Received<'_>) -> SinkOutcome {
         let Some(i) = self.find(&rx.gpd) else {
             return SinkOutcome::Dropped(SinkDrop::NoEntry);
         };
-        if let Err(drop) = self.check_operational(i, rx) {
+        if let Err(drop) = self.accept(i, rx) {
             return SinkOutcome::Dropped(drop);
         }
         let policy = self.counter_policy();
@@ -2076,6 +2289,8 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             None => None,
         };
         let protected = level.is_protected();
+        #[cfg(feature = "key-provisioning")]
+        let announced = key.is_some();
         // A protected GPD that sent no key: its out-of-band or stored key;
         // one that asked for a key in a bidirectional commissioning: the
         // shared key (`keys`).
@@ -2107,12 +2322,41 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         if protected && key.is_none() {
             return SinkOutcome::Dropped(NoKey);
         }
+        // The user entered the key for this GPD, or the GPD has to prove
+        // with its Success that it took the key of the reply.
+        #[cfg(feature = "key-provisioning")]
+        let key_vouched = provided.is_some() || !announced;
+        #[cfg(not(feature = "key-provisioning"))]
+        let key_vouched = false;
         if rx.rx_after_tx
             && p.app_info
                 .as_ref()
                 .is_some_and(|a| a.app_description_follows)
         {
             return SinkOutcome::Dropped(Unsupported);
+        }
+        // The GPD's outgoing counter, not the commissioning frame's.
+        let outgoing = outgoing.filter(|_| protected);
+        let start = match outgoing {
+            Some(c) => StartCounter::Announced(c),
+            None if rx.level.is_protected() => StartCounter::Seen(rx.counter),
+            None => StartCounter::MacSequence(rx.counter),
+        };
+        let mut counter = start.value();
+        if let Some(i) = self.find(&rx.gpd) {
+            let security = key.filter(|_| protected).map(|k| (level, k));
+            match self.table[i].recommission(security, key_vouched, start) {
+                Ok(c) => counter = c,
+                Err((reason, report)) => {
+                    if report {
+                        self.event(SinkEvent::CommissioningFailed {
+                            gpd_id: rx.gpd,
+                            reason,
+                        });
+                    }
+                    return SinkOutcome::Dropped(reason);
+                }
+            }
         }
         let mode = self.config.communication_mode;
         let mut entry = SinkEntry::new(rx.gpd);
@@ -2127,11 +2371,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             entry.key_type = key_type;
             entry.key = key;
         }
-        // The GPD's outgoing counter, not the commissioning frame's.
-        entry.frame_counter = match outgoing {
-            Some(c) if protected => c,
-            _ => rx.counter,
-        };
+        entry.frame_counter = counter;
         if mode == CommunicationMode::CommissionedGroupcast {
             let Some(group) = self.config.commissioned_group else {
                 return SinkOutcome::Dropped(Unsupported);
@@ -2152,6 +2392,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
                     || pk.key_type == KeyType::NwkKey;
                 (pk.key, encrypt)
             }),
+            key_vouched,
         };
         if !rx.rx_after_tx {
             return self.finish_unidirectional(entry, &p, rx, &params);
@@ -2159,9 +2400,16 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         self.send_reply(aes, entry, rx, &params)
     }
 
+    /// The node that could transmit the reply to `rx`, if there is one.
+    fn reply_candidate(&self, rx: &Received<'_>) -> Option<Candidate> {
+        rx.temp_master
+            .filter(|_| (11..=26).contains(&self.operational_channel))
+    }
+
     /// Bidirectional commissioning: GP Response with a Commissioning Reply
-    /// through the TempMaster of `rx` (gecko_sdk `sendCommissioningReply`);
-    /// the pairing completes on the GPD's Success.
+    /// (gecko_sdk `sendCommissioningReply`) through the TempMaster elected
+    /// among the forwarders of `rx` (`temp_master`), sent by
+    /// [`poll`](Self::poll); the pairing completes on the GPD's Success.
     fn send_reply<P: ForwardAesProvider>(
         &mut self,
         #[cfg_attr(not(feature = "key-provisioning"), allow(unused_variables))] aes: &mut P,
@@ -2170,12 +2418,9 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         params: &ReplyParams,
     ) -> SinkOutcome {
         use SinkDrop::*;
-        let Some(temp_master) = rx.temp_master else {
+        let Some(temp_master) = self.reply_candidate(rx) else {
             return SinkOutcome::Dropped(NoTempMaster);
         };
-        if !(11..=26).contains(&self.operational_channel) {
-            return SinkOutcome::Dropped(NoTempMaster);
-        }
         #[cfg(feature = "key-provisioning")]
         let reply_key = match params.provided {
             Some((key, encrypt)) => {
@@ -2199,22 +2444,19 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         let Ok(reply_len) = reply.encode(&mut reply_buf) else {
             return SinkOutcome::Dropped(Invalid);
         };
+        let mut pending = Pending::new(entry, params.key_vouched);
+        pending.reply = reply_buf;
+        pending.reply_len = reply_len as u8;
         if let Some(i) = self.pending_index(&rx.gpd) {
-            self.pending.swap_remove(i);
+            pending.temp_master = self.pending.swap_remove(i).temp_master;
         }
         if self.pending.is_full() {
             self.pending.remove(0);
         }
-        if !self.queue(Out::Response {
-            gpd_id: rx.gpd,
-            temp_master,
-            tx_channel: self.operational_channel - 11,
-            reply: reply_buf,
-            reply_len: reply_len as u8,
-        }) {
-            return SinkOutcome::Dropped(QueueFull);
-        }
-        let _ = self.pending.push(Pending { entry });
+        pending
+            .temp_master
+            .request(rx.counter, temp_master, rx.now_ms);
+        let _ = self.pending.push(pending);
         SinkOutcome::CommissioningReplySent
     }
 
@@ -2253,6 +2495,21 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         }
     }
 
+    /// Whether a commissioning of `gpd` is in progress here. A reply this
+    /// sink queued in its own node's proxy is good only as long
+    /// ([`Proxy::retain_own_replies`](crate::proxy::Proxy::retain_own_replies)).
+    pub fn is_pending(&self, gpd: &GpdId) -> bool {
+        self.pending_index(gpd).is_some()
+    }
+
+    /// End a commissioning in progress of a GPD that is removed.
+    fn cancel_pending(&mut self, gpd: &GpdId) {
+        self.stop_collecting(gpd);
+        if let Some(i) = self.pending_index(gpd) {
+            self.pending.swap_remove(i);
+        }
+    }
+
     fn release_groups(&mut self, groups: &[u16]) {
         for &g in groups {
             if !self.table.iter().any(|e| e.group_ids().contains(&g)) {
@@ -2264,28 +2521,53 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
     /// Store a commissioned GPD, join its groups, announce the pairing
     /// (gecko_sdk `handleSinkEntryAndPairing`, `sendGpPairingFromSinkEntry`,
     /// `handleClosingCommissioningSessionOnFirstPairing`).
-    fn finalize(&mut self, mut entry: SinkEntry) -> SinkOutcome {
+    ///
+    /// What the GPD did since its Commissioning command counts: the pairing
+    /// is checked against the present entry again.
+    fn finalize(&mut self, mut entry: SinkEntry, key_vouched: bool) -> SinkOutcome {
         let gpd_id = entry.gpd_id;
+        if let Some(i) = self.find(&gpd_id) {
+            let security = entry.key.map(|k| (entry.security_level, k));
+            let counter = StartCounter::Seen(entry.frame_counter);
+            match self.table[i].recommission(security, key_vouched, counter) {
+                Ok(c) => entry.frame_counter = c,
+                Err((reason, _)) => {
+                    self.event(SinkEvent::CommissioningFailed { gpd_id, reason });
+                    return SinkOutcome::Dropped(reason);
+                }
+            }
+        }
         let device_id = entry.device_id;
+        #[cfg(feature = "key-provisioning")]
+        let key = entry.key;
         let new_groups = entry.group_ids();
         let announce = (entry.communication_mode != CommunicationMode::LightweightUnicast)
             .then(|| entry.alias());
         entry.persisted_counter = entry.frame_counter;
         // A new entry has accepted nothing yet: its counter is exact.
         entry.counter_exact = self.config.exact_counter_burst != 0;
+        let policy = self.counter_policy();
         let old_groups = match self.find(&gpd_id) {
             Some(i) => {
                 // A repeated commissioning that changes nothing but the
-                // counter follows the persistence stride; a lower counter
-                // (a reset GPD) is always written.
-                let stride = self.config.counter_persist_stride.max(1);
+                // counter is persisted like any frame that is no event; a
+                // lower one (an unprotected GPD's sequence number) is always
+                // written.
+                entry.recent = self.table[i].recent;
                 let old = &mut self.table[i];
-                let structural = !old.same_except_counter(&entry);
-                let counter_due = entry.frame_counter < old.persisted_counter
-                    || entry.frame_counter.wrapping_sub(old.persisted_counter) >= stride;
-                if structural || counter_due {
+                if !old.same_except_counter(&entry) || entry.frame_counter < old.persisted_counter {
                     self.dirty = true;
                 } else {
+                    self.dirty |= entry.frame_counter != old.frame_counter
+                        && crate::counter::on_accepted(
+                            &mut old.persisted_counter,
+                            &mut old.counter_exact,
+                            entry.frame_counter,
+                            false,
+                            &mut self.exact_budget,
+                            &policy,
+                            0,
+                        );
                     entry.persisted_counter = old.persisted_counter;
                     entry.counter_exact = old.counter_exact;
                 }
@@ -2305,6 +2587,8 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
                 heapless::Vec::new()
             }
         };
+        #[cfg(feature = "key-provisioning")]
+        self.used_key(&gpd_id, key, !key_vouched);
         for g in &new_groups {
             if !old_groups.contains(g) {
                 let _ = self.group_changes.push_back(GroupChange::Join(*g));
@@ -2332,6 +2616,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
     /// RemoveGPD (gecko_sdk `decommissionGpd`). Returns whether it was
     /// paired.
     pub fn remove(&mut self, gpd: &GpdId) -> bool {
+        self.cancel_pending(gpd);
         let Some(i) = self.find(gpd) else {
             return false;
         };
@@ -2444,7 +2729,7 @@ fn open_tunnelled<P: ForwardAesProvider>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::GppGpdLink;
+    use crate::cluster::{GppGpdLink, ProxyInfo};
     use crate::commissioning::{ApplicationInfo, CommissioningSecurity};
     use crate::frame::{parse, parse_mac};
     #[cfg(feature = "key-provisioning")]
@@ -2801,6 +3086,52 @@ mod tests {
         // Without involving proxies nothing is broadcast.
         s.enter_commissioning(0, false).unwrap();
         assert!(drain(&mut s, 0).is_empty());
+    }
+
+    /// Commissioning options 0x89 and extended options 0xF3, as batteryless
+    /// switches send them (smlight-tech/zerostack#21): the proxies get the
+    /// security level and key type the GPD announced, or they would drop
+    /// every later press.
+    #[test]
+    fn the_pairing_keeps_the_announced_security() {
+        let wrapped = security::wrap_key(
+            &mut SoftwareAesProvider,
+            &security::DEFAULT_TC_LINK_KEY,
+            &GPD,
+            Direction::FromGpd,
+            0,
+            &KEY,
+        )
+        .unwrap();
+        let mut payload = heapless::Vec::<u8, 64>::new();
+        payload.extend_from_slice(&[0x02, 0x89, 0xF3]).unwrap();
+        payload.extend_from_slice(&wrapped.key).unwrap();
+        payload.extend_from_slice(&wrapped.mic).unwrap();
+        payload.extend_from_slice(&2323u32.to_le_bytes()).unwrap();
+        // Bytes the options do not announce follow.
+        payload.extend_from_slice(b"GP0001").unwrap();
+
+        let mut s = default_sink();
+        s.enter_commissioning(0, true).unwrap();
+        drain(&mut s, 0);
+        let f = frame(SecurityLevel::None, 1, false, cmd::COMMISSIONING, &payload);
+        assert_eq!(
+            s.on_gpdf(&mut SoftwareAesProvider, &f.gpdf(), 100),
+            SinkOutcome::Commissioned
+        );
+        let tx = drain(&mut s, 100);
+        let (id, payload) = command(&tx[0]);
+        assert_eq!(id, client_cmd::PAIRING);
+        let p = Pairing::decode(payload).unwrap();
+        assert_eq!(
+            (p.security_level, p.key_type, p.key, p.frame_counter),
+            (
+                SecurityLevel::Encrypted,
+                KeyType::IndividualKey,
+                Some(KEY),
+                Some(2323)
+            )
+        );
     }
 
     #[test]
@@ -3767,7 +4098,8 @@ mod tests {
         });
         let mut aes = SoftwareAesProvider;
         s.enter_commissioning(0, false).unwrap();
-        for (i, (fc, dirty)) in [(10, true), (11, false), (12, false), (5, true)]
+        // The first refresh leaves the exact counter mode with a write.
+        for (i, (fc, dirty)) in [(10, true), (11, true), (12, false), (75, true)]
             .into_iter()
             .enumerate()
         {
@@ -3886,6 +4218,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
     /// proxies keep forwarding for it (e.g. another sink takes over). Reports
     /// [`SinkEvent::Decommissioned`] like [`remove`](Self::remove).
     pub fn remove_quietly(&mut self, gpd: &GpdId) -> bool {
+        self.cancel_pending(gpd);
         let Some(i) = self.find(gpd) else {
             return false;
         };
@@ -4023,7 +4356,11 @@ mod keys;
 #[cfg(feature = "key-provisioning")]
 pub use keys::{MAX_OOB_KEYS, derive_shared_key};
 mod descriptions;
+mod temp_master;
 #[cfg(feature = "app-description")]
 pub use descriptions::{APP_DESCRIPTION_TIMEOUT_MS, ApplicationDescriptionReports, MAX_REPORTS};
+use temp_master::{Candidate, TempMaster};
 #[cfg(feature = "pairing-search")]
 mod pairing_search;
+#[cfg(test)]
+mod replay_tests;

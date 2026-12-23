@@ -287,7 +287,11 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             }
         }
         if let Some(fc) = pc.frame_counter {
-            entry.frame_counter = fc;
+            // The tool may know less than this sink about the same key.
+            entry.frame_counter = match &existing {
+                Some(e) if entry.key.is_some() && e.key == entry.key => fc.max(e.frame_counter),
+                _ => fc,
+            };
         }
         if !groupcast {
             entry.groups.clear();

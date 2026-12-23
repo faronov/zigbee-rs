@@ -235,7 +235,8 @@ impl CommissioningPayload {
         } else {
             None
         };
-        r.finish()?;
+        // Batteryless switches in the field set a reserved options bit and
+        // send bytes after the last field they announce: ignored.
         Ok(Self {
             device_id,
             mac_seq_num_capability: opts & 0x01 != 0,

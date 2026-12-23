@@ -182,6 +182,9 @@ jobs:
       - run: cargo test -p zigbee-runtime --features router --locked
       - run: cargo test -p zigbee-runtime --features green-power --locked
       - run: cargo test -p zigbee-runtime --features green-power-translation-table --locked
+      # The combo that answers a GPD in its receive window: not the NCP's
+      # sink, which --all-features builds.
+      - run: cargo test -p zigbee-runtime --features green-power-key-provisioning,green-power-bidirectional --locked
       # The small endpoint tables: two slots, and a ZDO smaller than the
       # builder's own table.
       - run: cargo test -p zigbee-runtime --features compact-endpoints,green-power-translation-table --locked

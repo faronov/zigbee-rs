@@ -41,10 +41,13 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         entry: SinkEntry,
         _p: &CommissioningPayload,
         _rx: &Received<'_>,
-        _params: &ReplyParams,
+        params: &ReplyParams,
     ) -> SinkOutcome {
-        self.finalize(entry)
+        self.finalize(entry, params.vouched_without_reply())
     }
+
+    #[inline(always)]
+    pub(super) fn stop_collecting(&mut self, _gpd: &GpdId) {}
 
     #[inline(always)]
     pub(super) fn completable_index(&self, gpd: &GpdId) -> Option<usize> {
@@ -219,6 +222,11 @@ mod imp {
             match self.absorb(&desc) {
                 Err(drop) => SinkOutcome::Dropped(drop),
                 Ok(false) => SinkOutcome::CommissioningStep,
+                // The reports wait for a copy of this frame (or its
+                // repetition) that names a node to answer through.
+                Ok(true) if rx.rx_after_tx && self.reply_candidate(rx).is_none() => {
+                    SinkOutcome::Dropped(NoTempMaster)
+                }
                 Ok(true) => {
                     let Some((entry, params)) = self.take_collected() else {
                         return SinkOutcome::Dropped(NoEntry);
@@ -226,7 +234,7 @@ mod imp {
                     if rx.rx_after_tx {
                         self.send_reply(aes, entry, rx, &params)
                     } else {
-                        self.finalize(entry)
+                        self.finalize(entry, params.vouched_without_reply())
                     }
                 }
             }
@@ -246,7 +254,7 @@ mod imp {
                 .as_ref()
                 .is_some_and(|a| a.app_description_follows)
             {
-                return self.finalize(entry);
+                return self.finalize(entry, params.vouched_without_reply());
             }
             let gpd = entry.gpd_id;
             // A repeated Commissioning keeps the reports collected so far
@@ -263,7 +271,7 @@ mod imp {
             if self.pending.is_full() {
                 self.pending.remove(0);
             }
-            let _ = self.pending.push(Pending { entry });
+            let _ = self.pending.push(Pending::new(entry, params.key_vouched));
             self.pending.collecting = Some(Collecting {
                 gpd,
                 params: *params,
@@ -319,6 +327,13 @@ mod imp {
                 .collecting
                 .as_ref()
                 .is_some_and(|c| c.gpd.matches(gpd))
+        }
+
+        /// Forget the reports collected of `gpd`.
+        pub(in crate::sink) fn stop_collecting(&mut self, gpd: &GpdId) {
+            if self.is_collecting(gpd) {
+                self.pending.collecting = None;
+            }
         }
 
         fn drop_pending(&mut self, gpd: &GpdId) {
@@ -409,7 +424,10 @@ mod imp {
                     Err(_) => (zcl_status::INVALID_FIELD, None),
                     Ok(false) => (zcl_status::SUCCESS, Some(SinkOutcome::CommissioningStep)),
                     Ok(true) => match self.take_collected() {
-                        Some((entry, _)) => (zcl_status::SUCCESS, Some(self.finalize(entry))),
+                        Some((entry, params)) => {
+                            let vouched = params.vouched_without_reply();
+                            (zcl_status::SUCCESS, Some(self.finalize(entry, vouched)))
+                        }
                         None => (zcl_status::NOT_FOUND, None),
                     },
                 };

@@ -836,7 +836,27 @@ fn gp_combo_radio_sends_the_armed_reply_however_late_the_task_is() {
         );
         assert!(router.mac().timed_tx_history().is_empty());
         assert_eq!(router.mac().gp_reply_history().len(), 2);
+        // Two replies have not reached the GPD: the sink gives other
+        // forwarders time to offer themselves before it answers again.
+        router.mac_mut().set_time_micros(2_200_000);
+        block_on(router.gp_poll());
+        // Removing the GPD or closing the window withdraws the reply from
+        // the radio at once: a repeated Commissioning gets none.
+        assert!(router.mac().armed_gp_reply().is_some());
+        if radio_first {
+            router.gp_sink_remove(&gpd);
+        } else {
+            router.gp_sink_exit_commissioning();
+            block_on(router.gp_poll());
+        }
+        assert!(router.mac().armed_gp_reply().is_none());
+        block_on(router.gp_poll());
+        assert!(router.mac().armed_gp_reply().is_none());
         // Leaving the network disarms the radio.
+        router.gp_sink_enter_commissioning(true).unwrap();
+        router.mac_mut().set_time_micros(3_000_000);
+        let (_, fourth) = commissioning(4, 3_000_000);
+        block_on(router.process_incoming(&fourth, &mut []));
         block_on(router.gp_poll());
         assert!(router.mac().armed_gp_reply().is_some());
         let _ = block_on(router.leave());
