@@ -101,13 +101,18 @@ pub const RECENT_FRAMES: usize = 16;
 /// each one costs a new, identical frame with a probability of 1/256.
 pub const RECENT_RANDOM_FRAMES: usize = 4;
 
+/// MAC sequence number, command, payload length, payload or its digest.
+type RecentFrame = [u8; 6];
+
 /// The last frames accepted from one unprotected GPD.
 ///
 /// A proxy may forward a GPDF again minutes later (Koenkk/zigbee2mqtt#33661:
 /// 136 to 202 s), long after gpDuplicateTimeout. A protected GPD's frame
 /// counter exposes such a copy; an unprotected one has only the 8-bit MAC
 /// sequence number. A frame is a copy if its sequence number and its
-/// content equal those of one of the last frames accepted.
+/// content equal those of one of the last frames accepted. The command and
+/// up to three bytes of payload, which switches and dimmers send, are
+/// compared as they are; of a longer payload the length and a 24-bit digest.
 ///
 /// What cannot be told apart: a new frame with the content and sequence
 /// number of a remembered one (a GPD that restarted its numbers) is taken
@@ -116,8 +121,8 @@ pub const RECENT_RANDOM_FRAMES: usize = 4;
 /// or altered frame is accepted as always without security.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecentFrames {
-    /// Newest first: sequence number, digest of the content << 8.
-    frames: [u16; RECENT_FRAMES],
+    /// Newest first.
+    frames: [RecentFrame; RECENT_FRAMES],
     len: u8,
     last_ms: u32,
 }
@@ -132,7 +137,7 @@ impl RecentFrames {
     /// Nothing remembered.
     pub const fn new() -> Self {
         Self {
-            frames: [0; RECENT_FRAMES],
+            frames: [[0; 6]; RECENT_FRAMES],
             len: 0,
             last_ms: 0,
         }
@@ -152,14 +157,16 @@ impl RecentFrames {
         if now_ms.wrapping_sub(self.last_ms) >= RECENT_TIMEOUT_MS {
             self.len = 0;
         }
-        // FNV-1a, folded to 8 bits.
-        let hash = core::iter::once(&command_id)
-            .chain(payload)
-            .fold(0x811C_9DC5u32, |h, b| {
+        let mut frame = [mac_seq, command_id, payload.len() as u8, 0, 0, 0];
+        if payload.len() <= 3 {
+            frame[3..3 + payload.len()].copy_from_slice(payload);
+        } else {
+            // FNV-1a, folded to 24 bits.
+            let hash = payload.iter().fold(0x811C_9DC5u32, |h, b| {
                 (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
             });
-        let hash = (hash >> 16) ^ hash;
-        let frame = u16::from_le_bytes([mac_seq, (hash ^ (hash >> 8)) as u8]);
+            frame[3..].copy_from_slice(&((hash >> 24) ^ hash).to_le_bytes()[..3]);
+        }
         let depth = if incremental {
             RECENT_FRAMES
         } else {
@@ -201,5 +208,43 @@ mod tests {
         assert!(!f.check_and_record(&g, 3, 100));
         // Oldest slot was overwritten; table holds at most N entries.
         assert_eq!(f.entries.iter().filter(|e| e.is_some()).count(), 2);
+    }
+
+    /// Frames that differ in their command or a short payload are never
+    /// taken for copies, whatever the sequence number.
+    #[test]
+    fn different_short_frames_are_no_copies() {
+        let frame = |f: &mut RecentFrames, command, payload: &[u8]| {
+            f.check_and_record(true, 9, command, payload, 1)
+        };
+        // Move Up at rate 42, then Stop.
+        let mut f = RecentFrames::new();
+        assert!(!frame(&mut f, 0x30, &[42]));
+        assert!(!frame(&mut f, 0x34, &[]));
+        assert!(frame(&mut f, 0x30, &[42]));
+        for command in 0..=255 {
+            for byte in 0..=255 {
+                let mut f = RecentFrames::new();
+                assert!(!frame(&mut f, 0x30, &[42]));
+                assert_eq!(
+                    frame(&mut f, command, &[byte]),
+                    (command, byte) == (0x30, 42)
+                );
+            }
+        }
+        // Lengths, and a payload that is only digested.
+        let mut f = RecentFrames::new();
+        for payload in [
+            &[][..],
+            &[0],
+            &[0; 2],
+            &[0; 3],
+            &[0; 4],
+            &[0; 5],
+            &[0, 0, 0, 1],
+        ] {
+            assert!(!frame(&mut f, 0xA0, payload), "{payload:?}");
+            assert!(frame(&mut f, 0xA0, payload), "{payload:?}");
+        }
     }
 }

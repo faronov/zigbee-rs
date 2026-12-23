@@ -428,10 +428,11 @@ accepted frame, frequent ones (sensors) stay batched.
 - Checkpointed lazily: when it has advanced by `counter_persist_stride`
   (`N`, default 64) since the last written value, or with any other table
   change. GPDFs and GP Pairings share the stride.
-- A GP Pairing that changes nothing but the counter, and does not complete
-  the stride, is not written. A counter decrease (a GP Pairing of another
-  sink, or a GPD that got a new key) is always written, so the stored value
-  never exceeds the live one.
+- A GP Pairing or a repeated commissioning that changes nothing but the
+  counter, and does not complete the stride, is not written; if the counter
+  was exact, the first one is, and leaves the exact mode. A counter
+  decrease (a GP Pairing of another sink, or a GPD that got a new key) is
+  always written, so the stored value never exceeds the live one.
 - Skip-ahead on restore: every counter accepted since the last write is
   below `stored + N`, so `Proxy::restore` sets a protected entry's counter
   to `stored + N − 1` (saturating) and keeps `stored` as the persisted
@@ -772,21 +773,29 @@ built-in GPD → ZCL map. `zigbee-runtime` (`green-power-sink`) owns a
   (Koenkk/zigbee2mqtt#33661). A frame is a copy if its MAC sequence number
   and its content equal those of one of the last 16 frames (4 if the GPD
   did not announce incremental sequence numbers), until the GPD sent
-  nothing new for 10 minutes. This is no replay protection, and three
+  nothing new for 10 minutes. The command and up to three bytes of payload
+  are compared as they are; a longer payload by its length and a 24-bit
+  digest. This is no replay protection, and three
   things cannot be told apart: a new, identical frame with a number that
   is still remembered is dropped (a GPD that restarts its numbers, or in
   about 1 of 64 presses one that picks them at random); a copy that comes
   after the original was displaced, after the silence or after a restart is
   accepted; so is a forged frame.
 - **A Commissioning GPDF for a protected GPD that is already paired** is
-  not authenticated, so a recorded one could be played into an open
-  window. It is refused with `Stale` if it would lower the frame counter,
+  not authenticated, so it is held against the pairing. It is refused with
+  `Stale` if it would lower the frame counter,
   and with `SecurityMismatch` if it brings another key, a lower security
   level or no security (`SinkEvent::CommissioningFailed`; not for a counter
   less than 64 behind). A key that the user entered out of band is
   accepted, and one that the sink hands out counts once the GPD has proved
   it with its Success. A GPD that was reset to a new key or an older
-  counter must be **removed from the sink first**.
+  counter must be **removed from the sink first**. A command that names no
+  outgoing counter leaves the known one as it is: its MAC sequence number
+  says nothing about it. All this is checked again when the commissioning
+  completes (after the Success or the last Application Description), since
+  the GPD may have been in use meanwhile; until then its frames under the
+  present key are ordinary traffic and complete nothing. Removing the GPD
+  ends its commissioning in progress.
 - **TempMaster election** (`sink::temp_master`, A.3.6.2.3): the sink
   collects the forwarders of a GPDF for Dmax (100 ms) and appoints itself,
   else a proxy with the bidirectional capability bit, else the best
@@ -794,7 +803,9 @@ built-in GPD → ZCL map. `zigbee-runtime` (`green-power-sink`) owns a
   an Excellent link, is appointed at once. The capability bit is a
   preference only, because Silicon Labs' Basic Proxy clears it and still
   delivers the reply (§6.9). A GPD that keeps asking after its next frame
-  was not reached: the next reply goes through another proxy.
+  was not reached: the next reply goes through another proxy. Appointing
+  another node also withdraws the reply still queued in this one; another
+  sink's GP Response does not.
 - GP Notification Response is sent to unicast GP Notifications: for full
   unicast pairings with FirstToForward for the proxy whose copy arrived
   first, and with NoPairing for a GPD without a pairing. gecko_sdk's sink

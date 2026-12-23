@@ -600,3 +600,313 @@ fn a_direct_frame_without_a_transmitter_leaves_the_proxies_copy() {
         SinkOutcome::CommissioningReplySent
     );
 }
+
+/// A frame of the GPD as this node hears it. `key`: its level 3 key and
+/// whether it is an individual one.
+struct Frame<'a> {
+    key: Option<(AesKey, bool)>,
+    counter: u32,
+    seq: u8,
+    rx_after_tx: bool,
+    command_id: u8,
+    payload: &'a [u8],
+}
+
+fn direct(s: &mut S, f: Frame<'_>, now: u32) -> SinkOutcome {
+    let aes = &mut SoftwareAesProvider;
+    let mut raw = [0u8; 127];
+    let params = GpdfParams {
+        frame_type: FrameType::Data,
+        auto_commissioning: false,
+        src_id: Some(0x1234_5678),
+        security_level: match f.key {
+            Some(_) => SecurityLevel::Encrypted,
+            None => SecurityLevel::None,
+        },
+        individual_key: f.key.is_some_and(|(_, individual)| individual),
+        rx_after_tx: f.rx_after_tx,
+        to_gpd: false,
+        frame_counter: f.counter,
+    };
+    let key = f.key.map(|(key, _)| key);
+    let (seq, id) = (f.seq, f.command_id);
+    let len =
+        security::build_gpdf(aes, key.as_ref(), &params, seq, id, f.payload, &mut raw).unwrap();
+    let mac = crate::frame::parse_mac(&raw[..len]).unwrap();
+    let g = crate::frame::parse(&raw[mac.payload_offset..len], mac.seq, None).unwrap();
+    s.on_gpdf(aes, &g, now)
+}
+
+fn pressed(key: AesKey, individual: bool, counter: u32, command_id: u8) -> Frame<'static> {
+    Frame {
+        key: Some((key, individual)),
+        counter,
+        seq: counter as u8,
+        rx_after_tx: false,
+        command_id,
+        payload: &[],
+    }
+}
+
+/// A repeated commissioning that only moves the counter on is kept over a
+/// restart like any other frame, also right after a press, whose counter
+/// was written exactly.
+#[test]
+fn a_refreshed_counter_survives_a_restart() {
+    let level = SecurityLevel::Encrypted;
+    let mut s = sink();
+    commission_via(&mut s, PROXY, 1, false, &l3(KEY, 10), 10);
+    notify(&mut s, level, 11, TOGGLE, &[], 1_000);
+    assert!(s.take_dirty());
+    let mut stored = s.entries()[0].clone();
+    assert!(stored.counter_exact());
+    for (seq, counter) in [(2, 40), (3, 41), (4, 41), (5, 90)] {
+        let now = 1_000 * seq;
+        assert_eq!(
+            commission_via(&mut s, PROXY, seq, false, &l3(KEY, counter), now),
+            SinkOutcome::Commissioned
+        );
+        if s.take_dirty() {
+            stored = s.entries()[0].clone();
+        }
+        let mut restarted = sink();
+        restarted.restore(stored.clone()).unwrap();
+        for replayed in [12, 30, counter] {
+            assert_eq!(
+                notify(&mut restarted, level, replayed, TOGGLE, &[], 10),
+                SinkOutcome::Dropped(SinkDrop::Stale),
+                "commissioned at {counter}, replayed {replayed}"
+            );
+        }
+    }
+}
+
+/// A Commissioning command that names no counter leaves only the MAC
+/// sequence number, which says nothing about the frame counter.
+#[test]
+fn a_sequence_number_is_no_frame_counter() {
+    let level = SecurityLevel::Encrypted;
+    let mut s = sink();
+    commission_via(&mut s, PROXY, 1, false, &l3(KEY, 10), 10);
+    let no_counter = commissioning(true, Some((level, KEY, None)));
+    assert_eq!(
+        commission_via(&mut s, PROXY, 200, false, &no_counter, 5_000),
+        SinkOutcome::Commissioned
+    );
+    assert_eq!(s.entries()[0].frame_counter, 10);
+    assert_eq!(
+        notify(&mut s, level, 11, TOGGLE, &[], 9_000),
+        SinkOutcome::PassedThrough
+    );
+}
+
+/// Removing a GPD ends its commissioning in progress as well: the Success
+/// does not bring it back, and no reply goes out any more.
+#[test]
+fn a_removed_gpd_does_not_return_with_its_success() {
+    for quietly in [false, true] {
+        let mut s = sink();
+        commission_via(&mut s, PROXY, 1, false, &l3(KEY, 10), 10);
+        commission_via(&mut s, PROXY, 2, true, &l3(KEY, 11), 5_000);
+        assert!(if quietly {
+            s.remove_quietly(&GPD)
+        } else {
+            s.remove(&GPD)
+        });
+        assert!(temp_masters(&mut s, 5_200).is_empty());
+        assert_eq!(
+            direct(&mut s, pressed(KEY, true, 12, cmd::SUCCESS), 5_500),
+            SinkOutcome::Dropped(SinkDrop::AuthFailed)
+        );
+        assert!(s.entries().is_empty());
+    }
+}
+
+/// A GPD that gets a new key of the kind it has: its Success under the new
+/// key completes the commissioning, frames under the old one stay ordinary
+/// traffic and prove nothing. Both heard directly and through a proxy.
+#[cfg(feature = "key-provisioning")]
+#[test]
+fn a_new_key_of_the_same_kind_completes_with_its_own_success() {
+    let edit = |payload: &[u8], f: &dyn Fn(&mut CommissioningPayload)| {
+        let mut p = CommissioningPayload::decode(payload).unwrap();
+        f(&mut p);
+        let mut b = [0u8; 64];
+        let n = p.encode(&mut b).unwrap();
+        heapless::Vec::<u8, 64>::from_slice(&b[..n]).unwrap()
+    };
+    for (individual, tunnelled) in [(true, false), (true, true), (false, false), (false, true)] {
+        let what = (individual, tunnelled);
+        let key_type = if individual {
+            KeyType::IndividualKey
+        } else {
+            KeyType::GpdGroupKey
+        };
+        let mut s = sink();
+        let first = edit(&l3(KEY, 10), &|p| {
+            p.security.as_mut().unwrap().key_type = key_type
+        });
+        commission_via(&mut s, PROXY, 1, false, &first, 10);
+        // An individual key the user entered, or this sink's group key.
+        let again = if individual {
+            s.provision_oob_key(GPD, OTHER_KEY).unwrap();
+            edit(&l3(KEY, 20), &|p| p.security.as_mut().unwrap().key = None)
+        } else {
+            s.set_shared_key(KeyType::GpdGroupKey, OTHER_KEY);
+            edit(&l3(KEY, 20), &|p| p.security_key_request = true)
+        };
+        assert_eq!(
+            commission_via(&mut s, PROXY, 2, true, &again, 5_000),
+            SinkOutcome::CommissioningReplySent,
+            "{what:?}"
+        );
+        failures(&mut s);
+        // Both with the old key.
+        let mut with_old_key = |counter, command_id, now| {
+            if !tunnelled {
+                return direct(&mut s, pressed(KEY, individual, counter, command_id), now);
+            }
+            let n = CommissioningNotification {
+                gpd_id: GPD,
+                rx_after_tx: false,
+                security_level: SecurityLevel::Encrypted,
+                key_type,
+                security_failed: None,
+                bidirectional_cap: true,
+                frame_counter: counter,
+                command_id,
+                payload: Some(&[]),
+                proxy_info: ProxyInfo::None,
+            };
+            let mut b = [0u8; 96];
+            let len = n.encode(&mut b).unwrap();
+            send(
+                &mut s,
+                server_cmd::COMMISSIONING_NOTIFICATION,
+                &b[..len],
+                now,
+            )
+        };
+        assert_eq!(
+            with_old_key(30, TOGGLE, 6_000),
+            SinkOutcome::PassedThrough,
+            "{what:?}"
+        );
+        assert_eq!(
+            with_old_key(31, cmd::SUCCESS, 7_000),
+            SinkOutcome::Dropped(SinkDrop::NoEntry),
+            "{what:?}"
+        );
+        assert_eq!(s.entries()[0].key, Some(KEY), "{what:?}");
+
+        let success = pressed(OTHER_KEY, individual, 32, cmd::SUCCESS);
+        let outcome = if tunnelled {
+            // The proxy knows the old key only and says so.
+            let params = GpdfParams {
+                frame_type: FrameType::Data,
+                auto_commissioning: false,
+                src_id: Some(0x1234_5678),
+                security_level: SecurityLevel::Encrypted,
+                individual_key: individual,
+                rx_after_tx: false,
+                to_gpd: false,
+                frame_counter: 32,
+            };
+            let mut raw = [0u8; 127];
+            let aes = &mut SoftwareAesProvider;
+            let len = security::build_gpdf(
+                aes,
+                Some(&OTHER_KEY),
+                &params,
+                32,
+                cmd::SUCCESS,
+                &[],
+                &mut raw,
+            )
+            .unwrap();
+            let mac = crate::frame::parse_mac(&raw[..len]).unwrap();
+            let g = crate::frame::parse(&raw[mac.payload_offset..len], mac.seq, None).unwrap();
+            let n = CommissioningNotification {
+                gpd_id: GPD,
+                rx_after_tx: false,
+                security_level: SecurityLevel::Encrypted,
+                key_type,
+                security_failed: g.mic.map(u32::from_le_bytes),
+                bidirectional_cap: true,
+                frame_counter: 32,
+                command_id: g.payload[0],
+                payload: Some(&g.payload[1..]),
+                proxy_info: ProxyInfo::None,
+            };
+            let mut b = [0u8; 96];
+            let len = n.encode(&mut b).unwrap();
+            send(
+                &mut s,
+                server_cmd::COMMISSIONING_NOTIFICATION,
+                &b[..len],
+                8_000,
+            )
+        } else {
+            direct(&mut s, success, 8_000)
+        };
+        assert_eq!(outcome, SinkOutcome::Commissioned, "{what:?}");
+        let e = &s.entries()[0];
+        assert_eq!(
+            (e.key, e.key_type, e.frame_counter),
+            (Some(OTHER_KEY), key_type, 32),
+            "{what:?}"
+        );
+    }
+}
+
+/// This node and a proxy take turns as TempMaster: the reply waits in one
+/// of the two queues, never in both.
+#[cfg(feature = "proxy-bidirectional")]
+#[test]
+fn a_new_temp_master_leaves_one_reply_queued() {
+    use crate::proxy::{Proxy as GpProxy, ProxyConfig};
+    let mut s = sink();
+    s.set_direct_bidirectional(true);
+    let mut nodes = [OWN, CAPABLE.0].map(|nwk| {
+        let mut p = GpProxy::<4, 4>::new(ProxyConfig::default());
+        p.set_own_nwk(nwk);
+        p.set_operational_channel(15);
+        p.set_bidirectional_capable(true);
+        p
+    });
+    let mut appointed = heapless::Vec::<u16, 8>::new();
+    for i in 0..6u32 {
+        let at = 1_000 + 500 * i;
+        let payload = l3(KEY, 10 + i);
+        let heard = Frame {
+            key: None,
+            counter: 0,
+            seq: 3 + i as u8,
+            rx_after_tx: true,
+            command_id: cmd::COMMISSIONING,
+            payload: &payload,
+        };
+        direct(&mut s, heard, at);
+        commission_via(&mut s, CAPABLE, 3 + i, true, &payload, at);
+        while let Some(tx) = s.poll(at + 100) {
+            let TxFrame::GpCommand {
+                command_id: id @ client_cmd::RESPONSE,
+                payload,
+            } = &tx.tx.frame
+            else {
+                continue;
+            };
+            let temp_master = Response::decode(payload).unwrap().temp_master_short;
+            appointed.push(temp_master).unwrap();
+            for (nwk, node) in [OWN, CAPABLE.0].into_iter().zip(&mut nodes) {
+                node.on_client_command(OWN, *id, payload, at + 100, &mut None)
+                    .unwrap();
+                let mut b = [0u8; 127];
+                let queued = node.radio_downlink(&mut SoftwareAesProvider, at + 100, 0, &mut b);
+                assert_eq!(queued.is_some(), nwk == temp_master, "{nwk:04x} at {at}");
+            }
+        }
+    }
+    let (own, other) = (OWN, CAPABLE.0);
+    assert_eq!(&appointed[..], &[own, own, other, other, own, own]);
+}
