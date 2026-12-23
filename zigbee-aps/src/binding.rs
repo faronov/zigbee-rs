@@ -90,6 +90,28 @@ impl BindingEntry {
             dst: BindingDst::Group(group_address),
         }
     }
+
+    /// Whether the entry can be used and stored: application endpoints
+    /// (1-240) on both sides and a real destination device. Endpoints above
+    /// that, the Green Power endpoint (242) among them, send and receive
+    /// nothing through bindings.
+    pub fn is_valid(&self) -> bool {
+        let device = |address: &IeeeAddress| *address != [0; 8] && *address != [0xFF; 8];
+        let application = |endpoint: &u8| (1..=240).contains(endpoint);
+        device(&self.src_addr)
+            && application(&self.src_endpoint)
+            && match (self.dst_addr_mode, &self.dst) {
+                (BindingDstMode::Group, BindingDst::Group(_)) => true,
+                (
+                    BindingDstMode::Extended,
+                    BindingDst::Unicast {
+                        dst_addr,
+                        dst_endpoint,
+                    },
+                ) => device(dst_addr) && application(dst_endpoint),
+                _ => false,
+            }
+    }
 }
 
 // ── Binding table ───────────────────────────────────────────────
@@ -128,9 +150,13 @@ impl BindingTable {
         self.entries.clear();
     }
 
-    /// Add a binding entry. Returns `Err(entry)` if the table is full
-    /// or the entry already exists.
+    /// Add a binding entry. Returns `Err(entry)` if the table is full, the
+    /// entry already exists or is not [valid](BindingEntry::is_valid): the
+    /// persistent store refuses a table that holds one.
     pub fn add(&mut self, entry: BindingEntry) -> Result<(), BindingEntry> {
+        if !entry.is_valid() {
+            return Err(entry);
+        }
         // Check for duplicate
         if self.find_exact(&entry).is_some() {
             return Err(entry);

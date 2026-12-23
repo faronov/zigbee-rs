@@ -202,6 +202,13 @@ impl<M: zigbee_mac::MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M
         ) {
             return consumed;
         }
+        // Frames for the GP endpoint are the local proxy's and sink's, those
+        // sent to one of its groups as well: every GP Notification in a
+        // groupcast communication mode.
+        #[cfg(feature = "green-power")]
+        if self.gp_addressed(aps_indication) {
+            return false;
+        }
         capture(
             aps_indication,
             &mac_indication.src_address,

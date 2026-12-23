@@ -473,17 +473,8 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         if !host_sink() {
             return None;
         }
-        let addressed = match (indication.dst_addr_mode, indication.dst_address) {
-            (ApsAddressMode::Group, ApsAddress::Group(group)) => self
-                .bdb
-                .zdo()
-                .aps()
-                .group_member_endpoints(group)
-                .contains(&GP_ENDPOINT),
-            _ => matches!(indication.dst_endpoint, GP_ENDPOINT | 0xFF),
-        };
         let fc = *indication.payload.first()?;
-        if !addressed || fc & ZCL_SERVER_TO_CLIENT != 0 {
+        if !self.gp_addressed(indication) || fc & ZCL_SERVER_TO_CLIENT != 0 {
             // Server → client frames are the local proxy's.
             return None;
         }

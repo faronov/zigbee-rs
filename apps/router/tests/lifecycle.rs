@@ -1093,6 +1093,16 @@ fn binding_request_with_security(
     frame_counter: u32,
     aps_secured: bool,
 ) -> McpsDataIndication {
+    binding_request(unbind, frame_counter, aps_secured, 1, (COORDINATOR_IEEE, 1))
+}
+
+fn binding_request(
+    unbind: bool,
+    frame_counter: u32,
+    aps_secured: bool,
+    src_endpoint: u8,
+    (dst, dst_endpoint): ([u8; 8], u8),
+) -> McpsDataIndication {
     let header = ApsHeader {
         frame_control: ApsFrameControl {
             frame_type: ApsFrameType::Data as u8,
@@ -1113,11 +1123,11 @@ fn binding_request_with_security(
     let n = header.serialize(&mut aps);
     let mut command = vec![9];
     command.extend_from_slice(&LOCAL_IEEE);
-    command.push(1);
+    command.push(src_endpoint);
     command.extend_from_slice(&0x0006u16.to_le_bytes());
     command.push(3); // IEEE destination + endpoint
-    command.extend_from_slice(&COORDINATOR_IEEE);
-    command.push(1);
+    command.extend_from_slice(&dst);
+    command.push(dst_endpoint);
     let len = if aps_secured {
         let security_header = ApsSecurityHeader {
             security_control: (KEY_ID_DATA_KEY << 3) | (1 << 5),
@@ -1539,6 +1549,54 @@ fn binding_ack_transport_failure_retains_ack_and_prepared_response() {
         vec![vec![9, 0]]
     );
     assert!(!app.node().device().binding_persistence_pending());
+}
+
+/// A Bind_req the binding store cannot take (the Green Power endpoint, a
+/// destination that is no device) is refused. Accepted, it failed to persist
+/// and reset the router, again for every repetition.
+#[test]
+fn a_bind_the_store_cannot_take_is_refused_and_the_router_goes_on() {
+    let mut p = profile();
+    let mut device = parent_device(&mut p);
+    let mut security = security_store(false);
+    let mut app = ParentRouterApp::new_with_aps_tables(
+        ZigbeeNode::new(&mut device, &mut security, &mut p),
+        PersistentChildren::new(CountingChildStore::default()),
+        PersistentApsTables::new(binding_store(false)),
+        &POLICY,
+        RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+    app.node_mut().device_mut().mac_mut().set_rx_delay_us(0);
+    let good = (1, (COORDINATOR_IEEE, 1), 0x00);
+    for (i, (src_endpoint, dst, status)) in [
+        (242, (COORDINATOR_IEEE, 242), 0x82),
+        (1, (COORDINATOR_IEEE, 242), 0x82),
+        (1, ([0xFF; 8], 1), 0x84),
+        (1, ([0x00; 8], 1), 0x84),
+        good,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mac = app.node_mut().device_mut().mac_mut();
+        mac.clear_tx_history();
+        let counter = 100 + i as u32;
+        mac.enqueue_rx(binding_request(false, counter, false, src_endpoint, dst));
+        block_on(app.step()).unwrap();
+        assert_eq!(
+            binding_responses(app.node().device().mac(), false),
+            vec![vec![9, status]],
+            "endpoint {src_endpoint} to {dst:02X?}"
+        );
+    }
+    let stored = app.aps_tables_mut().store_mut().load().unwrap().unwrap();
+    assert_eq!(
+        stored.bindings().entries(),
+        [BindingEntry::unicast(LOCAL_IEEE, 1, 6, COORDINATOR_IEEE, 1)]
+    );
 }
 
 impl ApsTableStore for FailingApsStore {

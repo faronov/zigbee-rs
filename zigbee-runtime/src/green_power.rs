@@ -615,6 +615,21 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         }
     }
 
+    /// Whether a frame is for the GP endpoint: its number, all endpoints, or
+    /// a group it is in. A groupcast names no endpoint (APS reports 0xFF).
+    pub(crate) fn gp_addressed(&self, indication: &ApsdeDataIndication<'_>) -> bool {
+        indication.profile_id == GP_PROFILE_ID
+            && match (indication.dst_addr_mode, indication.dst_address) {
+                (ApsAddressMode::Group, ApsAddress::Group(group)) => self
+                    .bdb
+                    .zdo()
+                    .aps()
+                    .group_member_endpoints(group)
+                    .contains(&GP_ENDPOINT),
+                _ => matches!(indication.dst_endpoint, GP_ENDPOINT | 0xFF),
+            }
+    }
+
     /// Route a Green Power cluster frame addressed to the GP endpoint.
     /// Returns `true` when the frame was for the GP endpoint (handled or
     /// deliberately ignored) and must not reach the application dispatcher.
@@ -625,19 +640,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         src_addr: u16,
         nwk_authenticated: bool,
     ) -> bool {
-        if indication.profile_id != GP_PROFILE_ID {
-            return false;
-        }
-        let addressed = match (indication.dst_addr_mode, indication.dst_address) {
-            (ApsAddressMode::Group, ApsAddress::Group(group)) => self
-                .bdb
-                .zdo()
-                .aps()
-                .group_member_endpoints(group)
-                .contains(&GP_ENDPOINT),
-            _ => matches!(indication.dst_endpoint, GP_ENDPOINT | 0xFF),
-        };
-        if !addressed {
+        if !self.gp_addressed(indication) {
             return false;
         }
         // Nothing but the GP cluster lives on the GP endpoint; every frame
@@ -770,7 +773,8 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         }
     }
 
-    /// Answer a Read Attributes request for the GP client attributes.
+    /// Answer a Read Attributes request for the GP client attributes. The
+    /// request came from the server side, so the answer goes to it.
     fn gp_read_attributes(&mut self, src_addr: u16, tsn: u8, request: &[u8]) {
         let mut payload = heapless::Vec::<u8, { zigbee_gp::proxy::MAX_GP_COMMAND_LEN }>::new();
         let mut value = [0u8; MAX_TX_PAYLOAD];
@@ -816,7 +820,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
                     payload,
                 },
             },
-            zcl_frame_control: ZCL_SERVER_TO_CLIENT | ZCL_DISABLE_DEFAULT_RESPONSE,
+            zcl_frame_control: ZCL_DISABLE_DEFAULT_RESPONSE,
             tsn: Some(tsn),
         });
     }
@@ -839,7 +843,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
                     payload,
                 },
             },
-            zcl_frame_control: ZCL_SERVER_TO_CLIENT | ZCL_DISABLE_DEFAULT_RESPONSE,
+            zcl_frame_control: ZCL_DISABLE_DEFAULT_RESPONSE,
             tsn: Some(tsn),
         });
     }
