@@ -339,8 +339,8 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         mut entry: SinkEntry,
         old: Option<&SinkEntry>,
     ) -> core::result::Result<(), u8> {
-        entry.persisted_counter = entry.frame_counter;
-        entry.counter_exact = self.config.exact_counter_burst != 0;
+        entry.persisted.counter = entry.frame_counter;
+        entry.persisted.exact = self.config.exact_counter_burst != 0;
         let new_groups = entry.group_ids();
         let gpd = entry.gpd_id;
         let old_groups = match self.find(&gpd) {

@@ -59,6 +59,7 @@ use crate::cluster::{
 };
 use crate::codec::{Reader, Writer};
 use crate::commissioning::{CommissioningPayload, CommissioningReply};
+use crate::counter::Persisted;
 use crate::dup::{DuplicateFilter, RecentFrames};
 use crate::frame::{FrameType, Gpdf, GpdfHeader, GpdfParams, MIC_LEN, write_header};
 use crate::proxy::{
@@ -295,9 +296,8 @@ pub struct SinkEntry {
     /// the Sink Table attribute; persisted by the runtime's GP journal).
     #[cfg(feature = "translation-table")]
     pub paired_endpoints: crate::translation_table::PairedEndpoints,
-    persisted_counter: u32,
-    /// The last write stored the counter exactly ([`crate::counter`]).
-    counter_exact: bool,
+    /// The last write of the counter ([`crate::counter`]).
+    persisted: Persisted,
     /// Last frames of an unprotected GPD (volatile).
     recent: RecentFrames,
 }
@@ -321,8 +321,7 @@ impl SinkEntry {
             groupcast_radius: 0,
             #[cfg(feature = "translation-table")]
             paired_endpoints: crate::translation_table::PairedEndpoints::Default,
-            persisted_counter: 0,
-            counter_exact: false,
+            persisted: Persisted::default(),
             recent: RecentFrames::new(),
         }
     }
@@ -330,13 +329,13 @@ impl SinkEntry {
     /// Whether the frame counter is stored exactly (see
     /// [`crate::proxy::ProxyEntry::counter_exact`]).
     pub fn counter_exact(&self) -> bool {
-        self.counter_exact
+        self.persisted.exact
     }
 
     /// The entry as restored from storage that recorded the counter mode
     /// `exact` (storage without the mode restores batched: `false`).
     pub fn with_counter_exact(mut self, exact: bool) -> Self {
-        self.counter_exact = exact;
+        self.persisted.exact = exact;
         self
     }
 
@@ -517,7 +516,7 @@ impl SinkEntry {
         } else if e.mac_seq_cap {
             e.frame_counter = r.u32()?;
         }
-        e.persisted_counter = e.frame_counter;
+        e.persisted.counter = e.frame_counter;
         Ok((e, buf.len() - r.remaining()))
     }
 
@@ -557,20 +556,11 @@ impl SinkEntry {
     }
 
     fn same_except_counter(&mut self, other: &Self) -> bool {
-        let counters = (
-            self.frame_counter,
-            self.persisted_counter,
-            self.counter_exact,
-        );
+        let counters = (self.frame_counter, self.persisted);
         self.frame_counter = other.frame_counter;
-        self.persisted_counter = other.persisted_counter;
-        self.counter_exact = other.counter_exact;
+        self.persisted = other.persisted;
         let same = *self == *other;
-        (
-            self.frame_counter,
-            self.persisted_counter,
-            self.counter_exact,
-        ) = counters;
+        (self.frame_counter, self.persisted) = counters;
         same
     }
 }
@@ -1155,6 +1145,43 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         }
     }
 
+    /// Write the counters of quiet GPDs exactly ([`crate::counter`]) as far
+    /// as the budget allows.
+    fn settle_counters(&mut self, now_ms: u32) {
+        if !self
+            .exact_budget
+            .settle_due()
+            .is_some_and(|d| due(now_ms, d))
+        {
+            return;
+        }
+        let policy = self.counter_policy();
+        let mut left = false;
+        for e in self.table.iter_mut().filter(|e| e.persisted.unsettled) {
+            left = !self.exact_budget.take(now_ms, &policy);
+            if left {
+                break;
+            }
+            e.persisted.write_exactly(e.frame_counter);
+            self.dirty = true;
+        }
+        self.exact_budget.settled(left, &policy);
+    }
+
+    /// Before a restart that is known ahead: every counter is to be written
+    /// exactly, so that no new frame is rejected afterwards. The table is
+    /// then dirty if one was not.
+    pub fn settle_all(&mut self) {
+        for e in &mut self.table {
+            if e.security_level.is_protected()
+                && (!e.persisted.exact || e.persisted.counter != e.frame_counter)
+            {
+                e.persisted.write_exactly(e.frame_counter);
+                self.dirty = true;
+            }
+        }
+    }
+
     /// Sink Table entries.
     pub fn entries(&self) -> &[SinkEntry] {
         &self.table
@@ -1168,7 +1195,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         if entry.security_level.is_protected() {
             entry.frame_counter = self
                 .counter_policy()
-                .restore_floor(entry.persisted_counter, entry.counter_exact);
+                .restore_floor(entry.persisted.counter, entry.persisted.exact);
         }
         if let Some(i) = self.find(&entry.gpd_id) {
             self.table[i] = entry;
@@ -1225,6 +1252,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         let elections = elections.chain(self.channel_answer.temp_master.deadline());
         elections
             .chain(self.description_deadline(self.commissioning.and_then(|c| c.deadline_ms)))
+            .chain(self.exact_budget.settle_due())
             .reduce(|a, b| if due(b, a) { a } else { b })
     }
 
@@ -1259,6 +1287,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         {
             self.leave_commissioning(SinkCommissioningExit::Timeout);
         }
+        self.settle_counters(now_ms);
         self.send_elected(now_ms);
         while let Some(out) = self.tx.pop_front() {
             if let Some(tx) = self.encode(&out) {
@@ -1997,11 +2026,19 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         now_ms: u32,
     ) -> SinkOutcome {
         use SinkDrop::*;
-        if self.commissioning.is_none() {
+        // A proxy may still be in commissioning mode after this sink left it
+        // (exit on first pairing): what a paired GPD sends then, a battery
+        // report right after its pairing for example, is ordinary traffic
+        // and checked as such. Anything else needs the open window.
+        let unverified = n.security_failed.is_some();
+        if self.commissioning.is_none()
+            && (self.find(&n.gpd_id).is_none()
+                || !unverified && matches!(n.command_id, cmd::COMMISSIONING | cmd::CHANNEL_REQUEST))
+        {
             return SinkOutcome::Dropped(NotCommissioning);
         }
         #[cfg(feature = "channel-request")]
-        if n.command_id == cmd::CHANNEL_REQUEST {
+        if n.command_id == cmd::CHANNEL_REQUEST && !unverified {
             return self.on_tunnelled_channel_request(
                 &n.gpd_id,
                 n.rx_after_tx,
@@ -2023,31 +2060,35 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             // The proxy had no key: verify (and decrypt) with the key of the
             // pending commissioning, rebuilding the GPDF header as gecko_sdk
             // `processCommNotificationsWithSecurityProcessingFailedFlag`
-            // does.
-            let Some(i) = self.pending_index(&n.gpd_id) else {
+            // does, or with the paired one: the GP Pairing may not have
+            // reached that proxy yet.
+            let GpdId::SrcId(src_id) = n.gpd_id else {
                 return SinkOutcome::Dropped(AuthFailed);
             };
-            let pending = &self.pending[i].entry;
-            let (Some(key), GpdId::SrcId(src_id)) = (pending.key, n.gpd_id) else {
-                return SinkOutcome::Dropped(AuthFailed);
-            };
-            match open_tunnelled(
-                aes,
-                &key,
-                src_id,
-                n.security_level,
-                pending.key_type.is_individual(),
-                n.rx_after_tx,
-                n.frame_counter,
-                n.command_id,
-                raw,
-                mic,
-            ) {
-                Ok(pt) => {
-                    clear = pt;
-                    opened_with = Some(key);
+            for individual in [true, false] {
+                let keys = self.keys_for(&n.gpd_id, n.security_level, individual);
+                for key in keys.into_iter().flatten() {
+                    if opened_with.is_none()
+                        && let Ok(pt) = open_tunnelled(
+                            aes,
+                            &key,
+                            src_id,
+                            n.security_level,
+                            individual,
+                            n.rx_after_tx,
+                            n.frame_counter,
+                            n.command_id,
+                            raw,
+                            mic,
+                        )
+                    {
+                        clear = pt;
+                        opened_with = Some(key);
+                    }
                 }
-                Err(_) => return SinkOutcome::Dropped(AuthFailed),
+            }
+            if opened_with.is_none() {
+                return SinkOutcome::Dropped(AuthFailed);
             }
         } else if clear.push(n.command_id).is_err() || clear.extend_from_slice(raw).is_err() {
             return SinkOutcome::Dropped(Invalid);
@@ -2070,7 +2111,8 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         let rx = Received {
             gpd: n.gpd_id,
             level: n.security_level,
-            key_type: Some(n.key_type),
+            // Verified here: what the proxy says about the key is void.
+            key_type: opened_with.is_none().then_some(n.key_type),
             key: opened_with,
             counter: n.frame_counter,
             rx_after_tx: n.rx_after_tx,
@@ -2199,9 +2241,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         let e = &mut self.table[i];
         e.frame_counter = rx.counter;
         if e.security_level.is_protected()
-            && crate::counter::on_accepted(
-                &mut e.persisted_counter,
-                &mut e.counter_exact,
+            && e.persisted.on_accepted(
                 rx.counter,
                 crate::counter::is_event_command(rx.command_id),
                 &mut self.exact_budget,
@@ -2543,9 +2583,9 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         let new_groups = entry.group_ids();
         let announce = (entry.communication_mode != CommunicationMode::LightweightUnicast)
             .then(|| entry.alias());
-        entry.persisted_counter = entry.frame_counter;
+        entry.persisted.counter = entry.frame_counter;
         // A new entry has accepted nothing yet: its counter is exact.
-        entry.counter_exact = self.config.exact_counter_burst != 0;
+        entry.persisted.exact = self.config.exact_counter_burst != 0;
         let policy = self.counter_policy();
         let old_groups = match self.find(&gpd_id) {
             Some(i) => {
@@ -2555,21 +2595,19 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
                 // written.
                 entry.recent = self.table[i].recent;
                 let old = &mut self.table[i];
-                if !old.same_except_counter(&entry) || entry.frame_counter < old.persisted_counter {
+                if !old.same_except_counter(&entry) || entry.frame_counter < old.persisted.counter {
                     self.dirty = true;
                 } else {
                     self.dirty |= entry.frame_counter != old.frame_counter
-                        && crate::counter::on_accepted(
-                            &mut old.persisted_counter,
-                            &mut old.counter_exact,
+                        && old.persisted.on_accepted(
                             entry.frame_counter,
                             false,
                             &mut self.exact_budget,
                             &policy,
                             0,
                         );
-                    entry.persisted_counter = old.persisted_counter;
-                    entry.counter_exact = old.counter_exact;
+                    entry.persisted.counter = old.persisted.counter;
+                    entry.persisted.exact = old.persisted.exact;
                 }
                 let old_groups = old.group_ids();
                 *old = entry;
@@ -2890,7 +2928,7 @@ mod tests {
         protected.key_type = KeyType::IndividualKey;
         protected.key = Some(KEY);
         protected.frame_counter = 0x0102_0304;
-        protected.persisted_counter = protected.frame_counter;
+        protected.persisted.counter = protected.frame_counter;
         protected.device_id = 0x02;
         protected.mac_seq_cap = true;
         let mut grouped = SinkEntry::new(GpdId::Ieee {
@@ -2916,7 +2954,7 @@ mod tests {
         grouped.groupcast_radius = 7;
         grouped.mac_seq_cap = true;
         grouped.frame_counter = 0x55;
-        grouped.persisted_counter = 0x55;
+        grouped.persisted.counter = 0x55;
         for e in [protected, grouped, SinkEntry::new(GpdId::SrcId(7))] {
             let mut b = [0u8; MAX_SINK_ENTRY_ENCODED_LEN];
             let n = e.encode(&mut b).unwrap();
@@ -4197,8 +4235,8 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         if self.table.is_full() {
             return Err(ImportError::TableFull);
         }
-        entry.persisted_counter = entry.frame_counter;
-        entry.counter_exact = true;
+        entry.persisted.counter = entry.frame_counter;
+        entry.persisted.exact = true;
         let gpd_id = entry.gpd_id;
         let groups = entry.group_ids();
         for &g in &groups {

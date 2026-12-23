@@ -22,6 +22,7 @@ use crate::cluster::{
     ProxyTableRequest, Response, attr, client_cmd, exit_mode, functionality, server_cmd,
 };
 use crate::codec::{Reader, Writer};
+use crate::counter::Persisted;
 use crate::dup::DuplicateFilter;
 #[cfg(feature = "proxy-bidirectional")]
 use crate::frame::GpdfParams;
@@ -241,9 +242,8 @@ pub struct ProxyEntry {
     pub groupcast_radius: u8,
     /// Search counter (inactive / invalid entries).
     pub search_counter: u8,
-    persisted_counter: u32,
-    /// The last write stored the counter exactly ([`crate::counter`]).
-    counter_exact: bool,
+    /// The last write of the counter ([`crate::counter`]).
+    persisted: Persisted,
 }
 
 impl ProxyEntry {
@@ -268,8 +268,7 @@ impl ProxyEntry {
             groups: heapless::Vec::new(),
             groupcast_radius: 0,
             search_counter: 0,
-            persisted_counter: 0,
-            counter_exact: false,
+            persisted: Persisted::default(),
         }
     }
 
@@ -277,32 +276,23 @@ impl ProxyEntry {
     /// accepted frame) rather than batched; persistence stores this with
     /// the counter ([`crate::counter`]).
     pub fn counter_exact(&self) -> bool {
-        self.counter_exact
+        self.persisted.exact
     }
 
     /// The entry as restored from storage that recorded the counter mode
     /// `exact` (storage without the mode restores batched: `false`).
     pub fn with_counter_exact(mut self, exact: bool) -> Self {
-        self.counter_exact = exact;
+        self.persisted.exact = exact;
         self
     }
 
     /// Whether `self` and `other` differ at most in the frame counter.
     fn same_except_counter(&mut self, other: &Self) -> bool {
-        let counters = (
-            self.frame_counter,
-            self.persisted_counter,
-            self.counter_exact,
-        );
+        let counters = (self.frame_counter, self.persisted);
         self.frame_counter = other.frame_counter;
-        self.persisted_counter = other.persisted_counter;
-        self.counter_exact = other.counter_exact;
+        self.persisted = other.persisted;
         let same = *self == *other;
-        (
-            self.frame_counter,
-            self.persisted_counter,
-            self.counter_exact,
-        ) = counters;
+        (self.frame_counter, self.persisted) = counters;
         same
     }
 
@@ -435,7 +425,7 @@ impl ProxyEntry {
         }
         if sec_use || e.mac_seq_cap {
             e.frame_counter = r.u32()?;
-            e.persisted_counter = e.frame_counter;
+            e.persisted.counter = e.frame_counter;
         }
         let read_sinks = |r: &mut Reader<'_>, e: &mut Self, full: bool| -> Result<()> {
             let n = r.u8()?;
@@ -1017,6 +1007,43 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         }
     }
 
+    /// Write the counters of quiet GPDs exactly ([`crate::counter`]) as far
+    /// as the budget allows.
+    fn settle_counters(&mut self, now_ms: u32) {
+        if !self
+            .exact_budget
+            .settle_due()
+            .is_some_and(|d| due(now_ms, d))
+        {
+            return;
+        }
+        let policy = self.counter_policy();
+        let mut left = false;
+        for e in self.table.iter_mut().filter(|e| e.persisted.unsettled) {
+            left = !self.exact_budget.take(now_ms, &policy);
+            if left {
+                break;
+            }
+            e.persisted.write_exactly(e.frame_counter);
+            self.dirty = true;
+        }
+        self.exact_budget.settled(left, &policy);
+    }
+
+    /// Before a restart that is known ahead: every counter is to be written
+    /// exactly, so that no new frame is rejected afterwards. The table is
+    /// then dirty if one was not.
+    pub fn settle_all(&mut self) {
+        for e in &mut self.table {
+            if e.security_level.is_protected()
+                && (!e.persisted.exact || e.persisted.counter != e.frame_counter)
+            {
+                e.persisted.write_exactly(e.frame_counter);
+                self.dirty = true;
+            }
+        }
+    }
+
     /// Proxy Table entries.
     pub fn entries(&self) -> &[ProxyEntry] {
         &self.table
@@ -1033,7 +1060,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         if entry.security_level.is_protected() {
             entry.frame_counter = self
                 .counter_policy()
-                .restore_floor(entry.persisted_counter, entry.counter_exact);
+                .restore_floor(entry.persisted.counter, entry.persisted.exact);
         }
         if let Some(i) = self.find(&entry.gpd_id) {
             self.table[i] = entry;
@@ -1157,6 +1184,12 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
                 _ => retry.due_ms,
             });
         }
+        if let Some(settle) = self.exact_budget.settle_due() {
+            best = Some(match best {
+                Some(b) if due(settle, b) => b,
+                _ => settle,
+            });
+        }
         best
     }
 
@@ -1164,6 +1197,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
     /// repeatedly until it returns `None`.
     pub fn poll(&mut self, now_ms: u32) -> Option<GpTx> {
         self.expire_commissioning(now_ms);
+        self.settle_counters(now_ms);
         #[cfg(feature = "proxy-full")]
         {
             self.expire_transmit_channel(now_ms);
@@ -1411,21 +1445,15 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         if protected {
             e.frame_counter = counter;
             let event = command_id.is_some_and(crate::counter::is_event_command);
-            if crate::counter::on_accepted(
-                &mut e.persisted_counter,
-                &mut e.counter_exact,
-                counter,
-                event,
-                &mut self.exact_budget,
-                &policy,
-                now_ms,
-            ) {
+            if e.persisted
+                .on_accepted(counter, event, &mut self.exact_budget, &policy, now_ms)
+            {
                 self.dirty = true;
             }
         } else if e.mac_seq_cap {
             e.frame_counter = counter;
-            if counter.wrapping_sub(e.persisted_counter) >= policy.stride {
-                e.persisted_counter = counter;
+            if counter.wrapping_sub(e.persisted.counter) >= policy.stride {
+                e.persisted.counter = counter;
                 self.dirty = true;
             }
         }
@@ -1922,20 +1950,20 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         let new_entry = before.is_none();
         let old_counter = before.as_ref().map(|b| b.frame_counter);
         if before.is_none_or(|b| !e.same_except_counter(&b))
-            || e.frame_counter.wrapping_sub(e.persisted_counter) >= stride
+            || e.frame_counter.wrapping_sub(e.persisted.counter) >= stride
         {
-            e.persisted_counter = e.frame_counter;
+            e.persisted.counter = e.frame_counter;
             // A new entry has accepted nothing yet: its counter is exact.
             // An existing one keeps its mode.
             if new_entry && self.config.exact_counter_burst != 0 {
-                e.counter_exact = true;
+                e.persisted.exact = true;
             }
             self.dirty = true;
-        } else if e.counter_exact && old_counter != Some(e.frame_counter) {
+        } else if e.persisted.exact && old_counter != Some(e.frame_counter) {
             // An exact counter is written with every change: this one is no
             // event, so it leaves the exact mode.
-            e.persisted_counter = e.frame_counter;
-            e.counter_exact = false;
+            e.persisted.counter = e.frame_counter;
+            e.persisted.exact = false;
             self.dirty = true;
         }
         Ok(())
@@ -3372,12 +3400,24 @@ mod tests {
                 "replayed {fc}"
             );
         }
-        // A minute later the budget allows exact writes again.
-        assert_eq!(gpdf(&mut p, 41, 70_000), GpdfOutcome::Notification);
+        // Quiet, and the budget has a write again: a reboot then loses no
+        // press.
+        assert_eq!(p.next_deadline(), Some(400 + crate::counter::SETTLE_MS));
+        drain(&mut p, 5_400);
+        assert!(!p.take_dirty(), "no budget yet");
+        let at = p.next_deadline().unwrap();
+        assert!((60_000..=60_400).contains(&at), "{at}");
+        drain(&mut p, at);
+        assert!(p.take_dirty() && p.entries()[0].counter_exact());
+        assert_eq!(p.next_deadline(), None);
+        let mut r = reboot(p.config, &journal(&p));
+        assert_eq!(gpdf(&mut r, 41, 1_000), GpdfOutcome::Notification);
+        // A minute later there is a write for the next press.
+        assert_eq!(gpdf(&mut p, 41, 130_000), GpdfOutcome::Notification);
         assert!(p.take_dirty());
         assert!(p.entries()[0].counter_exact());
         let mut r = reboot(p.config, &journal(&p));
-        assert_eq!(gpdf(&mut r, 42, 71_000), GpdfOutcome::Notification);
+        assert_eq!(gpdf(&mut r, 42, 131_000), GpdfOutcome::Notification);
     }
 
     #[test]
@@ -3846,7 +3886,7 @@ mod tests {
         entry.key_type = KeyType::GpdGroupKey;
         entry.key = Some(KEY_C0);
         entry.frame_counter = 1;
-        entry.persisted_counter = 1;
+        entry.persisted.counter = 1;
         entry.derived_group = true;
         proxy.restore(entry).unwrap();
 

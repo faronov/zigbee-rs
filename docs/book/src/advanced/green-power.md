@@ -389,6 +389,15 @@ accepted frame, frequent ones (sensors) stay batched.
   batched. Every mode change is written together with the counter:
   entering exact writes the current counter; leaving exact writes the
   current counter as batched, so the batched floor covers what follows.
+- An event beyond the budget does not stay batched. Once 5 s have passed
+  without another one, the counter is written exactly as soon as the
+  budget has a write (`counter::SETTLE_MS`, `ExactBudget::settle_due`), so
+  within about a minute after a burst of one switch. A restart known ahead
+  writes all counters exactly (`gp_settle_counters`; the NCP does it for
+  `SYS_RESET` and before a new image starts). A press can then only be
+  rejected after a power loss during a burst of more than 16 presses or
+  before that write. The ceiling is the same: at most 1,456 exact writes a
+  day per table; 50 presses a day are about 50 writes.
 - The stored mode (exact flag) belongs to the stored counter. Restore uses
   the stored counter itself when exact, `stored + N − 1` when batched.
   A new entry (GP Pairing or sink commissioning) starts exact; its first
@@ -814,6 +823,13 @@ built-in GPD → ZCL map. `zigbee-runtime` (`green-power-sink`) owns a
   first, and with NoPairing for a GPD without a pairing. gecko_sdk's sink
   does not send it; the semantics are those our proxy (`proxy-full`)
   expects.
+- A Commissioning Notification also counts when the sink has left
+  commissioning mode, if the GPD is paired and the command is no
+  Commissioning or Channel Request: a proxy leaves the mode later than a
+  sink that exits on the first pairing, and a GPD may report its battery
+  right after its Commissioning command. The rules are those of any frame
+  of a paired GPD: level, key and counter. A frame the proxy could not
+  verify is verified with the paired key.
 - A Commissioning Notification with "security processing failed" (for
   example the Success of a bidirectional commissioning, which the proxy
   cannot open yet) is verified and decrypted with the pending key after

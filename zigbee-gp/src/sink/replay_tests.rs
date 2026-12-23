@@ -910,3 +910,207 @@ fn a_new_temp_master_leaves_one_reply_queued() {
     let (own, other) = (OWN, CAPABLE.0);
     assert_eq!(&appointed[..], &[own, own, other, other, own, own]);
 }
+
+/// The Sink Table as the runtime would find it in flash when it was last
+/// dirty.
+fn restarted(stored: &SinkEntry) -> S {
+    let mut s = sink();
+    s.restore(stored.clone()).unwrap();
+    s
+}
+
+/// More presses than the exact budget, then a restart: once the switch was
+/// quiet for a moment, or before a restart known ahead, no press is lost and
+/// none is accepted twice.
+#[test]
+fn a_quiet_switch_loses_no_press_over_a_restart() {
+    let level = SecurityLevel::Encrypted;
+    for known_ahead in [false, true] {
+        let mut s = sink();
+        commission_via(&mut s, PROXY, 1, false, &l3(KEY, 100), 10);
+        let (mut stored, mut writes) = (s.entries()[0].clone(), 0);
+        for i in 1..=60 {
+            assert_eq!(
+                notify(&mut s, level, 100 + i, TOGGLE, &[], 1_000 + 200 * i),
+                SinkOutcome::PassedThrough
+            );
+            if s.take_dirty() {
+                stored = s.entries()[0].clone();
+                writes += 1;
+            }
+        }
+        assert!(!stored.counter_exact(), "the budget is used up");
+        assert!(writes <= 18, "{writes}");
+        assert_eq!(
+            notify(&mut restarted(&stored), level, 161, TOGGLE, &[], 10),
+            SinkOutcome::Dropped(SinkDrop::Stale),
+            "a power loss in the burst"
+        );
+        if known_ahead {
+            s.settle_all();
+        } else {
+            // The window's deadline is far away.
+            for _ in 0..2 {
+                let Some(at) = s.next_deadline().filter(|at| *at < 600_000) else {
+                    break;
+                };
+                assert!(
+                    (13_000 + crate::counter::SETTLE_MS..=73_000).contains(&at),
+                    "{at}"
+                );
+                while s.poll(at).is_some() {}
+            }
+        }
+        assert!(s.take_dirty());
+        let mut s = restarted(&s.entries()[0]);
+        for (counter, outcome) in [
+            (160, SinkOutcome::Dropped(SinkDrop::Stale)),
+            (161, SinkOutcome::PassedThrough),
+        ] {
+            assert_eq!(notify(&mut s, level, counter, TOGGLE, &[], 10), outcome);
+        }
+    }
+}
+
+/// A protected command of the GPD in a Commissioning Notification; `mic`:
+/// the proxy could not verify it and passes on what it received.
+fn late(
+    s: &mut S,
+    key: AesKey,
+    counter: u32,
+    command: &[u8],
+    verified: bool,
+    now: u32,
+) -> SinkOutcome {
+    let aes = &mut SoftwareAesProvider;
+    let params = GpdfParams {
+        frame_type: FrameType::Data,
+        auto_commissioning: false,
+        src_id: Some(0x1234_5678),
+        security_level: SecurityLevel::Encrypted,
+        individual_key: true,
+        rx_after_tx: false,
+        to_gpd: false,
+        frame_counter: counter,
+    };
+    let mut raw = [0u8; 127];
+    let len = security::build_gpdf(
+        aes,
+        Some(&key),
+        &params,
+        1,
+        command[0],
+        &command[1..],
+        &mut raw,
+    )
+    .unwrap();
+    let mac = crate::frame::parse_mac(&raw[..len]).unwrap();
+    let g = crate::frame::parse(&raw[mac.payload_offset..len], mac.seq, None).unwrap();
+    let sent = if verified { command } else { g.payload };
+    let n = CommissioningNotification {
+        gpd_id: GPD,
+        rx_after_tx: false,
+        security_level: SecurityLevel::Encrypted,
+        key_type: KeyType::IndividualKey,
+        security_failed: g.mic.filter(|_| !verified).map(u32::from_le_bytes),
+        bidirectional_cap: true,
+        frame_counter: counter,
+        command_id: sent[0],
+        payload: Some(&sent[1..]),
+        proxy_info: ProxyInfo::None,
+    };
+    let mut b = [0u8; 96];
+    let len = n.encode(&mut b).unwrap();
+    send(s, server_cmd::COMMISSIONING_NOTIFICATION, &b[..len], now)
+}
+
+/// A keypad reports its battery right after its Commissioning. The sink has
+/// left commissioning mode with the pairing, the proxy has not: the report
+/// counts, under the rules for any frame of a paired GPD.
+#[test]
+fn a_report_right_after_the_pairing_counts() {
+    // Battery voltage and percentage of cluster 0x0001.
+    const REPORT: &[u8] = &[0xA0, 0x01, 0x00, 0x20, 0x00, 0x20, 0x1D];
+    let dropped = SinkOutcome::Dropped;
+    for verified in [true, false] {
+        let mut s = sink();
+        assert_eq!(
+            late(&mut s, KEY, 11, REPORT, verified, 5),
+            if verified {
+                dropped(SinkDrop::NoEntry)
+            } else {
+                dropped(SinkDrop::AuthFailed)
+            },
+            "not paired"
+        );
+        commission_via(&mut s, PROXY, 1, false, &l3(KEY, 10), 2_100);
+        s.exit_commissioning();
+        while s.take_event().is_some() {}
+        if !verified {
+            assert_eq!(
+                late(&mut s, OTHER_KEY, 11, REPORT, false, 2_110),
+                dropped(SinkDrop::AuthFailed)
+            );
+        }
+        assert_eq!(
+            late(&mut s, KEY, 11, REPORT, verified, 2_120),
+            SinkOutcome::PassedThrough
+        );
+        let Some(SinkEvent::GpdCommand {
+            command_id,
+            payload,
+            ..
+        }) = s.take_event()
+        else {
+            panic!("no report");
+        };
+        assert_eq!((command_id, &payload[..]), (REPORT[0], &REPORT[1..]));
+        // Its copy, and any older frame later.
+        assert_eq!(
+            late(&mut s, KEY, 11, REPORT, verified, 2_130),
+            dropped(SinkDrop::Duplicate)
+        );
+        for counter in [10, 11] {
+            assert_eq!(
+                late(&mut s, KEY, counter, REPORT, verified, 9_000),
+                dropped(SinkDrop::Stale)
+            );
+        }
+        // Commissioning still needs the open window, and an unprotected
+        // frame is none of a protected GPD.
+        let again = commission_via(&mut s, PROXY, 2, false, &l3(OTHER_KEY, 90), 20_000);
+        assert_eq!(again, dropped(SinkDrop::NotCommissioning));
+        let n = CommissioningNotification {
+            gpd_id: GPD,
+            rx_after_tx: false,
+            security_level: SecurityLevel::None,
+            key_type: KeyType::NoKey,
+            security_failed: None,
+            bidirectional_cap: true,
+            frame_counter: 99,
+            command_id: TOGGLE,
+            payload: Some(&[]),
+            proxy_info: ProxyInfo::None,
+        };
+        let mut b = [0u8; 64];
+        let len = n.encode(&mut b).unwrap();
+        assert_eq!(
+            send(
+                &mut s,
+                server_cmd::COMMISSIONING_NOTIFICATION,
+                &b[..len],
+                30_000
+            ),
+            dropped(SinkDrop::SecurityMismatch)
+        );
+        assert_eq!(
+            (s.entries()[0].key, s.entries()[0].frame_counter),
+            (Some(KEY), 11)
+        );
+        // The next report is new.
+        assert_eq!(
+            late(&mut s, KEY, 12, REPORT, verified, 40_000),
+            SinkOutcome::PassedThrough
+        );
+    }
+}
