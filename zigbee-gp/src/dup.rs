@@ -4,6 +4,9 @@
 //! sequence number (level 0) or security frame counter (levels 2/3) within
 //! `gpDuplicateTimeout`. The filter is a fixed-size ring with wrapping
 //! millisecond timestamps.
+//!
+//! [`RecentFrames`] is the sink's longer memory for unprotected GPDs, whose
+//! late copies no frame counter exposes.
 
 use crate::types::GpdId;
 
@@ -87,6 +90,89 @@ impl<const N: usize> DuplicateFilter<N> {
                 *e = None;
             }
         }
+    }
+}
+
+/// [`RecentFrames`] forgets a GPD that sent nothing new for this long.
+pub const RECENT_TIMEOUT_MS: u32 = 600_000;
+/// Frames remembered of a GPD with incremental MAC sequence numbers.
+pub const RECENT_FRAMES: usize = 16;
+/// Frames remembered of a GPD that picks its MAC sequence numbers at random:
+/// each one costs a new, identical frame with a probability of 1/256.
+pub const RECENT_RANDOM_FRAMES: usize = 4;
+
+/// The last frames accepted from one unprotected GPD.
+///
+/// A proxy may forward a GPDF again minutes later (Koenkk/zigbee2mqtt#33661:
+/// 136 to 202 s), long after gpDuplicateTimeout. A protected GPD's frame
+/// counter exposes such a copy; an unprotected one has only the 8-bit MAC
+/// sequence number. A frame is a copy if its sequence number and its
+/// content equal those of one of the last frames accepted.
+///
+/// What cannot be told apart: a new frame with the content and sequence
+/// number of a remembered one (a GPD that restarted its numbers) is taken
+/// for a copy, and a copy is accepted once enough newer frames, a long
+/// silence or a restart of the sink have displaced the original. A forged
+/// or altered frame is accepted as always without security.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecentFrames {
+    /// Newest first: sequence number, digest of the content << 8.
+    frames: [u16; RECENT_FRAMES],
+    len: u8,
+    last_ms: u32,
+}
+
+impl Default for RecentFrames {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecentFrames {
+    /// Nothing remembered.
+    pub const fn new() -> Self {
+        Self {
+            frames: [0; RECENT_FRAMES],
+            len: 0,
+            last_ms: 0,
+        }
+    }
+
+    /// `true` if the frame is a copy of a remembered one; otherwise it is
+    /// remembered. `incremental`: the GPD announced the MAC sequence number
+    /// capability.
+    pub fn check_and_record(
+        &mut self,
+        incremental: bool,
+        mac_seq: u8,
+        command_id: u8,
+        payload: &[u8],
+        now_ms: u32,
+    ) -> bool {
+        if now_ms.wrapping_sub(self.last_ms) >= RECENT_TIMEOUT_MS {
+            self.len = 0;
+        }
+        // FNV-1a, folded to 8 bits.
+        let hash = core::iter::once(&command_id)
+            .chain(payload)
+            .fold(0x811C_9DC5u32, |h, b| {
+                (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+            });
+        let hash = (hash >> 16) ^ hash;
+        let frame = u16::from_le_bytes([mac_seq, (hash ^ (hash >> 8)) as u8]);
+        let depth = if incremental {
+            RECENT_FRAMES
+        } else {
+            RECENT_RANDOM_FRAMES
+        };
+        if self.frames[..usize::from(self.len).min(depth)].contains(&frame) {
+            return true;
+        }
+        self.frames.rotate_right(1);
+        self.frames[0] = frame;
+        self.len = (self.len + 1).min(RECENT_FRAMES as u8);
+        self.last_ms = now_ms;
+        false
     }
 }
 

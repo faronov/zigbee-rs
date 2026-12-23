@@ -263,7 +263,7 @@ mod imp {
             if self.pending.is_full() {
                 self.pending.remove(0);
             }
-            let _ = self.pending.push(Pending { entry });
+            let _ = self.pending.push(Pending::new(entry));
             self.pending.collecting = Some(Collecting {
                 gpd,
                 params: *params,
