@@ -57,9 +57,11 @@ RingLogger(<.*>)? as log::Log>::log$
 # Chain budgets: worst depth below (and including) any matching function,
 # rounded up to the next 512 B with >= 512 B of regression headroom.
 # boot: the composition steps (2026-11-30: 10 908 B; 47 832 B before the
-# in-place composition, which overflowed the stack at every boot).
+# in-place composition, which overflowed the stack at every boot;
+# 2026-12-23: 12 128 B, the sink's memory of unprotected frames grew by
+# 1 KiB and is moved into place once).
 --chain-budget
-boot=^cc26x2_ncp::compose$=11776
+boot=^cc26x2_ncp::compose$=12800
 --chain-budget
 ncp=^ncp_coordinator_app::setup::new_ncp::<16>$=16896
 # serve: the main task's poll, direct calls (19 912 B).
