@@ -29,6 +29,10 @@ pub const MAX_ENCODED_APS_TABLES_LEN: usize = 8
     + 1
     + MAX_PERSISTED_APPLICATION_KEYS * APPLICATION_KEY_ENTRY_LEN;
 
+/// Encoded length of a snapshot without bindings, groups and keys: the
+/// extended PAN ID and three zero counts (two in a version 1 record).
+const EMPTY_ENCODED_LEN: usize = 8 + 3;
+
 /// Stable fingerprint of the live APS tables and their Zigbee network.
 ///
 /// Comparing this value with the last successful checkpoint makes every
@@ -199,7 +203,9 @@ impl PersistentApsTables {
     }
 
     /// [`capture_with_security`](Self::capture_with_security) into existing
-    /// storage, so callers keep exactly one snapshot on the stack.
+    /// storage, so callers keep exactly one snapshot on the stack. Out of line
+    /// on tc32, so its table temporaries are gone before the caller stores.
+    #[cfg_attr(target_arch = "tc32", inline(never))]
     pub(crate) fn capture_with_security_into(
         &mut self,
         extended_pan_id: IeeeAddress,
@@ -633,14 +639,17 @@ const _: () = assert!(APS_TABLE_JOURNAL_SLOT_SIZE.is_multiple_of(READBACK_CHUNK)
 pub struct ApsTableJournal<S, const SECTOR_SIZE: usize = APS_TABLE_JOURNAL_SECTOR_SIZE> {
     storage: S,
     sectors: [u32; 2],
-    cached: Option<LocatedTables>,
+    /// Newest committed record, once scanned. The tables themselves live in
+    /// the APS layer; a second copy here would only cost RAM.
+    current: Option<Location>,
     scanned: bool,
 }
 
-struct LocatedTables {
+#[derive(Clone, Copy)]
+struct Location {
     generation: u32,
     sector: usize,
-    tables: PersistentApsTables,
+    empty: bool,
 }
 
 impl<S, const SECTOR_SIZE: usize> ApsTableJournal<S, SECTOR_SIZE> {
@@ -668,7 +677,7 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ApsTableJournal<S, SECTOR_SIZE> {
         Self {
             storage,
             sectors: [first_sector, second_sector],
-            cached: None,
+            current: None,
             scanned: false,
         }
     }
@@ -812,16 +821,22 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ApsTableJournal<S, SECTOR_SIZE> {
         }
     }
 
-    /// Select the newest decodable record and decode it straight into the
-    /// cache with one reusable slot buffer.
+    /// Select the newest decodable record, decode it straight into `tables`
+    /// with one reusable slot buffer and remember its location. A scan error
+    /// leaves no location and forces a rescan.
     ///
     /// Equivalent to decoding every committed record and keeping the first
     /// one with the highest generation: candidates are tried in descending
     /// generation and, for equal generations, in scan order, and the first one
     /// whose payload decodes wins. A malformed payload falls through to the
     /// next candidate exactly as before.
-    fn scan_into_cache(&mut self) -> Result<(), ApsTableStoreError> {
-        self.cached = None;
+    #[inline(never)]
+    fn scan_into(&mut self, tables: &mut PersistentApsTables) -> Result<bool, ApsTableStoreError> {
+        self.current = None;
+        self.scanned = false;
+        if !self.geometry_ok() {
+            return Err(ApsTableStoreError::Hardware);
+        }
         let mut record = [0u8; APS_TABLE_JOURNAL_SLOT_SIZE];
         // (generation, index) of the last candidate tried; the next pass
         // selects the best candidate strictly after it in that order.
@@ -853,49 +868,64 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ApsTableJournal<S, SECTOR_SIZE> {
             if read_generation != generation {
                 continue;
             }
-            let located = self.cached.get_or_insert_with(|| LocatedTables {
-                generation: 0,
-                sector: 0,
-                tables: PersistentApsTables::default(),
-            });
-            located.generation = read_generation;
-            located.sector = Self::candidate_sector(index);
             if PersistentApsTables::decode_into(
                 &record[RECORD_ENCODED_OFFSET..RECORD_ENCODED_OFFSET + encoded_len],
-                &mut located.tables,
+                tables,
             )
             .is_ok()
             {
-                return Ok(());
+                self.current = Some(Location {
+                    generation,
+                    sector: Self::candidate_sector(index),
+                    empty: tables.is_empty(),
+                });
+                self.scanned = true;
+                return Ok(true);
             }
         }
-        self.cached = None;
-        Ok(())
+        self.scanned = true;
+        Ok(false)
     }
 
-    /// Scan once; any scan error leaves no cached state and forces a rescan.
+    /// Find the newest committed record once, without decoding it: a store
+    /// needs only its generation and sector, and nobody needs the scratch
+    /// tables on the stack. Any scan error leaves no location and forces a
+    /// rescan.
+    ///
+    /// [`ApsTableStore::load_into`] normally runs first and settles the
+    /// location on the newest record that decodes. A committed, CRC-valid
+    /// record that does not decode counts here, so the next store supersedes
+    /// its generation too.
+    #[inline(never)]
     fn ensure_scanned(&mut self) -> Result<(), ApsTableStoreError> {
         if !self.geometry_ok() {
             return Err(ApsTableStoreError::Hardware);
         }
-        if !self.scanned {
-            if let Err(error) = self.scan_into_cache() {
-                self.cached = None;
-                return Err(error);
-            }
-            self.scanned = true;
+        if self.scanned {
+            return Ok(());
         }
+        let mut record = [0u8; APS_TABLE_JOURNAL_SLOT_SIZE];
+        let mut newest: Option<Location> = None;
+        for index in 0..Self::SCAN_CANDIDATES {
+            let Some((generation, encoded_len)) = self.read_candidate(index, &mut record)? else {
+                continue;
+            };
+            if newest.is_none_or(|best| generation > best.generation) {
+                newest = Some(Location {
+                    generation,
+                    sector: Self::candidate_sector(index),
+                    empty: encoded_len <= EMPTY_ENCODED_LEN,
+                });
+            }
+        }
+        self.current = newest;
+        self.scanned = true;
         Ok(())
     }
 
-    /// Generation and sector of the newest committed record, without
-    /// copying the tables.
-    fn current_location(&mut self) -> Result<Option<(u32, usize)>, ApsTableStoreError> {
+    fn current_location(&mut self) -> Result<Option<Location>, ApsTableStoreError> {
         self.ensure_scanned()?;
-        Ok(self
-            .cached
-            .as_ref()
-            .map(|located| (located.generation, located.sector)))
+        Ok(self.current)
     }
 
     fn first_erased_slot(&mut self, sector: usize) -> Result<Option<usize>, ApsTableStoreError> {
@@ -970,67 +1000,58 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ApsTableJournal<S, SECTOR_SIZE> {
         Ok(())
     }
 
-    fn cache_result(
+    fn note_result(
         &mut self,
         result: &Result<(), ApsTableStoreError>,
         generation: u32,
         sector: usize,
         tables: &PersistentApsTables,
     ) {
-        if result.is_ok() {
-            let located = self.cached.get_or_insert_with(|| LocatedTables {
-                generation: 0,
-                sector: 0,
-                tables: PersistentApsTables::default(),
-            });
-            located.generation = generation;
-            located.sector = sector;
-            located.tables.clone_from(tables);
-        } else {
-            self.cached = None;
-            self.scanned = false;
-        }
+        self.scanned = result.is_ok();
+        self.current = self.scanned.then(|| Location {
+            generation,
+            sector,
+            empty: tables.is_empty(),
+        });
     }
 }
 
 impl<S: NorFlash, const SECTOR_SIZE: usize> ApsTableStore for ApsTableJournal<S, SECTOR_SIZE> {
     fn load(&mut self) -> Result<Option<PersistentApsTables>, ApsTableStoreError> {
-        self.ensure_scanned()?;
-        Ok(self.cached.as_ref().map(|located| located.tables.clone()))
+        let mut tables = PersistentApsTables::default();
+        Ok(self.scan_into(&mut tables)?.then_some(tables))
     }
 
+    /// Reads the journal on every call. After skipping a malformed record
+    /// without finding a valid one, `tables` holds unspecified contents.
     fn load_into(&mut self, tables: &mut PersistentApsTables) -> Result<bool, ApsTableStoreError> {
-        self.ensure_scanned()?;
-        match self.cached.as_ref() {
-            Some(located) => {
-                tables.clone_from(&located.tables);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        self.scan_into(tables)
     }
 
     fn stored_is_nonempty(&mut self) -> Result<bool, ApsTableStoreError> {
-        self.ensure_scanned()?;
         Ok(self
-            .cached
-            .as_ref()
-            .is_some_and(|located| !located.tables.is_empty()))
+            .current_location()?
+            .is_some_and(|location| !location.empty))
     }
 
     fn store(&mut self, tables: &PersistentApsTables) -> Result<(), ApsTableStoreError> {
         let current = self.current_location()?;
         let generation = match current {
-            Some((generation, _)) => generation
+            Some(location) => location
+                .generation
                 .checked_add(1)
                 .ok_or(ApsTableStoreError::GenerationExhausted)?,
             None => 0,
         };
 
-        if let Some((_, current_sector)) = current {
+        if let Some(Location {
+            sector: current_sector,
+            ..
+        }) = current
+        {
             if let Some(slot) = self.first_erased_slot(current_sector)? {
                 let result = self.write_record(current_sector, slot, generation, tables);
-                self.cache_result(&result, generation, current_sector, tables);
+                self.note_result(&result, generation, current_sector, tables);
                 return result;
             }
             let target = 1 - current_sector;
@@ -1040,7 +1061,7 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ApsTableStore for ApsTableJournal<S,
                 .erase(sector, sector + SECTOR_SIZE as u32)
                 .map_err(|_| ApsTableStoreError::Hardware)
                 .and_then(|()| self.write_record(target, 0, generation, tables));
-            self.cache_result(&result, generation, target, tables);
+            self.note_result(&result, generation, target, tables);
             return result;
         }
 
@@ -1050,7 +1071,7 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ApsTableStore for ApsTableJournal<S,
             .erase(sector, sector + SECTOR_SIZE as u32)
             .map_err(|_| ApsTableStoreError::Hardware)
             .and_then(|()| self.write_record(0, 0, generation, tables));
-        self.cache_result(&result, generation, 0, tables);
+        self.note_result(&result, generation, 0, tables);
         result
     }
 }
@@ -1617,6 +1638,34 @@ mod tests {
         assert_eq!(open_journal(flash).load(), Ok(Some(newer)));
     }
 
+    /// A store before the first load finds its place from record headers. It
+    /// supersedes a committed newest record even when that does not decode, and
+    /// `stored_is_nonempty` answers without decoding either.
+    #[test]
+    fn a_store_before_the_first_load_supersedes_every_committed_record() {
+        let older = snapshot();
+        let mut journal = open_journal(MockFlash::new());
+        journal.store(&older).unwrap();
+        let mut flash = journal.into_storage();
+        let (mut payload, len) = encoded(&older);
+        payload[9 + 11] = 0xFF;
+        flash.bytes[APS_TABLE_JOURNAL_SECTOR_SIZE..APS_TABLE_JOURNAL_SECTOR_SIZE + 2048]
+            .copy_from_slice(&raw_record(9, &payload[..len]));
+
+        let mut reopened = open_journal(flash);
+        assert_eq!(reopened.stored_is_nonempty(), Ok(true));
+        let empty = PersistentApsTables::new(EPID);
+        reopened.store(&empty).unwrap();
+        let flash = reopened.into_storage();
+        assert_eq!(
+            flash.bytes[APS_TABLE_JOURNAL_SECTOR_SIZE + 2048..],
+            reference_record(10, &empty)
+        );
+        let mut reopened = open_journal(flash);
+        assert_eq!(reopened.stored_is_nonempty(), Ok(false));
+        assert_eq!(reopened.load(), Ok(Some(empty)));
+    }
+
     #[test]
     fn hw04_equal_generations_keep_the_first_record_in_scan_order() {
         let first = snapshot();
@@ -1632,7 +1681,7 @@ mod tests {
     }
 
     #[test]
-    fn hw04_verify_mismatch_is_a_hardware_error_and_invalidates_the_cache() {
+    fn hw04_verify_mismatch_is_a_hardware_error_and_forgets_the_location() {
         let expected = snapshot();
         let mut journal = open_journal(MockFlash::new());
         journal.store(&expected).unwrap();
@@ -1645,14 +1694,14 @@ mod tests {
             journal.store(&replacement),
             Err(ApsTableStoreError::Hardware)
         );
-        assert!(journal.cached.is_none() && !journal.scanned);
+        assert!(journal.current.is_none() && !journal.scanned);
         journal.storage.drop_program_at = None;
         // The CRC no longer matches, so the rescan returns the old generation.
         assert_eq!(journal.load(), Ok(Some(expected)));
     }
 
     #[test]
-    fn hw04_scan_read_error_leaves_no_cached_state() {
+    fn hw04_scan_read_error_leaves_no_location() {
         let expected = snapshot();
         let mut journal = open_journal(MockFlash::new());
         journal.store(&expected).unwrap();
@@ -1660,14 +1709,14 @@ mod tests {
         flash.fail_reads = true;
         let mut reopened = open_journal(flash);
         assert_eq!(reopened.load(), Err(ApsTableStoreError::Hardware));
-        assert!(reopened.cached.is_none() && !reopened.scanned);
+        assert!(reopened.current.is_none() && !reopened.scanned);
         assert_eq!(reopened.store(&expected), Err(ApsTableStoreError::Hardware));
         reopened.storage.fail_reads = false;
         assert_eq!(reopened.load(), Ok(Some(expected)));
     }
 
     #[test]
-    fn hw04_store_after_restore_uses_cached_location_without_clone() {
+    fn hw04_store_after_restore_uses_known_location() {
         // Restore, then store twice more: generations 1 and 2 roll into the
         // second sector exactly as before, from location metadata alone.
         let mut tables = snapshot();

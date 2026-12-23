@@ -733,13 +733,13 @@ static GP_STORE_SLOT: RootSlot<{ size_of::<tlsr8258_tb04_product::storage::GpPro
 static APP_SLOT: RootSlot<APP_SLOT_BYTES> = RootSlot::new();
 static FUTURE_SLOT: RootSlot<FUTURE_SLOT_BYTES> = RootSlot::new();
 #[cfg(not(feature = "green-power"))]
-const APP_SLOT_BYTES: usize = 2416;
+const APP_SLOT_BYTES: usize = 140;
 #[cfg(not(feature = "green-power"))]
 const FUTURE_SLOT_BYTES: usize = 4248;
 // Green Power adds the Proxy Table store reference to the app and the
 // GP receive/forward state to the root future.
 #[cfg(feature = "green-power")]
-const APP_SLOT_BYTES: usize = 2420;
+const APP_SLOT_BYTES: usize = 148;
 #[cfg(feature = "green-power")]
 const FUTURE_SLOT_BYTES: usize = 4256;
 const ROOT_SLOT_SLACK: usize = 64;

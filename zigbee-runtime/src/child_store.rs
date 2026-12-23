@@ -907,17 +907,19 @@ const _: () = assert!(CHILD_JOURNAL_SLOT_SIZE.is_multiple_of(READBACK_CHUNK));
 pub struct ChildTableJournal<S, const SECTOR_SIZE: usize = CHILD_JOURNAL_SECTOR_SIZE> {
     storage: S,
     sectors: [u32; 2],
-    cached: Option<LocatedTable>,
+    /// Newest committed record, once scanned. The table itself lives in the
+    /// NWK layer; a second copy here would only cost RAM.
+    current: Option<Location>,
     scanned: bool,
-    /// Pre-erase of the sector not holding `cached`.
+    /// Pre-erase of the sector not holding `current`.
     #[cfg(feature = "journal-pre-erase")]
     spare: crate::spare_erase::SpareErase,
 }
 
-struct LocatedTable {
+#[derive(Clone, Copy)]
+struct Location {
     generation: u32,
     sector: usize,
-    table: PersistentChildTable,
 }
 
 impl<S, const SECTOR_SIZE: usize> ChildTableJournal<S, SECTOR_SIZE> {
@@ -947,7 +949,7 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ChildTableJournal<S, SECTOR_SIZE> {
         Self {
             storage,
             sectors: [first_sector, second_sector],
-            cached: None,
+            current: None,
             scanned: false,
             #[cfg(feature = "journal-pre-erase")]
             spare: crate::spare_erase::SpareErase::new(),
@@ -1042,8 +1044,9 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ChildTableJournal<S, SECTOR_SIZE> {
         .ok()
     }
 
-    /// Scan both sectors straight into `cached` with one reusable slot
-    /// buffer (HW-04).
+    /// Scan both sectors with one reusable slot buffer (HW-04), remember the
+    /// newest record's location and return its table. A scan error leaves no
+    /// location and forces a rescan.
     ///
     /// Equivalent to decoding every committed record and keeping the first
     /// one with the highest generation: a candidate is decoded only when its
@@ -1051,8 +1054,14 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ChildTableJournal<S, SECTOR_SIZE> {
     /// equal or older record (decodable or not) can never be selected, and a
     /// malformed newer record is skipped exactly as before.
     #[inline(never)]
-    fn scan_into_cache(&mut self) -> Result<(), ChildStoreError> {
-        self.cached = None;
+    fn scan(&mut self) -> Result<Option<PersistentChildTable>, ChildStoreError> {
+        self.current = None;
+        self.scanned = false;
+        if !self.geometry_ok() {
+            return Err(ChildStoreError::Hardware);
+        }
+        let mut current: Option<Location> = None;
+        let mut newest = None;
         let mut record = [0u8; CHILD_JOURNAL_SLOT_SIZE];
         for sector in 0..2 {
             for slot in 0..Self::SLOTS_PER_SECTOR {
@@ -1060,24 +1069,19 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ChildTableJournal<S, SECTOR_SIZE> {
                 let Some((generation, version, encoded_len)) = Self::record_header(&record) else {
                     continue;
                 };
-                if self
-                    .cached
-                    .as_ref()
-                    .is_some_and(|best| generation <= best.generation)
-                {
+                if current.is_some_and(|best| generation <= best.generation) {
                     continue;
                 }
                 let Some(table) = Self::decode_table(&record, version, encoded_len) else {
                     continue;
                 };
-                self.cached = Some(LocatedTable {
-                    generation,
-                    sector,
-                    table,
-                });
+                current = Some(Location { generation, sector });
+                newest = Some(table);
             }
         }
-        Ok(())
+        self.current = current;
+        self.scanned = true;
+        Ok(newest)
     }
 
     fn geometry_ok(&self) -> bool {
@@ -1101,29 +1105,43 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ChildTableJournal<S, SECTOR_SIZE> {
             })
     }
 
-    /// Scan once; any scan error leaves no cached state and forces a rescan.
+    /// Find the newest committed record once, without decoding it: a store
+    /// needs only its generation and sector. Any scan error leaves no location
+    /// and forces a rescan.
+    ///
+    /// [`ChildTableStore::load`] normally runs first and settles the location
+    /// on the newest record that decodes. A committed, CRC-valid record that
+    /// does not decode counts here, so the next store supersedes its
+    /// generation too.
+    #[inline(never)]
     fn ensure_scanned(&mut self) -> Result<(), ChildStoreError> {
         if !self.geometry_ok() {
             return Err(ChildStoreError::Hardware);
         }
-        if !self.scanned {
-            if let Err(error) = self.scan_into_cache() {
-                self.cached = None;
-                return Err(error);
-            }
-            self.scanned = true;
+        if self.scanned {
+            return Ok(());
         }
+        let mut record = [0u8; CHILD_JOURNAL_SLOT_SIZE];
+        let mut newest: Option<Location> = None;
+        for sector in 0..2 {
+            for slot in 0..Self::SLOTS_PER_SECTOR {
+                self.read_slot(sector, slot, &mut record)?;
+                let Some((generation, ..)) = Self::record_header(&record) else {
+                    continue;
+                };
+                if newest.is_none_or(|best| generation > best.generation) {
+                    newest = Some(Location { generation, sector });
+                }
+            }
+        }
+        self.current = newest;
+        self.scanned = true;
         Ok(())
     }
 
-    /// Generation and sector of the newest committed record, without
-    /// copying the table.
-    fn current_location(&mut self) -> Result<Option<(u32, usize)>, ChildStoreError> {
+    fn current_location(&mut self) -> Result<Option<Location>, ChildStoreError> {
         self.ensure_scanned()?;
-        Ok(self
-            .cached
-            .as_ref()
-            .map(|located| (located.generation, located.sector)))
+        Ok(self.current)
     }
 
     fn first_erased_slot(&mut self, sector: usize) -> Result<Option<usize>, ChildStoreError> {
@@ -1201,37 +1219,41 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ChildTableJournal<S, SECTOR_SIZE> {
 
 impl<S: NorFlash, const SECTOR_SIZE: usize> ChildTableStore for ChildTableJournal<S, SECTOR_SIZE> {
     fn load(&mut self) -> Result<Option<PersistentChildTable>, ChildStoreError> {
-        self.ensure_scanned()?;
-        Ok(self.cached.as_ref().map(|located| located.table.clone()))
+        self.scan()
     }
 
     fn store(&mut self, table: &PersistentChildTable) -> Result<(), ChildStoreError> {
         let current = self.current_location()?;
         let generation = match current {
-            Some((generation, _)) => generation
+            Some(location) => location
+                .generation
                 .checked_add(1)
                 .ok_or(ChildStoreError::GenerationExhausted)?,
             None => 0,
         };
 
-        if let Some((_, current_sector)) = current {
+        if let Some(Location {
+            sector: current_sector,
+            ..
+        }) = current
+        {
             if let Some(slot) = self.first_erased_slot(current_sector)? {
                 let result = self.write_record(current_sector, slot, generation, table);
-                self.cache_result(&result, generation, current_sector, table);
+                self.note_result(&result, generation, current_sector);
                 return result;
             }
             let target = 1 - current_sector;
             let result = self
                 .erase_sector(target)
                 .and_then(|()| self.write_record(target, 0, generation, table));
-            self.cache_result(&result, generation, target, table);
+            self.note_result(&result, generation, target);
             return result;
         }
 
         let result = self
             .erase_sector(0)
             .and_then(|()| self.write_record(0, 0, generation, table));
-        self.cache_result(&result, generation, 0, table);
+        self.note_result(&result, generation, 0);
         result
     }
 
@@ -1239,7 +1261,10 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ChildTableStore for ChildTableJourna
     /// (it only holds older generations), one erase unit per call.
     #[cfg(feature = "journal-pre-erase")]
     fn pre_erase_step(&mut self) -> Result<bool, ChildStoreError> {
-        let Some(current) = self.cached.as_ref().map(|located| located.sector) else {
+        let Some(Location {
+            sector: current, ..
+        }) = self.current
+        else {
             return Ok(false);
         };
         let spare = 1 - current;
@@ -1251,32 +1276,16 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ChildTableStore for ChildTableJourna
 }
 
 impl<S: NorFlash, const SECTOR_SIZE: usize> ChildTableJournal<S, SECTOR_SIZE> {
-    fn cache_result(
+    fn note_result(
         &mut self,
         result: &Result<(), ChildStoreError>,
         generation: u32,
         sector: usize,
-        table: &PersistentChildTable,
     ) {
-        if result.is_ok() {
-            match self.cached.as_mut() {
-                Some(located) => {
-                    located.generation = generation;
-                    located.sector = sector;
-                    located.table.clone_from(table);
-                }
-                None => {
-                    self.cached = Some(LocatedTable {
-                        generation,
-                        sector,
-                        table: table.clone(),
-                    });
-                }
-            }
-        } else {
-            self.cached = None;
-            self.scanned = false;
-            #[cfg(feature = "journal-pre-erase")]
+        self.scanned = result.is_ok();
+        self.current = self.scanned.then_some(Location { generation, sector });
+        #[cfg(feature = "journal-pre-erase")]
+        if result.is_err() {
             self.spare.forget();
         }
     }
@@ -1582,7 +1591,7 @@ mod tests {
                 ]))
                 .unwrap();
         }
-        assert_eq!(store.cached.as_ref().map(|located| located.sector), Some(1));
+        assert_eq!(store.current.map(|location| location.sector), Some(1));
         assert_eq!(store.storage().erases, erases, "rollover without an erase");
         let last = table(&[child(1, 0x0002, 8), child(2, 0x0100 + slots as u16 - 1, 8)]);
         // After a reboot nothing is pre-erased until the table is loaded.
@@ -2018,8 +2027,28 @@ mod tests {
         assert_eq!(journal(flash).load(), Ok(Some(next)));
     }
 
+    /// A store before the first load finds its place from record headers and
+    /// supersedes a committed newest record even when that does not decode.
     #[test]
-    fn hw04_verify_mismatch_is_a_hardware_error_and_drops_the_cache() {
+    fn a_store_before_the_first_load_supersedes_every_committed_record() {
+        let mut flash = MockFlash::new();
+        let mut malformed = [0u8; 10];
+        malformed[..8].copy_from_slice(&EPID);
+        malformed[9] = 3;
+        flash.data[..CHILD_JOURNAL_SLOT_SIZE]
+            .copy_from_slice(&reference_record(4, &table(&[child(1, 0x0002, 8)])));
+        flash.data[CHILD_JOURNAL_SECTOR_SIZE..CHILD_JOURNAL_SECTOR_SIZE + CHILD_JOURNAL_SLOT_SIZE]
+            .copy_from_slice(&raw_record(9, RECORD_VERSION, &malformed));
+        let next = table(&[child(3, 0x0004, 8)]);
+        let mut store = journal(flash);
+        store.store(&next).unwrap();
+        let flash = store.into_storage();
+        assert_eq!(slot_bytes(&flash, 1, 1), reference_record(10, &next));
+        assert_eq!(journal(flash).load(), Ok(Some(next)));
+    }
+
+    #[test]
+    fn hw04_verify_mismatch_is_a_hardware_error_and_forgets_the_location() {
         let good = table(&[child(1, 0x0002, 8)]);
         let mut store = journal(MockFlash::new());
         store.store(&good).unwrap();
@@ -2029,14 +2058,14 @@ mod tests {
             store.store(&table(&[child(2, 0x0003, 8)])),
             Err(ChildStoreError::Hardware)
         );
-        assert!(store.cached.is_none() && !store.scanned);
+        assert!(store.current.is_none() && !store.scanned);
         store.storage.drop_program_at = None;
         assert_eq!(store.load(), Ok(Some(good.clone())));
         assert_eq!(journal(store.into_storage()).load(), Ok(Some(good)));
     }
 
     #[test]
-    fn hw04_scan_read_error_leaves_no_cache() {
+    fn hw04_scan_read_error_leaves_no_location() {
         let good = table(&[child(1, 0x0002, 8)]);
         let mut store = journal(MockFlash::new());
         store.store(&good).unwrap();
@@ -2044,7 +2073,7 @@ mod tests {
         flash.fail_reads = true;
         let mut reopened = journal(flash);
         assert_eq!(reopened.load(), Err(ChildStoreError::Hardware));
-        assert!(reopened.cached.is_none() && !reopened.scanned);
+        assert!(reopened.current.is_none() && !reopened.scanned);
         assert_eq!(reopened.store(&good), Err(ChildStoreError::Hardware));
         reopened.storage.fail_reads = false;
         assert_eq!(reopened.load(), Ok(Some(good)));
