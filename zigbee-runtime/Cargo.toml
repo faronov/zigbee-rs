@@ -195,9 +195,14 @@ constrained-memory = [
     "zigbee-zcl/constrained-memory",
     "zigbee-zdo/constrained-memory",
 ]
+# Endpoint tables for two endpoints (one application endpoint plus the Green
+# Power endpoint or a spare) with the full reporting capacity: a metering plug
+# has two endpoints but needs more than four report configurations.
+compact-endpoints = ["zigbee-zdo/compact-single-endpoint"]
+# `compact-endpoints` plus four report configurations.
 compact-single-endpoint = [
+    "compact-endpoints",
     "zigbee-zcl/compact-single-endpoint",
-    "zigbee-zdo/compact-single-endpoint",
 ]
 
 [dev-dependencies]

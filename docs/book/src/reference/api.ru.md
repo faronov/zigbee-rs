@@ -1,5 +1,5 @@
 [English](api.md) | **Русский**
-<!-- source: api.md sha256:b612aabc795f -->
+<!-- source: api.md sha256:f8f642a42ab9 -->
 
 # Справочник API
 
@@ -163,7 +163,8 @@ Features ёмкости не зависят от роли и поведения 
 `compact-single-endpoint` оставляет два слота прикладных endpoint'ов и четыре
 записи отчётов. Сейчас его выбирают продукты EFR32MG1 TRÅDFRI,
 TLSR8258 TB-04 (датчик и роутер), PHY62x2 EVK и PB-03F-Kit после
-проверок ёмкости профиля (assertions).
+проверок ёмкости профиля (assertions). `compact-endpoints` сокращает только
+слоты endpoint'ов и сохраняет полную ёмкость отчётов.
 
 ### Сохранение состояния
 

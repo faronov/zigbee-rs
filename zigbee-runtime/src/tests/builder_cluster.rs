@@ -14,7 +14,7 @@ use zigbee_zcl::{ClusterDirection, ClusterId, CommandId, DeviceId, ZclStatus};
 
 #[test]
 fn endpoint_capacity_features_select_the_smallest_requested_table() {
-    let expected = if cfg!(feature = "compact-single-endpoint") {
+    let expected = if cfg!(feature = "compact-endpoints") {
         2
     } else if cfg!(feature = "router") {
         8

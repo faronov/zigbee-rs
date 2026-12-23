@@ -159,7 +159,8 @@ Capacity features are independent of role and protocol behavior.
 `compact-single-endpoint` keeps two application endpoint slots and four
 reporting entries. It is currently selected by the EFR32MG1 TRÅDFRI,
 TLSR8258 TB-04 (sensor and router), PHY62x2 EVK and PB-03F-Kit products after
-profile-capacity assertions.
+profile-capacity assertions. `compact-endpoints` reduces only the endpoint
+slots and keeps the full reporting capacity.
 
 ### Persistence
 
