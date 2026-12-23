@@ -2466,6 +2466,13 @@ itself has no GP fields.
   `gpsCommissioningWindow` (non-zero `window_s`) and the "on first pairing"
   exit bit from its flags; it needs a running network and `NCP_SINK`
   (`INVALID_STATE`).
+- **Up to NCP 0.1.11 the sink missed groupcast GP Notifications**
+  (`NCP_SINK`, communication modes 1 and 2): a proxy's GP Notification to
+  the GPD's group or to the pre-commissioned one was passed to the host as
+  an ordinary `EVT_APS_DATA_INDICATION`. A GPD out of the NCP's own range
+  could be commissioned through a proxy, but its commands gave no
+  `EVT_GP_FRAME`. GPDs that the NCP hears itself, the unicast modes and
+  `HOST_SINK` were not affected.
 - `GP_SET_SHARED_KEY` sets gpSharedSecurityKeyType and
   gpSharedSecurityKey (`green-power-key-provisioning`): a protected GPD that
   asks for a key at commissioning gets the shared or derived key, TC-LK

@@ -432,10 +432,33 @@ fn from_proxy(
     pan_id: u16,
     zcl: &[u8],
 ) -> McpsDataIndication {
+    let coordinator = ApsAddress::Short(ShortAddress::COORDINATOR);
+    send_from_proxy(proxy, pan_id, ApsAddressMode::Short, coordinator, zcl)
+}
+
+/// The same sent to an APS group, which names no endpoint: how proxies send
+/// every GP Notification in the groupcast communication modes.
+fn groupcast_from_proxy(
+    proxy: &mut ZigbeeDevice<MockMac, Router>,
+    pan_id: u16,
+    group: u16,
+    zcl: &[u8],
+) -> McpsDataIndication {
+    let group = ApsAddress::Group(group);
+    send_from_proxy(proxy, pan_id, ApsAddressMode::Group, group, zcl)
+}
+
+fn send_from_proxy(
+    proxy: &mut ZigbeeDevice<MockMac, Router>,
+    pan_id: u16,
+    dst_addr_mode: ApsAddressMode,
+    dst_address: ApsAddress,
+    zcl: &[u8],
+) -> McpsDataIndication {
     proxy.mac_mut().clear_tx_history();
     pollster::block_on(proxy.aps_mut().apsde_data_request(&ApsdeDataRequest {
-        dst_addr_mode: ApsAddressMode::Short,
-        dst_address: ApsAddress::Short(ShortAddress::COORDINATOR),
+        dst_addr_mode,
+        dst_address,
         dst_endpoint: 242,
         profile_id: 0xA1E0,
         cluster_id: 0x0021,
@@ -462,24 +485,40 @@ fn from_proxy(
 
 /// A GP Notification (client → server) of the test GPD, unprotected.
 fn notification_zcl(mac_seq: u8, command: u8, payload: &[u8]) -> Vec<u8> {
+    let level = SecurityLevel::None;
+    notification_of(SRC, level, mac_seq.into(), command, payload)
+}
+
+/// A GP Notification of GPD `src`.
+fn notification_of(
+    src: u32,
+    security_level: SecurityLevel,
+    frame_counter: u32,
+    command: u8,
+    payload: &[u8],
+) -> Vec<u8> {
     let n = Notification {
-        gpd_id: GpdId::SrcId(SRC),
+        gpd_id: GpdId::SrcId(src),
         also_unicast: true,
         also_derived_group: false,
         also_commissioned_group: false,
-        security_level: SecurityLevel::None,
-        key_type: KeyType::NoKey,
+        security_level,
+        key_type: if security_level.is_protected() {
+            KeyType::IndividualKey
+        } else {
+            KeyType::NoKey
+        },
         rx_after_tx: false,
         tx_queue_full: false,
         bidirectional_cap: false,
-        frame_counter: u32::from(mac_seq),
+        frame_counter,
         command_id: command,
         payload: Some(payload),
         proxy_info: ProxyInfo::None,
     };
     let mut buf = [0u8; 96];
     let len = n.encode(&mut buf).unwrap();
-    let mut zcl = vec![0x11, mac_seq, server_cmd::NOTIFICATION];
+    let mut zcl = vec![0x11, frame_counter as u8, server_cmd::NOTIFICATION];
     zcl.extend_from_slice(&buf[..len]);
     zcl
 }
@@ -712,29 +751,8 @@ fn ncp_sink_commissions_reports_and_hands_over_to_a_host_sink() {
     // dedups by counter, so a fresh counter): origin 2 with the proxy.
     let mut proxy = proxy_router(network_key, key_seq, pan_id);
     let attributes = [0x05, 0x04, 0x00, 0x00, 0x29, 0x10, 0x00];
-    let mut notified = notification_zcl(0, 0xA0, &attributes);
     // Protected GPD: the Notification carries level 3 and counter 12.
-    {
-        let n = Notification {
-            gpd_id: GpdId::SrcId(SRC),
-            also_unicast: true,
-            also_derived_group: false,
-            also_commissioned_group: false,
-            security_level: SecurityLevel::Encrypted,
-            key_type: KeyType::IndividualKey,
-            rx_after_tx: false,
-            tx_queue_full: false,
-            bidirectional_cap: false,
-            frame_counter: 12,
-            command_id: 0xA0,
-            payload: Some(&attributes),
-            proxy_info: ProxyInfo::None,
-        };
-        let mut buf = [0u8; 96];
-        let len = n.encode(&mut buf).unwrap();
-        notified.truncate(3);
-        notified.extend_from_slice(&buf[..len]);
-    }
+    let notified = notification_of(SRC, SecurityLevel::Encrypted, 12, 0xA0, &attributes);
     receive(&mut port, from_proxy(&mut proxy, pan_id, &notified));
     exchange!();
     let via_proxy = host.event(ids::EVT_GP_FRAME).expect("notified");
@@ -808,6 +826,33 @@ fn ncp_sink_commissions_reports_and_hands_over_to_a_host_sink() {
             .contains(&242),
         "pre-commissioned group joined on the GP endpoint"
     );
+
+    // ── GP Notifications sent to the group: the derived one of the GPD
+    // commissioned above, the pre-commissioned one of the imported GPD.
+    // Each is the sink's, and only its report reaches the host.
+    let derived = zigbee_gp::types::derive_alias(&GpdId::SrcId(SRC));
+    for (src, level, counter, group) in [
+        (SRC, SecurityLevel::Encrypted, 13, derived),
+        (0x0055_0001, SecurityLevel::None, 34, 0x0B84),
+    ] {
+        let notified = notification_of(src, level, counter, 0x21, &[]);
+        let frame = groupcast_from_proxy(&mut proxy, pan_id, group, &notified);
+        receive(&mut port, frame);
+        exchange!();
+        let reports = host.events(ids::EVT_GP_FRAME);
+        assert_eq!(reports.len(), 1, "groupcast to 0x{group:04X}");
+        let report: EvtGpFrame = reports[0].event();
+        assert_eq!(
+            (report.origin, report.result, report.command_id),
+            (
+                frame_origin::NOTIFICATION,
+                frame_result::PASSED_THROUGH,
+                0x21
+            )
+        );
+        assert_eq!((report.proxy_nwk, report.frame_counter), (PROXY, counter));
+        assert!(host.event(ids::EVT_APS_DATA_INDICATION).is_none());
+    }
 
     let announced = [Record::GpSink(level0_record(0x0055_0002, 1))];
     let put = host.request(&GpSinkTablePut {
@@ -927,6 +972,18 @@ fn ncp_sink_commissions_reports_and_hands_over_to_a_host_sink() {
     assert_eq!((raw.dst_ep, raw.src_ep, raw.src_nwk), (242, 242, PROXY));
     assert_eq!((raw.profile, raw.cluster), (0xA1E0, 0x0021));
     assert_eq!(raw.flags & 0x80, 0, "not local");
+    assert_eq!(raw.asdu.0, notified.as_slice());
+    assert!(host.event(ids::EVT_GP_FRAME).is_none());
+
+    // One sent to the group as well, once.
+    let notified = notification_zcl(8, 0x20, &[]);
+    let frame = groupcast_from_proxy(&mut proxy, pan_id, derived, &notified);
+    receive(&mut port, frame);
+    exchange!();
+    let raw = host.events(ids::EVT_APS_DATA_INDICATION);
+    assert_eq!(raw.len(), 1);
+    let raw: EvtApsDataIndication = raw[0].event();
+    assert_eq!((raw.dst_mode, raw.dst, raw.src_ep), (0x01, derived, 242));
     assert_eq!(raw.asdu.0, notified.as_slice());
     assert!(host.event(ids::EVT_GP_FRAME).is_none());
 

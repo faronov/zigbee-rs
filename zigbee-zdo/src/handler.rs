@@ -912,7 +912,11 @@ impl<M: MacDriver> ZdoLayer<M> {
     ///   defined) — `NOT_SUPPORTED`;
     /// * a `SrcAddress` other than this node — this node only holds source
     ///   bindings for itself (no primary binding cache) — `NOT_SUPPORTED`;
-    /// * a source or destination endpoint outside 0x01..=0xFE — `INVALID_EP`.
+    /// * a source or destination endpoint outside 1..=240 — `INVALID_EP`.
+    ///   241-254 are no application endpoints: nothing sends through a
+    ///   binding of the Green Power endpoint (242), and the binding store
+    ///   takes none;
+    /// * a destination device of all zeros or all ones — `NOT_SUPPORTED`.
     fn parse_binding_request(
         &self,
         payload: &[u8],
@@ -924,13 +928,16 @@ impl<M: MacDriver> ZdoLayer<M> {
         if req.src_addr != self.local_ieee_addr() {
             return Ok(Err(ZdpStatus::NotSupported));
         }
-        let valid_ep = |endpoint: u8| (0x01..=0xFE).contains(&endpoint);
+        let valid_ep = |endpoint: u8| (1..=240).contains(&endpoint);
         let dst_ep_valid = match req.dst {
             BindTarget::Group(_) => true,
             BindTarget::Unicast { dst_endpoint, .. } => valid_ep(dst_endpoint),
         };
         if !valid_ep(req.src_endpoint) || !dst_ep_valid {
             return Ok(Err(ZdpStatus::InvalidEp));
+        }
+        if !bind_req_to_entry(&req).is_valid() {
+            return Ok(Err(ZdpStatus::NotSupported));
         }
         Ok(Ok(req))
     }
@@ -3033,12 +3040,13 @@ mod tests {
 
     #[test]
     fn bind_rejects_foreign_source_and_invalid_endpoints() {
-        let mut zdo = test_zdo();
         let unicast_dst = |dst_endpoint| BindTarget::Unicast {
             dst_addr: [0x42; 8],
             dst_endpoint,
         };
         for cluster in [crate::BIND_REQ, crate::UNBIND_REQ] {
+            // Its own node: the mock MAC keeps few transmissions.
+            let mut zdo = test_zdo();
             let foreign = bind_payload([0x99; 8], 1, unicast_dst(1));
             assert_eq!(
                 bind_status(&mut zdo, cluster, &foreign),
@@ -3049,6 +3057,11 @@ mod tests {
                 (0xFF, BindTarget::Group(0x0001)),
                 (1, unicast_dst(0x00)),
                 (1, unicast_dst(0xFF)),
+                // Reserved and Green Power endpoints: the store takes none.
+                (241, BindTarget::Group(0x0001)),
+                (242, unicast_dst(242)),
+                (1, unicast_dst(242)),
+                (0xFE, unicast_dst(1)),
             ] {
                 let payload = bind_payload(LOCAL_IEEE, src_ep, dst);
                 assert_eq!(
@@ -3056,8 +3069,18 @@ mod tests {
                     ZdpStatus::InvalidEp as u8
                 );
             }
+            for dst_addr in [[0x00; 8], [0xFF; 8]] {
+                let dst = BindTarget::Unicast {
+                    dst_addr,
+                    dst_endpoint: 1,
+                };
+                assert_eq!(
+                    bind_status(&mut zdo, cluster, &bind_payload(LOCAL_IEEE, 1, dst)),
+                    ZdpStatus::NotSupported as u8
+                );
+            }
+            assert!(zdo.aps().binding_table().is_empty());
         }
-        assert!(zdo.aps().binding_table().is_empty());
     }
 
     #[test]

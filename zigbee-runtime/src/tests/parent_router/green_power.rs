@@ -434,6 +434,74 @@ fn gp_proxy_tunnels_paired_gpdf_and_restores_its_table() {
     assert!(foreign.gp_proxy().entries().is_empty());
 }
 
+/// Proxy attributes are the GP cluster's client side: a request for them
+/// goes server to client, the answer client to server.
+#[cfg(feature = "green-power")]
+#[test]
+fn gp_proxy_attribute_answers_go_client_to_server() {
+    use zigbee_aps::ApsTxOptions;
+    use zigbee_aps::apsde::ApsdeDataRequest;
+    use zigbee_aps::{ApsAddress, ApsAddressMode};
+
+    // One pair for both requests: the NWK frame counters must advance.
+    let mut reader = centralized_coordinator();
+    let mut router = centralized_router();
+    let mut ask = |zcl: &[u8]| {
+        block_on(
+            reader
+                .bdb
+                .zdo_mut()
+                .aps_mut()
+                .apsde_data_request(&ApsdeDataRequest {
+                    dst_addr_mode: ApsAddressMode::Short,
+                    dst_address: ApsAddress::Short(ShortAddress(0xFFFD)),
+                    dst_endpoint: 242,
+                    profile_id: 0xA1E0,
+                    cluster_id: 0x0021,
+                    src_endpoint: 242,
+                    payload: zcl,
+                    tx_options: ApsTxOptions {
+                        use_nwk_key: true,
+                        ..ApsTxOptions::default()
+                    },
+                    radius: 0,
+                    alias_src_addr: None,
+                    alias_seq: None,
+                }),
+        )
+        .unwrap();
+        let request = McpsDataIndication {
+            src_address: MacAddress::Short(PAN, ShortAddress::COORDINATOR),
+            dst_address: MacAddress::Short(PAN, ShortAddress(0xFFFF)),
+            lqi: 200,
+            payload: MacFrame::from_slice(
+                reader.mac().tx_history().last().unwrap().payload.as_slice(),
+            )
+            .unwrap(),
+            security_use: false,
+        };
+        router.mac_mut().clear_tx_history();
+        block_on(router.process_incoming(&request, &mut []));
+        block_on(router.gp_poll());
+        let sent: heapless::Vec<u8, 128> =
+            heapless::Vec::from_slice(router.mac().tx_history().last().unwrap().payload.as_slice())
+                .unwrap();
+        let nwk = reader.bdb.zdo_mut().aps_mut().nwk_mut();
+        let Some(zigbee_nwk::nlde::NwkIndication::Owned(aps)) =
+            block_on(nwk.process_incoming_nwk_frame(&sent, 200))
+        else {
+            panic!("the answer must decrypt");
+        };
+        // APS unicast: FC, endpoint, cluster, profile, endpoint, counter.
+        heapless::Vec::<u8, 128>::from_slice(&aps.payload[8..]).unwrap()
+    };
+    // Read gppFunctionality; write it (read-only).
+    let read = ask(&[0x08, 0x51, 0x00, 0x16, 0x00]);
+    assert_eq!(read[..6], [0x10, 0x51, 0x01, 0x16, 0x00, 0x00]);
+    let written = ask(&[0x08, 0x52, 0x02, 0x16, 0x00, 0x1B, 0, 0, 0, 0]);
+    assert_eq!(written[..], [0x10, 0x52, 0x04, 0x88, 0x16, 0x00]);
+}
+
 /// Combo as its own TempMaster (`green-power-sink` +
 /// `green-power-bidirectional`): the sink hears a bidirectional GPD's
 /// Commissioning GPDF directly and answers with a GP Response appointing

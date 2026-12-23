@@ -313,21 +313,8 @@ impl PersistentApsTables {
         }
 
         for entry in self.bindings.entries() {
-            if entry.src_addr == [0u8; 8] || !(1..=240).contains(&entry.src_endpoint) {
+            if !entry.is_valid() {
                 return Err(ApsTableStoreError::Corrupt);
-            }
-            match (&entry.dst_addr_mode, &entry.dst) {
-                (BindingDstMode::Group, BindingDst::Group(_)) => {}
-                (
-                    BindingDstMode::Extended,
-                    BindingDst::Unicast {
-                        dst_addr,
-                        dst_endpoint,
-                    },
-                ) if *dst_addr != [0u8; 8]
-                    && *dst_addr != [0xFFu8; 8]
-                    && (1..=240).contains(dst_endpoint) => {}
-                _ => return Err(ApsTableStoreError::Corrupt),
             }
         }
 

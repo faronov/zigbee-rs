@@ -1,5 +1,5 @@
 [English](host-protocol.md) | **Русский**
-<!-- source: host-protocol.md sha256:bd4e6d93e1fc -->
+<!-- source: host-protocol.md sha256:2ddb072fafe0 -->
 
 > Сокращённый перевод; нормативный текст — английская версия: [host-protocol.md](host-protocol.md).
 
@@ -746,6 +746,12 @@ NCP — **0x00** (N1).
 их `CONFLICT`. [Подробнее](host-protocol.md#711-green-power-0x0axx-endpoint-2).
 
 ---
+
+До NCP 0.1.11 включительно sink (`NCP_SINK`, режимы 1 и 2) не получал GP
+Notification, отправленные группе: они уходили хосту обычным
+`EVT_APS_DATA_INDICATION`. GPD вне собственного приёма NCP сопрягался через
+прокси, но его команды не давали `EVT_GP_FRAME`. GPD, которых NCP слышит
+сам, режимы unicast и `HOST_SINK` не затронуты.
 
 ## 8. Гибридный протокол таблиц
 

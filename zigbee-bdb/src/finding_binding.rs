@@ -636,8 +636,9 @@ impl<M: MacDriver> BdbLayer<M> {
     }
 
     /// Install a binding entry in the local APS binding table. Returns
-    /// `Ok(true)` if a new entry was created, `Ok(false)` if it was already
-    /// present (not an error — just nothing new to report), or
+    /// `Ok(true)` if a new entry was created, `Ok(false)` if there is nothing
+    /// new to report (already present, or an endpoint that takes no
+    /// bindings), or
     /// `Err(BdbStatus::BindingTableFull)` if the table has no room.
     ///
     /// Does **not** send a remote ZDP `Bind_req`: BDB v3.0.1 §8.5 creates
@@ -652,7 +653,7 @@ impl<M: MacDriver> BdbLayer<M> {
             .binding_table()
             .find_by_source(&entry.src_addr, entry.src_endpoint, entry.cluster_id)
             .any(|existing| existing.dst == entry.dst);
-        if already_present {
+        if already_present || !entry.is_valid() {
             return Ok(false);
         }
         if self.zdo.aps().binding_table().is_full() {
