@@ -2080,7 +2080,12 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             source: Source::Commissioning,
             now_ms,
         };
-        self.process(aes, &rx)
+        let outcome = self.process(aes, &rx);
+        if outcome == SinkOutcome::Dropped(NoTempMaster) {
+            // Another proxy's copy may name a TempMaster.
+            self.dup.forget(&n.gpd_id);
+        }
+        outcome
     }
 
     fn process<P: ForwardAesProvider>(&mut self, aes: &mut P, rx: &Received<'_>) -> SinkOutcome {
@@ -2395,6 +2400,12 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         self.send_reply(aes, entry, rx, &params)
     }
 
+    /// The node that could transmit the reply to `rx`, if there is one.
+    fn reply_candidate(&self, rx: &Received<'_>) -> Option<Candidate> {
+        rx.temp_master
+            .filter(|_| (11..=26).contains(&self.operational_channel))
+    }
+
     /// Bidirectional commissioning: GP Response with a Commissioning Reply
     /// (gecko_sdk `sendCommissioningReply`) through the TempMaster elected
     /// among the forwarders of `rx` (`temp_master`), sent by
@@ -2407,12 +2418,9 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         params: &ReplyParams,
     ) -> SinkOutcome {
         use SinkDrop::*;
-        let Some(temp_master) = rx.temp_master else {
+        let Some(temp_master) = self.reply_candidate(rx) else {
             return SinkOutcome::Dropped(NoTempMaster);
         };
-        if !(11..=26).contains(&self.operational_channel) {
-            return SinkOutcome::Dropped(NoTempMaster);
-        }
         #[cfg(feature = "key-provisioning")]
         let reply_key = match params.provided {
             Some((key, encrypt)) => {
@@ -2487,6 +2495,13 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         }
     }
 
+    /// Whether a commissioning of `gpd` is in progress here. A reply this
+    /// sink queued in its own node's proxy is good only as long
+    /// ([`Proxy::retain_own_replies`](crate::proxy::Proxy::retain_own_replies)).
+    pub fn is_pending(&self, gpd: &GpdId) -> bool {
+        self.pending_index(gpd).is_some()
+    }
+
     /// End a commissioning in progress of a GPD that is removed.
     fn cancel_pending(&mut self, gpd: &GpdId) {
         self.stop_collecting(gpd);
@@ -2523,6 +2538,8 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             }
         }
         let device_id = entry.device_id;
+        #[cfg(feature = "key-provisioning")]
+        let key = entry.key;
         let new_groups = entry.group_ids();
         let announce = (entry.communication_mode != CommunicationMode::LightweightUnicast)
             .then(|| entry.alias());
@@ -2570,6 +2587,8 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
                 heapless::Vec::new()
             }
         };
+        #[cfg(feature = "key-provisioning")]
+        self.used_key(&gpd_id, key, !key_vouched);
         for g in &new_groups {
             if !old_groups.contains(g) {
                 let _ = self.group_changes.push_back(GroupChange::Join(*g));
@@ -3067,6 +3086,52 @@ mod tests {
         // Without involving proxies nothing is broadcast.
         s.enter_commissioning(0, false).unwrap();
         assert!(drain(&mut s, 0).is_empty());
+    }
+
+    /// Commissioning options 0x89 and extended options 0xF3, as batteryless
+    /// switches send them (smlight-tech/zerostack#21): the proxies get the
+    /// security level and key type the GPD announced, or they would drop
+    /// every later press.
+    #[test]
+    fn the_pairing_keeps_the_announced_security() {
+        let wrapped = security::wrap_key(
+            &mut SoftwareAesProvider,
+            &security::DEFAULT_TC_LINK_KEY,
+            &GPD,
+            Direction::FromGpd,
+            0,
+            &KEY,
+        )
+        .unwrap();
+        let mut payload = heapless::Vec::<u8, 64>::new();
+        payload.extend_from_slice(&[0x02, 0x89, 0xF3]).unwrap();
+        payload.extend_from_slice(&wrapped.key).unwrap();
+        payload.extend_from_slice(&wrapped.mic).unwrap();
+        payload.extend_from_slice(&2323u32.to_le_bytes()).unwrap();
+        // Bytes the options do not announce follow.
+        payload.extend_from_slice(b"GP0001").unwrap();
+
+        let mut s = default_sink();
+        s.enter_commissioning(0, true).unwrap();
+        drain(&mut s, 0);
+        let f = frame(SecurityLevel::None, 1, false, cmd::COMMISSIONING, &payload);
+        assert_eq!(
+            s.on_gpdf(&mut SoftwareAesProvider, &f.gpdf(), 100),
+            SinkOutcome::Commissioned
+        );
+        let tx = drain(&mut s, 100);
+        let (id, payload) = command(&tx[0]);
+        assert_eq!(id, client_cmd::PAIRING);
+        let p = Pairing::decode(payload).unwrap();
+        assert_eq!(
+            (p.security_level, p.key_type, p.key, p.frame_counter),
+            (
+                SecurityLevel::Encrypted,
+                KeyType::IndividualKey,
+                Some(KEY),
+                Some(2323)
+            )
+        );
     }
 
     #[test]

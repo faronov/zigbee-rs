@@ -372,6 +372,34 @@ fn an_out_of_band_key_commissions_a_gpd_that_sends_none() {
     );
 }
 
+/// A GPD that waits for the reply repeats its Commissioning: the key the
+/// user entered holds until the GPD proves it, also over a repetition.
+#[test]
+fn an_out_of_band_key_serves_the_whole_commissioning() {
+    const NEW_KEY: AesKey = [0x71; 16];
+    let mut s = sink();
+    s.set_direct_bidirectional(true);
+    s.enter_commissioning(0, false).unwrap();
+    assert_eq!(
+        commissioning_gpdf(&mut s, 1, false, &payload(Some((GPD_KEY, None)), false)),
+        SinkOutcome::Commissioned
+    );
+    s.provision_oob_key(GPD, NEW_KEY).unwrap();
+    s.enter_commissioning(0, false).unwrap();
+    for seq in [2, 60] {
+        assert_eq!(
+            commissioning_gpdf(&mut s, seq, true, &payload(None, false)),
+            SinkOutcome::CommissioningReplySent
+        );
+    }
+    assert_eq!(
+        protected_gpdf(&mut s, &NEW_KEY, 30, cmd::SUCCESS),
+        SinkOutcome::Commissioned
+    );
+    assert_eq!(s.entries()[0].key, Some(NEW_KEY));
+    assert!(!s.forget_oob_key(&GPD));
+}
+
 #[test]
 fn the_key_encryption_bit_is_read_from_the_extended_options() {
     assert!(gpd_key_encryption(&[0x02, 0x80, 0x40]));

@@ -1997,6 +1997,21 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         Ok(())
     }
 
+    /// Drop the replies of this node's own sink whose commissioning is no
+    /// longer in progress (`pending`: [`Sink::is_pending`]): the GPD was
+    /// removed, or the commissioning window closed. Returns whether one was
+    /// queued; the radio may still have it armed.
+    ///
+    /// [`Sink::is_pending`]: crate::sink::Sink::is_pending
+    #[cfg(all(feature = "proxy-bidirectional", feature = "sink"))]
+    pub fn retain_own_replies(&mut self, pending: impl Fn(&GpdId) -> bool) -> bool {
+        let q = &mut self.bidi.tx_queue;
+        let before = q.len();
+        // A Channel Configuration (SrcID 0) belongs to no GPD yet.
+        q.retain(|e| !e.local || e.gpd_id == GpdId::SrcId(0) || pending(&e.gpd_id));
+        q.len() != before
+    }
+
     #[cfg(feature = "proxy-bidirectional")]
     fn queue_response(&mut self, r: &Response<'_>, now_ms: u32) -> Result<()> {
         #[cfg(feature = "sink")]

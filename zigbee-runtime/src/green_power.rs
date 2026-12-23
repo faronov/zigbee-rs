@@ -1323,9 +1323,23 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         sink.set_direct_bidirectional(bidirectional);
     }
 
-    /// Apply the sink's GPEP group changes; a group the proxy still needs is
+    /// Withdraw the sink's replies to GPDs whose commissioning has ended
+    /// (removed, or the window closed) from the own proxy and the radio.
+    #[cfg(feature = "green-power-bidirectional")]
+    fn gp_sink_withdraw_replies(&mut self) {
+        let GreenPowerState { proxy, sink, .. } = &mut self.green_power;
+        if proxy.retain_own_replies(|gpd| sink.is_pending(gpd)) {
+            // Another GPD's reply is armed again by the next `gp_poll`.
+            self.gp_disarm_radio_reply();
+        }
+    }
+
+    /// Apply what a frame or a removal changed in the sink: its replies in
+    /// the own proxy and the GPEP groups; a group the proxy still needs is
     /// kept.
     fn gp_sink_apply_groups(&mut self) {
+        #[cfg(feature = "green-power-bidirectional")]
+        self.gp_sink_withdraw_replies();
         while let Some(change) = self.green_power.sink.take_group_change() {
             let aps = self.bdb.zdo_mut().aps_mut();
             match change {
@@ -1516,7 +1530,10 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
     fn gp_sink_next_frame(&mut self) -> Option<OutFrame> {
         self.gp_sink_sync();
         let now_ms = self.gp_now_ms();
-        let out = self.green_power.sink.poll(now_ms)?;
+        let out = self.green_power.sink.poll(now_ms);
+        #[cfg(feature = "green-power-bidirectional")]
+        self.gp_sink_withdraw_replies();
+        let out = out?;
         #[cfg(feature = "green-power-bidirectional")]
         if let TxFrame::GpCommand {
             command_id: zigbee_gp::cluster::client_cmd::RESPONSE,

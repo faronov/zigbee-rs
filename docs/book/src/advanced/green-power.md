@@ -805,7 +805,10 @@ built-in GPD → ZCL map. `zigbee-runtime` (`green-power-sink`) owns a
   delivers the reply (§6.9). A GPD that keeps asking after its next frame
   was not reached: the next reply goes through another proxy. Appointing
   another node also withdraws the reply still queued in this one; another
-  sink's GP Response does not.
+  sink's GP Response does not. So do removing the GPD and the end of the
+  commissioning window, also from the radio that holds the reply armed.
+- Bytes after the last field a Commissioning command announces are ignored:
+  batteryless switches in the field send them.
 - GP Notification Response is sent to unicast GP Notifications: for full
   unicast pairings with FirstToForward for the proxy whose copy arrived
   first, and with NoPairing for a GPD without a pairing. gecko_sdk's sink
@@ -1168,7 +1171,8 @@ module `keys`, following gecko_sdk `sendCommissioningReply`,
   uses ZigBeeAlliance09).
 - **Out-of-band keys.** `Sink::provision_oob_key` holds up to 4 keys of
   GPDs whose key is known out of band (label, QR code); a protected GPD
-  that commissions without sending a key uses it once. A GPD that
+  that commissions without sending a key uses it, and it stays until the
+  pairing completes, however often the GPD repeats its request. A GPD that
   re-commissions without a key keeps its Sink Table entry's key. On the
   NCP the host imports such a GPD directly with `GP_SINK_TABLE_PUT`.
 - Vectors: the GP spec vectors of gecko_sdk

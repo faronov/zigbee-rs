@@ -222,6 +222,11 @@ mod imp {
             match self.absorb(&desc) {
                 Err(drop) => SinkOutcome::Dropped(drop),
                 Ok(false) => SinkOutcome::CommissioningStep,
+                // The reports wait for a copy of this frame (or its
+                // repetition) that names a node to answer through.
+                Ok(true) if rx.rx_after_tx && self.reply_candidate(rx).is_none() => {
+                    SinkOutcome::Dropped(NoTempMaster)
+                }
                 Ok(true) => {
                     let Some((entry, params)) = self.take_collected() else {
                         return SinkOutcome::Dropped(NoEntry);
