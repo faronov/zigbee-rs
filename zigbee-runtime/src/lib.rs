@@ -820,7 +820,7 @@ pub mod trust_center_stream;
     test,
     feature = "router",
     feature = "green-power-translation-table",
-    not(feature = "compact-single-endpoint")
+    not(feature = "compact-endpoints")
 ))]
 #[path = "green_power/translation_tests.rs"]
 mod gp_translation_tests;

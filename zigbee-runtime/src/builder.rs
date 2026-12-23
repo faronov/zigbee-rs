@@ -208,11 +208,10 @@ pub enum BuildError {
         role: &'static str,
         device_type: DeviceType,
     },
-    /// The application endpoints fill the ZDO endpoint table
-    /// ([`zigbee_zdo::MAX_LOCAL_ENDPOINTS`]), so a Green Power router cannot
-    /// declare endpoint 242.
-    #[cfg(feature = "green-power")]
-    NoGreenPowerEndpointSlot,
+    /// The configured endpoints do not fit [`MAX_ENDPOINTS`] or the ZDO's
+    /// table ([`zigbee_zdo::MAX_LOCAL_ENDPOINTS`]). A Green Power router
+    /// needs one ZDO slot for endpoint 242.
+    TooManyEndpoints,
 }
 
 /// Whether logical role `R` may run as `device_type`.
@@ -265,8 +264,30 @@ fn build_panic() -> ! {
     panic!("build(): device_type conflicts with the build method's role")
 }
 
-/// Declare the Green Power endpoint of a routing device in the ZDO, so
-/// `Active_EP`, `Simple_Desc` and `Match_Desc` answer for it.
+/// Endpoint a Green Power router declares by itself.
+const GREEN_POWER_ENDPOINT: u8 = 242;
+#[cfg(feature = "green-power")]
+const _: () = assert!(GREEN_POWER_ENDPOINT == zigbee_gp::GP_ENDPOINT);
+
+/// Cold failure for [`BuildError::TooManyEndpoints`] on the panicking paths.
+#[cold]
+#[inline(never)]
+fn too_many_endpoints_panic() -> ! {
+    panic!("build(): too many endpoints")
+}
+
+/// Register one endpoint, so the ZDO answers `Active_EP`, `Simple_Desc` and
+/// `Match_Desc` for it. [`DeviceBuilder::endpoints_fit`] was checked before.
+fn register_endpoint<M: MacDriver>(
+    zdo: &mut ZdoLayer<M>,
+    descriptor: zigbee_zdo::descriptors::SimpleDescriptor,
+) {
+    if zdo.register_endpoint(descriptor).is_err() {
+        too_many_endpoints_panic()
+    }
+}
+
+/// Declare the Green Power endpoint of a routing device in the ZDO.
 ///
 /// Only the ZDO needs it: `green_power` handles the endpoint's frames before
 /// the ZCL dispatcher, so it takes no slot of the runtime's own endpoint table.
@@ -274,12 +295,8 @@ fn build_panic() -> ! {
 #[cfg(feature = "green-power")]
 #[inline(never)]
 fn declare_green_power_endpoint<M: MacDriver>(zdo: &mut ZdoLayer<M>) {
-    if zdo.find_endpoint(zigbee_gp::GP_ENDPOINT).is_none()
-        && zdo
-            .register_endpoint(crate::green_power::endpoint_descriptor())
-            .is_err()
-    {
-        panic!("build(): no endpoint slot left for Green Power endpoint 242")
+    if zdo.find_endpoint(zigbee_gp::GP_ENDPOINT).is_none() {
+        register_endpoint(zdo, crate::green_power::endpoint_descriptor());
     }
 }
 
@@ -291,6 +308,8 @@ pub struct DeviceBuilder<M: MacDriver> {
     /// repeat it; a set value is validated against the role.
     device_type: Option<DeviceType>,
     endpoints: heapless::Vec<EndpointConfig, MAX_ENDPOINTS>,
+    /// [`Self::endpoint`] was called more often than [`MAX_ENDPOINTS`].
+    endpoint_overflow: bool,
     manufacturer_name: &'static str,
     model_identifier: &'static str,
     application_version: u8,
@@ -309,6 +328,7 @@ impl<M: MacDriver> DeviceBuilder<M> {
             mac,
             device_type: None,
             endpoints: heapless::Vec::new(),
+            endpoint_overflow: false,
             manufacturer_name: "zigbee-rs",
             model_identifier: "Generic",
             application_version: 1,
@@ -338,15 +358,8 @@ impl<M: MacDriver> DeviceBuilder<M> {
     /// the caller set explicitly.
     #[inline]
     fn resolve_device_type<R: DeviceRole>(&self) -> Result<DeviceType, BuildError> {
-        #[cfg(feature = "green-power")]
-        if R::CAN_ROUTE
-            && self.endpoints.len() >= zigbee_zdo::MAX_LOCAL_ENDPOINTS
-            && !self
-                .endpoints
-                .iter()
-                .any(|ep| ep.endpoint == zigbee_gp::GP_ENDPOINT)
-        {
-            return Err(BuildError::NoGreenPowerEndpointSlot);
+        if !self.endpoints_fit::<R>() {
+            return Err(BuildError::TooManyEndpoints);
         }
         match self.device_type {
             Some(dt) if role_accepts::<R>(dt) => Ok(dt),
@@ -356,6 +369,30 @@ impl<M: MacDriver> DeviceBuilder<M> {
             }),
             None => Ok(default_device_type::<R>()),
         }
+    }
+
+    /// Whether every configured endpoint, and endpoint 242 of a Green Power
+    /// router, fits both endpoint tables.
+    fn endpoints_fit<R: DeviceRole>(&self) -> bool {
+        let green_power = cfg!(feature = "green-power") && R::CAN_ROUTE;
+        if self.endpoint_overflow {
+            return false;
+        }
+        // Cannot fail in most feature sets; the count is then not compiled in.
+        if MAX_ENDPOINTS + green_power as usize <= zigbee_zdo::MAX_LOCAL_ENDPOINTS {
+            return true;
+        }
+        let declared = |number: u8, before: &[EndpointConfig]| {
+            before.iter().any(|endpoint| endpoint.endpoint == number)
+        };
+        let distinct = self
+            .endpoints
+            .iter()
+            .enumerate()
+            .filter(|(index, endpoint)| !declared(endpoint.endpoint, &self.endpoints[..*index]))
+            .count();
+        let implicit = green_power && !declared(GREEN_POWER_ENDPOINT, &self.endpoints);
+        distinct + implicit as usize <= zigbee_zdo::MAX_LOCAL_ENDPOINTS
     }
 
     /// Set the manufacturer name (Basic cluster attribute).
@@ -452,14 +489,17 @@ impl<M: MacDriver> DeviceBuilder<M> {
             client_clusters: heapless::Vec::new(),
         };
         let configured = configure(ep_builder);
-        let _ = self.endpoints.push(EndpointConfig {
-            endpoint: configured.endpoint,
-            profile_id: configured.profile_id,
-            device_id: configured.device_id,
-            device_version: configured.device_version,
-            server_clusters: configured.server_clusters,
-            client_clusters: configured.client_clusters,
-        });
+        self.endpoint_overflow |= self
+            .endpoints
+            .push(EndpointConfig {
+                endpoint: configured.endpoint,
+                profile_id: configured.profile_id,
+                device_id: configured.device_id,
+                device_version: configured.device_version,
+                server_clusters: configured.server_clusters,
+                client_clusters: configured.client_clusters,
+            })
+            .is_err();
         self
     }
 
@@ -606,6 +646,9 @@ let _ = ZigbeeDevice::builder(MockMac::new([0; 8])).build_router();
     /// validated against role `R`.
     #[inline(never)]
     fn assemble<R: DeviceRole>(self, device_type: DeviceType) -> ZigbeeDevice<M, R> {
+        if !self.endpoints_fit::<R>() {
+            too_many_endpoints_panic()
+        }
         // Construct the layer stack: MAC → NWK → APS → ZDO → BDB
         let mut nwk = NwkLayer::new(self.mac, device_type);
 
@@ -644,7 +687,7 @@ let _ = ZigbeeDevice::builder(MockMac::new([0; 8])).build_router();
                 input_clusters,
                 output_clusters,
             };
-            let _ = zdo.register_endpoint(desc);
+            register_endpoint(&mut zdo, desc);
         }
         #[cfg(feature = "green-power")]
         if R::CAN_ROUTE {
@@ -834,10 +877,14 @@ let _ = ZigbeeDevice::builder(MockMac::new([0; 8])).build_router();
         device_type: DeviceType,
         dst: &mut MaybeUninit<ZigbeeDevice<M, R>>,
     ) -> &mut ZigbeeDevice<M, R> {
+        if !self.endpoints_fit::<R>() {
+            too_many_endpoints_panic()
+        }
         let Self {
             mac,
             device_type: _,
             endpoints,
+            endpoint_overflow: _,
             manufacturer_name,
             model_identifier,
             application_version,
@@ -891,7 +938,7 @@ let _ = ZigbeeDevice::builder(MockMac::new([0; 8])).build_router();
                         input_clusters,
                         output_clusters,
                     };
-                    let _ = zdo.register_endpoint(desc);
+                    register_endpoint(zdo, desc);
                 }
                 #[cfg(feature = "green-power")]
                 if R::CAN_ROUTE {

@@ -570,8 +570,8 @@ frames lost after a reboot) at an acceptable wear cost.
   `green-power-sink`, Combo Basic (0x0066, client and server). The Full Proxy
   build still declares the Basic role.
 - It takes one of the ZDO's endpoint slots. `compact-single-endpoint` has two:
-  one application endpoint and 242. A build with more application endpoints
-  is refused (`BuildError::NoGreenPowerEndpointSlot`).
+  one application endpoint and 242; `constrained-memory` has four. A build
+  with more endpoints is refused (`BuildError::TooManyEndpoints`).
 
 ### 3.5 Router integration
 

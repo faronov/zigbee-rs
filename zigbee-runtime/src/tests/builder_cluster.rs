@@ -408,17 +408,61 @@ fn an_application_declared_endpoint_242_is_not_duplicated() {
     assert_eq!(endpoints[0].device_id, 0x0060);
 }
 
-/// A full endpoint table is refused instead of dropping endpoint 242. Only
-/// builds where the application can fill the ZDO table reach this.
-#[cfg(all(feature = "green-power", feature = "compact-single-endpoint"))]
+/// More endpoints than the tables hold are refused, never dropped: in the
+/// builder's own table, in the smaller ZDO table of a constrained router, and
+/// for the slot endpoint 242 needs, wherever the application lists it.
 #[test]
-fn a_full_endpoint_table_refuses_a_green_power_router() {
+fn endpoints_that_do_not_fit_are_refused() {
+    use crate::builder::BuildError;
+    let make = |numbers: &[u8]| {
+        numbers.iter().fold(
+            ZigbeeDevice::builder(MockMac::new([1; 8])),
+            |builder, &number| {
+                builder.endpoint(number, 0x0104, DeviceId::ON_OFF_LIGHT, |endpoint| endpoint)
+            },
+        )
+    };
+    let numbers: std::vec::Vec<u8> = (1..=64).collect();
+    let slots = MAX_ENDPOINTS.min(zigbee_zdo::MAX_LOCAL_ENDPOINTS);
+    assert!(make(&numbers[..slots]).try_build().is_ok());
+    let too_many = Some(BuildError::TooManyEndpoints);
+    assert_eq!(make(&numbers[..slots + 1]).try_build().err(), too_many);
+
+    #[cfg(feature = "green-power")]
+    {
+        // The application's own 242 takes the slot it would have needed.
+        let zdo_slots = zigbee_zdo::MAX_LOCAL_ENDPOINTS;
+        let application = (zdo_slots - 1).min(MAX_ENDPOINTS - 1);
+        for position in 0..=application {
+            let mut own = numbers[..application].to_vec();
+            own.insert(position, 242);
+            let device = make(&own).try_build_router().ok().unwrap();
+            let listed: std::vec::Vec<u8> = device
+                .bdb()
+                .zdo()
+                .endpoints()
+                .iter()
+                .map(|endpoint| endpoint.endpoint)
+                .collect();
+            assert_eq!(listed, own);
+            if zdo_slots <= MAX_ENDPOINTS {
+                own.push(200);
+                assert_eq!(make(&own).try_build_router().err(), too_many);
+                assert_eq!(
+                    make(&numbers[..zdo_slots]).try_build_router().err(),
+                    too_many
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "too many endpoints")]
+fn the_panicking_build_refuses_too_many_endpoints() {
     let mut builder = ZigbeeDevice::builder(MockMac::new([1; 8]));
-    for endpoint in 1..=zigbee_zdo::MAX_LOCAL_ENDPOINTS as u8 {
+    for endpoint in 1..=MAX_ENDPOINTS as u8 + 1 {
         builder = builder.endpoint(endpoint, 0x0104, DeviceId::ON_OFF_LIGHT, |ep| ep);
     }
-    assert_eq!(
-        builder.try_build_router().err(),
-        Some(crate::builder::BuildError::NoGreenPowerEndpointSlot)
-    );
+    let _ = builder.build();
 }

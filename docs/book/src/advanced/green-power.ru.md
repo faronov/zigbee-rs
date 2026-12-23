@@ -1,5 +1,5 @@
 [English](green-power.md) | **Русский**
-<!-- source: green-power.md sha256:9a5d18fb871b -->
+<!-- source: green-power.md sha256:4492ccb5ac13 -->
 
 > Сокращённый перевод; нормативный текст — английская версия: [green-power.md](green-power.md).
 
