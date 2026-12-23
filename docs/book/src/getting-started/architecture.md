@@ -212,7 +212,9 @@ Role, commissioning procedure, and fixed product capacity are separate:
 - `application-link-key-installation` is a product opt-in that additionally
   requires durable APS-table storage;
 - `compact-single-endpoint` provides two application-endpoint slots and four
-  reporting entries without removing Zigbee behavior.
+  reporting entries without removing Zigbee behavior;
+- `compact-endpoints` provides the two endpoint slots alone and keeps the full
+  reporting capacity, for example for a metering plug with Green Power.
 
 The EFR32MG1 TRÅDFRI, PHY62x2 EVK, PB-03F-Kit, and TLSR8258 TB-04
 sensor/router products currently select the compact capacity, after compile-time profile assertions and tests.

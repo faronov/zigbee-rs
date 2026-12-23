@@ -264,15 +264,16 @@ pub(crate) struct EndpointIdentifyCluster {
 
 /// Maximum number of endpoints on a device (endpoint 0 is ZDO, 1-240 are application).
 ///
-/// `compact-single-endpoint` retains the selected application endpoint plus
-/// one spare without tying capacity to the logical Zigbee role.
-#[cfg(feature = "compact-single-endpoint")]
+/// `compact-endpoints` (implied by `compact-single-endpoint`) retains the
+/// selected application endpoint plus one spare without tying capacity to the
+/// logical Zigbee role.
+#[cfg(feature = "compact-endpoints")]
 pub const MAX_ENDPOINTS: usize = 2;
-#[cfg(all(not(feature = "compact-single-endpoint"), feature = "router"))]
+#[cfg(all(not(feature = "compact-endpoints"), feature = "router"))]
 pub const MAX_ENDPOINTS: usize = 8;
-#[cfg(all(not(feature = "compact-single-endpoint"), not(feature = "router")))]
+#[cfg(all(not(feature = "compact-endpoints"), not(feature = "router")))]
 pub const MAX_ENDPOINTS: usize = 4;
-#[cfg(feature = "compact-single-endpoint")]
+#[cfg(feature = "compact-endpoints")]
 const _: () = assert!(MAX_ENDPOINTS <= zigbee_zdo::MAX_LOCAL_ENDPOINTS);
 
 /// Which rejoin procedures the persisted security regime permits.
