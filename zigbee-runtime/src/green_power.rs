@@ -185,6 +185,9 @@ impl GpClock {
 /// One frame waiting for [`ZigbeeDevice::gp_poll`].
 struct OutFrame {
     tx: GpTx,
+    /// [`GP_ENDPOINT`], or for an answer to a general ZCL command the
+    /// endpoint that sent it: the hub asks from its own.
+    dst_endpoint: u8,
     zcl_frame_control: u8,
     tsn: Option<u8>,
 }
@@ -208,6 +211,8 @@ pub struct GreenPowerState {
     /// The GP frame being handled was APS-unicast to this node.
     #[cfg(feature = "green-power-sink")]
     rx_unicast: bool,
+    /// Source endpoint of the frame being handled.
+    rx_endpoint: u8,
 }
 
 impl GreenPowerState {
@@ -233,6 +238,7 @@ impl GreenPowerState {
             sink: GpSink::new(zigbee_gp::sink::SinkConfig::default()),
             #[cfg(feature = "green-power-sink")]
             rx_unicast: false,
+            rx_endpoint: GP_ENDPOINT,
         }
     }
 
@@ -657,6 +663,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         if fc & ZCL_MANUFACTURER_SPECIFIC != 0 {
             return true;
         }
+        self.green_power.rx_endpoint = indication.src_endpoint;
         let now_ms = self.gp_now_ms();
         let own_nwk = self.bdb.zdo().nwk().nib().network_address.0;
         self.green_power.proxy.set_own_nwk(own_nwk);
@@ -680,6 +687,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
                 if let Some(tx) = reply {
                     self.green_power.reply = Some(OutFrame {
                         tx,
+                        dst_endpoint: GP_ENDPOINT,
                         zcl_frame_control: ZCL_CLUSTER_SPECIFIC | ZCL_DISABLE_DEFAULT_RESPONSE,
                         tsn: Some(tsn),
                     });
@@ -820,6 +828,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
                     payload,
                 },
             },
+            dst_endpoint: self.green_power.rx_endpoint,
             zcl_frame_control: ZCL_DISABLE_DEFAULT_RESPONSE,
             tsn: Some(tsn),
         });
@@ -843,6 +852,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
                     payload,
                 },
             },
+            dst_endpoint: self.green_power.rx_endpoint,
             zcl_frame_control: ZCL_DISABLE_DEFAULT_RESPONSE,
             tsn: Some(tsn),
         });
@@ -957,6 +967,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
                     };
                     OutFrame {
                         tx,
+                        dst_endpoint: GP_ENDPOINT,
                         zcl_frame_control: ZCL_CLUSTER_SPECIFIC | ZCL_DISABLE_DEFAULT_RESPONSE,
                         tsn: None,
                     }
@@ -1106,7 +1117,11 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         let request = ApsdeDataRequest {
             dst_addr_mode,
             dst_address,
-            dst_endpoint: endpoint,
+            dst_endpoint: if endpoint == GP_ENDPOINT {
+                frame.dst_endpoint
+            } else {
+                endpoint
+            },
             profile_id,
             cluster_id,
             src_endpoint: endpoint,
@@ -1427,6 +1442,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
                         payload: response,
                     },
                 },
+                dst_endpoint: self.green_power.rx_endpoint,
                 zcl_frame_control: ZCL_SERVER_TO_CLIENT | ZCL_DISABLE_DEFAULT_RESPONSE,
                 tsn: Some(tsn),
             });
@@ -1467,6 +1483,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
                     payload,
                 },
             },
+            dst_endpoint: self.green_power.rx_endpoint,
             zcl_frame_control: ZCL_SERVER_TO_CLIENT | ZCL_DISABLE_DEFAULT_RESPONSE,
             tsn: Some(tsn),
         });
@@ -1561,6 +1578,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         }
         Some(OutFrame {
             tx: out.tx,
+            dst_endpoint: GP_ENDPOINT,
             zcl_frame_control: ZCL_CLUSTER_SPECIFIC
                 | ZCL_SERVER_TO_CLIENT
                 | ZCL_DISABLE_DEFAULT_RESPONSE,

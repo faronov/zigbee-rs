@@ -435,7 +435,8 @@ fn gp_proxy_tunnels_paired_gpdf_and_restores_its_table() {
 }
 
 /// Proxy attributes are the GP cluster's client side: a request for them
-/// goes server to client, the answer client to server.
+/// goes server to client, the answer client to server. It goes to the
+/// endpoint that asked: a hub reads from its own.
 #[cfg(feature = "green-power")]
 #[test]
 fn gp_proxy_attribute_answers_go_client_to_server() {
@@ -446,7 +447,7 @@ fn gp_proxy_attribute_answers_go_client_to_server() {
     // One pair for both requests: the NWK frame counters must advance.
     let mut reader = centralized_coordinator();
     let mut router = centralized_router();
-    let mut ask = |zcl: &[u8]| {
+    let mut ask = |src_endpoint: u8, zcl: &[u8]| {
         block_on(
             reader
                 .bdb
@@ -458,7 +459,7 @@ fn gp_proxy_attribute_answers_go_client_to_server() {
                     dst_endpoint: 242,
                     profile_id: 0xA1E0,
                     cluster_id: 0x0021,
-                    src_endpoint: 242,
+                    src_endpoint,
                     payload: zcl,
                     tx_options: ApsTxOptions {
                         use_nwk_key: true,
@@ -493,13 +494,25 @@ fn gp_proxy_attribute_answers_go_client_to_server() {
             panic!("the answer must decrypt");
         };
         // APS unicast: FC, endpoint, cluster, profile, endpoint, counter.
+        assert_eq!((aps.payload[1], aps.payload[6]), (src_endpoint, 242));
         heapless::Vec::<u8, 128>::from_slice(&aps.payload[8..]).unwrap()
     };
     // Read gppFunctionality; write it (read-only).
-    let read = ask(&[0x08, 0x51, 0x00, 0x16, 0x00]);
+    let read = ask(1, &[0x08, 0x51, 0x00, 0x16, 0x00]);
     assert_eq!(read[..6], [0x10, 0x51, 0x01, 0x16, 0x00, 0x00]);
-    let written = ask(&[0x08, 0x52, 0x02, 0x16, 0x00, 0x1B, 0, 0, 0, 0]);
+    let written = ask(1, &[0x08, 0x52, 0x02, 0x16, 0x00, 0x1B, 0, 0, 0, 0]);
     assert_eq!(written[..], [0x10, 0x52, 0x04, 0x88, 0x16, 0x00]);
+    // Another node's Green Power endpoint gets its answer there.
+    let read = ask(242, &[0x08, 0x53, 0x00, 0x16, 0x00]);
+    assert_eq!(read[..6], [0x10, 0x53, 0x01, 0x16, 0x00, 0x00]);
+    // The sink's attributes: gpsFunctionality, read and (read-only) written.
+    #[cfg(feature = "green-power-sink")]
+    {
+        let read = ask(1, &[0x00, 0x54, 0x00, 0x06, 0x00]);
+        assert_eq!(read[..6], [0x18, 0x54, 0x01, 0x06, 0x00, 0x00]);
+        let written = ask(1, &[0x00, 0x55, 0x02, 0x06, 0x00, 0x1B, 0, 0, 0, 0]);
+        assert_eq!(written[..], [0x18, 0x55, 0x04, 0x88, 0x06, 0x00]);
+    }
 }
 
 /// Combo as its own TempMaster (`green-power-sink` +
