@@ -362,3 +362,107 @@ fn default_response_reverses_command_direction() {
         ClusterDirection::ClientToServer
     );
 }
+
+/// Every routing role and both construction paths declare endpoint 242 in the
+/// ZDO alone; an end device in the same build does not.
+#[cfg(feature = "green-power")]
+#[test]
+fn green_power_routers_declare_endpoint_242_in_the_zdo_only() {
+    let make = || {
+        ZigbeeDevice::builder(MockMac::new([1; 8])).endpoint(
+            1,
+            0x0104,
+            DeviceId::RANGE_EXTENDER,
+            |endpoint| endpoint.cluster_server(ClusterId::BASIC),
+        )
+    };
+    let listed = |zdo: &zigbee_zdo::ZdoLayer<MockMac>| -> heapless::Vec<u8, 4> {
+        zdo.endpoints().iter().map(|ep| ep.endpoint).collect()
+    };
+
+    let router = make().build_router();
+    assert_eq!(listed(router.bdb().zdo()), [1, 242]);
+    assert_eq!(router.endpoints().len(), 1);
+    let mut storage = MaybeUninit::uninit();
+    let in_place = make().build_router_into(&mut storage);
+    assert_eq!(
+        in_place.bdb().zdo().endpoints(),
+        router.bdb().zdo().endpoints()
+    );
+    assert_eq!(in_place.endpoints().len(), 1);
+
+    assert_eq!(listed(make().build_relay().bdb().zdo()), [1, 242]);
+    assert_eq!(listed(make().build_coordinator().bdb().zdo()), [1, 242]);
+    assert_eq!(listed(make().build().bdb().zdo()), [1]);
+}
+
+/// An application's own endpoint 242 is kept and listed once.
+#[cfg(feature = "green-power")]
+#[test]
+fn an_application_declared_endpoint_242_is_not_duplicated() {
+    let router = ZigbeeDevice::builder(MockMac::new([1; 8]))
+        .endpoint(242, 0xA1E0, DeviceId(0x0060), |endpoint| endpoint)
+        .build_router();
+    let endpoints = router.bdb().zdo().endpoints();
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0].device_id, 0x0060);
+}
+
+/// More endpoints than the tables hold are refused, never dropped: in the
+/// builder's own table, in the smaller ZDO table of a constrained router, and
+/// for the slot endpoint 242 needs, wherever the application lists it.
+#[test]
+fn endpoints_that_do_not_fit_are_refused() {
+    use crate::builder::BuildError;
+    let make = |numbers: &[u8]| {
+        numbers.iter().fold(
+            ZigbeeDevice::builder(MockMac::new([1; 8])),
+            |builder, &number| {
+                builder.endpoint(number, 0x0104, DeviceId::ON_OFF_LIGHT, |endpoint| endpoint)
+            },
+        )
+    };
+    let numbers: std::vec::Vec<u8> = (1..=64).collect();
+    let slots = MAX_ENDPOINTS.min(zigbee_zdo::MAX_LOCAL_ENDPOINTS);
+    assert!(make(&numbers[..slots]).try_build().is_ok());
+    let too_many = Some(BuildError::TooManyEndpoints);
+    assert_eq!(make(&numbers[..slots + 1]).try_build().err(), too_many);
+
+    #[cfg(feature = "green-power")]
+    {
+        // The application's own 242 takes the slot it would have needed.
+        let zdo_slots = zigbee_zdo::MAX_LOCAL_ENDPOINTS;
+        let application = (zdo_slots - 1).min(MAX_ENDPOINTS - 1);
+        for position in 0..=application {
+            let mut own = numbers[..application].to_vec();
+            own.insert(position, 242);
+            let device = make(&own).try_build_router().ok().unwrap();
+            let listed: std::vec::Vec<u8> = device
+                .bdb()
+                .zdo()
+                .endpoints()
+                .iter()
+                .map(|endpoint| endpoint.endpoint)
+                .collect();
+            assert_eq!(listed, own);
+            if zdo_slots <= MAX_ENDPOINTS {
+                own.push(200);
+                assert_eq!(make(&own).try_build_router().err(), too_many);
+                assert_eq!(
+                    make(&numbers[..zdo_slots]).try_build_router().err(),
+                    too_many
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "too many endpoints")]
+fn the_panicking_build_refuses_too_many_endpoints() {
+    let mut builder = ZigbeeDevice::builder(MockMac::new([1; 8]));
+    for endpoint in 1..=MAX_ENDPOINTS as u8 + 1 {
+        builder = builder.endpoint(endpoint, 0x0104, DeviceId::ON_OFF_LIGHT, |ep| ep);
+    }
+    let _ = builder.build();
+}

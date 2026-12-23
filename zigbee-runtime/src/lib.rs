@@ -814,8 +814,14 @@ mod spare_erase;
 #[cfg(feature = "ncp-capacity")]
 pub mod trust_center_stream;
 
-/// Combo GP Pairing Configuration and Translation Table, end to end.
-#[cfg(all(test, feature = "router", feature = "green-power-translation-table"))]
+/// Combo GP Pairing Configuration and Translation Table, end to end. Two
+/// application endpoints plus 242 do not fit the compact endpoint table.
+#[cfg(all(
+    test,
+    feature = "router",
+    feature = "green-power-translation-table",
+    not(feature = "compact-endpoints")
+))]
 #[path = "green_power/translation_tests.rs"]
 mod gp_translation_tests;
 

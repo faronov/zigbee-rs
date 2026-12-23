@@ -565,8 +565,13 @@ frames lost after a reboot) at an acceptable wear cost.
   believed to be 0x09AC2F, the EmberZNet/ZBOSS value *(verify 1.1)*.
   gppActiveFunctionality is 0x0000FF.
 - **Combo builds** add the GP **server**.
-- Endpoint 242 is added to the simple descriptor only when the feature is on.
-  `compact-single-endpoint` (`MAX_ENDPOINTS` = 2) needs checking for room.
+- Endpoint 242 is declared only when the feature is on. The builder registers
+  it in the ZDO for every routing role: Proxy Basic (0x0061, client) or, with
+  `green-power-sink`, Combo Basic (0x0066, client and server). The Full Proxy
+  build still declares the Basic role.
+- It takes one of the ZDO's endpoint slots. `compact-single-endpoint` has two:
+  one application endpoint and 242; `constrained-memory` has four. A build
+  with more endpoints is refused (`BuildError::TooManyEndpoints`).
 
 ### 3.5 Router integration
 
@@ -886,9 +891,8 @@ implemented, host-tested, lab-tested on hardware, §6.10).** Build:
   counters change every GP image by design): ESP32-H2 `router-core`
   differs only in 28 panic Location words, nRF52840 `router-core` is
   identical.
-- Not covered: GP endpoint 242 is not in the node's Active Endpoint list or
-  simple descriptors (as for the proxy); ZHA does not need it for a proxy
-  or for this sink, but a GP 1.1 combo should advertise it.
+- GP endpoint 242 was not in the node's Active Endpoint list or simple
+  descriptors in these runs; the core declares it since then (§3.4).
 
 ### 3.8 Pairing Configuration and Translation Table (opt-in)
 

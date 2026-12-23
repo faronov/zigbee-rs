@@ -1298,7 +1298,11 @@ fn host_endpoints_are_registered_with_the_zdo_server_and_cleared() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     formed_port!(port);
     let mut session = Session::negotiated(&mut port);
-    assert_eq!(zdo_endpoints(&port), [1], "the product profile's endpoint");
+    assert_eq!(
+        zdo_endpoints(&port),
+        [1, 242],
+        "the product profile's endpoint and the NCP's Green Power combo"
+    );
 
     // Endpoint 1 replaces the profile's; 2..=8 are added; a 9th is refused.
     let clusters = [0x0000, 0x0006];
@@ -1327,7 +1331,7 @@ fn host_endpoints_are_registered_with_the_zdo_server_and_cleared() {
         Status::InvalidParameter.to_u8()
     );
     assert_eq!(session.host.status(again), Status::Success.to_u8());
-    assert_eq!(zdo_endpoints(&port), [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(zdo_endpoints(&port), [1, 242, 2, 3, 4, 5, 6, 7, 8]);
     let zdo = port.app().device().bdb().zdo();
     assert_eq!(zdo.find_endpoint(1).unwrap().device_id, 0x0005);
     assert_eq!(zdo.find_endpoint(3).unwrap().input_clusters, [0x0300]);
@@ -1336,11 +1340,11 @@ fn host_endpoints_are_registered_with_the_zdo_server_and_cleared() {
     let keep = session.host.request(&NwkLeaveReset { flags: 0x02 });
     session.exchange(&mut port);
     assert_eq!(session.host.status(keep), Status::Success.to_u8());
-    assert_eq!(zdo_endpoints(&port), [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(zdo_endpoints(&port), [1, 242, 2, 3, 4, 5, 6, 7, 8]);
     let clear = session.host.request(&NwkLeaveReset { flags: 0 });
     session.exchange(&mut port);
     assert_eq!(session.host.status(clear), Status::Success.to_u8());
-    assert!(zdo_endpoints(&port).is_empty());
+    assert_eq!(zdo_endpoints(&port), [242], "the NCP keeps its own");
 }
 
 fn manufacturer_code<A: TcApp>(port: &TcPort<A>) -> u16 {

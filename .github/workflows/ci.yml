@@ -176,6 +176,16 @@ jobs:
       # Secure Engine TRNG error mapping (the PA variant is the board's).
       - run: cargo test -p zigbee-mac --features efr32mg24,efr32s2-hal/efr32mg24-pa10 --lib efr32s2 --locked
       - run: cargo test -p zigbee-runtime --no-default-features --locked
+      # A plain router, a Green Power proxy and a combo: --all-features turns
+      # their interview tests off (host-passthrough) and has no room for two
+      # application endpoints beside 242 (compact-single-endpoint).
+      - run: cargo test -p zigbee-runtime --features router --locked
+      - run: cargo test -p zigbee-runtime --features green-power --locked
+      - run: cargo test -p zigbee-runtime --features green-power-translation-table --locked
+      # The small endpoint tables: two slots, and a ZDO smaller than the
+      # builder's own table.
+      - run: cargo test -p zigbee-runtime --features compact-endpoints,green-power-translation-table --locked
+      - run: cargo test -p zigbee-runtime --features constrained-memory,green-power --locked
       - run: cargo test -p zigbee-gp --all-features --locked
       - run: cargo test -p zigbee-gp --no-default-features --locked
       # The sink without the bidirectional / full proxy (its own cfg graph).

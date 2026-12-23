@@ -1,5 +1,5 @@
 [English](green-power.md) | **Русский**
-<!-- source: green-power.md sha256:26ee32a3dc9d -->
+<!-- source: green-power.md sha256:4492ccb5ac13 -->
 
 > Сокращённый перевод; нормативный текст — английская версия: [green-power.md](green-power.md).
 
@@ -259,8 +259,8 @@ CTR_DRBG и программный AES). [Подробнее](green-power.md#35-
 On/Off Light (0x0100) на endpoint 1, светодиод WS2812, BOOT (GPIO9) открывает
 окно ввода sink (180 с), TempMaster включён с 2026-11-16. Размер:
 +41 534 Б flash и +2 568 Б `.bss` относительно роутера H2-Zero; образ
-562 960 Б из 2 031 616 Б `ota_0`. Не покрыто: endpoint 242 не объявлен в
-Active Endpoints. [Подробнее](green-power.md#37-combo--sink-as-implemented-opt-in).
+562 960 Б из 2 031 616 Б `ota_0`. Endpoint 242 ядро объявляет
+само: Proxy Basic (0x0061) или, с `green-power-sink`, Combo Basic (0x0066). [Подробнее](green-power.md#37-combo--sink-as-implemented-opt-in).
 
 ### 3.8 Pairing Configuration и Translation Table (opt-in)
 

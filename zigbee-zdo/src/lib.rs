@@ -603,8 +603,22 @@ impl<M: MacDriver> ZdoLayer<M> {
     // ── Endpoint registry ───────────────────────────────────
 
     /// Register an application endpoint with its simple descriptor.
+    ///
+    /// An endpoint that is already registered gets the new descriptor in
+    /// place, so `Active_EP_rsp` never lists a number twice. `TableFull` when
+    /// a new endpoint does not fit [`MAX_LOCAL_ENDPOINTS`].
     pub fn register_endpoint(&mut self, desc: SimpleDescriptor) -> Result<(), ZdpStatus> {
-        self.endpoints.push(desc).map_err(|_| ZdpStatus::TableFull)
+        match self
+            .endpoints
+            .iter_mut()
+            .find(|registered| registered.endpoint == desc.endpoint)
+        {
+            Some(registered) => {
+                *registered = desc;
+                Ok(())
+            }
+            None => self.endpoints.push(desc).map_err(|_| ZdpStatus::TableFull),
+        }
     }
 
     /// Return the list of registered simple descriptors.
@@ -1264,6 +1278,19 @@ mod capacity_tests {
             zdo.register_endpoint(descriptor(240)),
             Err(ZdpStatus::TableFull)
         );
+    }
+
+    #[test]
+    fn registering_an_endpoint_again_replaces_it_in_place() {
+        let mut zdo = zdo();
+        for endpoint in 1..=MAX_LOCAL_ENDPOINTS {
+            zdo.register_endpoint(descriptor(endpoint as u8)).unwrap();
+        }
+        let mut replacement = descriptor(1);
+        replacement.device_id = 0x0061;
+        assert_eq!(zdo.register_endpoint(replacement.clone()), Ok(()));
+        assert_eq!(zdo.endpoints().len(), MAX_LOCAL_ENDPOINTS);
+        assert_eq!(zdo.endpoints()[0], replacement);
     }
 
     #[test]
