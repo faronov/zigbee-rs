@@ -328,4 +328,6 @@ tools use Rust `1.94.1`.
 
 ## License
 
-Workspace crates declare `MIT OR Apache-2.0`.
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option (`MIT OR Apache-2.0`). Code under
+`vendor/` keeps its own license files.
