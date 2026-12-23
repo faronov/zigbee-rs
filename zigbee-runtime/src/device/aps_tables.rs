@@ -31,7 +31,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
     /// Persist the APS binding and group tables for the current network.
     // Out of line so the snapshot stays one frame-local instead of being
     // merged into the calling async state machine's poll frame (HW-04).
-    #[cfg_attr(target_arch = "tc32", inline(never))]
+    #[inline(never)]
     pub fn save_aps_tables<S: aps_table_store::ApsTableStore>(
         &mut self,
         store: &mut S,
