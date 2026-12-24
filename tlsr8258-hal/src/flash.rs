@@ -7,6 +7,8 @@ use embedded_storage::nor_flash::{
     ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
 };
 
+pub use super::flash_lock::FlashLock;
+use super::flash_lock::{self, StatusRegister, WriteWindow};
 use super::mmio::REG_IRQ_EN;
 use super::telink_ieee::{decode_telink_ieee, generated_telink_ieee, valid_factory_bytes};
 
@@ -15,6 +17,7 @@ const REG_MSPI_CTRL: u32 = 0x80000D;
 const FALLBACK_IEEE: [u8; 8] = [0x9F, 0x5D, 0xC3, 0x0C, 0x00, 0x4B, 0x12, 0x00];
 
 const FLASH_WRITE_ENABLE: u8 = 0x06;
+const FLASH_WRITE_STATUS: u8 = 0x01;
 const FLASH_READ_STATUS: u8 = 0x05;
 const FLASH_PAGE_PROGRAM: u8 = 0x02;
 const FLASH_SECTOR_ERASE: u8 = 0x20;
@@ -145,12 +148,14 @@ pub enum FlashError {
     /// relative to the Zbit safety thresholds — a genuinely low or noisy
     /// supply, distinct from [`FlashError::VoltageGuardUnavailable`].
     VoltageUnsafe,
+    /// Outside the window of [`limit_writes`]. No command was sent.
+    OutsideWriteWindow,
 }
 
 impl NorFlashError for FlashError {
     fn kind(&self) -> NorFlashErrorKind {
         match self {
-            Self::AddressOverflow => NorFlashErrorKind::OutOfBounds,
+            Self::AddressOverflow | Self::OutsideWriteWindow => NorFlashErrorKind::OutOfBounds,
             Self::UnalignedSector => NorFlashErrorKind::NotAligned,
             Self::Timeout
             | Self::BufferNotInRam
@@ -594,6 +599,124 @@ fn write_command(command: u8, address: u32, data: &[u8]) -> bool {
     result
 }
 
+/// In its own section, so that an image that never calls it does not carry it
+/// in SRAM.
+#[inline(never)]
+#[unsafe(link_section = ".ram_code.flash_status")]
+fn write_status_inner(value: u8) -> bool {
+    if !send_command(FLASH_WRITE_ENABLE) || !send_command(FLASH_WRITE_STATUS) {
+        mspi_high();
+        return false;
+    }
+    mspi_write(value);
+    let sent = mspi_wait();
+    mspi_high();
+    sent && wait_flash_idle()
+}
+
+/// The fitted chip, for [`make_writable`].
+struct FittedChip;
+
+impl StatusRegister for FittedChip {
+    type Error = FlashError;
+
+    fn jedec(&mut self) -> Result<[u8; 3], FlashError> {
+        let mut id = [0u8; 3];
+        if jedec_id(&mut id) {
+            Ok(id)
+        } else {
+            Err(FlashError::Timeout)
+        }
+    }
+
+    fn status(&mut self) -> Result<u8, FlashError> {
+        let mut status = [0u8; 1];
+        if read_command(FLASH_READ_STATUS, 0, false, 0, &mut status) {
+            Ok(status[0])
+        } else {
+            Err(FlashError::Timeout)
+        }
+    }
+
+    fn check_supply(&mut self) -> Result<(), FlashError> {
+        ensure_safe_flash(true)
+    }
+
+    fn write_status(&mut self, value: u8) -> Result<(), FlashError> {
+        let previous_irq = irq_disable();
+        let written = write_status_inner(value);
+        irq_restore(previous_irq);
+        if written {
+            Ok(())
+        } else {
+            Err(FlashError::Timeout)
+        }
+    }
+}
+
+/// See [`limit_writes`].
+static WRITE_WINDOW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn write_window() -> WriteWindow {
+    WriteWindow::from_word(WRITE_WINDOW.load(core::sync::atomic::Ordering::SeqCst))
+}
+
+/// From now on, [`program`] and [`erase_sector`] refuse every address outside
+/// `window`, whoever asks: the last guard for a bootloader, the running image
+/// and factory data.
+///
+/// For the start of an application, before anything writes. `window` is made of
+/// whole sectors. A second call can only make it smaller. Without a call nothing
+/// is refused.
+pub fn limit_writes(window: core::ops::Range<u32>) -> Result<(), FlashError> {
+    let narrowed = write_window()
+        .narrowed(window)
+        .ok_or(FlashError::OutsideWriteWindow)?;
+    WRITE_WINDOW.store(narrowed.word(), core::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+/// Make sure that the chip's own lock bits do not cover `range`, which lies in
+/// the window of [`limit_writes`].
+///
+/// A chip that another firmware has locked ignores every program and erase
+/// without an error. Call this once at a start, when nothing else is urgent: each
+/// write takes up to 40 ms with interrupts masked. The lock bits are
+/// non-volatile, and no data sheet says how often they can be written. So this
+/// writes only if `range` is locked and `may_write` is true, twice at most, and
+/// it needs the voltage guard on every chip. The bits for the write protect pin
+/// and the security registers keep their value.
+///
+/// Where the chip can do it, the same write locks the upper 256 KiB with the
+/// factory data, unless `range` reaches into them.
+///
+/// # A chip that refuses
+///
+/// [`FlashLock::Refused`] cannot be noted in this flash, so nobody can count over
+/// all starts. The caller must not come back here in a loop of resets: it stops
+/// instead, which leaves one attempt for every time somebody plugs it in. By the
+/// data sheets a write that the write protect pin forbids is not executed at all.
+pub fn make_writable(
+    range: core::ops::Range<u32>,
+    may_write: bool,
+) -> Result<FlashLock, FlashError> {
+    let length = range
+        .end
+        .checked_sub(range.start)
+        .filter(|length| *length != 0)
+        .ok_or(FlashError::AddressOverflow)?;
+    ensure_in_window(range.start, length)?;
+    flash_lock::make_writable(&mut FittedChip, range, may_write)
+}
+
+fn ensure_in_window(address: u32, length: u32) -> Result<(), FlashError> {
+    if write_window().allows(address, length) {
+        Ok(())
+    } else {
+        Err(FlashError::OutsideWriteWindow)
+    }
+}
+
 fn ensure_ram_buffer(data: &[u8]) -> Result<(), FlashError> {
     if data.is_empty() {
         return Ok(());
@@ -664,12 +787,16 @@ fn voltage_guard() -> Option<VoltageGuardFn> {
     Some(unsafe { core::mem::transmute::<usize, VoltageGuardFn>(raw) })
 }
 
-fn ensure_safe_flash() -> Result<(), FlashError> {
+/// Refuse to change the flash while its supply is low: on the Zbit parts, and on
+/// `any_chip` for the lock bits. The only caller of the guard's pointer, which the
+/// stack gates know by this name.
+#[inline(never)]
+fn ensure_safe_flash(any_chip: bool) -> Result<(), FlashError> {
     let mut id = [0u8; 3];
     if !jedec_id(&mut id) {
         return Err(FlashError::Timeout);
     }
-    if id != [0x5E, 0x32, 0x13] && id != [0x5E, 0x32, 0x14] {
+    if !any_chip && id != [0x5E, 0x32, 0x13] && id != [0x5E, 0x32, 0x14] {
         return Ok(());
     }
     let Some(guard) = voltage_guard() else {
@@ -684,6 +811,23 @@ fn ensure_safe_flash() -> Result<(), FlashError> {
             Ok(())
         }
         VoltageReading::Measured(_, _) => Err(FlashError::VoltageUnsafe),
+    }
+}
+
+/// The only way to change the array: `length` bytes from `address`, inside the
+/// window of [`limit_writes`] and with a good supply. Both are checked right
+/// before every single command, not once for a longer write.
+///
+/// # Safety
+///
+/// See [`program`] and [`erase_sector`].
+unsafe fn change(command: u8, address: u32, length: u32, data: &[u8]) -> Result<(), FlashError> {
+    ensure_in_window(address, length)?;
+    ensure_safe_flash(false)?;
+    if write_command(command, address, data) {
+        Ok(())
+    } else {
+        Err(FlashError::Timeout)
     }
 }
 
@@ -711,13 +855,8 @@ pub unsafe fn program(mut address: u32, mut data: &[u8]) -> Result<(), FlashErro
     while !data.is_empty() {
         let page_remaining = PAGE_SIZE - (address as usize & (PAGE_SIZE - 1));
         let count = data.len().min(page_remaining);
-        // Re-check immediately before every physical page-program command.
-        // A multi-page write must not rely on one stale supply reading
-        // taken before the first page.
-        ensure_safe_flash()?;
-        if !write_command(FLASH_PAGE_PROGRAM, address, &data[..count]) {
-            return Err(FlashError::Timeout);
-        }
+        // SAFETY: forwarded to the caller.
+        unsafe { change(FLASH_PAGE_PROGRAM, address, count as u32, &data[..count])? };
         address += count as u32;
         data = &data[count..];
     }
@@ -743,12 +882,8 @@ pub unsafe fn erase_sector(address: u32) -> Result<(), FlashError> {
     {
         return Err(FlashError::AddressOverflow);
     }
-    ensure_safe_flash()?;
-    if write_command(FLASH_SECTOR_ERASE, address, &[]) {
-        Ok(())
-    } else {
-        Err(FlashError::Timeout)
-    }
+    // SAFETY: forwarded to the caller.
+    unsafe { change(FLASH_SECTOR_ERASE, address, SECTOR_SIZE, &[]) }
 }
 
 /// Read the JEDEC ID and map its capacity byte to a supported Telink
