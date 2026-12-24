@@ -387,10 +387,20 @@ impl SinkEntry {
         }
     }
 
-    /// NWK alias of the GPD.
+    /// NWK alias the GPD is announced under.
     pub fn alias(&self) -> u16 {
-        self.assigned_alias
+        self.announced_alias()
             .unwrap_or_else(|| derive_alias(&self.gpd_id))
+    }
+
+    /// The assigned alias a GP Pairing names: that of the group it announces
+    /// ([`Sink::pairing`]), if the group has one.
+    fn announced_alias(&self) -> Option<u16> {
+        self.groups
+            .first()
+            .filter(|_| self.communication_mode == CommunicationMode::CommissionedGroupcast)
+            .and_then(|g| g.alias)
+            .or(self.assigned_alias)
     }
 
     /// GPEP groups this entry needs.
@@ -427,6 +437,22 @@ impl SinkEntry {
     /// radius, then security options, frame counter and key (security use),
     /// or only the frame counter (sequence number capability).
     pub fn encode(&self, out: &mut [u8]) -> Result<usize> {
+        self.encode_counter(self.frame_counter, out)
+    }
+
+    /// [`encode`](Self::encode) for persistent storage: the counter is that
+    /// of the last requested write, not the live one (see
+    /// [`crate::proxy::ProxyEntry::encode_stored`]).
+    pub fn encode_stored(&self, out: &mut [u8]) -> Result<usize> {
+        let counter = if self.security_level.is_protected() {
+            self.persisted.stored(self.frame_counter)
+        } else {
+            self.frame_counter
+        };
+        self.encode_counter(counter, out)
+    }
+
+    fn encode_counter(&self, frame_counter: u32, out: &mut [u8]) -> Result<usize> {
         let mut w = Writer::new(out);
         w.u16(self.options())?;
         match self.gpd_id {
@@ -450,10 +476,10 @@ impl SinkEntry {
         w.u8(self.groupcast_radius)?;
         if self.security_level.is_protected() {
             w.u8(self.security_level as u8 | (self.key_type as u8) << 2)?;
-            w.u32(self.frame_counter)?;
+            w.u32(frame_counter)?;
             w.bytes(&self.key.unwrap_or([0; 16]))?;
         } else if self.mac_seq_cap {
-            w.u32(self.frame_counter)?;
+            w.u32(frame_counter)?;
         }
         Ok(w.len())
     }
@@ -516,7 +542,7 @@ impl SinkEntry {
         } else if e.mac_seq_cap {
             e.frame_counter = r.u32()?;
         }
-        e.persisted.counter = e.frame_counter;
+        e.persisted = Persisted::at(e.frame_counter, false);
         Ok((e, buf.len() - r.remaining()))
     }
 
@@ -2530,7 +2556,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             key: (protected && e.key_type != KeyType::NoKey)
                 .then_some(e.key)
                 .flatten(),
-            assigned_alias: e.assigned_alias,
+            assigned_alias: e.announced_alias(),
             groupcast_radius: (groupcast && e.groupcast_radius != 0).then_some(e.groupcast_radius),
         }
     }
@@ -2583,9 +2609,8 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         let new_groups = entry.group_ids();
         let announce = (entry.communication_mode != CommunicationMode::LightweightUnicast)
             .then(|| entry.alias());
-        entry.persisted.counter = entry.frame_counter;
         // A new entry has accepted nothing yet: its counter is exact.
-        entry.persisted.exact = self.config.exact_counter_burst != 0;
+        entry.persisted = Persisted::at(entry.frame_counter, self.config.exact_counter_burst != 0);
         let policy = self.counter_policy();
         let old_groups = match self.find(&gpd_id) {
             Some(i) => {
@@ -2928,7 +2953,7 @@ mod tests {
         protected.key_type = KeyType::IndividualKey;
         protected.key = Some(KEY);
         protected.frame_counter = 0x0102_0304;
-        protected.persisted.counter = protected.frame_counter;
+        protected.persisted = Persisted::at(protected.frame_counter, false);
         protected.device_id = 0x02;
         protected.mac_seq_cap = true;
         let mut grouped = SinkEntry::new(GpdId::Ieee {
@@ -2954,8 +2979,10 @@ mod tests {
         grouped.groupcast_radius = 7;
         grouped.mac_seq_cap = true;
         grouped.frame_counter = 0x55;
-        grouped.persisted.counter = 0x55;
-        for e in [protected, grouped, SinkEntry::new(GpdId::SrcId(7))] {
+        grouped.persisted = Persisted::at(0x55, false);
+        let mut plain = SinkEntry::new(GpdId::SrcId(7));
+        plain.persisted = Persisted::at(0, false);
+        for e in [protected, grouped, plain] {
             let mut b = [0u8; MAX_SINK_ENTRY_ENCODED_LEN];
             let n = e.encode(&mut b).unwrap();
             assert_eq!(SinkEntry::decode(&b[..n]).unwrap(), (e.clone(), n));
@@ -4049,7 +4076,7 @@ mod tests {
     fn stored(s: &S) -> (heapless::Vec<u8, MAX_SINK_ENTRY_ENCODED_LEN>, bool) {
         let entry = &s.entries()[0];
         let mut b = [0u8; MAX_SINK_ENTRY_ENCODED_LEN];
-        let n = entry.encode(&mut b).unwrap();
+        let n = entry.encode_stored(&mut b).unwrap();
         (
             heapless::Vec::from_slice(&b[..n]).unwrap(),
             entry.counter_exact(),
@@ -4235,8 +4262,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         if self.table.is_full() {
             return Err(ImportError::TableFull);
         }
-        entry.persisted.counter = entry.frame_counter;
-        entry.persisted.exact = true;
+        entry.persisted = Persisted::at(entry.frame_counter, true);
         let gpd_id = entry.gpd_id;
         let groups = entry.group_ids();
         for &g in &groups {

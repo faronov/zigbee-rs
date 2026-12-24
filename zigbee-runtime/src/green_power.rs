@@ -289,6 +289,22 @@ impl GreenPowerState {
 /// MAC indication carries no RSSI). It inverts the stack-wide RSSI-derived LQI policy
 /// (`zigbee_mac::lqi::from_rssi_dbm`, linear over −100..−20 dBm), and the Link quality
 /// follows the RSSI bands of [`GppGpdLink::from_rssi`].
+/// Where another proxy sent the command of `indication`.
+fn heard_at(indication: &ApsdeDataIndication<'_>) -> DestAddr {
+    match indication.dst_address {
+        ApsAddress::Group(group) => DestAddr::Group(group),
+        ApsAddress::Short(nwk) if nwk.0 >= 0xFFF8 => DestAddr::Broadcast(nwk.0),
+        ApsAddress::Short(nwk) => DestAddr::Unicast {
+            nwk: nwk.0,
+            ieee: None,
+        },
+        ApsAddress::Extended(ieee) => DestAddr::Unicast {
+            nwk: 0xFFFE,
+            ieee: Some(ieee),
+        },
+    }
+}
+
 fn link_from_lqi(lqi: u8) -> GppGpdLink {
     GppGpdLink::from_rssi(-100 + (i16::from(lqi) * 80 / 255))
 }
@@ -703,11 +719,12 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
             } else {
                 // Another proxy's GP Notification: lets us drop a duplicate
                 // of the same GPDF still waiting out its tunnelling delay.
-                if let Some(cancelled) = self
-                    .green_power
-                    .proxy
-                    .on_server_command(src_addr, command, payload)
-                {
+                if let Some(cancelled) = self.green_power.proxy.on_server_command(
+                    src_addr,
+                    heard_at(indication),
+                    command,
+                    payload,
+                ) {
                     log::debug!(
                         "[GP] forward {:?} fc {} cancelled: 0x{:04X} tunnelled it first",
                         cancelled.gpd_id,
@@ -759,6 +776,9 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
                     });
                 }
             }
+        }
+        if effects.alias_collision {
+            log::warn!("[GP] two groups of a GPD share an alias; only the first is reached");
         }
         match effects.commissioning {
             Some(CommissioningEvent::Entered {

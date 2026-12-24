@@ -161,6 +161,8 @@ pub struct Persisted {
     pub exact: bool,
     /// An event was accepted without an exact write: to be settled.
     pub unsettled: bool,
+    /// `counter` was written. Not so for an entry built by hand.
+    pub written: bool,
 }
 
 impl Persisted {
@@ -189,17 +191,43 @@ impl Persisted {
         } else if counter.wrapping_sub(self.counter) < policy.stride.max(1) {
             return false;
         }
-        self.counter = counter;
+        self.write(counter);
         true
+    }
+
+    /// `counter` as last written, exactly or batched.
+    pub const fn at(counter: u32, exact: bool) -> Self {
+        Self {
+            counter,
+            exact,
+            unsettled: false,
+            written: true,
+        }
+    }
+
+    /// The write that follows stores `counter` in the present mode.
+    pub fn write(&mut self, counter: u32) {
+        self.counter = counter;
+        self.written = true;
+    }
+
+    /// The counter to store for an entry whose live one is `live`: that of
+    /// the last requested write. The live one may be skipped ahead by a
+    /// restore, which must not be stored as if frames had been received.
+    ///
+    /// An exact counter is the live one, and so is that of an entry built by
+    /// hand, which has seen no write.
+    pub fn stored(&self, live: u32) -> u32 {
+        if self.exact || !self.written {
+            live
+        } else {
+            self.counter
+        }
     }
 
     /// The write that follows stores `counter` exactly.
     pub fn write_exactly(&mut self, counter: u32) {
-        *self = Self {
-            counter,
-            exact: true,
-            unsettled: false,
-        };
+        *self = Self::at(counter, true);
     }
 }
 
@@ -225,11 +253,7 @@ mod tests {
         fn new(counter: u32, exact: bool) -> Self {
             Self {
                 live: counter,
-                persisted: Persisted {
-                    counter,
-                    exact,
-                    unsettled: false,
-                },
+                persisted: Persisted::at(counter, exact),
                 stored: (counter, exact),
             }
         }
@@ -253,11 +277,7 @@ mod tests {
             let floor = POLICY.restore_floor(self.stored.0, self.stored.1);
             Self {
                 live: floor,
-                persisted: Persisted {
-                    counter: self.stored.0,
-                    exact: self.stored.1,
-                    unsettled: false,
-                },
+                persisted: Persisted::at(self.stored.0, self.stored.1),
                 stored: self.stored,
             }
         }

@@ -193,6 +193,20 @@ impl PersistentGpProxyTable {
         Ok(())
     }
 
+    /// Where the stored Sink Table entry `index` is after a restore, which
+    /// leaves out entries it does not understand.
+    fn restored_sink_index(&self, index: usize) -> Option<usize> {
+        let understood =
+            |bytes: &[u8]| super::decode_entry(bytes, super::SinkEntry::decode).is_some();
+        let mut entries = super::split_entries(self.sink_payload()).flatten();
+        let before = entries
+            .by_ref()
+            .take(index)
+            .filter(|b| understood(b))
+            .count();
+        entries.next().filter(|b| understood(b)).map(|_| before)
+    }
+
     /// Restore the stored translations and paired endpoints into `sink`,
     /// after its Sink Table entries.
     pub fn restore_translations(&self, sink: &mut GpSink) -> Result<(), GpStoreError> {
@@ -203,9 +217,20 @@ impl PersistentGpProxyTable {
         let mut full = false;
         let mut unknown_index = false;
         walk(&tail[TAIL_HEADER_LEN..], |item| match item {
-            Item::Translation(entry) => full |= sink.restore_translation(entry).is_err(),
+            // One without its GPD would act for whoever pairs it next.
+            Item::Translation(entry) => {
+                if sink
+                    .entries()
+                    .iter()
+                    .any(|e| e.gpd_id.matches(&entry.gpd_id))
+                {
+                    full |= sink.restore_translation(entry).is_err()
+                }
+            }
             Item::Paired(index, endpoints) => {
-                unknown_index |= !sink.restore_paired_endpoints(index, endpoints)
+                unknown_index |= !self
+                    .restored_sink_index(index)
+                    .is_some_and(|index| sink.restore_paired_endpoints(index, endpoints))
             }
         })
         .ok_or(GpStoreError::Corrupt)?;
@@ -511,6 +536,41 @@ mod tests {
                 PairedEndpoints::Default,
                 PairedEndpoints::List(heapless::Vec::from_slice(&[2, 3]).unwrap()),
                 PairedEndpoints::None
+            ]
+        );
+    }
+
+    /// Paired endpoints stay with their GPD when an entry stored before it
+    /// is not understood. The translations of that one are left out: they
+    /// would act for a GPD paired later under its ID.
+    #[test]
+    fn paired_endpoints_follow_their_gpd_past_an_undecodable_entry() {
+        let mut live = sink();
+        pair(&mut live, 0x7C1D_3E41, (0xFE, &[]));
+        pair(&mut live, 0x1111_2222, (2, &[2, 3]));
+        pair(&mut live, 0x3333_4444, (0, &[]));
+        translate(&mut live, 0x7C1D_3E41, 2, 0x02);
+        translate(&mut live, 0x1111_2222, 3, 0x00);
+        let mut stored = snapshot(&live);
+        // Options, SrcID, DeviceID, radius, then the security options.
+        let security = 2 + 2 + 4 + 1 + 1;
+        assert_eq!(stored.sink_payload[security] & 0x03, 3);
+        stored.sink_payload[security] = SecurityLevel::Reserved as u8;
+        let rebooted = restored(&stored);
+        assert_eq!(rebooted.translations(), &live.translations()[1..]);
+        let paired: heapless::Vec<(GpdId, PairedEndpoints), 4> = rebooted
+            .entries()
+            .iter()
+            .map(|e| (e.gpd_id, e.paired_endpoints.clone()))
+            .collect();
+        assert_eq!(
+            paired.as_slice(),
+            &[
+                (
+                    GpdId::SrcId(0x1111_2222),
+                    PairedEndpoints::List(heapless::Vec::from_slice(&[2, 3]).unwrap())
+                ),
+                (GpdId::SrcId(0x3333_4444), PairedEndpoints::None),
             ]
         );
     }

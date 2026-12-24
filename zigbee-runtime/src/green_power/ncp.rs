@@ -489,10 +489,12 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         {
             let own_nwk = self.bdb.zdo().nwk().nib().network_address.0;
             self.green_power.proxy.set_own_nwk(own_nwk);
-            let _ = self
-                .green_power
-                .proxy
-                .on_server_command(src.0, command, payload);
+            let _ = self.green_power.proxy.on_server_command(
+                src.0,
+                super::heard_at(indication),
+                command,
+                payload,
+            );
         }
         crate::host_passthrough::copy(
             indication,

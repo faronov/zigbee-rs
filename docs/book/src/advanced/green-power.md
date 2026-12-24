@@ -326,12 +326,18 @@ zigbee-mac  (+mac_seq in indication, cfg; optional timed-TX PHY capability)
    | State | Action |
    |---|---|
    | Commissioning mode, any GPD | Commissioning Notification after the tunnelling delay. Unicast to the commissioning sink if that was requested, otherwise broadcast 0xFFFD. If security fails, set `security_failed` and append the MIC |
-   | Operational, entry found | Check security level and key type against the entry, check the frame counter is above the stored one, decrypt (level 3). Then send a GP Notification for each sink group (alias source = derived or entry alias; alias NWK seq and APS counter = MAC seq − 9, GP 1.1.2 A.3.6.3.3.2), and lightweight/full unicast to each listed sink |
+   | Operational, entry found | Check security level and key type against the entry, check the frame counter is above the stored one, decrypt (level 3). Then send a GP Notification for each sink group (alias source = the alias assigned to the group, otherwise the derived one; alias NWK seq and APS counter = MAC seq − 9, GP 1.1.2 A.3.6.3.3.2), and lightweight/full unicast to each listed sink |
    | Operational, no entry | Drop |
 
 3. Handle GPEP commands:
    - *Pairing:* add or remove a sink, or remove the GPD; store key, counter,
-     alias, radius;
+     alias, radius. A refused Pairing leaves the table as it was; refused are
+     security level 0b01 (A.3.5.2.3) and a sink the entry has no room for.
+     An alias assigned to a commissioned group is stored with the group
+     (A.3.4.2.2.2.3). Two groups under one alias are both kept, with a
+     warning in the log: they are forwarded with the same alias and sequence
+     number, and the network drops the second broadcast as a repeat until
+     its sink assigns an alias or the first group is removed;
    - *Proxy Commissioning Mode:* window, exit-on-first-pairing, unicast
      flag;
    - *Response:* if TempMaster is this node, queue the frame in gpTxQueue on
@@ -344,13 +350,19 @@ zigbee-mac  (+mac_seq in indication, cfg; optional timed-TX PHY capability)
    the v1.0a distance formula (Dmin 15 ms, up to ~100 ms for most links) is
    no longer used. Link quality is banded from RSSI (≥ −70 dBm Excellent,
    ≥ −85 High, ≥ −95 Moderate, else Poor), which matches what commercial
-   proxies report on air (§6.8). A pending Notification is cancelled if an
-   identical one from another proxy is heard first (A.3.5.2.1); for
-   rxAfterTx frames only if that proxy is bidirectional-capable, its TX queue
-   is not full when reported, and it has a better link (or an equal link and
-   a lower address). Commissioning Notifications do not report the TX-queue
-   state. `Proxy::forward_stats()` counts forwards sent and cancelled,
+   proxies report on air (§6.8). A groupcast of a proxy that is not
+   bidirectional, or for a GPDF without rxAfterTx, is sent whatever other
+   proxies send (A.3.5.2.3). A bidirectional proxy drops its pending copy of
+   an rxAfterTx GPDF when it hears one from another proxy that is
+   bidirectional-capable, whose TX queue is not full when reported, and that
+   has a better link (or an equal link and a lower address); a full proxy
+   also drops copies of a GPD with full unicast sinks (A.3.5.2.1). Dropped is
+   only the copy to the destination the other proxy sent to: the other
+   groups still get theirs. Commissioning Notifications do not report the
+   TX-queue state. `Proxy::forward_stats()` counts forwards sent and cancelled,
    and the runtime logs each cancellation at debug level.
+   A GPDF that finds all forwarding slots busy is dropped before it counts
+   as received, so a repeat of it can still be forwarded.
 5. Commissioning mode transitions are reported as `CommissioningEvent`
    (entered with its window, replaced by a new enter from the same sink, or
    left on explicit exit / first pairing). A window that elapses is
@@ -435,8 +447,11 @@ accepted frame, frequent ones (sensors) stay batched.
 
 - Authoritative in RAM.
 - Checkpointed lazily: when it has advanced by `counter_persist_stride`
-  (`N`, default 64) since the last written value, or with any other table
-  change. GPDFs and GP Pairings share the stride.
+  (`N`, default 64) since the last written value. GPDFs and GP Pairings
+  share the stride. A snapshot written for another change repeats the last
+  written value (`ProxyEntry::encode_stored`): the live one may be skipped
+  ahead, and stored as received it would skip ahead again after every
+  restart.
 - A GP Pairing or a repeated commissioning that changes nothing but the
   counter, and does not complete the stride, is not written; if the counter
   was exact, the first one is, and leaves the exact mode. A counter
@@ -474,6 +489,24 @@ accepted frame, frequent ones (sensors) stay batched.
   commissioning) and the operational channel.
 
 No board crate gets GP storage. Products own the partitions.
+
+**Records of other firmware versions**
+
+- A stored entry this firmware does not understand is left out of the
+  restore, with its translations; the other entries are kept.
+- Firmware up to 0.1.11 rejects a record with such an entry, goes on from
+  the newest one it can read and counts there. When the newest record has
+  one, its counters are therefore raised to those of the newest readable
+  record (same network, GPD and key), and the table is stored again without
+  the entry before it is used. Of two records of one generation the readable
+  one is the later. A GPD paired only in the older record is not taken over
+  and has to be paired again.
+- Firmware up to 0.1.11 stored the alias of a commissioned group for the
+  whole entry. If that group is the only sink, the alias is moved to it when
+  the journal is loaded.
+- A protected entry without a key is not stored: older firmware takes its
+  key field of zeros for a key. After a restart the GPD is unknown, and each
+  sink that paired it has to send its GP Pairing again.
 
 **Compact counter records** (`zigbee-runtime/src/gp_store.rs`,
 `GP_COUNTER_RECORD_SIZE` = 32). A change that only moves security frame
@@ -2228,9 +2261,10 @@ start can make a frame late; the test does not prove a hard bound.
 
 Not yet changed (minor deviations): a proxy without bidirectional
 capability should send rxAfterTx Commissioning Notifications with the
-derived alias, but ours uses its own address; and a unidirectional
-groupcast proxy "SHALL NOT drop" its own forward, but ours cancels on a
-duplicate when rxAfterTx = 0 (M1 behaviour).
+derived alias, but ours uses its own address; and the others should take the
+derived alias even if the entry has an assigned one, but ours takes the
+assigned one. (Changed since: a unidirectional groupcast proxy no longer
+drops its own forward on a duplicate, §3.2 step 4.)
 
 ### 6.9 M4 gates 2 and 3: MG22 bidirectional GPD into ZHA (2026-11-14)
 
