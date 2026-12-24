@@ -1905,11 +1905,12 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
     /// require. Returns the number of restored entries of both tables.
     ///
     /// Call it whenever the device has a network again: after it restored its
-    /// network state, and after a rejoin. After a rejoin the live tables are
-    /// newer than the snapshot, which may lack a change of the last moment. They
-    /// stay, and are saved if they changed: no pairing is lost, no removed one
-    /// comes back, and no counter is skipped ahead for nothing. A network that is
-    /// left for good is cleared with
+    /// network state, after a rejoin, and after joining another one. After a
+    /// rejoin the live tables are newer than the snapshot, which may lack a change
+    /// of the last moment. They stay, and are saved if they changed: no pairing is
+    /// lost, no removed one comes back, and no counter is skipped ahead for
+    /// nothing. Live tables of another extended PAN ID are dropped, whether they
+    /// were saved or not. A network that is left for good is cleared with
     /// [`clear_persisted_gp_proxy_table`](Self::clear_persisted_gp_proxy_table).
     ///
     /// An empty or
@@ -1922,7 +1923,8 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         &mut self,
         store: &mut S,
     ) -> Result<usize, GpStoreError> {
-        if self.gp_is_live() {
+        let network = self.bdb.zdo().nwk().nib().extended_pan_id;
+        if network != [0; 8] && network == self.green_power.network && self.gp_is_live() {
             self.gp_restore_groups();
             self.save_gp_proxy_table_if_dirty(store)?;
             let live = self.gp_proxy().entries().len();
@@ -1942,11 +1944,15 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
     ) -> Result<usize, GpStoreError> {
         let mut snapshot = PersistentGpProxyTable::default();
         self.green_power.clear();
+        // Nobody's until all is read: after an error the empty tables must not
+        // pass for the newer ones.
+        self.green_power.network = [0; 8];
+        let extended_pan_id = self.bdb.zdo().nwk().nib().extended_pan_id;
         if !store.load_into(&mut snapshot)? || snapshot.is_empty() {
             self.gp_take_dirty();
+            self.green_power.network = extended_pan_id;
             return Ok(0);
         }
-        let extended_pan_id = self.bdb.zdo().nwk().nib().extended_pan_id;
         if snapshot.extended_pan_id() != extended_pan_id {
             self.gp_take_dirty();
             return Err(GpStoreError::ForeignNetwork);
@@ -1977,13 +1983,17 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         }
         self.gp_restore_groups();
         self.gp_take_dirty();
+        self.green_power.network = extended_pan_id;
         Ok(restored)
     }
 
     /// Persist the Proxy Table when the proxy reported a change.
     ///
     /// Returns `Ok(true)` when a snapshot was written. A failed write keeps
-    /// the table dirty so the next call retries it.
+    /// the table dirty so the next call retries it. Entries that belong to
+    /// another network than the present one are not written:
+    /// [`GpStoreError::ForeignNetwork`] until
+    /// [`restore_gp_proxy_table`](Self::restore_gp_proxy_table) has run.
     pub fn save_gp_proxy_table_if_dirty<S: GpProxyStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -1992,6 +2002,11 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
             return Ok(false);
         }
         let extended_pan_id = self.bdb.zdo().nwk().nib().extended_pan_id;
+        let owner = self.green_power.network;
+        if owner != [0; 8] && owner != extended_pan_id && self.gp_has_entries() {
+            self.gp_mark_dirty();
+            return Err(GpStoreError::ForeignNetwork);
+        }
         #[cfg(not(feature = "green-power-sink"))]
         let result = PersistentGpProxyTable::capture(extended_pan_id, self.gp_proxy().entries())
             .and_then(|snapshot| store.store(&snapshot));
@@ -2023,6 +2038,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         self.green_power.clear();
         store.store(&PersistentGpProxyTable::empty([0; 8]))?;
         self.gp_take_dirty();
+        self.green_power.network = self.bdb.zdo().nwk().nib().extended_pan_id;
         Ok(())
     }
 }
@@ -2070,7 +2086,8 @@ pub(crate) mod tests {
     pub(crate) struct MockFlash {
         data: [u8; 2 * SECTOR],
         /// Successful program operations left before every write fails.
-        programs_left: Option<usize>,
+        pub(crate) programs_left: Option<usize>,
+        pub(crate) unreadable: bool,
         erases: usize,
     }
 
@@ -2079,6 +2096,7 @@ pub(crate) mod tests {
             Self {
                 data: [0xFF; 2 * SECTOR],
                 programs_left: None,
+                unreadable: false,
                 erases: 0,
             }
         }
@@ -2092,6 +2110,9 @@ pub(crate) mod tests {
         const READ_SIZE: usize = 1;
 
         fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), FlashError> {
+            if self.unreadable {
+                return Err(FlashError);
+            }
             let start = offset as usize;
             bytes.copy_from_slice(
                 self.data

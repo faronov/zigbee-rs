@@ -195,6 +195,10 @@ struct OutFrame {
 /// Green Power runtime state of a router (`green-power` feature).
 pub struct GreenPowerState {
     proxy: GpProxy,
+    /// Extended PAN ID of the network the tables were restored for, zero if they
+    /// were not. [`clear`](Self::clear) keeps it: that the tables are empty is
+    /// also something this network has to store.
+    pub(crate) network: zigbee_types::IeeeAddress,
     clock: GpClock,
     /// A reply (Proxy Table / Read Attributes Response) for the next [`ZigbeeDevice::gp_poll`].
     reply: Option<OutFrame>,
@@ -219,6 +223,7 @@ impl GreenPowerState {
     pub(crate) fn new() -> Self {
         Self {
             proxy: Proxy::new(ProxyConfig::default()),
+            network: [0; 8],
             clock: GpClock::new(),
             reply: None,
             tsn: 0,
@@ -358,11 +363,15 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         if changed {
             self.gp_mark_dirty();
         }
+        changed || self.gp_has_entries()
+    }
+
+    pub(crate) fn gp_has_entries(&self) -> bool {
         #[cfg(feature = "green-power-sink")]
         if !self.green_power.sink.entries().is_empty() {
             return true;
         }
-        changed || !self.green_power.proxy.entries().is_empty()
+        !self.green_power.proxy.entries().is_empty()
     }
 
     /// Before a restart that is known ahead: the next save writes every
