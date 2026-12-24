@@ -39,6 +39,7 @@ use crate::config::{
     PASS_TO_APPLICATION, PairingConfiguration, TranslationTableRequest, TranslationTableUpdate,
     paired_endpoints, pairing_action,
 };
+use crate::counter::Persisted;
 use crate::proxy::{GroupChange, MAX_SINK_GROUPS, MAX_TX_PAYLOAD, SinkGroup};
 use crate::translation::{self, Translation};
 use crate::translation_table::{
@@ -337,8 +338,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         mut entry: SinkEntry,
         old: Option<&SinkEntry>,
     ) -> core::result::Result<(), u8> {
-        entry.persisted.counter = entry.frame_counter;
-        entry.persisted.exact = self.config.exact_counter_burst != 0;
+        entry.persisted = Persisted::at(entry.frame_counter, self.config.exact_counter_burst != 0);
         let new_groups = entry.group_ids();
         let gpd = entry.gpd_id;
         let old_groups = match self.find(&gpd) {

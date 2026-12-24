@@ -301,6 +301,15 @@ impl ProxyEntry {
         same
     }
 
+    /// Forget the assigned alias once no sink uses it: with commissioned
+    /// groups only, a stored one is how firmware up to 0.1.11 kept the alias
+    /// of the group.
+    fn drop_unused_alias(&mut self) {
+        if !self.derived_group && self.unicast_sinks.is_empty() {
+            self.assigned_alias = None;
+        }
+    }
+
     /// Whether any sink communication mode remains.
     pub fn has_sinks(&self) -> bool {
         self.derived_group || !self.unicast_sinks.is_empty() || !self.groups.is_empty()
@@ -319,31 +328,26 @@ impl ProxyEntry {
 
     /// Add commissioned group `group`, or give it another alias. Returns
     /// whether it is new.
-    ///
-    /// GP Notifications to all groups of a GPD take the same alias sequence
-    /// number (A.3.6.3.3.2). With the same alias, the network's broadcast
-    /// transaction tables drop all but the first, so there is no room for a
-    /// second group without an alias of its own.
     fn add_group(&mut self, group: u16, alias: Option<u16>) -> Result<bool> {
         let alias = alias.filter(|a| *a != 0xFFFF);
-        let known = self.groups.iter().position(|g| g.group == group);
-        if known.is_some() && alias.is_none() {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.group == group) {
+            g.alias = alias.or(g.alias);
             return Ok(false);
         }
-        let entry = SinkGroup { group, alias };
-        let used = self.group_alias(&entry);
-        if self
-            .groups
+        self.groups
+            .push(SinkGroup { group, alias })
+            .map_err(|_| Error::BufferFull)?;
+        Ok(true)
+    }
+
+    /// Whether another group is forwarded under the alias of `group`.
+    fn alias_collides(&self, group: u16) -> bool {
+        let Some(own) = self.groups.iter().find(|g| g.group == group) else {
+            return false;
+        };
+        self.groups
             .iter()
-            .any(|g| g.group != group && self.group_alias(g) == used)
-        {
-            return Err(Error::BufferFull);
-        }
-        match known {
-            Some(i) => self.groups[i] = entry,
-            None => self.groups.push(entry).map_err(|_| Error::BufferFull)?,
-        }
-        Ok(known.is_none())
+            .any(|g| g.group != group && self.group_alias(g) == self.group_alias(own))
     }
 
     fn uses_group(&self, group: u16) -> bool {
@@ -486,8 +490,8 @@ impl ProxyEntry {
         }
         if sec_use || e.mac_seq_cap {
             e.frame_counter = r.u32()?;
-            e.persisted.counter = e.frame_counter;
         }
+        e.persisted = Persisted::at(e.frame_counter, false);
         let read_sinks = |r: &mut Reader<'_>, e: &mut Self, full: bool| -> Result<()> {
             let n = r.u8()?;
             for _ in 0..n {
@@ -741,6 +745,12 @@ pub struct CommandEffects {
     pub groups: heapless::Vec<GroupChange, 4>,
     /// Commissioning mode transition, if any.
     pub commissioning: Option<CommissioningEvent>,
+    /// The Pairing left the GPD with two commissioned groups under one
+    /// alias. GP Notifications to both carry the same alias sequence number
+    /// too (A.3.6.3.3.2), so the network takes the second for a repeat of
+    /// the first and drops it. Both are kept: the entry has room for them
+    /// (A.3.5.2.3), and the second is reached once the first is removed.
+    pub alias_collision: bool,
 }
 
 /// GPDF forwarding counters (wrapping), for diagnostics.
@@ -1355,21 +1365,27 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         self.pending.push(p).map_err(|_| Error::BufferFull)
     }
 
-    /// Drop pending forwards of GPDF (`gpd`, `counter`) for which `drop`
-    /// holds; counts those not yet transmitted as cancelled.
+    /// Take destination `heard` from the pending forwards of GPDF (`gpd`,
+    /// `counter`) for which `yields` holds; counts those left without any
+    /// before their first transmission as cancelled.
     fn cancel_where(
         &mut self,
         gpd: &GpdId,
         counter: u32,
-        mut drop: impl FnMut(&Pending) -> bool,
+        heard: DestAddr,
+        mut yields: impl FnMut(&Pending) -> bool,
     ) -> Option<CancelledForward> {
         let mut cancelled = None;
         let stats = &mut self.stats;
-        self.pending.retain(|p| {
+        self.pending.retain_mut(|p| {
             let same = p
                 .origin
                 .is_some_and(|(g, c)| g.matches(gpd) && c == counter);
-            if !same || !drop(p) {
+            if !same || !yields(p) {
+                return true;
+            }
+            p.dests.retain(|d| d.addr != heard);
+            if !p.dests.is_empty() {
                 return true;
             }
             if !p.started {
@@ -1522,7 +1538,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         } else if e.mac_seq_cap {
             e.frame_counter = counter;
             if counter.wrapping_sub(e.persisted.counter) >= policy.stride {
-                e.persisted.counter = counter;
+                e.persisted.write(counter);
                 self.dirty = true;
             }
         }
@@ -1796,6 +1812,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
                     e.first_to_forward |= r.first_to_forward;
                     if r.no_pairing {
                         e.unicast_sinks.retain(|s| s.nwk != src_nwk);
+                        e.drop_unused_alias();
                         self.dirty = true;
                     }
                 }
@@ -1938,6 +1955,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
                 }
                 _ => {}
             }
+            e.drop_unused_alias();
             if !e.has_sinks() {
                 let e = self.table.swap_remove(i);
                 self.dup.forget(&e.gpd_id);
@@ -1996,6 +2014,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
                 if e.add_group(g, p.assigned_alias)? {
                     join = Some(g);
                 }
+                fx.alias_collision = e.alias_collides(g);
             }
             (mode, PairingSink::Unicast { ieee, nwk }) => {
                 let full = mode == CommunicationMode::FullUnicast;
@@ -2021,7 +2040,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             // A pairing that says nothing new about the counter leaves its
             // last write as it was: the live one may be skipped ahead.
             if stride_passed || old_counter != Some(e.frame_counter) {
-                e.persisted.counter = e.frame_counter;
+                e.persisted.write(e.frame_counter);
             }
             // A new entry has accepted nothing yet: its counter is exact.
             // An existing one keeps its mode.
@@ -2032,7 +2051,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         } else if e.persisted.exact && old_counter != Some(e.frame_counter) {
             // An exact counter is written with every change: this one is no
             // event, so it leaves the exact mode.
-            e.persisted.counter = e.frame_counter;
+            e.persisted.write(e.frame_counter);
             e.persisted.exact = false;
             self.dirty = true;
         }
@@ -2439,14 +2458,20 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         })
     }
 
-    /// Process an overheard client → server command (GP Notification,
-    /// GP Commissioning Notification, GP Tunneling Stop) sent by another
-    /// proxy, cancelling our own pending forward of the same GPDF
-    /// (A.3.5.2.1). Returns the cancelled forward, if one had not been
-    /// transmitted yet.
+    /// Process an overheard client → server command (GP Notification or
+    /// GP Commissioning Notification) another proxy sent to `dest`: our own
+    /// pending forward of the same GPDF to that destination is not needed
+    /// any more, where A.3.5.2.1 lets a proxy drop it. Returns the forward if
+    /// that cancelled all of it before its first transmission.
+    ///
+    /// Dropped are forwards that wait for gppTunnelingDelay: those of a
+    /// bidirectional proxy for a GPDF with `RxAfterTx`, when the other proxy
+    /// is the better TempMaster, and those with full unicast sinks. Any other
+    /// is sent whatever is heard (A.3.5.2.3).
     pub fn on_server_command(
         &mut self,
         src_nwk: u16,
+        dest: DestAddr,
         command_id: u8,
         payload: &[u8],
     ) -> Option<CancelledForward> {
@@ -2478,16 +2503,17 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             }
             _ => return None,
         };
-        if !rx_after_tx {
-            return self.cancel_where(&gpd, counter, |_| true);
-        }
         let own = self.own_nwk;
-        self.cancel_where(&gpd, counter, |p| {
+        let bidirectional = self.bidirectional();
+        self.cancel_where(&gpd, counter, dest, |p| {
             if !p.rx_after_tx {
-                return true;
+                #[cfg(feature = "proxy-full")]
+                return p.dests.iter().any(|d| d.full_unicast);
+                #[cfg(not(feature = "proxy-full"))]
+                return false;
             }
             // A forwarder unable to queue the reply must not pre-empt us.
-            if !other_usable {
+            if !bidirectional || !rx_after_tx || !other_usable {
                 return false;
             }
             let (other_short, other_link) = match other {
@@ -3000,31 +3026,72 @@ mod tests {
         assert!(!p.take_commissioning_timeout());
     }
 
+    /// The commissioned group of `paired_proxy`.
+    const GROUP: DestAddr = DestAddr::Group(0x0B84);
+
+    /// A.3.5.2.3: a groupcast after Dmin is sent whatever other proxies send.
     #[test]
-    fn other_proxy_notification_cancels_pending() {
+    fn a_basic_groupcast_is_not_cancelled() {
         let mut p = paired_proxy(1);
-        let mut aes = SoftwareAesProvider;
-        let f = parse(&L3_SHARED, 0x20, None).unwrap();
-        p.on_gpdf(&mut aes, &f, GppGpdLink(0), 0);
-        let n = Notification {
-            gpd_id: GpdId::SrcId(SRC),
-            also_unicast: false,
-            also_derived_group: false,
-            also_commissioned_group: true,
-            security_level: SecurityLevel::Encrypted,
-            key_type: KeyType::GpdGroupKey,
-            rx_after_tx: false,
-            tx_queue_full: false,
-            bidirectional_cap: false,
-            frame_counter: 2,
-            command_id: cmd::OFF,
-            payload: Some(&[]),
-            proxy_info: ProxyInfo::None,
+        #[cfg(feature = "proxy-bidirectional")]
+        p.set_bidirectional_capable(true);
+        for (fc, rx_after_tx) in [(2, false), (3, true)] {
+            #[cfg(feature = "proxy-bidirectional")]
+            if rx_after_tx {
+                p.set_bidirectional_capable(false);
+            }
+            let raw = secure_off(fc, rx_after_tx);
+            let f = parse(&raw, fc as u8, None).unwrap();
+            p.on_gpdf(&mut SoftwareAesProvider, &f, GppGpdLink(0), 0);
+            let better = ProxyInfo::Link {
+                gpp_short: 0x0001,
+                link: GppGpdLink(0xC0 | 40),
+            };
+            let info = if rx_after_tx { better } else { ProxyInfo::None };
+            let other = others_notification(fc, rx_after_tx, info);
+            assert_eq!(
+                p.on_server_command(0x4321, GROUP, server_cmd::NOTIFICATION, &other),
+                None
+            );
+            assert_eq!(p.poll(1_000).unwrap().dest, GROUP);
+        }
+        assert_eq!(p.forward_stats().cancelled, 0);
+    }
+
+    /// Another proxy's copy to one group leaves our copy to the other one.
+    #[cfg(feature = "proxy-bidirectional")]
+    #[test]
+    fn a_copy_to_one_group_cancels_only_that_group() {
+        let mut p = paired_proxy(1);
+        p.set_bidirectional_capable(true);
+        let mut b = [0u8; 64];
+        let mut pr = Pairing::decode(&zha_pairing(1)).unwrap();
+        pr.sink = PairingSink::Group(0x1234);
+        let n = pr.encode(&mut b).unwrap();
+        pair(&mut p, &b[..n]);
+        let better = ProxyInfo::Link {
+            gpp_short: 0x4321,
+            link: GppGpdLink(0xC0 | 40),
         };
-        let mut b = [0u8; 32];
-        let len = n.encode(&mut b).unwrap();
-        p.on_server_command(0x4321, server_cmd::NOTIFICATION, &b[..len]);
-        assert!(p.poll(1000).is_none());
+        for (fc, heard) in [(2, 1), (3, 2)] {
+            let raw = secure_off(fc, true);
+            let f = parse(&raw, fc as u8, None).unwrap();
+            p.on_gpdf(&mut SoftwareAesProvider, &f, GppGpdLink(0), 0);
+            let other = others_notification(fc, true, better);
+            let groups = [GROUP, DestAddr::Group(0x1234)];
+            for (i, &group) in groups.iter().take(heard).enumerate() {
+                assert_eq!(
+                    p.on_server_command(0x4321, group, server_cmd::NOTIFICATION, &other)
+                        .is_some(),
+                    i == 1
+                );
+            }
+            let left: heapless::Vec<_, 2> = core::iter::from_fn(|| p.poll(1_000))
+                .map(|tx| tx.dest)
+                .collect();
+            assert_eq!(left, groups[heard..]);
+        }
+        assert_eq!(p.forward_stats().cancelled, 1);
     }
 
     /// Encrypted OFF GPDF of SRC with KEY_C0, NWK part (no MAC header).
@@ -3095,15 +3162,21 @@ mod tests {
         heapless::Vec::from_slice(&b[..len]).unwrap()
     }
 
+    #[cfg(feature = "proxy-bidirectional")]
     #[test]
     fn forward_stats_count_sent_and_cancelled_forwards() {
         let mut p = paired_proxy(1);
+        p.set_bidirectional_capable(true);
         let mut aes = SoftwareAesProvider;
         let notify = server_cmd::NOTIFICATION;
         assert_eq!(p.forward_stats(), ForwardStats::default());
+        let better = ProxyInfo::Link {
+            gpp_short: 0x4321,
+            link: GppGpdLink(0xC0 | 40),
+        };
 
         // fc 2: we tunnel first.
-        let raw = secure_off(2, false);
+        let raw = secure_off(2, true);
         let f = parse(&raw, 2, None).unwrap();
         assert_eq!(
             p.on_gpdf(&mut aes, &f, GppGpdLink(0), 0),
@@ -3112,21 +3185,21 @@ mod tests {
         assert!(p.poll(1_000).is_some());
         assert!(p.poll(1_000).is_none());
         // A late duplicate from another proxy cancels nothing.
-        let late = others_notification(2, false, ProxyInfo::None);
-        assert_eq!(p.on_server_command(0x4321, notify, &late), None);
+        let late = others_notification(2, true, better);
+        assert_eq!(p.on_server_command(0x4321, GROUP, notify, &late), None);
 
         // fc 3: another proxy tunnels first; ours is cancelled.
-        let raw = secure_off(3, false);
+        let raw = secure_off(3, true);
         let f = parse(&raw, 3, None).unwrap();
         p.on_gpdf(&mut aes, &f, GppGpdLink(0), 2_000);
         // Our own Notification (heard back) cancels nothing.
-        let own = others_notification(3, false, ProxyInfo::None);
-        assert_eq!(p.on_server_command(0x1234, notify, &own), None);
+        let own = others_notification(3, true, better);
+        assert_eq!(p.on_server_command(0x1234, GROUP, notify, &own), None);
         // Another GPDF's Notification cancels nothing.
-        let other_fc = others_notification(4, false, ProxyInfo::None);
-        assert_eq!(p.on_server_command(0x4321, notify, &other_fc), None);
+        let other_fc = others_notification(4, true, better);
+        assert_eq!(p.on_server_command(0x4321, GROUP, notify, &other_fc), None);
         assert_eq!(
-            p.on_server_command(0x4321, notify, &own),
+            p.on_server_command(0x4321, GROUP, notify, &own),
             Some(CancelledForward {
                 gpd_id: GpdId::SrcId(SRC),
                 frame_counter: 3
@@ -3144,9 +3217,11 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "proxy-bidirectional")]
     #[test]
     fn rx_after_tx_forward_cancelled_only_by_a_better_proxy() {
         let mut p = paired_proxy(1);
+        p.set_bidirectional_capable(true);
         let mut aes = SoftwareAesProvider;
         let notify = server_cmd::NOTIFICATION;
         let link = GppGpdLink(0x80 | 30);
@@ -3159,7 +3234,7 @@ mod tests {
             link: GppGpdLink(0x80 | 10),
         };
         assert_eq!(
-            p.on_server_command(0x0001, notify, &others_notification(2, true, worse)),
+            p.on_server_command(0x0001, GROUP, notify, &others_notification(2, true, worse)),
             None
         );
         // Nor does a better one that cannot act as TempMaster (GP 1.1.1
@@ -3171,6 +3246,7 @@ mod tests {
         assert_eq!(
             p.on_server_command(
                 0x4321,
+                GROUP,
                 notify,
                 &others_notification_bidi(2, true, false, false, better)
             ),
@@ -3180,6 +3256,7 @@ mod tests {
         assert_eq!(
             p.on_server_command(
                 0x4321,
+                GROUP,
                 notify,
                 &others_notification_bidi(2, true, true, true, better)
             ),
@@ -3191,7 +3268,7 @@ mod tests {
             link: GppGpdLink(0xC0 | 40),
         };
         assert!(
-            p.on_server_command(0x4321, notify, &others_notification(2, true, better))
+            p.on_server_command(0x4321, GROUP, notify, &others_notification(2, true, better))
                 .is_some()
         );
         assert!(p.poll(1_000).is_none());
@@ -3206,10 +3283,12 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "proxy-bidirectional")]
     #[test]
     fn rx_after_tx_equal_link_prefers_lower_short_address() {
         for (other_short, cancelled) in [(0x0001, true), (0x4321, false)] {
             let mut p = paired_proxy(1);
+            p.set_bidirectional_capable(true);
             let raw = secure_off(2, true);
             let frame = parse(&raw, 2, None).unwrap();
             let link = GppGpdLink(0x80 | 30);
@@ -3221,6 +3300,7 @@ mod tests {
             assert_eq!(
                 p.on_server_command(
                     other_short,
+                    GROUP,
                     server_cmd::NOTIFICATION,
                     &others_notification(2, true, info)
                 )
@@ -3797,30 +3877,19 @@ mod tests {
         assert_eq!(gpdf(&mut p, 11, 0), GpdfOutcome::Notification);
     }
 
-    /// Two commissioned groups are forwarded under different (alias, NWK
-    /// sequence number) pairs, or no broadcast transaction table passes the
-    /// second one on.
+    /// Commissioned groups of one GPD are forwarded under their own aliases,
+    /// or no broadcast transaction table passes the second one on.
     #[test]
     fn commissioned_groups_are_forwarded_under_their_own_alias() {
         let mut p = paired_proxy(10);
         let mut b = [0u8; 64];
         let mut pr = Pairing::decode(&zha_pairing(10)).unwrap();
-        let before = p.entries()[0].clone();
-        // The alias of the first group, derived or assigned.
-        for alias in [None, Some(0xFFFF), Some(0x4321)] {
-            pr.sink = PairingSink::Group(0x1234);
-            pr.assigned_alias = alias;
-            let n = pr.encode(&mut b).unwrap();
-            assert_eq!(
-                p.on_client_command(0, client_cmd::PAIRING, &b[..n], 0, &mut None),
-                Err(Error::BufferFull)
-            );
-            assert_eq!(p.entries(), core::slice::from_ref(&before));
-        }
+        pr.sink = PairingSink::Group(0x1234);
         pr.assigned_alias = Some(0x5678);
         let n = pr.encode(&mut b).unwrap();
         let fx = pair(&mut p, &b[..n]);
         assert_eq!(&fx.groups[..], &[GroupChange::Join(0x1234)]);
+        assert!(!fx.alias_collision);
         // The first group keeps the derived alias (A.3.4.2.2.2.3).
         assert_eq!(p.entries()[0].assigned_alias, None);
         // Announced again without an alias: nothing changes.
@@ -3845,6 +3914,72 @@ mod tests {
             let tx = p.poll(2_000).unwrap();
             assert_eq!(tx.frame, TxFrame::DeviceAnnce { alias: nwk });
         }
+    }
+
+    /// A.3.5.2.3: a second group without an alias of its own is stored while
+    /// there is room, reported, and served once the first is removed.
+    #[test]
+    fn a_group_with_a_colliding_alias_is_kept() {
+        let mut p = paired_proxy(10);
+        let mut b = [0u8; 64];
+        let mut pr = Pairing::decode(&zha_pairing(10)).unwrap();
+        pr.sink = PairingSink::Group(0x1234);
+        let n = pr.encode(&mut b).unwrap();
+        let fx = pair(&mut p, &b[..n]);
+        assert_eq!(&fx.groups[..], &[GroupChange::Join(0x1234)]);
+        assert!(fx.alias_collision);
+        let sent = |p: &mut P, fc: u32| -> heapless::Vec<DestAddr, 4> {
+            assert_eq!(gpdf(p, fc, fc * 1_000), GpdfOutcome::Notification);
+            core::iter::from_fn(|| p.poll(fc * 1_000 + D_MIN_U_MS))
+                .map(|tx| {
+                    let seq = (fc as u8).wrapping_sub(alias_seq::COMMISSIONED_GROUPCAST);
+                    assert_eq!(tx.alias, Some((0x4321, seq)));
+                    tx.dest
+                })
+                .collect()
+        };
+        assert_eq!(
+            sent(&mut p, 11),
+            [DestAddr::Group(0x0B84), DestAddr::Group(0x1234)]
+        );
+        // The first sink leaves.
+        let gone = Pairing {
+            add_sink: false,
+            sink: PairingSink::Group(0x0B84),
+            device_id: None,
+            frame_counter: None,
+            key: None,
+            ..pr
+        };
+        let n = gone.encode(&mut b).unwrap();
+        pair(&mut p, &b[..n]);
+        assert_eq!(sent(&mut p, 12), [DestAddr::Group(0x1234)]);
+    }
+
+    /// An assigned alias without a sink that uses it would be read from
+    /// storage as the alias of the remaining group.
+    #[test]
+    fn an_unused_assigned_alias_is_forgotten() {
+        let mut p = paired_proxy(10);
+        let mut b = [0u8; 64];
+        let mut pr = Pairing::decode(&zha_pairing(10)).unwrap();
+        pr.communication_mode = CommunicationMode::DerivedGroupcast;
+        pr.assigned_alias = Some(0x5678);
+        let n = pr.encode(&mut b).unwrap();
+        pair(&mut p, &b[..n]);
+        assert_eq!(p.entries()[0].assigned_alias, Some(0x5678));
+        let gone = Pairing {
+            add_sink: false,
+            device_id: None,
+            frame_counter: None,
+            key: None,
+            assigned_alias: None,
+            ..pr
+        };
+        let n = gone.encode(&mut b).unwrap();
+        pair(&mut p, &b[..n]);
+        assert_eq!(p.entries()[0].assigned_alias, None);
+        assert_eq!(p.entries()[0].groups[0].alias, None);
     }
 
     #[test]
@@ -4222,7 +4357,7 @@ mod tests {
         entry.key_type = KeyType::GpdGroupKey;
         entry.key = Some(KEY_C0);
         entry.frame_counter = 1;
-        entry.persisted.counter = 1;
+        entry.persisted = Persisted::at(1, false);
         entry.derived_group = true;
         proxy.restore(entry).unwrap();
 

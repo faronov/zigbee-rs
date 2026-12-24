@@ -542,7 +542,7 @@ impl SinkEntry {
         } else if e.mac_seq_cap {
             e.frame_counter = r.u32()?;
         }
-        e.persisted.counter = e.frame_counter;
+        e.persisted = Persisted::at(e.frame_counter, false);
         Ok((e, buf.len() - r.remaining()))
     }
 
@@ -2609,9 +2609,8 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         let new_groups = entry.group_ids();
         let announce = (entry.communication_mode != CommunicationMode::LightweightUnicast)
             .then(|| entry.alias());
-        entry.persisted.counter = entry.frame_counter;
         // A new entry has accepted nothing yet: its counter is exact.
-        entry.persisted.exact = self.config.exact_counter_burst != 0;
+        entry.persisted = Persisted::at(entry.frame_counter, self.config.exact_counter_burst != 0);
         let policy = self.counter_policy();
         let old_groups = match self.find(&gpd_id) {
             Some(i) => {
@@ -2954,7 +2953,7 @@ mod tests {
         protected.key_type = KeyType::IndividualKey;
         protected.key = Some(KEY);
         protected.frame_counter = 0x0102_0304;
-        protected.persisted.counter = protected.frame_counter;
+        protected.persisted = Persisted::at(protected.frame_counter, false);
         protected.device_id = 0x02;
         protected.mac_seq_cap = true;
         let mut grouped = SinkEntry::new(GpdId::Ieee {
@@ -2980,8 +2979,10 @@ mod tests {
         grouped.groupcast_radius = 7;
         grouped.mac_seq_cap = true;
         grouped.frame_counter = 0x55;
-        grouped.persisted.counter = 0x55;
-        for e in [protected, grouped, SinkEntry::new(GpdId::SrcId(7))] {
+        grouped.persisted = Persisted::at(0x55, false);
+        let mut plain = SinkEntry::new(GpdId::SrcId(7));
+        plain.persisted = Persisted::at(0, false);
+        for e in [protected, grouped, plain] {
             let mut b = [0u8; MAX_SINK_ENTRY_ENCODED_LEN];
             let n = e.encode(&mut b).unwrap();
             assert_eq!(SinkEntry::decode(&b[..n]).unwrap(), (e.clone(), n));
@@ -4261,8 +4262,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         if self.table.is_full() {
             return Err(ImportError::TableFull);
         }
-        entry.persisted.counter = entry.frame_counter;
-        entry.persisted.exact = true;
+        entry.persisted = Persisted::at(entry.frame_counter, true);
         let gpd_id = entry.gpd_id;
         let groups = entry.group_ids();
         for &g in &groups {
