@@ -1905,20 +1905,13 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             return Ok(());
         }
 
-        // An unchanged entry is not written again; a counter-only change
-        // follows the frame-counter persistence stride (as for GPDFs).
-        let before = idx.map(|i| self.table[i].clone());
-        let i = match idx {
-            Some(i) => i,
-            None => {
-                self.table
-                    .push(ProxyEntry::new(p.gpd_id))
-                    .map_err(|_| Error::BufferFull)?;
-                self.table.len() - 1
-            }
+        // Changed as a copy: a refused Pairing leaves the entry as it was.
+        let mut e = match idx {
+            Some(i) => self.table[i].clone(),
+            None if self.table.is_full() => return Err(Error::BufferFull),
+            None => ProxyEntry::new(p.gpd_id),
         };
-        let stride = self.config.counter_persist_stride.max(1);
-        let e = &mut self.table[i];
+        let mut join = None;
         e.active = true;
         e.valid = true;
         e.search_counter = 0;
@@ -1949,7 +1942,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             (CommunicationMode::DerivedGroupcast, PairingSink::Group(_)) => {
                 if !e.derived_group {
                     e.derived_group = true;
-                    let _ = fx.groups.push(GroupChange::Join(derive_alias(&e.gpd_id)));
+                    join = Some(derive_alias(&e.gpd_id));
                 }
             }
             (CommunicationMode::CommissionedGroupcast, PairingSink::Group(g)) => {
@@ -1960,7 +1953,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
                             alias: None,
                         })
                         .map_err(|_| Error::BufferFull)?;
-                    let _ = fx.groups.push(GroupChange::Join(g));
+                    join = Some(g);
                 }
             }
             (mode, PairingSink::Unicast { ieee, nwk }) => {
@@ -1976,10 +1969,14 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             }
             _ => return Err(Error::Unsupported),
         }
-        let new_entry = before.is_none();
-        let old_counter = before.as_ref().map(|b| b.frame_counter);
+        // An unchanged entry is not written again; a counter-only change
+        // follows the frame-counter persistence stride (as for GPDFs).
+        let stride = self.config.counter_persist_stride.max(1);
+        let old = idx.map(|i| &self.table[i]);
+        let new_entry = old.is_none();
+        let old_counter = old.map(|o| o.frame_counter);
         let stride_passed = e.frame_counter.wrapping_sub(e.persisted.counter) >= stride;
-        if before.is_none_or(|b| !e.same_except_counter(&b)) || stride_passed {
+        if old.is_none_or(|o| !e.same_except_counter(o)) || stride_passed {
             // A pairing that says nothing new about the counter leaves its
             // last write as it was: the live one may be skipped ahead.
             if stride_passed || old_counter != Some(e.frame_counter) {
@@ -1997,6 +1994,13 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             e.persisted.counter = e.frame_counter;
             e.persisted.exact = false;
             self.dirty = true;
+        }
+        match idx {
+            Some(i) => self.table[i] = e,
+            None => self.table.push(e).map_err(|_| Error::BufferFull)?,
+        }
+        if let Some(g) = join {
+            let _ = fx.groups.push(GroupChange::Join(g));
         }
         Ok(())
     }
@@ -3649,6 +3653,46 @@ mod tests {
             assert_eq!(r.entries(), p.entries(), "{pr:?}");
         }
         assert!(accepted > 1_000);
+    }
+
+    /// A sink the entry has no room for changes nothing of it.
+    #[test]
+    fn a_pairing_beyond_the_sink_list_changes_nothing() {
+        let mut p = paired_proxy(10);
+        let mut b = [0u8; 80];
+        let with_sink = |n: u16, b: &mut [u8]| {
+            let mut pr = Pairing::decode(&zha_pairing(10)).unwrap();
+            pr.communication_mode = CommunicationMode::LightweightUnicast;
+            pr.sink = PairingSink::Unicast {
+                ieee: [n as u8; 8],
+                nwk: n,
+            };
+            if n > MAX_UNICAST_SINKS as u16 {
+                pr.security_level = SecurityLevel::FullCounterMic;
+                pr.key_type = KeyType::IndividualKey;
+                pr.key = Some([0x11; 16]);
+                pr.frame_counter = Some(5_000);
+                pr.assigned_alias = Some(0x7777);
+                pr.groupcast_radius = Some(9);
+                pr.gpd_fixed = true;
+            }
+            pr.encode(b).unwrap()
+        };
+        for i in 1..=MAX_UNICAST_SINKS as u16 {
+            let n = with_sink(i, &mut b);
+            pair(&mut p, &b[..n]);
+        }
+        assert!(p.take_dirty());
+        let before = p.entries()[0].clone();
+        let n = with_sink(MAX_UNICAST_SINKS as u16 + 1, &mut b);
+        assert_eq!(
+            p.on_client_command(0, client_cmd::PAIRING, &b[..n], 0, &mut None),
+            Err(Error::BufferFull)
+        );
+        assert_eq!(p.entries(), core::slice::from_ref(&before));
+        assert!(!p.take_dirty());
+        // The GPD is still served.
+        assert_eq!(gpdf(&mut p, 11, 0), GpdfOutcome::Notification);
     }
 
     #[test]
