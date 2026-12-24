@@ -3,11 +3,13 @@
 //! [`wait_until`] so "fixed time bounds; no infinite wait for radio status"
 //! is enforced in one place instead of per call site.
 //!
-//! Also exposes Timer1 as a second, independent free-running SYS_CLK tick
-//! counter ([`start_timer1`]/[`now_ticks1`]) for callers that need a
-//! separate time base from Timer0 (e.g. so a future feature's periodic
-//! polling cannot be confused with the radio's own bounded waits). Timer2
-//! is not exposed here: [`crate::watchdog`] already owns it exclusively as
+//! Also exposes Timer1 ([`start_timer1`]/[`now_ticks1`]) for a periodic
+//! interrupt. **A timer starts over at zero when it reaches its capture value**
+//! (seen on a TLSR8258: with a capture of 240,455 the counter never passed it).
+//! So a capture value is a period, not a deadline: it is programmed once, not
+//! moved ahead in the handler. The counter is a clock only while the capture value
+//! is `0xFFFF_FFFF`. Time comes from Timer0, whose capture value stays there.
+//! Timer2 is not exposed here: [`crate::watchdog`] already owns it exclusively as
 //! the hardware watchdog's tick source, sharing this module's same
 //! `reg_tmr_ctrl` register (see that module's own `FLD_TMR2_EN` comment).
 //!
@@ -137,7 +139,9 @@ pub fn is_timer0_running() -> bool {
     (unsafe { super::mmio::r8(super::mmio::REG_TMR_CTRL) } & FLD_TMR0_EN) != 0
 }
 
-/// Start Timer1 as a second, independent free-running SYS_CLK tick counter
+/// Start Timer1 from zero in SYS_CLK mode. For a periodic interrupt program
+/// [`set_timer1_capture_ticks`] with the period right after this: once the
+/// counter has passed the capture value, it first runs through all 32 bits
 /// (mirrors [`init`]'s Timer0 sequence, using [`FLD_TMR1_EN`]/
 /// [`FLD_TMR1_MODE_MASK`] instead). Does not touch Timer0's or Timer2's
 /// (the watchdog's) enable/mode bits in the shared `reg_tmr_ctrl` register.
@@ -152,7 +156,7 @@ pub fn start_timer1() {
         w8(REG_TMR_CTRL, ctrl & !(FLD_TMR1_EN | FLD_TMR1_MODE_MASK));
         w32(REG_TMR1_TICK, 0);
         // Same finite wrap-boundary parking value as Timer0; callers must
-        // program the intended deadline before unmasking Timer1's IRQ.
+        // program the intended period before unmasking Timer1's IRQ.
         w32(REG_TMR1_CAPT, 0xFFFF_FFFF);
         w8(REG_TMR_STA, FLD_TMR_STA_TMR1); // clear latched status
         crate::irq::clear_pending(crate::irq::IrqSource::Timer1);
@@ -171,8 +175,8 @@ pub fn stop_timer1() {
     });
 }
 
-/// Timer1's free-running tick counter, independent of [`now_ticks`]'s
-/// Timer0 counter.
+/// Timer1's counter: ticks since it last reached its capture value. Not a
+/// clock, unless that is still `0xFFFF_FFFF`; use [`now_ticks`] for time.
 #[cfg(target_arch = "tc32")]
 pub fn now_ticks1() -> u32 {
     unsafe { super::mmio::r32(super::mmio::REG_TMR1_TICK) }
@@ -254,14 +258,16 @@ pub fn clear_timer1_irq_pending() {
 /// = cap_tick`. Without this, [`set_timer0_irq_enable`] has nothing to
 /// compare against ([`init`] parks the capture register at `0xFFFF_FFFF`,
 /// which avoids an immediate match but is reached at the wrap boundary).
+/// Timer0 is the clock of this crate and starts over at the capture value, so
+/// another value than the parked one breaks [`now_ticks`] and every wait.
 /// Program the intended capture before enabling the IRQ.
 #[cfg(target_arch = "tc32")]
 pub fn set_timer0_capture_ticks(cap_tick: u32) {
     unsafe { super::mmio::w32(super::mmio::REG_TMR0_CAPT, cap_tick) };
 }
 
-/// Program Timer1's compare/capture value (`reg_tmr1_capt`). See
-/// [`set_timer0_capture_ticks`]'s doc.
+/// Program Timer1's compare/capture value (`reg_tmr1_capt`): the period, because
+/// the counter starts over at zero there. See [`set_timer0_capture_ticks`]'s doc.
 #[cfg(target_arch = "tc32")]
 pub fn set_timer1_capture_ticks(cap_tick: u32) {
     unsafe { super::mmio::w32(super::mmio::REG_TMR1_CAPT, cap_tick) };
