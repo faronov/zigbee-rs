@@ -312,8 +312,29 @@ impl ProxyEntry {
             || self.groups.iter().any(|g| g.group == group)
     }
 
-    /// Encode in the Proxy Table attribute format (GP 1.1 Table 39).
+    /// Encode in the Proxy Table attribute format (GP 1.1 Table 39), with
+    /// the live frame counter. Persistent storage takes
+    /// [`encode_stored`](Self::encode_stored).
     pub fn encode(&self, out: &mut [u8]) -> Result<usize> {
+        self.encode_counter(self.frame_counter, out)
+    }
+
+    /// [`encode`](Self::encode) for persistent storage: a protected entry
+    /// carries the counter of its last requested write, which
+    /// [`counter_exact`](Self::counter_exact) describes, not the live one. The
+    /// live counter of a restored entry is skipped ahead
+    /// ([`Proxy::restore`]); stored as if received, every restart would skip
+    /// ahead further.
+    pub fn encode_stored(&self, out: &mut [u8]) -> Result<usize> {
+        let counter = if self.security_level.is_protected() {
+            self.persisted.stored(self.frame_counter)
+        } else {
+            self.frame_counter
+        };
+        self.encode_counter(counter, out)
+    }
+
+    fn encode_counter(&self, frame_counter: u32, out: &mut [u8]) -> Result<usize> {
         let light = self.unicast_sinks.iter().filter(|s| !s.full).count();
         let full = self.unicast_sinks.len() - light;
         let sec_use = self.security_level != SecurityLevel::None;
@@ -348,7 +369,7 @@ impl ProxyEntry {
             w.bytes(&self.key.unwrap_or([0; 16]))?;
         }
         if sec_use || self.mac_seq_cap {
-            w.u32(self.frame_counter)?;
+            w.u32(frame_counter)?;
         }
         let write_sinks = |w: &mut Writer<'_>, want_full: bool| -> Result<()> {
             let n = self
@@ -1949,10 +1970,13 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         }
         let new_entry = before.is_none();
         let old_counter = before.as_ref().map(|b| b.frame_counter);
-        if before.is_none_or(|b| !e.same_except_counter(&b))
-            || e.frame_counter.wrapping_sub(e.persisted.counter) >= stride
-        {
-            e.persisted.counter = e.frame_counter;
+        let stride_passed = e.frame_counter.wrapping_sub(e.persisted.counter) >= stride;
+        if before.is_none_or(|b| !e.same_except_counter(&b)) || stride_passed {
+            // A pairing that says nothing new about the counter leaves its
+            // last write as it was: the live one may be skipped ahead.
+            if stride_passed || old_counter != Some(e.frame_counter) {
+                e.persisted.counter = e.frame_counter;
+            }
             // A new entry has accepted nothing yet: its counter is exact.
             // An existing one keeps its mode.
             if new_entry && self.config.exact_counter_burst != 0 {
@@ -3190,7 +3214,7 @@ mod tests {
 
     /// The Proxy Table snapshot the runtime journals when the proxy
     /// reports it dirty.
-    /// Each entry's encoding and its stored counter mode.
+    /// Each entry's stored encoding and counter mode.
     type Flash = heapless::Vec<(heapless::Vec<u8, MAX_ENTRY_ENCODED_LEN>, bool), 4>;
 
     fn journal(p: &P) -> Flash {
@@ -3198,7 +3222,7 @@ mod tests {
         p.entries()
             .iter()
             .map(|e| {
-                let n = e.encode(&mut out).unwrap();
+                let n = e.encode_stored(&mut out).unwrap();
                 (
                     heapless::Vec::from_slice(&out[..n]).unwrap(),
                     e.counter_exact(),

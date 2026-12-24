@@ -139,7 +139,9 @@ impl PersistentGpProxyTable {
         let mut at = 1;
         for (index, entry) in entries.iter().enumerate() {
             let out = &mut snapshot.payload[at + 1..at + 1 + MAX_ENTRY_ENCODED_LEN];
-            let n = entry.encode(out).map_err(|_| GpStoreError::Corrupt)?;
+            let n = entry
+                .encode_stored(out)
+                .map_err(|_| GpStoreError::Corrupt)?;
             snapshot.payload[at] = n as u8;
             snapshot.exact |= u32::from(entry.counter_exact()) << index;
             at += 1 + n;
@@ -273,7 +275,9 @@ impl PersistentGpProxyTable {
         let mut at = 1;
         for (index, entry) in entries.iter().enumerate() {
             let out = &mut self.sink_payload[at + 1..at + 1 + MAX_SINK_ENTRY_ENCODED_LEN];
-            let n = entry.encode(out).map_err(|_| GpStoreError::Corrupt)?;
+            let n = entry
+                .encode_stored(out)
+                .map_err(|_| GpStoreError::Corrupt)?;
             self.sink_payload[at] = n as u8;
             self.sink_exact |= u32::from(entry.counter_exact()) << index;
             at += 1 + n;
@@ -2518,6 +2522,163 @@ pub(crate) mod tests {
         assert_eq!(gpdf(&mut p, floor + 1, now), GpdfOutcome::Notification);
     }
 
+    const TEST_KEY: [u8; 16] = [0x5C; 16];
+
+    /// A protected GPDF of `src_id` as `receive` parses it.
+    fn with_gpdf<R>(
+        (src_id, counter, command): (u32, u32, u8),
+        receive: impl FnOnce(&mut zigbee_mac::mock::MockMac, &zigbee_gp::frame::Gpdf<'_>) -> R,
+    ) -> R {
+        use zigbee_gp::frame::{FrameType, GpdfParams, parse, parse_mac};
+        let mut aes = zigbee_mac::mock::MockMac::new([0; 8]);
+        let params = GpdfParams {
+            frame_type: FrameType::Data,
+            auto_commissioning: false,
+            src_id: Some(src_id),
+            security_level: SecurityLevel::Encrypted,
+            individual_key: false,
+            rx_after_tx: false,
+            to_gpd: false,
+            frame_counter: counter,
+        };
+        let mut out = [0u8; 64];
+        let n = zigbee_gp::security::build_gpdf(
+            &mut aes,
+            Some(&TEST_KEY),
+            &params,
+            counter as u8,
+            command,
+            &[],
+            &mut out,
+        )
+        .unwrap();
+        let mac = parse_mac(&out[..n]).unwrap();
+        let frame = parse(&out[mac.payload_offset..n], counter as u8, None).unwrap();
+        receive(&mut aes, &frame)
+    }
+
+    const SENSOR: u32 = 0x0000_1111;
+    const SWITCH: u32 = 0x0000_2222;
+    const REPORT: u8 = zigbee_gp::types::cmd::ATTRIBUTE_REPORTING;
+    const PRESS: u8 = zigbee_gp::types::cmd::TOGGLE;
+
+    type TestProxy = zigbee_gp::proxy::Proxy<GP_PROXY_TABLE_ENTRIES, 4>;
+
+    fn send_pairing(p: &mut TestProxy, pairing: &zigbee_gp::cluster::Pairing) {
+        let mut bytes = [0u8; 64];
+        let n = pairing.encode(&mut bytes).unwrap();
+        p.on_client_command(
+            0,
+            zigbee_gp::cluster::client_cmd::PAIRING,
+            &bytes[..n],
+            0,
+            &mut None,
+        )
+        .unwrap();
+    }
+
+    fn group_pairing(src_id: u32, group: u16) -> zigbee_gp::cluster::Pairing {
+        zigbee_gp::cluster::Pairing {
+            gpd_id: GpdId::SrcId(src_id),
+            add_sink: true,
+            remove_gpd: false,
+            communication_mode: zigbee_gp::types::CommunicationMode::CommissionedGroupcast,
+            gpd_fixed: false,
+            mac_seq_cap: true,
+            security_level: SecurityLevel::Encrypted,
+            key_type: KeyType::GpdGroupKey,
+            sink: zigbee_gp::cluster::PairingSink::Group(group),
+            device_id: Some(0x02),
+            frame_counter: Some(1_000),
+            key: Some(TEST_KEY),
+            assigned_alias: None,
+            groupcast_radius: None,
+        }
+    }
+
+    /// A sensor and a switch, restarted over and over. Only the switch is
+    /// used: what is stored of the sensor stays what was received from it,
+    /// its skip-ahead does not add up, and nothing it sent before is
+    /// accepted again.
+    #[test]
+    fn restarts_do_not_move_the_counter_of_a_quiet_gpd() {
+        use zigbee_gp::cluster::GppGpdLink;
+        use zigbee_gp::proxy::{
+            DEFAULT_COUNTER_PERSIST_STRIDE as S, DropReason, GpdfOutcome, ProxyConfig,
+        };
+
+        let receive = |p: &mut TestProxy, frame: (u32, u32, u8), now_ms: u32| {
+            let outcome = with_gpdf(frame, |aes, f| p.on_gpdf(aes, f, GppGpdLink(0), now_ms));
+            while p.poll(now_ms + 200).is_some() {}
+            outcome
+        };
+        let restart = |flash: MockFlash| {
+            let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
+            let snapshot = load(&mut journal).unwrap();
+            let mut p = TestProxy::new(ProxyConfig::DEFAULT);
+            for entry in snapshot.entries() {
+                p.restore(entry.unwrap()).unwrap();
+            }
+            (journal, p, counters(&snapshot))
+        };
+
+        let mut journal = journal(MockFlash::new());
+        let mut p = TestProxy::new(ProxyConfig::DEFAULT);
+        send_pairing(&mut p, &group_pairing(SENSOR, 0x0B84));
+        send_pairing(&mut p, &group_pairing(SWITCH, 0x0B84));
+        let mut last = 1_000;
+        for i in 1..=20 {
+            last = 1_000 + i;
+            assert_eq!(
+                receive(&mut p, (SENSOR, last, REPORT), i * 60_000),
+                GpdfOutcome::Notification
+            );
+            if p.take_dirty() {
+                journal.store(&capture(p.entries())).unwrap();
+            }
+        }
+        // The first report was written, the others are covered by its stride.
+        let written = 1_001;
+        assert!(last < written + S);
+
+        let mut now = 0;
+        for boot in 1..=30 {
+            let flash = journal.into_storage();
+            let counters;
+            (journal, p, counters) = restart(flash);
+            assert_eq!(counters[0], written, "boot {boot}");
+            for replayed in [1_000, written, last] {
+                now += 5_000;
+                assert_eq!(
+                    receive(&mut p, (SENSOR, replayed, REPORT), now),
+                    GpdfOutcome::Dropped(DropReason::Stale),
+                    "boot {boot}: replayed {replayed}"
+                );
+            }
+            // The other GPD changes the table.
+            now += 5_000;
+            assert_eq!(
+                receive(&mut p, (SWITCH, 1_000 + boot, PRESS), now),
+                GpdfOutcome::Notification
+            );
+            // So does a new sink address of the sensor.
+            if boot % 10 == 0 {
+                let mut moved = group_pairing(SENSOR, 0x0B84);
+                moved.frame_counter = None;
+                moved.groupcast_radius = Some(boot as u8);
+                send_pairing(&mut p, &moved);
+            }
+            assert!(p.take_dirty());
+            journal.store(&capture(p.entries())).unwrap();
+        }
+        // The sensor's next frame past the stride is accepted.
+        let (_, mut p, _) = restart(journal.into_storage());
+        assert_eq!(
+            receive(&mut p, (SENSOR, written + S, REPORT), now + 60_000),
+            GpdfOutcome::Notification
+        );
+    }
+
     #[test]
     fn unusable_geometry_is_a_hardware_error() {
         let mut journal = GpProxyJournal::<_, SECTOR>::new(MockFlash::new(), 0, 0);
@@ -2576,6 +2737,74 @@ pub(crate) mod tests {
                 .sink_entries()
                 .map(|entry| entry.unwrap().frame_counter)
                 .collect()
+        }
+
+        /// As `restarts_do_not_move_the_counter_of_a_quiet_gpd`, for the
+        /// Sink Table.
+        #[test]
+        fn restarts_do_not_move_the_counter_of_a_quiet_sink_entry() {
+            use zigbee_gp::sink::{
+                DEFAULT_SINK_COUNTER_PERSIST_STRIDE as S, SinkConfig, SinkDrop, SinkOutcome,
+            };
+            type TestSink = zigbee_gp::sink::Sink<GP_SINK_TABLE_ENTRIES, 4>;
+
+            fn paired(src_id: u32) -> SinkEntry {
+                let mut entry = sink_entry(src_id, 1_000);
+                entry.key_type = KeyType::GpdGroupKey;
+                entry.key = Some(TEST_KEY);
+                entry
+            }
+            let receive = |s: &mut TestSink, frame: (u32, u32, u8), now_ms: u32| {
+                with_gpdf(frame, |aes, f| s.on_gpdf(aes, f, now_ms))
+            };
+            let restart = |flash: MockFlash| {
+                let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
+                let snapshot = load(&mut journal).unwrap();
+                let mut s = TestSink::new(SinkConfig::default());
+                for entry in snapshot.sink_entries() {
+                    s.restore(entry.unwrap()).unwrap();
+                }
+                (journal, s, sink_counters(&snapshot))
+            };
+
+            let mut journal = journal(MockFlash::new());
+            let mut s = TestSink::new(SinkConfig::default());
+            s.import(paired(SENSOR), false).unwrap();
+            s.import(paired(SWITCH), false).unwrap();
+            for (counter, now) in [(1_001, 60_000), (1_020, 120_000)] {
+                assert_eq!(
+                    receive(&mut s, (SENSOR, counter, REPORT), now),
+                    SinkOutcome::PassedThrough
+                );
+                if s.take_dirty() {
+                    journal.store(&combo(&[], s.entries())).unwrap();
+                }
+            }
+
+            for boot in 1..=30 {
+                let flash = journal.into_storage();
+                let counters;
+                (journal, s, counters) = restart(flash);
+                assert_eq!(counters[0], 1_001, "boot {boot}");
+                for (i, replayed) in [1_000, 1_001, 1_020].into_iter().enumerate() {
+                    assert_eq!(
+                        receive(&mut s, (SENSOR, replayed, REPORT), i as u32),
+                        SinkOutcome::Dropped(SinkDrop::Stale),
+                        "boot {boot}: replayed {replayed}"
+                    );
+                }
+                assert_eq!(
+                    receive(&mut s, (SWITCH, 1_000 + boot, PRESS), 10_000),
+                    SinkOutcome::PassedThrough
+                );
+                assert!(s.take_dirty());
+                journal.store(&combo(&[], s.entries())).unwrap();
+            }
+            let (_, mut s, _) = restart(journal.into_storage());
+            assert_eq!(
+                receive(&mut s, (SENSOR, 1_001 + S, REPORT), 0),
+                SinkOutcome::PassedThrough
+            );
         }
 
         /// Sink entries carry their own exact flags (bit 7 index records).

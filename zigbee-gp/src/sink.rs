@@ -427,6 +427,22 @@ impl SinkEntry {
     /// radius, then security options, frame counter and key (security use),
     /// or only the frame counter (sequence number capability).
     pub fn encode(&self, out: &mut [u8]) -> Result<usize> {
+        self.encode_counter(self.frame_counter, out)
+    }
+
+    /// [`encode`](Self::encode) for persistent storage: the counter is that
+    /// of the last requested write, not the live one (see
+    /// [`crate::proxy::ProxyEntry::encode_stored`]).
+    pub fn encode_stored(&self, out: &mut [u8]) -> Result<usize> {
+        let counter = if self.security_level.is_protected() {
+            self.persisted.stored(self.frame_counter)
+        } else {
+            self.frame_counter
+        };
+        self.encode_counter(counter, out)
+    }
+
+    fn encode_counter(&self, frame_counter: u32, out: &mut [u8]) -> Result<usize> {
         let mut w = Writer::new(out);
         w.u16(self.options())?;
         match self.gpd_id {
@@ -450,10 +466,10 @@ impl SinkEntry {
         w.u8(self.groupcast_radius)?;
         if self.security_level.is_protected() {
             w.u8(self.security_level as u8 | (self.key_type as u8) << 2)?;
-            w.u32(self.frame_counter)?;
+            w.u32(frame_counter)?;
             w.bytes(&self.key.unwrap_or([0; 16]))?;
         } else if self.mac_seq_cap {
-            w.u32(self.frame_counter)?;
+            w.u32(frame_counter)?;
         }
         Ok(w.len())
     }
@@ -4049,7 +4065,7 @@ mod tests {
     fn stored(s: &S) -> (heapless::Vec<u8, MAX_SINK_ENTRY_ENCODED_LEN>, bool) {
         let entry = &s.entries()[0];
         let mut b = [0u8; MAX_SINK_ENTRY_ENCODED_LEN];
-        let n = entry.encode(&mut b).unwrap();
+        let n = entry.encode_stored(&mut b).unwrap();
         (
             heapless::Vec::from_slice(&b[..n]).unwrap(),
             entry.counter_exact(),
