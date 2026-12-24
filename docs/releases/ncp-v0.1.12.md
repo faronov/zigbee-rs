@@ -29,7 +29,9 @@ that only a router hears now work.
 - **Pairing of switches that wait for a key works through the best router
   (#135).** The reply went through whichever router was first; now through the
   one that hears the switch best, and through another one if the switch keeps
-  asking.
+  asking. As before, only the ESP32 images can also answer such a switch
+  themselves; the EFR32MG24, CC2652P7 and nRF52840 images need a router for
+  it.
 - **One unreadable entry no longer costs all pairings (#145)** when the NCP
   starts, and a pairing request that is refused changes nothing.
 
@@ -89,48 +91,56 @@ All in #135, for the NCP's own GP sink:
 
 ## Hardware validation
 
-### ESP32-H2 on a ZBBridge-PR2
+The images of the release pull request's dry run, unsigned, on three boards,
+each on its own test network. A second EFR32MG24 board played the switches,
+and the router that forwards their frames. Every board was backed up first and
+returned to what it ran before.
 
-The `h2-pr2` image of the release pull request's dry run, installed over
-0.1.11 by the hub on the board (zigbee-rs-hub, a build of its main branch),
-with its network and one joined router. An EFR32MG24 board played the
-switches, and the router that forwards their frames. A network backup was made
-first, and the board was returned to 0.1.11 afterwards.
+| | ESP32-H2, ZBBridge-PR2 (`h2-pr2`) | ESP32-H2, Thread BR board (`h2-br`) | EFR32MG24, BRD4187 on a WSTK |
+|---|---|---|---|
+| Presses that only a router hears, **0.1.11** | 0 of 5 | 0 of 5 | 0 of 10 |
+| Presses that only a router hears, **0.1.12** | 10 of 10 | 20 of 20 | 40 of 40 |
+| Presses heard by the NCP itself | 20 of 20 | 20 of 20 | 20 of 20 |
+| Presses that counted twice | none | none | none |
+| Ignored once, right after the update and 40 fast presses | 32 | 32 | 21 |
+| Ignored after 40 fast presses, 95 s of rest and a hard reset | 0, twice | 0 | 0 |
+| Ignored after 40 fast presses and an announced restart at once | 0 | 0 | not run |
+| Two-way pairing answered by the NCP itself | 8 of 8 | 8 of 8 | not supported, as before |
 
-| What | 0.1.11 | 0.1.12 |
-|---|---|---|
-| Presses heard by the NCP itself | 5 of 5 | 20 of 20, none twice |
-| Presses that only a router hears (groupcast) | **0 of 5** | **10 of 10**, none twice |
-| Ignored after 40 fast presses, 95 s of rest, a hard reset | not run | 0 (two runs) |
-| Ignored after 40 fast presses and an announced restart at once | not run | 0 |
-| Ignored after 80 fast presses and a hard reset within a minute | not run | 63, as described above |
-
-- **Update.** About 46 s; the network, the pairing and the router were kept.
-  Right after 40 fast presses on 0.1.11, the first 32 presses on 0.1.12 did
-  nothing. An update after only a few presses and a quiet minute cost none.
-- **Back to 0.1.11 and up again:** the pairing was kept both times, and no
-  press was lost.
-- **Security, on 0.1.12.** Not accepted: a recorded press, and a press with
+- **How the router sent them:** to the group of the switch (the NCP's
+  default) on the Thread BR board and the EFR32MG24, to the fixed group 0x0B84
+  on the ZBBridge-PR2. 0.1.11 lost both.
+- **The gap that remains.** After 80 fast presses and a hard reset within a
+  minute, 63 presses were ignored (ZBBridge-PR2).
+- **Security, on all three.** Not accepted: a recorded press, and a press with
   another key. With the pairing window open, a pairing frame for the paired
   switch with an older counter, with another key, and without protection: all
-  three refused, and the switch kept working.
-- **Two-way pairing:** 8 of 8, with the switch's key encrypted and in clear;
-  the reply reached the switch 20.6 ms after its frame.
-- **The same press heard directly and through a router** counted once. A
-  removed switch did nothing.
-- **The joined router** answered 10 of 10 reads after the update, after a hard
-  reset, and again on 0.1.11.
+  three refused, and the switch kept working. A removed switch did nothing.
+- **Update.** The hub on the board installed the image on the two ESP32-H2
+  boards in 46 to 49 s; the EFR32MG24 was programmed through its J-Link. The
+  network, its devices and the pairings were kept, also on the way back to
+  0.1.11.
+- **A joined router** answered 10 of 10 reads after the update, after a hard
+  reset, and again on 0.1.11 (ZBBridge-PR2). On the EFR32MG24 a factory-new
+  router joined, was interviewed in 2 s, answered 100 of 100 reads after an
+  NCP reset, and left when it was removed.
+- **Host link** (Thread BR board, 921,600 baud, RTS/CTS): the same steps on
+  0.1.11 and 0.1.12. On either, about 1,000 bad frames are counted at each
+  reset, while the NCP starts, and none in a minute of rest and a minute of
+  load. 0.1.12 carried out 195 backups in that minute, 0.1.11 158.
 
 ### Not run on this version
 
-- The other images: ESP32-H2 Thread BR and DevKit, ESP32-C6, EFR32MG24 and
-  nRF52840. They share the Green Power code.
+- The ESP32-H2 and ESP32-C6 DevKit images, the EFR32MG24 image for the SONOFF
+  Dongle Max (the same source as the BRD4187 build, other pins), and the
+  nRF52840 images.
 - CC2652P7: no unit in the lab; build-only, as before. GTW360: untested.
+- Two-way pairing through a router: host tests only.
 - A commercial router as the forwarding one: tested with the same sink code
   run on the host (#144), not with an NCP image.
-- The idle load (#125) was measured before its merge only, on the same
-  ESP32-H2 board: 8.0 to 8.5 % busy, 100 of 100 test frames received at 50 ms
-  and at 10 ms spacing.
+- The idle load (#125) was measured before its merge only, on the ZBBridge-PR2:
+  8.0 to 8.5 % busy, 100 of 100 test frames received at 50 ms and at 10 ms
+  spacing.
 
 ## Images
 
