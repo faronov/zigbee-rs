@@ -15,8 +15,9 @@
 //!
 //! The colour byte order depends on the fitted part (`color_order`): the
 //! Espressif devkits take WS2812B GRB (on the ESP32-S31-Function-CoreBoard-1
-//! this is assumed, not yet checked on hardware: the user guide does not name
-//! the part), the Waveshare ESP32-H2-Zero
+//! the schematic fits a WS2812, D7, behind a BSS138 level shifter to 5 V; GRB
+//! verified on the board: GRB frames for red, green, blue and white showed
+//! exactly those colours), the Waveshare ESP32-H2-Zero
 //! (feature `waveshare-h2-zero`) takes RGB; sent GRB, its green shows red
 //! (seen on hardware).
 //!
@@ -56,9 +57,9 @@ pub const fn color_order(board: crate::Board) -> ColorOrder {
         crate::Board::EspressifC6DevKitC1
         | crate::Board::EspressifH2DevKitM1
         | crate::Board::EspressifC5DevKitC1 => ColorOrder::Grb,
-        // Unverified: the S31-Function-CoreBoard-1 user guide does not name
-        // the LED part. GRB (WS2812B) is the default until the
-        // `status-led-selftest` colours are checked on a board.
+        // A WS2812 (schematic V1.0, D7). GRB verified on the board on
+        // 2026-12-10: GRB frames for red, green, blue and white showed
+        // exactly those colours.
         crate::Board::EspressifS31FunctionCoreBoard1 => ColorOrder::Grb,
         // Same as the S3/C3/C6-Zero (arduino-esp32 variants:
         // `LED_COLOR_ORDER_RGB`); confirmed on an H2-Zero.
@@ -275,7 +276,7 @@ mod tests {
             color_order(crate::Board::EspressifC5DevKitC1),
             ColorOrder::Grb
         );
-        // Default, not yet checked on an S31-Function-CoreBoard-1.
+        // Verified on an S31-Function-CoreBoard-1 (2026-12-10).
         assert_eq!(
             color_order(crate::Board::EspressifS31FunctionCoreBoard1),
             ColorOrder::Grb
