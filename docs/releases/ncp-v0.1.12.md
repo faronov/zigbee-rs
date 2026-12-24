@@ -19,8 +19,9 @@ that only a router hears now work.
   being accepted again, the NCP stores the number of the last press. After
   many fast presses it stored only every 64th, and after a restart it could
   ignore up to 63 real presses. Now it stores the exact number once the
-  switch has been quiet for a moment (about a minute after a long burst), and
-  always before a restart it knows of: one by the host or an update.
+  switches have been quiet for a moment (about a minute after a long burst),
+  and always before a restart the host announces. What remains: a power cut,
+  or any other reset without warning, within that minute.
 - **The first message after pairing is kept (#144).** A keypad, for example,
   reports its battery right then. It was dropped.
 - **Batteryless switches that could not be paired (#135).** Some send extra
@@ -71,8 +72,12 @@ All in #135, for the NCP's own GP sink:
 - **Once, right after the update, some presses may still be ignored.** If a
   protected switch was used a lot before the update, 0.1.11 stored its last
   press only roughly, and 0.1.12 has to take the highest possible number: up
-  to 63 presses do nothing. Keep pressing; from then on it works, also after
-  restarts. The pairing stays, there is no need to pair again.
+  to 63 presses do nothing (32 in our test, after 40 fast presses). Keep
+  pressing; from then on it works, also after restarts. The pairing stays,
+  there is no need to pair again.
+- **Later updates:** leave the switches alone for a minute before you start
+  one. zigbee-rs-hub updates the ESP32-H2 through its boot loader, and that
+  resets the NCP without warning.
 - **A GP device that was reset** to a new key or an older counter has to be
   removed from the hub before it is paired again. That is the price of the
   first point under Security.
@@ -84,19 +89,48 @@ All in #135, for the NCP's own GP sink:
 
 ## Hardware validation
 
-**The 0.1.12 images have not run on hardware when this was written.** What is
-known about the code in them:
+### ESP32-H2 on a ZBBridge-PR2
 
-- **Idle NCP (#125), before its merge:** ESP32-H2 on a ZBBridge-PR2 (UART,
-  2 Mbaud): 8.0 to 8.5 % busy, 100 of 100 test frames received at 50 ms and
-  at 10 ms spacing.
-- **GP counters after a restart (#144):** the same sink code, run on the host
-  by a development build of zigbee-rs-hub, with a battery keypad heard through
-  routers: 3 of 3 presses after a restart, then about 20 fast presses,
-  95 seconds of rest, a restart, and again 3 of 3; no press twice.
-- **All other GP changes:** host tests only.
-- **CC2652P7:** no unit in the lab; build-only, as before. **GTW360:** see
-  above.
+The `h2-pr2` image of the release pull request's dry run, installed over
+0.1.11 by the hub on the board (zigbee-rs-hub, a build of its main branch),
+with its network and one joined router. An EFR32MG24 board played the
+switches, and the router that forwards their frames. A network backup was made
+first, and the board was returned to 0.1.11 afterwards.
+
+| What | 0.1.11 | 0.1.12 |
+|---|---|---|
+| Presses heard by the NCP itself | 5 of 5 | 20 of 20, none twice |
+| Presses that only a router hears (groupcast) | **0 of 5** | **10 of 10**, none twice |
+| Ignored after 40 fast presses, 95 s of rest, a hard reset | not run | 0 (two runs) |
+| Ignored after 40 fast presses and an announced restart at once | not run | 0 |
+| Ignored after 80 fast presses and a hard reset within a minute | not run | 63, as described above |
+
+- **Update.** About 46 s; the network, the pairing and the router were kept.
+  Right after 40 fast presses on 0.1.11, the first 32 presses on 0.1.12 did
+  nothing. An update after only a few presses and a quiet minute cost none.
+- **Back to 0.1.11 and up again:** the pairing was kept both times, and no
+  press was lost.
+- **Security, on 0.1.12.** Not accepted: a recorded press, and a press with
+  another key. With the pairing window open, a pairing frame for the paired
+  switch with an older counter, with another key, and without protection: all
+  three refused, and the switch kept working.
+- **Two-way pairing:** 8 of 8, with the switch's key encrypted and in clear;
+  the reply reached the switch 20.6 ms after its frame.
+- **The same press heard directly and through a router** counted once. A
+  removed switch did nothing.
+- **The joined router** answered 10 of 10 reads after the update, after a hard
+  reset, and again on 0.1.11.
+
+### Not run on this version
+
+- The other images: ESP32-H2 Thread BR and DevKit, ESP32-C6, EFR32MG24 and
+  nRF52840. They share the Green Power code.
+- CC2652P7: no unit in the lab; build-only, as before. GTW360: untested.
+- A commercial router as the forwarding one: tested with the same sink code
+  run on the host (#144), not with an NCP image.
+- The idle load (#125) was measured before its merge only, on the same
+  ESP32-H2 board: 8.0 to 8.5 % busy, 100 of 100 test frames received at 50 ms
+  and at 10 ms spacing.
 
 ## Images
 
