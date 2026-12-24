@@ -434,6 +434,209 @@ fn gp_proxy_tunnels_paired_gpdf_and_restores_its_table() {
     assert!(foreign.gp_proxy().entries().is_empty());
 }
 
+/// After a rejoin into the same network the live Proxy Table is the newer one.
+/// The router restores after every network activation.
+#[cfg(feature = "green-power")]
+#[test]
+fn a_rejoin_keeps_the_live_proxy_table() {
+    use zigbee_gp::proxy::{DEFAULT_COUNTER_PERSIST_STRIDE, ProxyEntry, SinkGroup};
+    use zigbee_gp::types::{GpdId, KeyType, SecurityLevel};
+
+    const GROUP: u16 = 0x0B84;
+    let entry = |src_id, group: Option<u16>| {
+        let mut entry = ProxyEntry::new(GpdId::SrcId(src_id));
+        entry.derived_group = group.is_none();
+        if let Some(group) = group {
+            entry.groups.push(SinkGroup { group, alias: None }).unwrap();
+        }
+        entry.security_level = SecurityLevel::Encrypted;
+        entry.key_type = KeyType::IndividualKey;
+        entry.key = Some([0xA5; 16]);
+        entry.frame_counter = 10;
+        entry
+    };
+    let mut journal = crate::gp_store::GpProxyJournal::<_, 4096>::new(
+        crate::gp_store::tests::MockFlash::new(),
+        0,
+        4096,
+    );
+    let mut router = centralized_router();
+    assert_eq!(router.restore_gp_proxy_table(&mut journal), Ok(0));
+    router.gp_proxy_mut().restore(entry(1, None)).unwrap();
+    router.gp_proxy_mut().mark_dirty();
+    assert!(router.save_gp_proxy_table_if_dirty(&mut journal).unwrap());
+    let stored = router.gp_proxy().entries()[0].frame_counter;
+
+    // A pairing that nobody has saved yet, and a group table from before it.
+    router
+        .gp_proxy_mut()
+        .restore(entry(2, Some(GROUP)))
+        .unwrap();
+    router.gp_proxy_mut().mark_dirty();
+    assert_eq!(router.restore_gp_proxy_table(&mut journal), Ok(2));
+    assert_eq!(router.gp_proxy().entries().len(), 2);
+    // The counter of the quiet one was not skipped ahead.
+    assert_eq!(router.gp_proxy().entries()[0].frame_counter, stored);
+    let aps = router.bdb.zdo().aps();
+    assert!(aps.group_member_endpoints(GROUP).contains(&242));
+    // And the journal has it now.
+    let mut rebooted = centralized_router();
+    assert_eq!(rebooted.restore_gp_proxy_table(&mut journal), Ok(2));
+    assert_eq!(
+        rebooted.gp_proxy().entries()[0].frame_counter,
+        stored + DEFAULT_COUNTER_PERSIST_STRIDE - 1
+    );
+
+    // The last pairing was removed and that is not saved: it stays removed.
+    router.gp_proxy_mut().clear();
+    assert_eq!(router.restore_gp_proxy_table(&mut journal), Ok(0));
+    assert!(router.gp_proxy().entries().is_empty());
+    let mut rebooted = centralized_router();
+    assert_eq!(rebooted.restore_gp_proxy_table(&mut journal), Ok(0));
+}
+
+#[cfg(feature = "green-power")]
+fn paired_switch(src_id: u32) -> zigbee_gp::proxy::ProxyEntry {
+    let mut entry = zigbee_gp::proxy::ProxyEntry::new(zigbee_gp::types::GpdId::SrcId(src_id));
+    entry.derived_group = true;
+    entry
+}
+
+/// The ways into another network that skip every teardown: the live tables are
+/// still those of the old one, stored, not stored, or half of both.
+#[cfg(feature = "green-power")]
+#[test]
+fn a_live_proxy_table_never_moves_to_another_network() {
+    use crate::gp_store::{GpProxyJournal, GpProxyStore, GpStoreError, PersistentGpProxyTable};
+
+    const OTHER: IeeeAddress = [0x77; 8];
+    for (stored, unsaved) in [(true, true), (true, false), (false, true)] {
+        let mut journal =
+            GpProxyJournal::<_, 4096>::new(crate::gp_store::tests::MockFlash::new(), 0, 4096);
+        let mut router = centralized_router();
+        let home = router.bdb.zdo().nwk().nib().extended_pan_id;
+        assert_eq!(router.restore_gp_proxy_table(&mut journal), Ok(0));
+        if stored {
+            router.gp_proxy_mut().restore(paired_switch(1)).unwrap();
+            router.gp_proxy_mut().mark_dirty();
+            assert!(router.save_gp_proxy_table_if_dirty(&mut journal).unwrap());
+        }
+        if unsaved {
+            router.gp_proxy_mut().restore(paired_switch(2)).unwrap();
+            router.gp_proxy_mut().mark_dirty();
+        }
+
+        let nib = router.bdb.zdo_mut().nwk_mut().nib_mut();
+        nib.extended_pan_id = OTHER;
+        // Not before the owner is known, either.
+        if unsaved {
+            assert_eq!(
+                router.save_gp_proxy_table_if_dirty(&mut journal),
+                Err(GpStoreError::ForeignNetwork)
+            );
+        }
+        let mut snapshot = PersistentGpProxyTable::default();
+        assert_eq!(journal.load_into(&mut snapshot), Ok(stored));
+        assert!(!stored || snapshot.extended_pan_id() == home);
+
+        if stored {
+            assert_eq!(
+                router.restore_gp_proxy_table(&mut journal),
+                Err(GpStoreError::ForeignNetwork)
+            );
+            assert!(router.gp_proxy().entries().is_empty());
+            router.clear_persisted_gp_proxy_table(&mut journal).unwrap();
+        } else {
+            assert_eq!(router.restore_gp_proxy_table(&mut journal), Ok(0));
+        }
+        assert!(router.gp_proxy().entries().is_empty());
+
+        // The new network's own table lives on from here.
+        router.gp_proxy_mut().restore(paired_switch(3)).unwrap();
+        router.gp_proxy_mut().mark_dirty();
+        assert_eq!(router.restore_gp_proxy_table(&mut journal), Ok(1));
+        assert_eq!(journal.load_into(&mut snapshot), Ok(true));
+        assert_eq!((snapshot.extended_pan_id(), snapshot.len()), (OTHER, 1));
+    }
+}
+
+/// Leave and factory reset clear the live tables before the flash. If that fails,
+/// no later network gets the old pairings.
+#[cfg(feature = "green-power")]
+#[test]
+fn a_failed_clear_brings_no_pairing_into_the_next_network() {
+    use crate::gp_store::{GpProxyJournal, GpStoreError};
+
+    for factory_reset in [false, true] {
+        for same_network in [false, true] {
+            let mut journal =
+                GpProxyJournal::<_, 4096>::new(crate::gp_store::tests::MockFlash::new(), 0, 4096);
+            let mut router = centralized_router();
+            let home = router.bdb.zdo().nwk().nib().extended_pan_id;
+            assert_eq!(router.restore_gp_proxy_table(&mut journal), Ok(0));
+            router.gp_proxy_mut().restore(paired_switch(1)).unwrap();
+            router.gp_proxy_mut().mark_dirty();
+            assert!(router.save_gp_proxy_table_if_dirty(&mut journal).unwrap());
+
+            if factory_reset {
+                block_on(router.factory_reset(None));
+            } else {
+                block_on(router.leave()).unwrap();
+            }
+            assert!(router.gp_proxy().entries().is_empty());
+            let mut flash = journal.into_storage();
+            flash.programs_left = Some(0);
+            let mut journal = GpProxyJournal::<_, 4096>::new(flash, 0, 4096);
+            assert_eq!(
+                router.clear_persisted_gp_proxy_table(&mut journal),
+                Err(GpStoreError::Hardware)
+            );
+            let mut flash = journal.into_storage();
+            flash.programs_left = None;
+            let mut journal = GpProxyJournal::<_, 4096>::new(flash, 0, 4096);
+
+            let nib = router.bdb.zdo_mut().nwk_mut().nib_mut();
+            nib.extended_pan_id = if same_network { home } else { [0x77; 8] };
+            let expected = if same_network {
+                Ok(0)
+            } else {
+                Err(GpStoreError::ForeignNetwork)
+            };
+            assert_eq!(router.restore_gp_proxy_table(&mut journal), expected);
+            assert!(router.gp_proxy().entries().is_empty());
+        }
+    }
+}
+
+/// The tables are empty after a read error. The next attempt must not take that
+/// for the newer state and store it.
+#[cfg(feature = "green-power")]
+#[test]
+fn a_read_error_does_not_wipe_the_stored_proxy_table() {
+    use crate::gp_store::{GpProxyJournal, GpStoreError};
+
+    let mut journal =
+        GpProxyJournal::<_, 4096>::new(crate::gp_store::tests::MockFlash::new(), 0, 4096);
+    let mut router = centralized_router();
+    assert_eq!(router.restore_gp_proxy_table(&mut journal), Ok(0));
+    router.gp_proxy_mut().restore(paired_switch(1)).unwrap();
+    router.gp_proxy_mut().mark_dirty();
+    assert!(router.save_gp_proxy_table_if_dirty(&mut journal).unwrap());
+
+    let mut flash = journal.into_storage();
+    flash.unreadable = true;
+    let mut journal = GpProxyJournal::<_, 4096>::new(flash, 0, 4096);
+    let mut rebooted = centralized_router();
+    assert_eq!(
+        rebooted.restore_gp_proxy_table(&mut journal),
+        Err(GpStoreError::Hardware)
+    );
+    let mut flash = journal.into_storage();
+    flash.unreadable = false;
+    let mut journal = GpProxyJournal::<_, 4096>::new(flash, 0, 4096);
+    assert_eq!(rebooted.restore_gp_proxy_table(&mut journal), Ok(1));
+}
+
 /// Proxy attributes are the GP cluster's client side: a request for them
 /// goes server to client, the answer client to server. It goes to the
 /// endpoint that asked: a hub reads from its own.

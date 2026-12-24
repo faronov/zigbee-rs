@@ -8,3 +8,6 @@
 # exactly one implementation, the product's GpProxyJournal; count it.
 --indirect-edge
 RouterCore<.*>::(activate_network|clear_gp_proxy_table|clear_stale_gp_proxy_table_before_fresh|restore_gp_proxy_table|persist_gp_proxy_table_if_dirty|persist_aps_tables_if_dirty::\{closure#0\})$=^<zigbee_runtime::gp_store::GpProxyJournal<.*> as zigbee_runtime::gp_store::GpProxyStore>::(load_into|store)$
+# The same store, inside the runtime's load, save and clear.
+--indirect-edge
+ZigbeeDevice<.*>::(load_gp_proxy_table|save_gp_proxy_table_if_dirty|clear_persisted_gp_proxy_table)::<dyn .*>$=^<zigbee_runtime::gp_store::GpProxyJournal<.*> as zigbee_runtime::gp_store::GpProxyStore>::(load_into|store)$

@@ -811,6 +811,19 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> GpProxyJournal<S, SECTOR_SIZE> {
         self.storage
     }
 
+    pub const fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    /// Start of the sector with the newest snapshot, after a load or a store
+    /// that succeeded and found or wrote one. The other sector only holds older
+    /// ones: a store may use this to erase it ahead of time.
+    pub fn newest_sector(&self) -> Option<u32> {
+        self.current
+            .as_ref()
+            .map(|base| self.sectors[usize::from(base.sector)])
+    }
+
     fn geometry_ok(&self) -> bool {
         self.sectors[0].abs_diff(self.sectors[1]) >= SECTOR_SIZE as u32
             && S::READ_SIZE != 0
@@ -1891,7 +1904,16 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
     /// for the joined network and re-establish the GPEP group membership they
     /// require. Returns the number of restored entries of both tables.
     ///
-    /// Call once after the device restored its network state. An empty or
+    /// Call it whenever the device has a network again: after it restored its
+    /// network state, after a rejoin, and after joining another one. After a
+    /// rejoin the live tables are newer than the snapshot, which may lack a change
+    /// of the last moment. They stay, and are saved if they changed: no pairing is
+    /// lost, no removed one comes back, and no counter is skipped ahead for
+    /// nothing. Live tables of another extended PAN ID are dropped, whether they
+    /// were saved or not. A network that is left for good is cleared with
+    /// [`clear_persisted_gp_proxy_table`](Self::clear_persisted_gp_proxy_table).
+    ///
+    /// An empty or
     /// missing snapshot leaves an empty table. A non-empty snapshot from
     /// another extended PAN ID is rejected with
     /// [`GpStoreError::ForeignNetwork`]; the caller then clears it with
@@ -1901,13 +1923,36 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         &mut self,
         store: &mut S,
     ) -> Result<usize, GpStoreError> {
+        let network = self.bdb.zdo().nwk().nib().extended_pan_id;
+        if network != [0; 8] && network == self.green_power.network && self.gp_is_live() {
+            self.gp_restore_groups();
+            self.save_gp_proxy_table_if_dirty(store)?;
+            let live = self.gp_proxy().entries().len();
+            #[cfg(feature = "green-power-sink")]
+            let live = live + self.gp_sink().entries().len();
+            return Ok(live);
+        }
+        self.load_gp_proxy_table(store)
+    }
+
+    // Out of line: the snapshot must not lie on the stack below the one of the
+    // save above.
+    #[inline(never)]
+    fn load_gp_proxy_table<S: GpProxyStore + ?Sized>(
+        &mut self,
+        store: &mut S,
+    ) -> Result<usize, GpStoreError> {
         let mut snapshot = PersistentGpProxyTable::default();
         self.green_power.clear();
+        // Nobody's until all is read: after an error the empty tables must not
+        // pass for the newer ones.
+        self.green_power.network = [0; 8];
+        let extended_pan_id = self.bdb.zdo().nwk().nib().extended_pan_id;
         if !store.load_into(&mut snapshot)? || snapshot.is_empty() {
             self.gp_take_dirty();
+            self.green_power.network = extended_pan_id;
             return Ok(0);
         }
-        let extended_pan_id = self.bdb.zdo().nwk().nib().extended_pan_id;
         if snapshot.extended_pan_id() != extended_pan_id {
             self.gp_take_dirty();
             return Err(GpStoreError::ForeignNetwork);
@@ -1938,13 +1983,17 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         }
         self.gp_restore_groups();
         self.gp_take_dirty();
+        self.green_power.network = extended_pan_id;
         Ok(restored)
     }
 
     /// Persist the Proxy Table when the proxy reported a change.
     ///
     /// Returns `Ok(true)` when a snapshot was written. A failed write keeps
-    /// the table dirty so the next call retries it.
+    /// the table dirty so the next call retries it. Entries that belong to
+    /// another network than the present one are not written:
+    /// [`GpStoreError::ForeignNetwork`] until
+    /// [`restore_gp_proxy_table`](Self::restore_gp_proxy_table) has run.
     pub fn save_gp_proxy_table_if_dirty<S: GpProxyStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -1953,6 +2002,11 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
             return Ok(false);
         }
         let extended_pan_id = self.bdb.zdo().nwk().nib().extended_pan_id;
+        let owner = self.green_power.network;
+        if owner != [0; 8] && owner != extended_pan_id && self.gp_has_entries() {
+            self.gp_mark_dirty();
+            return Err(GpStoreError::ForeignNetwork);
+        }
         #[cfg(not(feature = "green-power-sink"))]
         let result = PersistentGpProxyTable::capture(extended_pan_id, self.gp_proxy().entries())
             .and_then(|snapshot| store.store(&snapshot));
@@ -1984,6 +2038,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         self.green_power.clear();
         store.store(&PersistentGpProxyTable::empty([0; 8]))?;
         self.gp_take_dirty();
+        self.green_power.network = self.bdb.zdo().nwk().nib().extended_pan_id;
         Ok(())
     }
 }
@@ -2031,7 +2086,8 @@ pub(crate) mod tests {
     pub(crate) struct MockFlash {
         data: [u8; 2 * SECTOR],
         /// Successful program operations left before every write fails.
-        programs_left: Option<usize>,
+        pub(crate) programs_left: Option<usize>,
+        pub(crate) unreadable: bool,
         erases: usize,
     }
 
@@ -2040,6 +2096,7 @@ pub(crate) mod tests {
             Self {
                 data: [0xFF; 2 * SECTOR],
                 programs_left: None,
+                unreadable: false,
                 erases: 0,
             }
         }
@@ -2053,6 +2110,9 @@ pub(crate) mod tests {
         const READ_SIZE: usize = 1;
 
         fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), FlashError> {
+            if self.unreadable {
+                return Err(FlashError);
+            }
             let start = offset as usize;
             bytes.copy_from_slice(
                 self.data
@@ -2183,6 +2243,28 @@ pub(crate) mod tests {
             .store(&capture(&[entry(1, 11), entry(2, 20)]))
             .unwrap();
         assert_eq!(again.storage.data, before);
+    }
+
+    /// A store that prepares the other sector relies on this.
+    #[test]
+    fn the_newest_sector_is_known_after_a_load_and_after_a_store() {
+        let mut journal = GpProxyJournal::<_, SECTOR>::new(MockFlash::new(), 0, SECTOR as u32);
+        assert_eq!(journal.newest_sector(), None);
+        let mut snapshot = PersistentGpProxyTable::default();
+        assert_eq!(journal.load_into(&mut snapshot), Ok(false));
+        assert_eq!(journal.newest_sector(), None, "nothing is stored");
+        for radius in 1..=9u8 {
+            journal
+                .store(&capture(&[entry_radius(1, 5, radius)]))
+                .unwrap();
+            let expected = u32::from((radius - 1) / 4 % 2) * SECTOR as u32;
+            assert_eq!(journal.newest_sector(), Some(expected), "{radius}");
+            let mut next =
+                GpProxyJournal::<_, SECTOR>::new(journal.into_storage(), 0, SECTOR as u32);
+            assert_eq!(next.load_into(&mut snapshot), Ok(true));
+            assert_eq!(next.newest_sector(), Some(expected), "{radius}");
+            journal = next;
+        }
     }
 
     /// A journal without exact flags (the original format), and a torn
