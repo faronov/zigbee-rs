@@ -434,6 +434,67 @@ fn gp_proxy_tunnels_paired_gpdf_and_restores_its_table() {
     assert!(foreign.gp_proxy().entries().is_empty());
 }
 
+/// After a rejoin into the same network the live Proxy Table is the newer one.
+/// The router restores after every network activation.
+#[cfg(feature = "green-power")]
+#[test]
+fn a_rejoin_keeps_the_live_proxy_table() {
+    use zigbee_gp::proxy::{DEFAULT_COUNTER_PERSIST_STRIDE, ProxyEntry, SinkGroup};
+    use zigbee_gp::types::{GpdId, KeyType, SecurityLevel};
+
+    const GROUP: u16 = 0x0B84;
+    let entry = |src_id, group: Option<u16>| {
+        let mut entry = ProxyEntry::new(GpdId::SrcId(src_id));
+        entry.derived_group = group.is_none();
+        if let Some(group) = group {
+            entry.groups.push(SinkGroup { group, alias: None }).unwrap();
+        }
+        entry.security_level = SecurityLevel::Encrypted;
+        entry.key_type = KeyType::IndividualKey;
+        entry.key = Some([0xA5; 16]);
+        entry.frame_counter = 10;
+        entry
+    };
+    let mut journal = crate::gp_store::GpProxyJournal::<_, 4096>::new(
+        crate::gp_store::tests::MockFlash::new(),
+        0,
+        4096,
+    );
+    let mut router = centralized_router();
+    assert_eq!(router.restore_gp_proxy_table(&mut journal), Ok(0));
+    router.gp_proxy_mut().restore(entry(1, None)).unwrap();
+    router.gp_proxy_mut().mark_dirty();
+    assert!(router.save_gp_proxy_table_if_dirty(&mut journal).unwrap());
+    let stored = router.gp_proxy().entries()[0].frame_counter;
+
+    // A pairing that nobody has saved yet, and a group table from before it.
+    router
+        .gp_proxy_mut()
+        .restore(entry(2, Some(GROUP)))
+        .unwrap();
+    router.gp_proxy_mut().mark_dirty();
+    assert_eq!(router.restore_gp_proxy_table(&mut journal), Ok(2));
+    assert_eq!(router.gp_proxy().entries().len(), 2);
+    // The counter of the quiet one was not skipped ahead.
+    assert_eq!(router.gp_proxy().entries()[0].frame_counter, stored);
+    let aps = router.bdb.zdo().aps();
+    assert!(aps.group_member_endpoints(GROUP).contains(&242));
+    // And the journal has it now.
+    let mut rebooted = centralized_router();
+    assert_eq!(rebooted.restore_gp_proxy_table(&mut journal), Ok(2));
+    assert_eq!(
+        rebooted.gp_proxy().entries()[0].frame_counter,
+        stored + DEFAULT_COUNTER_PERSIST_STRIDE - 1
+    );
+
+    // The last pairing was removed and that is not saved: it stays removed.
+    router.gp_proxy_mut().clear();
+    assert_eq!(router.restore_gp_proxy_table(&mut journal), Ok(0));
+    assert!(router.gp_proxy().entries().is_empty());
+    let mut rebooted = centralized_router();
+    assert_eq!(rebooted.restore_gp_proxy_table(&mut journal), Ok(0));
+}
+
 /// Proxy attributes are the GP cluster's client side: a request for them
 /// goes server to client, the answer client to server. It goes to the
 /// endpoint that asked: a hub reads from its own.

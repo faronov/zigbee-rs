@@ -351,6 +351,20 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         self.green_power.proxy.take_dirty()
     }
 
+    /// Whether the tables hold anything, or a change that was not saved, such as
+    /// the removal of the last entry.
+    pub(crate) fn gp_is_live(&mut self) -> bool {
+        let changed = self.gp_take_dirty();
+        if changed {
+            self.gp_mark_dirty();
+        }
+        #[cfg(feature = "green-power-sink")]
+        if !self.green_power.sink.entries().is_empty() {
+            return true;
+        }
+        changed || !self.green_power.proxy.entries().is_empty()
+    }
+
     /// Before a restart that is known ahead: the next save writes every
     /// GPD's counter exactly ([`zigbee_gp::counter`]).
     pub fn gp_settle_counters(&mut self) {

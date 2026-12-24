@@ -811,6 +811,19 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> GpProxyJournal<S, SECTOR_SIZE> {
         self.storage
     }
 
+    pub const fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    /// Start of the sector with the newest snapshot, after a load or a store
+    /// that succeeded and found or wrote one. The other sector only holds older
+    /// ones: a store may use this to erase it ahead of time.
+    pub fn newest_sector(&self) -> Option<u32> {
+        self.current
+            .as_ref()
+            .map(|base| self.sectors[usize::from(base.sector)])
+    }
+
     fn geometry_ok(&self) -> bool {
         self.sectors[0].abs_diff(self.sectors[1]) >= SECTOR_SIZE as u32
             && S::READ_SIZE != 0
@@ -1891,13 +1904,39 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
     /// for the joined network and re-establish the GPEP group membership they
     /// require. Returns the number of restored entries of both tables.
     ///
-    /// Call once after the device restored its network state. An empty or
+    /// Call it whenever the device has a network again: after it restored its
+    /// network state, and after a rejoin. After a rejoin the live tables are
+    /// newer than the snapshot, which may lack a change of the last moment. They
+    /// stay, and are saved if they changed: no pairing is lost, no removed one
+    /// comes back, and no counter is skipped ahead for nothing. A network that is
+    /// left for good is cleared with
+    /// [`clear_persisted_gp_proxy_table`](Self::clear_persisted_gp_proxy_table).
+    ///
+    /// An empty or
     /// missing snapshot leaves an empty table. A non-empty snapshot from
     /// another extended PAN ID is rejected with
     /// [`GpStoreError::ForeignNetwork`]; the caller then clears it with
     /// [`clear_persisted_gp_proxy_table`](Self::clear_persisted_gp_proxy_table).
     /// A stored entry this firmware does not understand is left out.
     pub fn restore_gp_proxy_table<S: GpProxyStore + ?Sized>(
+        &mut self,
+        store: &mut S,
+    ) -> Result<usize, GpStoreError> {
+        if self.gp_is_live() {
+            self.gp_restore_groups();
+            self.save_gp_proxy_table_if_dirty(store)?;
+            let live = self.gp_proxy().entries().len();
+            #[cfg(feature = "green-power-sink")]
+            let live = live + self.gp_sink().entries().len();
+            return Ok(live);
+        }
+        self.load_gp_proxy_table(store)
+    }
+
+    // Out of line: the snapshot must not lie on the stack below the one of the
+    // save above.
+    #[inline(never)]
+    fn load_gp_proxy_table<S: GpProxyStore + ?Sized>(
         &mut self,
         store: &mut S,
     ) -> Result<usize, GpStoreError> {
@@ -2183,6 +2222,28 @@ pub(crate) mod tests {
             .store(&capture(&[entry(1, 11), entry(2, 20)]))
             .unwrap();
         assert_eq!(again.storage.data, before);
+    }
+
+    /// A store that prepares the other sector relies on this.
+    #[test]
+    fn the_newest_sector_is_known_after_a_load_and_after_a_store() {
+        let mut journal = GpProxyJournal::<_, SECTOR>::new(MockFlash::new(), 0, SECTOR as u32);
+        assert_eq!(journal.newest_sector(), None);
+        let mut snapshot = PersistentGpProxyTable::default();
+        assert_eq!(journal.load_into(&mut snapshot), Ok(false));
+        assert_eq!(journal.newest_sector(), None, "nothing is stored");
+        for radius in 1..=9u8 {
+            journal
+                .store(&capture(&[entry_radius(1, 5, radius)]))
+                .unwrap();
+            let expected = u32::from((radius - 1) / 4 % 2) * SECTOR as u32;
+            assert_eq!(journal.newest_sector(), Some(expected), "{radius}");
+            let mut next =
+                GpProxyJournal::<_, SECTOR>::new(journal.into_storage(), 0, SECTOR as u32);
+            assert_eq!(next.load_into(&mut snapshot), Ok(true));
+            assert_eq!(next.newest_sector(), Some(expected), "{radius}");
+            journal = next;
+        }
     }
 
     /// A journal without exact flags (the original format), and a torn
