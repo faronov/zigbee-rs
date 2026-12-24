@@ -16,6 +16,8 @@ pub mod capture;
 pub mod clocks;
 #[cfg(target_arch = "tc32")]
 pub mod flash;
+#[cfg(any(target_arch = "tc32", test))]
+mod flash_lock;
 pub mod gpio;
 pub mod i2c;
 pub mod irq;
