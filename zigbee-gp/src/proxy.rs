@@ -199,7 +199,8 @@ pub struct UnicastSink {
 pub struct SinkGroup {
     /// Group address.
     pub group: u16,
-    /// Group-specific alias (`None` = use the entry / derived alias).
+    /// Alias assigned for this group (`None` = the alias derived from the
+    /// GPD ID, stored as 0xFFFF).
     pub alias: Option<u16>,
 }
 
@@ -224,7 +225,8 @@ pub struct ProxyEntry {
     pub gpd_fixed: bool,
     /// HasAllUnicastRoutes.
     pub has_all_unicast_routes: bool,
-    /// Assigned alias.
+    /// Assigned alias of the derived groupcast and full unicast modes; a
+    /// commissioned group has its own ([`SinkGroup::alias`]).
     pub assigned_alias: Option<u16>,
     /// Security level.
     pub security_level: SecurityLevel,
@@ -304,10 +306,44 @@ impl ProxyEntry {
         self.derived_group || !self.unicast_sinks.is_empty() || !self.groups.is_empty()
     }
 
-    /// The alias used for groupcast forwarding of this GPD.
+    /// The alias of this GPD outside commissioned groups.
     pub fn alias(&self) -> u16 {
         self.assigned_alias
             .unwrap_or_else(|| derive_alias(&self.gpd_id))
+    }
+
+    /// The alias used together with a commissioned group.
+    fn group_alias(&self, group: &SinkGroup) -> u16 {
+        group.alias.unwrap_or_else(|| derive_alias(&self.gpd_id))
+    }
+
+    /// Add commissioned group `group`, or give it another alias. Returns
+    /// whether it is new.
+    ///
+    /// GP Notifications to all groups of a GPD take the same alias sequence
+    /// number (A.3.6.3.3.2). With the same alias, the network's broadcast
+    /// transaction tables drop all but the first, so there is no room for a
+    /// second group without an alias of its own.
+    fn add_group(&mut self, group: u16, alias: Option<u16>) -> Result<bool> {
+        let alias = alias.filter(|a| *a != 0xFFFF);
+        let known = self.groups.iter().position(|g| g.group == group);
+        if known.is_some() && alias.is_none() {
+            return Ok(false);
+        }
+        let entry = SinkGroup { group, alias };
+        let used = self.group_alias(&entry);
+        if self
+            .groups
+            .iter()
+            .any(|g| g.group != group && self.group_alias(g) == used)
+        {
+            return Err(Error::BufferFull);
+        }
+        match known {
+            Some(i) => self.groups[i] = entry,
+            None => self.groups.push(entry).map_err(|_| Error::BufferFull)?,
+        }
+        Ok(known.is_none())
     }
 
     fn uses_group(&self, group: u16) -> bool {
@@ -1574,7 +1610,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             let _ = dests.push(Dest {
                 addr: DestAddr::Group(g.group),
                 alias: Some((
-                    g.alias.unwrap_or_else(|| e.alias()),
+                    e.group_alias(g),
                     alias_seq::derive(frame.mac_seq, alias_seq::COMMISSIONED_GROUPCAST),
                 )),
                 radius: e.groupcast_radius,
@@ -1940,8 +1976,11 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         if let Some(fc) = p.frame_counter {
             e.frame_counter = fc;
         }
-        if let Some(a) = p.assigned_alias {
-            e.assigned_alias = Some(a);
+        // A.3.4.2.2.2.3: the alias of a commissioned group is stored with it.
+        if p.assigned_alias.is_some()
+            && p.communication_mode != CommunicationMode::CommissionedGroupcast
+        {
+            e.assigned_alias = p.assigned_alias;
         }
         if let Some(r) = p.groupcast_radius {
             e.groupcast_radius = r;
@@ -1954,13 +1993,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
                 }
             }
             (CommunicationMode::CommissionedGroupcast, PairingSink::Group(g)) => {
-                if !e.groups.iter().any(|x| x.group == g) {
-                    e.groups
-                        .push(SinkGroup {
-                            group: g,
-                            alias: None,
-                        })
-                        .map_err(|_| Error::BufferFull)?;
+                if e.add_group(g, p.assigned_alias)? {
                     join = Some(g);
                 }
             }
@@ -2489,7 +2522,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             }
             if e.alias() == nwk
                 || (e.derived_group && derive_alias(&e.gpd_id) == nwk)
-                || e.groups.iter().any(|g| g.alias == Some(nwk))
+                || e.groups.iter().any(|g| e.group_alias(g) == nwk)
             {
                 conflict = true;
             }
@@ -3582,8 +3615,9 @@ mod tests {
         let n = pr.encode(&mut b).unwrap();
         pair(&mut p, &b[..n]);
         assert!(p.take_dirty(), "key");
-        // Another sink group.
+        // Another sink group, with its own alias.
         pr.sink = PairingSink::Group(0x1234);
+        pr.assigned_alias = Some(0x5678);
         let n = pr.encode(&mut b).unwrap();
         let fx = pair(&mut p, &b[..n]);
         assert_eq!(&fx.groups[..], &[GroupChange::Join(0x1234)]);
@@ -3761,6 +3795,56 @@ mod tests {
         assert!(!p.take_dirty());
         // The GPD is still served.
         assert_eq!(gpdf(&mut p, 11, 0), GpdfOutcome::Notification);
+    }
+
+    /// Two commissioned groups are forwarded under different (alias, NWK
+    /// sequence number) pairs, or no broadcast transaction table passes the
+    /// second one on.
+    #[test]
+    fn commissioned_groups_are_forwarded_under_their_own_alias() {
+        let mut p = paired_proxy(10);
+        let mut b = [0u8; 64];
+        let mut pr = Pairing::decode(&zha_pairing(10)).unwrap();
+        let before = p.entries()[0].clone();
+        // The alias of the first group, derived or assigned.
+        for alias in [None, Some(0xFFFF), Some(0x4321)] {
+            pr.sink = PairingSink::Group(0x1234);
+            pr.assigned_alias = alias;
+            let n = pr.encode(&mut b).unwrap();
+            assert_eq!(
+                p.on_client_command(0, client_cmd::PAIRING, &b[..n], 0, &mut None),
+                Err(Error::BufferFull)
+            );
+            assert_eq!(p.entries(), core::slice::from_ref(&before));
+        }
+        pr.assigned_alias = Some(0x5678);
+        let n = pr.encode(&mut b).unwrap();
+        let fx = pair(&mut p, &b[..n]);
+        assert_eq!(&fx.groups[..], &[GroupChange::Join(0x1234)]);
+        // The first group keeps the derived alias (A.3.4.2.2.2.3).
+        assert_eq!(p.entries()[0].assigned_alias, None);
+        // Announced again without an alias: nothing changes.
+        pr.assigned_alias = None;
+        let n = pr.encode(&mut b).unwrap();
+        p.take_dirty();
+        pair(&mut p, &b[..n]);
+        assert!(!p.take_dirty());
+
+        let mut p = reboot(p.config, &journal(&p));
+        assert_eq!(gpdf(&mut p, 11, 0), GpdfOutcome::Notification);
+        let seq = 11u8.wrapping_sub(alias_seq::COMMISSIONED_GROUPCAST);
+        for (group, alias) in [(0x0B84, 0x4321), (0x1234, 0x5678)] {
+            let tx = p.poll(D_MIN_U_MS).unwrap();
+            assert_eq!(tx.dest, DestAddr::Group(group));
+            assert_eq!(tx.alias, Some((alias, seq)));
+        }
+        assert!(p.poll(D_MIN_U_MS).is_none());
+        // Both aliases are defended.
+        for nwk in [0x4321, 0x5678] {
+            p.on_device_annce(nwk, [7; 8], 1_000, 0);
+            let tx = p.poll(2_000).unwrap();
+            assert_eq!(tx.frame, TxFrame::DeviceAnnce { alias: nwk });
+        }
     }
 
     #[test]

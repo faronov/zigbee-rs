@@ -387,10 +387,20 @@ impl SinkEntry {
         }
     }
 
-    /// NWK alias of the GPD.
+    /// NWK alias the GPD is announced under.
     pub fn alias(&self) -> u16 {
-        self.assigned_alias
+        self.announced_alias()
             .unwrap_or_else(|| derive_alias(&self.gpd_id))
+    }
+
+    /// The assigned alias a GP Pairing names: that of the group it announces
+    /// ([`Sink::pairing`]), if the group has one.
+    fn announced_alias(&self) -> Option<u16> {
+        self.groups
+            .first()
+            .filter(|_| self.communication_mode == CommunicationMode::CommissionedGroupcast)
+            .and_then(|g| g.alias)
+            .or(self.assigned_alias)
     }
 
     /// GPEP groups this entry needs.
@@ -2546,7 +2556,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             key: (protected && e.key_type != KeyType::NoKey)
                 .then_some(e.key)
                 .flatten(),
-            assigned_alias: e.assigned_alias,
+            assigned_alias: e.announced_alias(),
             groupcast_radius: (groupcast && e.groupcast_radius != 0).then_some(e.groupcast_radius),
         }
     }

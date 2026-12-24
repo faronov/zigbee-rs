@@ -309,6 +309,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
             }
         }
         entry.paired_endpoints = paired;
+        let alias = entry.alias();
         if let Err(status) = self.store_configured(entry, existing.as_ref()) {
             return (status, None);
         }
@@ -318,9 +319,6 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         if pc.send_gp_pairing() {
             self.queue(Out::PairingAdd(pc.gpd_id));
             if pc.communication_mode != CommunicationMode::LightweightUnicast {
-                let alias = pc
-                    .assigned_alias
-                    .unwrap_or_else(|| derive_alias(&pc.gpd_id));
                 self.queue(Out::DeviceAnnce(alias));
             }
         }

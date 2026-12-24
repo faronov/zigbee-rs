@@ -542,6 +542,31 @@ fn extend_merges_groups_and_keeps_translations_replace_drops_them() {
     assert!(s.translations().is_empty());
 }
 
+/// The alias configured for a commissioned group is the one the proxies are
+/// told and the one announced.
+#[test]
+fn a_group_is_paired_under_its_own_alias() {
+    let mut s = sink(0);
+    let groups = [0x34, 0x12, 0x78, 0x56];
+    configure(
+        &mut s,
+        &Pc {
+            mode: CommunicationMode::CommissionedGroupcast,
+            groups: &groups,
+            ..Pc::default()
+        },
+    );
+    let tx = drain(&mut s);
+    let (command_id, payload) = gp_command(&tx[0]);
+    assert_eq!(command_id, client_cmd::PAIRING);
+    let pairing = Pairing::decode(payload).unwrap();
+    assert_eq!(
+        (pairing.sink, pairing.assigned_alias),
+        (PairingSink::Group(0x1234), Some(0x5678))
+    );
+    assert_eq!(tx[1].frame, TxFrame::DeviceAnnce { alias: 0x5678 });
+}
+
 #[test]
 fn refusals_change_nothing() {
     let mut s = sink(0x02);
