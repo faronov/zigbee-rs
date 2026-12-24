@@ -326,12 +326,17 @@ zigbee-mac  (+mac_seq in indication, cfg; optional timed-TX PHY capability)
    | State | Action |
    |---|---|
    | Commissioning mode, any GPD | Commissioning Notification after the tunnelling delay. Unicast to the commissioning sink if that was requested, otherwise broadcast 0xFFFD. If security fails, set `security_failed` and append the MIC |
-   | Operational, entry found | Check security level and key type against the entry, check the frame counter is above the stored one, decrypt (level 3). Then send a GP Notification for each sink group (alias source = derived or entry alias; alias NWK seq and APS counter = MAC seq − 9, GP 1.1.2 A.3.6.3.3.2), and lightweight/full unicast to each listed sink |
+   | Operational, entry found | Check security level and key type against the entry, check the frame counter is above the stored one, decrypt (level 3). Then send a GP Notification for each sink group (alias source = the alias assigned to the group, otherwise the derived one; alias NWK seq and APS counter = MAC seq − 9, GP 1.1.2 A.3.6.3.3.2), and lightweight/full unicast to each listed sink |
    | Operational, no entry | Drop |
 
 3. Handle GPEP commands:
    - *Pairing:* add or remove a sink, or remove the GPD; store key, counter,
-     alias, radius;
+     alias, radius. A refused Pairing leaves the table as it was. Refused are security
+     level 0b01 (A.3.5.2.3), a sink the entry has no room for, and a second
+     commissioned group with the alias of the first: both would be forwarded
+     with the same alias and sequence number, and the network drops the
+     second broadcast as a repeat. Its sink has to assign an alias in its
+     GP Pairing, which is stored with the group (A.3.4.2.2.2.3);
    - *Proxy Commissioning Mode:* window, exit-on-first-pairing, unicast
      flag;
    - *Response:* if TempMaster is this node, queue the frame in gpTxQueue on
@@ -351,6 +356,8 @@ zigbee-mac  (+mac_seq in indication, cfg; optional timed-TX PHY capability)
    a lower address). Commissioning Notifications do not report the TX-queue
    state. `Proxy::forward_stats()` counts forwards sent and cancelled,
    and the runtime logs each cancellation at debug level.
+   A GPDF that finds all forwarding slots busy is dropped before it counts
+   as received, so a repeat of it can still be forwarded.
 5. Commissioning mode transitions are reported as `CommissioningEvent`
    (entered with its window, replaced by a new enter from the same sink, or
    left on explicit exit / first pairing). A window that elapses is
@@ -435,8 +442,11 @@ accepted frame, frequent ones (sensors) stay batched.
 
 - Authoritative in RAM.
 - Checkpointed lazily: when it has advanced by `counter_persist_stride`
-  (`N`, default 64) since the last written value, or with any other table
-  change. GPDFs and GP Pairings share the stride.
+  (`N`, default 64) since the last written value. GPDFs and GP Pairings
+  share the stride. A snapshot written for another change repeats the last
+  written value (`ProxyEntry::encode_stored`): the live one may be skipped
+  ahead, and stored as received it would skip ahead again after every
+  restart.
 - A GP Pairing or a repeated commissioning that changes nothing but the
   counter, and does not complete the stride, is not written; if the counter
   was exact, the first one is, and leaves the exact mode. A counter
@@ -474,6 +484,9 @@ accepted frame, frequent ones (sensors) stay batched.
   commissioning) and the operational channel.
 
 No board crate gets GP storage. Products own the partitions.
+
+A stored entry this firmware does not understand (written by another
+version) is left out of the restore; the other entries are kept.
 
 **Compact counter records** (`zigbee-runtime/src/gp_store.rs`,
 `GP_COUNTER_RECORD_SIZE` = 32). A change that only moves security frame
