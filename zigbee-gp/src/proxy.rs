@@ -246,6 +246,9 @@ pub struct ProxyEntry {
     persisted: Persisted,
 }
 
+/// Key field of an entry whose key the proxy does not know.
+const NO_KEY: AesKey = [0; 16];
+
 impl ProxyEntry {
     /// A new, empty, active and valid entry.
     pub fn new(gpd_id: GpdId) -> Self {
@@ -366,7 +369,7 @@ impl ProxyEntry {
         }
         if sec_use {
             w.u8(self.security_level as u8 | (self.key_type as u8) << 2)?;
-            w.bytes(&self.key.unwrap_or([0; 16]))?;
+            w.bytes(&self.key.unwrap_or(NO_KEY))?;
         }
         if sec_use || self.mac_seq_cap {
             w.u32(frame_counter)?;
@@ -442,7 +445,8 @@ impl ProxyEntry {
                 return Err(Error::Unsupported);
             }
             e.key_type = KeyType::from_bits(so >> 2)?;
-            e.key = Some(r.array::<16>()?);
+            // An entry without a key is encoded with zeros.
+            e.key = Some(r.array::<16>()?).filter(|k| *k != NO_KEY);
         }
         if sec_use || e.mac_seq_cap {
             e.frame_counter = r.u32()?;
@@ -1865,7 +1869,11 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             }
             return Ok(());
         }
-        if !Self::mode_supported(p.communication_mode) {
+        // A.3.5.2.3: a Pairing with the reserved security level neither
+        // creates nor changes an entry. (Stored, it would not decode.)
+        if !Self::mode_supported(p.communication_mode)
+            || p.security_level == SecurityLevel::Reserved
+        {
             return Err(Error::Unsupported);
         }
         if !p.add_sink {
@@ -1923,7 +1931,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             KeyType::NoKey
         };
         if let Some(k) = p.key {
-            e.key = Some(k);
+            e.key = Some(k).filter(|k| *k != NO_KEY);
         }
         if !p.security_level.is_protected() {
             e.key = None;
@@ -3533,6 +3541,114 @@ mod tests {
         pair(&mut p, &b[..n]);
         assert!(p.take_dirty(), "removal");
         assert!(p.entries().is_empty());
+    }
+
+    /// A.3.5.2.3: a Pairing with the reserved security level is refused and
+    /// changes nothing.
+    #[test]
+    fn reserved_security_level_is_refused() {
+        let mut p = paired_proxy(10);
+        let before = p.entries()[0].clone();
+        let mut b = [0u8; 64];
+        let mut reply = None;
+        for (gpd_id, add_sink) in [
+            (GpdId::SrcId(SRC), true),
+            (GpdId::SrcId(SRC), false),
+            (GpdId::SrcId(SRC + 1), true),
+        ] {
+            let mut pr = Pairing::decode(&zha_pairing(500)).unwrap();
+            pr.gpd_id = gpd_id;
+            pr.security_level = SecurityLevel::Reserved;
+            if !add_sink {
+                pr.add_sink = false;
+                pr.device_id = None;
+                pr.frame_counter = None;
+                pr.key = None;
+            }
+            let n = pr.encode(&mut b).unwrap();
+            assert_eq!(
+                p.on_client_command(0, client_cmd::PAIRING, &b[..n], 0, &mut reply),
+                Err(Error::Unsupported)
+            );
+            assert_eq!(p.entries(), core::slice::from_ref(&before));
+            assert!(!p.take_dirty());
+        }
+        // RemoveGPD applies whatever the level.
+        let rm = Pairing {
+            add_sink: false,
+            remove_gpd: true,
+            security_level: SecurityLevel::Reserved,
+            sink: PairingSink::None,
+            device_id: None,
+            frame_counter: None,
+            key: None,
+            ..Pairing::decode(&zha_pairing(500)).unwrap()
+        };
+        let n = rm.encode(&mut b).unwrap();
+        pair(&mut p, &b[..n]);
+        assert!(p.entries().is_empty());
+    }
+
+    /// Whatever a Pairing may ask for, the entry it leaves is read back from
+    /// storage as it was.
+    #[test]
+    fn every_accepted_pairing_round_trips_through_storage() {
+        let ieee = [1, 2, 3, 4, 5, 6, 7, 8];
+        let mut accepted = 0;
+        for bits in 0..1u32 << 11 {
+            let bit = |i: u32| bits >> i & 1 != 0;
+            let mode = CommunicationMode::from_bits(bits as u8);
+            let pr = Pairing {
+                gpd_id: if bit(2) {
+                    GpdId::Ieee { ieee, endpoint: 3 }
+                } else {
+                    GpdId::SrcId(SRC)
+                },
+                add_sink: true,
+                remove_gpd: false,
+                communication_mode: mode,
+                gpd_fixed: bit(3),
+                mac_seq_cap: bit(3),
+                security_level: SecurityLevel::from_bits((bits >> 4) as u8),
+                key_type: [
+                    KeyType::NoKey,
+                    KeyType::NwkKey,
+                    KeyType::GpdGroupKey,
+                    KeyType::DerivedIndividualKey,
+                ][(bits >> 6 & 3) as usize],
+                sink: if mode.is_unicast() {
+                    PairingSink::Unicast { ieee, nwk: 0x1234 }
+                } else {
+                    PairingSink::Group(0x0B84)
+                },
+                device_id: Some(2),
+                frame_counter: bit(3).then_some(77),
+                key: match (bit(8), bit(9)) {
+                    (false, _) => None,
+                    (true, false) => Some([0; 16]),
+                    (true, true) => Some(KEY_C0),
+                },
+                assigned_alias: bit(10).then_some(0xFFFF),
+                groupcast_radius: bit(10).then_some(3),
+            };
+            let mut b = [0u8; 80];
+            let n = pr.encode(&mut b).unwrap();
+            // Nothing is skipped ahead on the restore.
+            let mut p = P::new(ProxyConfig {
+                counter_persist_stride: 1,
+                ..ProxyConfig::default()
+            });
+            if p.on_client_command(0, client_cmd::PAIRING, &b[..n], 0, &mut None)
+                .is_err()
+            {
+                assert!(p.entries().is_empty(), "{pr:?}");
+                continue;
+            }
+            accepted += 1;
+            let r = reboot(p.config, &journal(&p));
+            assert_eq!(r.entries(), p.entries(), "{pr:?}");
+        }
+        assert!(accepted > 1_000);
     }
 
     #[test]

@@ -150,7 +150,8 @@ impl PersistentGpProxyTable {
         Ok(snapshot)
     }
 
-    /// Rebuild a snapshot from its stored parts, validating every entry.
+    /// Rebuild a snapshot from its stored parts, checking that the payload
+    /// divides into its entries.
     pub fn from_parts(extended_pan_id: IeeeAddress, payload: &[u8]) -> Result<Self, GpStoreError> {
         Self::validate_payload(payload)?;
         let mut snapshot = Self::empty(extended_pan_id);
@@ -163,15 +164,10 @@ impl PersistentGpProxyTable {
         if payload.is_empty() || payload.len() > MAX_ENCODED_GP_PROXY_TABLE_LEN {
             return Err(GpStoreError::Corrupt);
         }
-        let mut count = 0usize;
-        for entry in Self::entries_in(payload) {
-            entry?;
-            count += 1;
-        }
-        if count != payload[0] as usize || count > GP_PROXY_TABLE_ENTRIES {
+        if payload[0] as usize > GP_PROXY_TABLE_ENTRIES {
             return Err(GpStoreError::Corrupt);
         }
-        Ok(())
+        split_entries(payload).try_for_each(|entry| entry.map(|_| ()))
     }
 
     /// Overwrite with a payload [`validate_payload`](Self::validate_payload)
@@ -220,47 +216,50 @@ impl PersistentGpProxyTable {
         &self.payload[..self.len]
     }
 
-    /// Decode the stored entries. Trailing bytes or a malformed entry yield
-    /// [`GpStoreError::Corrupt`].
+    /// Decode the stored entries. An entry that is not understood is left
+    /// out; a malformed payload yields [`GpStoreError::Corrupt`].
     pub fn entries(&self) -> impl Iterator<Item = Result<ProxyEntry, GpStoreError>> + '_ {
-        Self::entries_in(self.payload())
+        split_entries(self.payload())
             .enumerate()
-            .map(|(index, entry)| entry.map(|e| e.with_counter_exact(self.exact >> index & 1 != 0)))
+            .filter_map(|(index, bytes)| {
+                let exact = self.exact >> index & 1 != 0;
+                bytes
+                    .map(|b| decode_entry(b, ProxyEntry::decode))
+                    .map(|e| e.map(|e| e.with_counter_exact(exact)))
+                    .transpose()
+            })
     }
+}
 
-    /// Decode the entries of a non-empty encoded payload.
-    fn entries_in(payload: &[u8]) -> impl Iterator<Item = Result<ProxyEntry, GpStoreError>> + '_ {
-        let mut at = 1usize;
-        let mut left = payload[0] as usize;
-        let mut failed = false;
-        core::iter::from_fn(move || {
-            if failed {
-                return None;
-            }
-            if left == 0 {
-                if at != payload.len() {
-                    failed = true;
-                    return Some(Err(GpStoreError::Corrupt));
-                }
-                return None;
-            }
-            left -= 1;
-            let decoded = (|| {
-                let n = *payload.get(at).ok_or(GpStoreError::Corrupt)? as usize;
-                let bytes = payload
-                    .get(at + 1..at + 1 + n)
-                    .ok_or(GpStoreError::Corrupt)?;
-                let (entry, used) = ProxyEntry::decode(bytes).map_err(|_| GpStoreError::Corrupt)?;
-                if used != n {
-                    return Err(GpStoreError::Corrupt);
-                }
-                at += 1 + n;
-                Ok(entry)
-            })();
-            failed = decoded.is_err();
-            Some(decoded)
-        })
-    }
+/// The encoded entries of a non-empty table payload;
+/// [`GpStoreError::Corrupt`] ends one that does not divide into them.
+fn split_entries(payload: &[u8]) -> impl Iterator<Item = Result<&[u8], GpStoreError>> + '_ {
+    let mut at = 1usize;
+    let mut left = payload[0] as usize;
+    core::iter::from_fn(move || {
+        if left == 0 && at == payload.len() {
+            return None;
+        }
+        let entry = payload
+            .get(at)
+            .filter(|_| left != 0)
+            .and_then(|&n| payload.get(at + 1..at + 1 + n as usize));
+        let Some(entry) = entry else {
+            left = 0;
+            at = payload.len();
+            return Some(Err(GpStoreError::Corrupt));
+        };
+        left -= 1;
+        at += 1 + entry.len();
+        Some(Ok(entry))
+    })
+}
+
+/// Decode one stored entry. `None` when its content is not understood
+/// (written by other firmware): the entries around it are still good.
+fn decode_entry<E>(bytes: &[u8], decode: fn(&[u8]) -> zigbee_gp::Result<(E, usize)>) -> Option<E> {
+    let (entry, used) = decode(bytes).ok()?;
+    (used == bytes.len()).then_some(entry)
 }
 
 #[cfg(feature = "green-power-sink")]
@@ -295,12 +294,16 @@ impl PersistentGpProxyTable {
         &self.sink_payload[..self.sink_len]
     }
 
-    /// Decode the stored Sink Table entries.
+    /// Decode the stored Sink Table entries, like [`entries`](Self::entries).
     pub fn sink_entries(&self) -> impl Iterator<Item = Result<SinkEntry, GpStoreError>> + '_ {
-        Self::sink_entries_in(self.sink_payload())
+        split_entries(self.sink_payload())
             .enumerate()
-            .map(|(index, entry)| {
-                entry.map(|e| e.with_counter_exact(self.sink_exact >> index & 1 != 0))
+            .filter_map(|(index, bytes)| {
+                let exact = self.sink_exact >> index & 1 != 0;
+                bytes
+                    .map(|b| decode_entry(b, SinkEntry::decode))
+                    .map(|e| e.map(|e| e.with_counter_exact(exact)))
+                    .transpose()
             })
     }
 
@@ -309,56 +312,15 @@ impl PersistentGpProxyTable {
         self.sink_exact
     }
 
-    /// Decode the entries of a non-empty encoded Sink Table payload.
-    fn sink_entries_in(
-        payload: &[u8],
-    ) -> impl Iterator<Item = Result<SinkEntry, GpStoreError>> + '_ {
-        let mut at = 1usize;
-        let mut left = payload[0] as usize;
-        let mut failed = false;
-        core::iter::from_fn(move || {
-            if failed {
-                return None;
-            }
-            if left == 0 {
-                if at != payload.len() {
-                    failed = true;
-                    return Some(Err(GpStoreError::Corrupt));
-                }
-                return None;
-            }
-            left -= 1;
-            let decoded = (|| {
-                let n = *payload.get(at).ok_or(GpStoreError::Corrupt)? as usize;
-                let bytes = payload
-                    .get(at + 1..at + 1 + n)
-                    .ok_or(GpStoreError::Corrupt)?;
-                let (entry, used) = SinkEntry::decode(bytes).map_err(|_| GpStoreError::Corrupt)?;
-                if used != n {
-                    return Err(GpStoreError::Corrupt);
-                }
-                at += 1 + n;
-                Ok(entry)
-            })();
-            failed = decoded.is_err();
-            Some(decoded)
-        })
-    }
-
     /// Validate a stored Sink Table payload in place.
     fn validate_sink_payload(payload: &[u8]) -> Result<(), GpStoreError> {
         if payload.is_empty() || payload.len() > MAX_ENCODED_GP_SINK_TABLE_LEN {
             return Err(GpStoreError::Corrupt);
         }
-        let mut count = 0usize;
-        for entry in Self::sink_entries_in(payload) {
-            entry?;
-            count += 1;
-        }
-        if count != payload[0] as usize || count > GP_SINK_TABLE_ENTRIES {
+        if payload[0] as usize > GP_SINK_TABLE_ENTRIES {
             return Err(GpStoreError::Corrupt);
         }
-        Ok(())
+        split_entries(payload).try_for_each(|entry| entry.map(|_| ()))
     }
 
     fn set_sink_validated(&mut self, payload: &[u8]) {
@@ -477,7 +439,8 @@ const _: () = assert!(GP_SINK_TABLE_ENTRIES <= u32::BITS as usize);
 const _: () = assert!(GP_PROXY_TABLE_ENTRIES < SINK_COUNTER_INDEX as usize);
 
 /// Where each entry's GPD ID tag and frame counter sit in a snapshot
-/// payload. A zero counter offset means the entry carries no counter.
+/// payload. A zero counter offset means the entry carries no counter (or is
+/// not understood).
 #[cfg(not(feature = "green-power-sink"))]
 struct PayloadLayout {
     entries: usize,
@@ -504,10 +467,8 @@ impl PayloadLayout {
             let entry = payload
                 .get(at + 1..at + 1 + n)
                 .ok_or(GpStoreError::Corrupt)?;
-            let (id, counter) =
-                ProxyEntry::encoded_layout(entry).map_err(|_| GpStoreError::Corrupt)?;
-            layout.tags[index] = crc32(&entry[id]);
-            if let Some(counter) = counter {
+            if let Ok((id, Some(counter))) = ProxyEntry::encoded_layout(entry) {
+                layout.tags[index] = crc32(&entry[id]);
                 layout.counter_at[index] = (at + 1 + counter) as u16;
             }
             at += 1 + n;
@@ -587,9 +548,8 @@ impl EntryLayout {
             let entry = payload
                 .get(at + 1..at + 1 + n)
                 .ok_or(GpStoreError::Corrupt)?;
-            let (id, counter) = locate(entry).map_err(|_| GpStoreError::Corrupt)?;
-            layout.tags[index] = crc32(&entry[id]);
-            if let Some(counter) = counter {
+            if let Ok((id, Some(counter))) = locate(entry) {
+                layout.tags[index] = crc32(&entry[id]);
                 layout.counter_at[index] = (at + 1 + counter) as u16;
             }
             at += 1 + n;
@@ -1684,6 +1644,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
     /// another extended PAN ID is rejected with
     /// [`GpStoreError::ForeignNetwork`]; the caller then clears it with
     /// [`clear_persisted_gp_proxy_table`](Self::clear_persisted_gp_proxy_table).
+    /// A stored entry this firmware does not understand is left out.
     pub fn restore_gp_proxy_table<S: GpProxyStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -1717,6 +1678,12 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         }
         #[cfg(feature = "green-power-translation-table")]
         snapshot.restore_translations(self.gp_sink_mut())?;
+        let stored = snapshot.len();
+        #[cfg(feature = "green-power-sink")]
+        let stored = stored + snapshot.sink_len();
+        if restored != stored {
+            log::warn!("[GP] {} stored entries not understood", stored - restored);
+        }
         self.gp_restore_groups();
         self.gp_take_dirty();
         Ok(restored)
@@ -2068,12 +2035,50 @@ pub(crate) mod tests {
             PersistentGpProxyTable::from_parts(EPID, &bytes[..len + 1]),
             Err(GpStoreError::Corrupt)
         );
-        // Entry length byte disagreeing with the entry encoding.
+        // Entry length byte shorter than the entry: bytes are left over.
         bytes[1] -= 1;
         assert_eq!(
             PersistentGpProxyTable::from_parts(EPID, &bytes[..len]),
             Err(GpStoreError::Corrupt)
         );
+    }
+
+    /// `entry` as older firmware stored it with the reserved security level,
+    /// which no firmware can decode.
+    fn undecodable(payload: &[u8], index: usize) -> heapless::Vec<u8, 1024> {
+        let mut bytes = heapless::Vec::from_slice(payload).unwrap();
+        let mut at = 1;
+        for _ in 0..index {
+            at += 1 + bytes[at] as usize;
+        }
+        // Options, SrcID, then the security options.
+        let security = at + 1 + 2 + 4;
+        assert_eq!(bytes[security] & 0x03, SecurityLevel::Encrypted as u8);
+        bytes[security] = SecurityLevel::Reserved as u8;
+        bytes
+    }
+
+    /// One entry that is not understood costs neither the others nor their
+    /// counter records.
+    #[test]
+    fn an_undecodable_entry_does_not_cost_the_snapshot() {
+        let good = capture(&[entry(1, 10), entry(2, 20), entry(3, 30)]);
+        let bytes = undecodable(good.payload(), 1);
+        let stored = PersistentGpProxyTable::from_parts(EPID, &bytes).unwrap();
+        let mut flash = MockFlash::new();
+        flash.data[..1024].copy_from_slice(&legacy_record(4, &stored));
+        let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
+        let mut loaded = load(&mut journal).unwrap();
+        assert_eq!(counters(&loaded).as_slice(), &[10, 30]);
+        // The exact flag belongs to the stored position.
+        loaded.exact = 0b100;
+        assert_eq!(exact_bits(&loaded).as_slice(), &[false, true]);
+        // The next change writes a table without it.
+        let next = capture(&[entry(1, 10), entry(3, 31)]);
+        journal.store(&next).unwrap();
+        let mut journal =
+            GpProxyJournal::<_, SECTOR>::new(journal.into_storage(), 0, SECTOR as u32);
+        assert_eq!(load(&mut journal).unwrap(), next);
     }
 
     #[test]
