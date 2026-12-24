@@ -368,8 +368,10 @@ impl<M: MacDriver> BdbLayer<M> {
 
     /// Reset BDB attributes to factory defaults.
     ///
-    /// Called as part of factory reset — restores all BDB attributes
-    /// to their default values and clears internal F&B state.
+    /// Called as part of factory reset — restores the BDB attributes
+    /// to their default values and clears internal F&B state. The two channel
+    /// sets stay: they are the product's choice, made once when it is built, and
+    /// a reset device must not search on channels its product excludes.
     pub fn reset_attributes(&mut self) {
         // Never leak a pending ZDO request-response slot: cancel it before
         // the F&B state that references it is discarded.
@@ -383,7 +385,11 @@ impl<M: MacDriver> BdbLayer<M> {
                 _ => {}
             }
         }
-        self.attributes = BdbAttributes::default();
+        self.attributes = BdbAttributes {
+            primary_channel_set: self.attributes.primary_channel_set,
+            secondary_channel_set: self.attributes.secondary_channel_set,
+            ..BdbAttributes::default()
+        };
         #[cfg(any(feature = "finding-binding", feature = "finding-binding-target", test))]
         {
             self.fb_target_request = None;
