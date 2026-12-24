@@ -1415,6 +1415,10 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             if gpd.is_reserved() && command_id != Some(cmd::CHANNEL_REQUEST) {
                 return GpdfOutcome::Dropped(Invalid);
             }
+            // Before the frame counts as seen: a repeat may find room.
+            if self.pending.is_full() {
+                return GpdfOutcome::Dropped(QueueFull);
+            }
             if self.dup.check_and_record(&gpd, counter, now_ms) {
                 return GpdfOutcome::Dropped(Duplicate);
             }
@@ -1460,6 +1464,10 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             };
             if !fresh {
                 return GpdfOutcome::Dropped(Stale);
+            }
+            // Before the frame counts as seen: a repeat may find room.
+            if e.has_sinks() && self.pending.is_full() {
+                return GpdfOutcome::Dropped(QueueFull);
             }
         }
         if self.dup.check_and_record(&gpd, counter, now_ms) {
@@ -3222,6 +3230,66 @@ mod tests {
         assert!(!p.take_dirty(), "GPDF +stride-1");
         pair(&mut p, &zha_pairing(1000 + 2 * S));
         assert!(p.take_dirty(), "pairing completes the stride");
+    }
+
+    /// GPDFs that find every forwarding slot busy do not count as received:
+    /// a repeat is forwarded once there is room, and only once.
+    #[test]
+    fn a_repeat_is_forwarded_after_the_queue_was_full() {
+        let mut p = paired_proxy(10);
+        assert!(p.entries()[0].counter_exact());
+        for fc in 11..15 {
+            assert_eq!(gpdf(&mut p, fc, 0), GpdfOutcome::Notification);
+        }
+        p.take_dirty();
+        let full = GpdfOutcome::Dropped(DropReason::QueueFull);
+        assert_eq!(gpdf(&mut p, 15, 1), full);
+        assert_eq!(p.entries()[0].frame_counter, 14);
+        assert!(!p.take_dirty());
+        while p.poll(D_MIN_U_MS).is_some() {}
+        assert_eq!(gpdf(&mut p, 15, 10), GpdfOutcome::Notification);
+        for now in [11, 3_000] {
+            assert_eq!(
+                gpdf(&mut p, 15, now),
+                GpdfOutcome::Dropped(DropReason::Stale)
+            );
+        }
+        while p.poll(3_000).is_some() {}
+
+        // Commissioning: the duplicate filter is all there is.
+        p.on_client_command(
+            0,
+            client_cmd::PROXY_COMMISSIONING_MODE,
+            &zha_pcm(true),
+            3_000,
+            &mut None,
+        )
+        .unwrap();
+        let mut commissioning = |seq: u8, now_ms: u32| {
+            // Unprotected Commissioning GPDF of another GPD.
+            let raw = [0x0C, 0x78, 0x56, 0x34, 0x12, 0xE0, 0x02, 0x00];
+            let f = parse(&raw, seq, None).unwrap();
+            let outcome = p.on_gpdf(&mut SoftwareAesProvider, &f, GppGpdLink(0), now_ms);
+            if seq == 5 && outcome == full {
+                while p.poll(now_ms + D_MIN_U_MS).is_some() {}
+            }
+            outcome
+        };
+        for seq in 1..5 {
+            assert_eq!(
+                commissioning(seq, 3_000),
+                GpdfOutcome::CommissioningNotification
+            );
+        }
+        assert_eq!(commissioning(5, 3_001), full);
+        assert_eq!(
+            commissioning(5, 3_010),
+            GpdfOutcome::CommissioningNotification
+        );
+        assert_eq!(
+            commissioning(5, 3_011),
+            GpdfOutcome::Dropped(DropReason::Duplicate)
+        );
     }
 
     /// The Proxy Table snapshot the runtime journals when the proxy
