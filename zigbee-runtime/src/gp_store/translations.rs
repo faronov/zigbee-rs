@@ -217,7 +217,16 @@ impl PersistentGpProxyTable {
         let mut full = false;
         let mut unknown_index = false;
         walk(&tail[TAIL_HEADER_LEN..], |item| match item {
-            Item::Translation(entry) => full |= sink.restore_translation(entry).is_err(),
+            // One without its GPD would act for whoever pairs it next.
+            Item::Translation(entry) => {
+                if sink
+                    .entries()
+                    .iter()
+                    .any(|e| e.gpd_id.matches(&entry.gpd_id))
+                {
+                    full |= sink.restore_translation(entry).is_err()
+                }
+            }
             Item::Paired(index, endpoints) => {
                 unknown_index |= !self
                     .restored_sink_index(index)
@@ -532,19 +541,23 @@ mod tests {
     }
 
     /// Paired endpoints stay with their GPD when an entry stored before it
-    /// is not understood.
+    /// is not understood. The translations of that one are left out: they
+    /// would act for a GPD paired later under its ID.
     #[test]
     fn paired_endpoints_follow_their_gpd_past_an_undecodable_entry() {
         let mut live = sink();
         pair(&mut live, 0x7C1D_3E41, (0xFE, &[]));
         pair(&mut live, 0x1111_2222, (2, &[2, 3]));
         pair(&mut live, 0x3333_4444, (0, &[]));
+        translate(&mut live, 0x7C1D_3E41, 2, 0x02);
+        translate(&mut live, 0x1111_2222, 3, 0x00);
         let mut stored = snapshot(&live);
         // Options, SrcID, DeviceID, radius, then the security options.
         let security = 2 + 2 + 4 + 1 + 1;
         assert_eq!(stored.sink_payload[security] & 0x03, 3);
         stored.sink_payload[security] = SecurityLevel::Reserved as u8;
         let rebooted = restored(&stored);
+        assert_eq!(rebooted.translations(), &live.translations()[1..]);
         let paired: heapless::Vec<(GpdId, PairedEndpoints), 4> = rebooted
             .entries()
             .iter()

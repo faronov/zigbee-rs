@@ -127,6 +127,12 @@ impl PersistentGpProxyTable {
     }
 
     /// Encode `entries` for the network `extended_pan_id`.
+    ///
+    /// A protected entry without a key is left out. Its key field would be
+    /// zeros, which firmware up to 0.1.11 takes for a key anyone knows, and
+    /// without the key nothing of the GPD is forwarded. After a restart the
+    /// GPD is unknown: each sink that paired it has to send its GP Pairing
+    /// again, not only the one that brings the key.
     pub fn capture(
         extended_pan_id: IeeeAddress,
         entries: &[ProxyEntry],
@@ -135,9 +141,10 @@ impl PersistentGpProxyTable {
         if entries.len() > GP_PROXY_TABLE_ENTRIES {
             return Err(GpStoreError::Full);
         }
-        snapshot.payload[0] = entries.len() as u8;
         let mut at = 1;
-        for (index, entry) in entries.iter().enumerate() {
+        let usable = |e: &&ProxyEntry| !e.security_level.is_protected() || e.key.is_some();
+        for (index, entry) in entries.iter().filter(usable).enumerate() {
+            snapshot.payload[0] = index as u8 + 1;
             let out = &mut snapshot.payload[at + 1..at + 1 + MAX_ENTRY_ENCODED_LEN];
             let n = entry
                 .encode_stored(out)
@@ -179,6 +186,31 @@ impl PersistentGpProxyTable {
         self.exact = 0;
     }
 
+    /// Whether every Proxy Table entry of `payload` is understood.
+    fn readable(payload: &[u8]) -> bool {
+        split_entries(payload)
+            .flatten()
+            .all(|entry| decode_entry(entry, ProxyEntry::decode).is_some())
+    }
+
+    /// Remove the Proxy Table entries that are not understood.
+    fn drop_unreadable(&mut self) {
+        let (mut read, mut write, mut kept, mut exact) = (1, 1, 0usize, 0);
+        for index in 0..self.len() {
+            let next = read + 1 + self.payload[read] as usize;
+            if decode_entry(&self.payload[read + 1..next], ProxyEntry::decode).is_some() {
+                self.payload.copy_within(read..next, write);
+                exact = set_bit(exact, kept, self.exact >> index & 1 != 0);
+                write += next - read;
+                kept += 1;
+            }
+            read = next;
+        }
+        self.payload[0] = kept as u8;
+        self.len = write;
+        self.exact = exact;
+    }
+
     /// Exact-counter bits of the Proxy Table entries (bit `i`: entry `i`).
     pub fn exact_counters(&self) -> u32 {
         self.exact
@@ -218,6 +250,10 @@ impl PersistentGpProxyTable {
 
     /// Decode the stored entries. An entry that is not understood is left
     /// out; a malformed payload yields [`GpStoreError::Corrupt`].
+    ///
+    /// Firmware up to 0.1.11 kept the alias of a commissioned group for the
+    /// whole entry. With that group as the only sink there is no other use
+    /// for it, so it is moved to the group.
     pub fn entries(&self) -> impl Iterator<Item = Result<ProxyEntry, GpStoreError>> + '_ {
         split_entries(self.payload())
             .enumerate()
@@ -225,10 +261,109 @@ impl PersistentGpProxyTable {
                 let exact = self.exact >> index & 1 != 0;
                 bytes
                     .map(|b| decode_entry(b, ProxyEntry::decode))
-                    .map(|e| e.map(|e| e.with_counter_exact(exact)))
+                    .map(|e| e.map(|e| move_group_alias(e).with_counter_exact(exact)))
                     .transpose()
             })
     }
+}
+
+/// See [`PersistentGpProxyTable::entries`].
+fn move_group_alias(mut entry: ProxyEntry) -> ProxyEntry {
+    if !entry.derived_group
+        && entry.unicast_sinks.is_empty()
+        && let [group] = &mut entry.groups[..]
+        && group.alias.is_none()
+    {
+        group.alias = entry.assigned_alias.take();
+    }
+    entry
+}
+
+/// Locates the GPD ID and frame counter of one encoded entry.
+type LocateEntry = fn(&[u8]) -> zigbee_gp::Result<(core::ops::Range<usize>, Option<usize>)>;
+/// The key of one encoded, protected entry.
+type EntryKey = fn(&[u8]) -> Option<[u8; 16]>;
+
+fn proxy_key(entry: &[u8]) -> Option<[u8; 16]> {
+    decode_entry(entry, ProxyEntry::decode)
+        .filter(|e| e.security_level.is_protected())
+        .and_then(|e| e.key)
+}
+
+#[cfg(feature = "green-power-sink")]
+fn sink_key(entry: &[u8]) -> Option<[u8; 16]> {
+    decode_entry(entry, SinkEntry::decode)
+        .filter(|e| e.security_level.is_protected())
+        .and_then(|e| e.key)
+}
+
+/// The frame counter one record knows of a GPD and its key.
+struct KnownCounter {
+    /// CRC32 of the GPD ID and of the key.
+    of: [u32; 2],
+    counter: u32,
+    exact: bool,
+}
+
+/// The counters of the protected entries of one table payload.
+struct KnownCounters<const N: usize>(heapless::Vec<KnownCounter, N>);
+
+impl<const N: usize> KnownCounters<N> {
+    /// Offset and identity of the counter of entry `index` in `payload`.
+    fn find(
+        payload: &[u8],
+        index: usize,
+        locate: LocateEntry,
+        key: EntryKey,
+    ) -> Option<(usize, [u32; 2])> {
+        let at = split_entries(payload)
+            .flatten()
+            .take(index)
+            .fold(1, |at, entry| at + 1 + entry.len());
+        let entry = split_entries(payload).nth(index)?.ok()?;
+        let (id, counter) = locate(entry).ok()?;
+        let of = [crc32(&entry[id]), crc32(&key(entry)?)];
+        Some((at + 1 + counter?, of))
+    }
+
+    fn of(payload: &[u8], exact: u32, locate: LocateEntry, key: EntryKey) -> Self {
+        let mut known = heapless::Vec::new();
+        for index in 0..payload[0] as usize {
+            if let Some((at, of)) = Self::find(payload, index, locate, key) {
+                let _ = known.push(KnownCounter {
+                    of,
+                    counter: counter_at(payload, at),
+                    exact: exact >> index & 1 != 0,
+                });
+            }
+        }
+        Self(known)
+    }
+
+    /// Raise the counters of `payload` to the known ones. One that either
+    /// side stored batched may have been passed without a write: it stays
+    /// batched.
+    fn raise(&self, payload: &mut [u8], exact: &mut u32, locate: LocateEntry, key: EntryKey) {
+        for index in 0..payload[0] as usize {
+            let Some((at, of)) = Self::find(payload, index, locate, key) else {
+                continue;
+            };
+            if let Some(known) = self.0.iter().find(|k| k.of == of) {
+                let counter = counter_at(payload, at).max(known.counter);
+                payload[at..at + 4].copy_from_slice(&counter.to_le_bytes());
+                *exact = set_bit(*exact, index, *exact >> index & 1 != 0 && known.exact);
+            }
+        }
+    }
+}
+
+fn counter_at(payload: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([
+        payload[at],
+        payload[at + 1],
+        payload[at + 2],
+        payload[at + 3],
+    ])
 }
 
 /// The encoded entries of a non-empty table payload;
@@ -516,10 +651,6 @@ const LAYOUT_ENTRIES: usize = if GP_PROXY_TABLE_ENTRIES > GP_SINK_TABLE_ENTRIES 
 #[cfg(feature = "green-power-sink")]
 type PayloadLayout = EntryLayout;
 
-/// Locates the GPD ID and frame counter of one encoded entry.
-#[cfg(feature = "green-power-sink")]
-type LocateEntry = fn(&[u8]) -> zigbee_gp::Result<(core::ops::Range<usize>, Option<usize>)>;
-
 #[cfg(feature = "green-power-sink")]
 impl EntryLayout {
     /// Lay out a Proxy Table payload.
@@ -589,6 +720,15 @@ struct SinkBase {
     counters: [u32; GP_SINK_TABLE_ENTRIES],
     /// Effective exact-counter bit of each Sink Table entry.
     exact: u32,
+}
+
+/// Where a full Proxy Table record is.
+#[derive(Clone, Copy)]
+struct Place {
+    generation: u32,
+    sector: usize,
+    slot: usize,
+    len: usize,
 }
 
 /// The newest full record and the counter records appended after it.
@@ -752,40 +892,147 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> GpProxyJournal<S, SECTOR_SIZE> {
             })
     }
 
-    /// Scan both sectors, copying the newest valid snapshot, with the
-    /// newest counter record of each entry applied, into `snapshot` (when
-    /// given). Equal generations prefer scan order.
-    fn scan(
-        &mut self,
-        mut snapshot: Option<&mut PersistentGpProxyTable>,
-    ) -> Result<bool, GpStoreError> {
+    /// The newest valid full record of which every entry is understood, and
+    /// the newest of which not. Equal generations prefer scan order.
+    #[inline(never)]
+    fn find_newest(&mut self) -> Result<(Option<Place>, Option<Place>), GpStoreError> {
         if !self.geometry_ok() {
             return Err(GpStoreError::Hardware);
         }
         let mut record = [0u8; GP_PROXY_JOURNAL_SLOT_SIZE];
-        let mut best: Option<(u32, usize, usize, usize)> = None;
+        let mut readable: Option<Place> = None;
+        let mut partial: Option<Place> = None;
         for sector in 0..2 {
             for slot in 0..Self::SLOTS_PER_SECTOR {
                 self.read_slot(sector, slot, &mut record)?;
                 let Some((generation, len)) = Self::header(&record) else {
                     continue;
                 };
-                if best.is_some_and(|(best_generation, ..)| generation <= best_generation) {
-                    continue;
-                }
                 let payload = &record[RECORD_PAYLOAD_OFFSET..RECORD_PAYLOAD_OFFSET + len];
                 if PersistentGpProxyTable::validate_payload(payload).is_err() {
                     continue;
                 }
-                best = Some((generation, sector, slot, len));
+                let newest = if PersistentGpProxyTable::readable(payload) {
+                    &mut readable
+                } else {
+                    &mut partial
+                };
+                if newest.is_none_or(|n| generation > n.generation) {
+                    *newest = Some(Place {
+                        generation,
+                        sector,
+                        slot,
+                        len,
+                    });
+                }
             }
         }
+        Ok((readable, partial))
+    }
+
+    /// Scan both sectors, copying the newest valid snapshot, with the
+    /// newest counter record of each entry applied, into `snapshot` (when
+    /// given).
+    fn scan(
+        &mut self,
+        snapshot: Option<&mut PersistentGpProxyTable>,
+    ) -> Result<bool, GpStoreError> {
         self.current = None;
         self.scanned = false;
-        let Some((generation, sector, slot, len)) = best else {
-            self.scanned = true;
-            return Ok(false);
+        let (readable, partial) = self.find_newest()?;
+        let (newest, other) = match (readable, partial) {
+            (None, None) => {
+                self.scanned = true;
+                return Ok(false);
+            }
+            // Of one generation, the readable record is the later one:
+            // firmware up to 0.1.11 went on from the last one it could read.
+            (Some(r), Some(p)) if p.generation == r.generation => (r, partial),
+            (Some(r), Some(p)) if p.generation > r.generation => (p, readable),
+            (None, Some(p)) => (p, None),
+            (Some(r), _) => {
+                self.read_table(r, snapshot)?;
+                return Ok(true);
+            }
         };
+        match snapshot {
+            Some(snapshot) => self.reconcile(newest, other, snapshot)?,
+            None => self.read_table(newest, None)?,
+        }
+        Ok(true)
+    }
+
+    /// Load `newest` into `snapshot` when it, or the `other` record of its
+    /// generation, has an entry that is not understood.
+    ///
+    /// Firmware up to 0.1.11 rejects such a record, goes on from the newest
+    /// one it can read and counts there. So the counters are raised to those
+    /// of `other` (same network, GPD and key), and what is understood is
+    /// stored again, which either firmware reads.
+    #[inline(never)]
+    fn reconcile(
+        &mut self,
+        newest: Place,
+        other: Option<Place>,
+        snapshot: &mut PersistentGpProxyTable,
+    ) -> Result<(), GpStoreError> {
+        if let Some(other) = other {
+            self.read_table(other, Some(snapshot))?;
+        }
+        let network = other.map(|_| snapshot.extended_pan_id);
+        let proxy = KnownCounters::<GP_PROXY_TABLE_ENTRIES>::of(
+            snapshot.payload(),
+            snapshot.exact,
+            ProxyEntry::encoded_layout,
+            proxy_key,
+        );
+        #[cfg(feature = "green-power-sink")]
+        let sink = KnownCounters::<GP_SINK_TABLE_ENTRIES>::of(
+            snapshot.sink_payload(),
+            snapshot.sink_exact,
+            SinkEntry::encoded_layout,
+            sink_key,
+        );
+        self.read_table(newest, Some(snapshot))?;
+        if network == Some(snapshot.extended_pan_id) {
+            proxy.raise(
+                &mut snapshot.payload[..snapshot.len],
+                &mut snapshot.exact,
+                ProxyEntry::encoded_layout,
+                proxy_key,
+            );
+            #[cfg(feature = "green-power-sink")]
+            sink.raise(
+                &mut snapshot.sink_payload[..snapshot.sink_len],
+                &mut snapshot.sink_exact,
+                SinkEntry::encoded_layout,
+                sink_key,
+            );
+            // Next to `newest` first: the new record may need the sector of
+            // `other`.
+            self.commit_counters(snapshot)?;
+        }
+        snapshot.drop_unreadable();
+        self.commit(snapshot)
+    }
+
+    /// Make the full record at `place` the current one and load it, with the
+    /// newest counter record of each entry applied, into `snapshot`.
+    #[inline(never)]
+    fn read_table(
+        &mut self,
+        place: Place,
+        mut snapshot: Option<&mut PersistentGpProxyTable>,
+    ) -> Result<(), GpStoreError> {
+        let Place {
+            generation,
+            sector,
+            slot,
+            len,
+        } = place;
+        self.current = None;
+        self.scanned = false;
+        let mut record = [0u8; GP_PROXY_JOURNAL_SLOT_SIZE];
 
         // The sink record of this generation sits in the slot before it.
         #[cfg(feature = "green-power-sink")]
@@ -878,7 +1125,7 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> GpProxyJournal<S, SECTOR_SIZE> {
         }
         self.current = Some(base);
         self.scanned = true;
-        Ok(true)
+        Ok(())
     }
 
     /// First fully erased slot of `sector` from slot `from`.
@@ -1620,7 +1867,12 @@ fn sink_record_tail(snapshot: &PersistentGpProxyTable) -> &[u8] {
 
 impl<S: NorFlash, const SECTOR_SIZE: usize> GpProxyStore for GpProxyJournal<S, SECTOR_SIZE> {
     fn load_into(&mut self, snapshot: &mut PersistentGpProxyTable) -> Result<bool, GpStoreError> {
-        self.scan(Some(snapshot))
+        let result = self.scan(Some(snapshot));
+        if result.is_err() {
+            self.scanned = false;
+            self.current = None;
+        }
+        result
     }
 
     fn store(&mut self, snapshot: &PersistentGpProxyTable) -> Result<(), GpStoreError> {
@@ -2058,6 +2310,178 @@ pub(crate) mod tests {
         bytes
     }
 
+    /// The same record or pair with another generation.
+    #[cfg(feature = "green-power-sink")]
+    fn renumbered(records: &[u8], generation: u32) -> heapless::Vec<u8, 2048> {
+        let mut records: heapless::Vec<u8, 2048> = heapless::Vec::from_slice(records).unwrap();
+        for record in records.chunks_exact_mut(1024) {
+            record[8..12].copy_from_slice(&generation.to_le_bytes());
+            let crc = crc32(&record[..1012]);
+            record[1012..1016].copy_from_slice(&crc.to_le_bytes());
+        }
+        records
+    }
+
+    /// 0.1.11 wrote generation 6 with an entry it cannot read, restarted
+    /// from generation 5 and counted on there. Neither counter is lost, also
+    /// when the power fails at any point of the repair, and what is stored
+    /// is readable for 0.1.11 again.
+    #[test]
+    fn counters_of_an_older_generation_in_use_are_kept() {
+        let rekeyed = |counter| {
+            let mut entry = entry(4, counter);
+            entry.key = Some([0x11; 16]);
+            entry
+        };
+        let fifth = |first| capture(&[entry(1, first), entry(2, 20), entry(3, 30), entry(4, 900)]);
+        let mut flash = MockFlash::new();
+        flash.data[2048..3072].copy_from_slice(&legacy_record(5, &fifth(10)));
+        let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
+        journal.store(&fifth(420)).unwrap();
+        let mut flash = journal.into_storage();
+        assert_eq!(flash.data[3072..3076], *b"ZBGC");
+        let sixth = capture(&[entry(1, 74), entry(2, 84), entry(3, 94), rekeyed(40)]);
+        let bytes = undecodable(sixth.payload(), 1);
+        let sixth = PersistentGpProxyTable::from_parts(EPID, &bytes).unwrap();
+        flash.data[SECTOR..SECTOR + 1024].copy_from_slice(&legacy_record(6, &sixth));
+
+        // GPD 4 has another key now: its old counter says nothing.
+        let expected = [420, 94, 40];
+        for power in 0.. {
+            let mut torn = MockFlash::new();
+            torn.data = flash.data;
+            torn.programs_left = Some(power);
+            let mut journal = GpProxyJournal::<_, SECTOR>::new(torn, 0, SECTOR as u32);
+            let mut loaded = PersistentGpProxyTable::default();
+            let done = journal.load_into(&mut loaded).is_ok();
+            let mut flash = journal.into_storage();
+            flash.programs_left = None;
+            let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
+            let loaded = load(&mut journal).unwrap();
+            assert_eq!(counters(&loaded).as_slice(), &expected, "power {power}");
+            assert_eq!(loaded.len(), 3);
+            assert_eq!(journal.current.unwrap().generation, 7);
+            if done {
+                assert!(power > 2);
+                break;
+            }
+        }
+    }
+
+    /// As above, but 0.1.11 also changed the table: its generation 6 is the
+    /// later one, wherever it is, and takes the higher counters of the other.
+    #[test]
+    fn of_one_generation_the_readable_record_is_the_later() {
+        let ours = capture(&[entry(1, 500), entry(3, 30), entry(5, 50)]);
+        let unread = capture(&[entry(1, 74), entry(2, 84), entry(3, 94)]);
+        let bytes = undecodable(unread.payload(), 1);
+        let unread = PersistentGpProxyTable::from_parts(EPID, &bytes).unwrap();
+        for (ours_at, unread_at) in [(3072, SECTOR), (SECTOR, 3072)] {
+            let mut flash = MockFlash::new();
+            flash.data[ours_at..ours_at + 1024].copy_from_slice(&legacy_record(6, &ours));
+            flash.data[unread_at..unread_at + 1024].copy_from_slice(&legacy_record(6, &unread));
+            let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
+            let loaded = load(&mut journal).unwrap();
+            assert_eq!(counters(&loaded).as_slice(), &[500, 94, 50]);
+        }
+    }
+
+    /// Nothing is taken from the table of another network.
+    #[test]
+    fn counters_of_another_network_are_not_taken() {
+        let other = PersistentGpProxyTable::capture([0x44; 8], &[entry(1, 500)]).unwrap();
+        let unread = capture(&[entry(1, 74), entry(2, 84)]);
+        let bytes = undecodable(unread.payload(), 1);
+        let unread = PersistentGpProxyTable::from_parts(EPID, &bytes).unwrap();
+        let mut flash = MockFlash::new();
+        flash.data[..1024].copy_from_slice(&legacy_record(5, &other));
+        flash.data[SECTOR..SECTOR + 1024].copy_from_slice(&legacy_record(6, &unread));
+        let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
+        assert_eq!(counters(&load(&mut journal).unwrap()).as_slice(), &[74]);
+    }
+
+    /// A counter that was written as 0 is one: restarts do not add their
+    /// skip-ahead to it. The exact flag of the pairing got lost.
+    #[test]
+    fn a_stored_counter_of_zero_does_not_move() {
+        use zigbee_gp::proxy::{DEFAULT_COUNTER_PERSIST_STRIDE as S, ProxyConfig};
+        let mut p = TestProxy::new(ProxyConfig::DEFAULT);
+        let mut pairing = group_pairing(SENSOR, 0x0B84);
+        pairing.frame_counter = Some(0);
+        send_pairing(&mut p, &pairing);
+        let mut flash = MockFlash::new();
+        // Erase, then: full record and its commit, counter record without.
+        flash.programs_left = Some(3);
+        let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
+        assert!(journal.store(&capture(p.entries())).is_err());
+        for boot in 0..3 {
+            let mut flash = journal.into_storage();
+            flash.programs_left = None;
+            journal = GpProxyJournal::new(flash, 0, SECTOR as u32);
+            let loaded = load(&mut journal).unwrap();
+            assert_eq!(counters(&loaded).as_slice(), &[0], "boot {boot}");
+            let mut p = TestProxy::new(ProxyConfig::DEFAULT);
+            p.restore(loaded.entries().next().unwrap().unwrap())
+                .unwrap();
+            assert_eq!(p.entries()[0].frame_counter, S - 1);
+            journal.store(&capture(p.entries())).unwrap();
+        }
+    }
+
+    /// The alias 0.1.11 stored for the entry belongs to its only group. With
+    /// another use for it, or read from anywhere else, it stays.
+    #[test]
+    fn the_alias_of_an_older_record_moves_to_its_group() {
+        let mut old = entry(1, 10);
+        old.derived_group = false;
+        old.assigned_alias = Some(0x5678);
+        old.groups
+            .push(zigbee_gp::proxy::SinkGroup {
+                group: 0x0B84,
+                alias: None,
+            })
+            .unwrap();
+        let mut derived = old.clone();
+        derived.derived_group = true;
+        let snapshot = capture(&[old.clone(), derived]);
+        let aliases: heapless::Vec<_, 2> = snapshot
+            .entries()
+            .map(|e| e.unwrap())
+            .map(|e| (e.assigned_alias, e.groups[0].alias))
+            .collect();
+        assert_eq!(
+            aliases.as_slice(),
+            &[(None, Some(0x5678)), (Some(0x5678), None)]
+        );
+        let mut wire = [0u8; MAX_ENTRY_ENCODED_LEN];
+        let n = old.encode(&mut wire).unwrap();
+        let read = ProxyEntry::decode(&wire[..n]).unwrap().0;
+        assert_eq!(read.assigned_alias, Some(0x5678));
+    }
+
+    /// 0.1.11 takes a key field of zeros for a key: such an entry is not
+    /// stored.
+    #[test]
+    fn an_entry_without_its_key_is_not_stored() {
+        let mut keyless = entry(2, 20);
+        keyless.key = None;
+        let mut unprotected = entry(3, 30);
+        unprotected.security_level = SecurityLevel::None;
+        unprotected.key_type = KeyType::NoKey;
+        unprotected.key = None;
+        let snapshot = capture(&[
+            entry(1, 10),
+            keyless.clone(),
+            unprotected,
+            exact_entry(4, 40),
+        ]);
+        let ids: heapless::Vec<_, 4> = snapshot.entries().map(|e| e.unwrap().gpd_id).collect();
+        assert_eq!(ids.as_slice(), &[1, 3, 4].map(GpdId::SrcId));
+        assert_eq!(exact_bits(&snapshot).as_slice(), &[false, false, true]);
+        assert_eq!(snapshot.len(), 3);
+        assert!(capture(&[keyless]).is_empty());
+    }
+
     /// One entry that is not understood costs neither the others nor their
     /// counter records.
     #[test]
@@ -2068,11 +2492,14 @@ pub(crate) mod tests {
         let mut flash = MockFlash::new();
         flash.data[..1024].copy_from_slice(&legacy_record(4, &stored));
         let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
-        let mut loaded = load(&mut journal).unwrap();
+        let loaded = load(&mut journal).unwrap();
         assert_eq!(counters(&loaded).as_slice(), &[10, 30]);
         // The exact flag belongs to the stored position.
-        loaded.exact = 0b100;
-        assert_eq!(exact_bits(&loaded).as_slice(), &[false, true]);
+        let mut stored = stored;
+        stored.exact = 0b100;
+        assert_eq!(exact_bits(&stored).as_slice(), &[false, true]);
+        stored.drop_unreadable();
+        assert_eq!(exact_bits(&stored).as_slice(), &[false, true]);
         // The next change writes a table without it.
         let next = capture(&[entry(1, 10), entry(3, 31)]);
         journal.store(&next).unwrap();
@@ -2810,6 +3237,67 @@ pub(crate) mod tests {
                 receive(&mut s, (SENSOR, 1_001 + S, REPORT), 0),
                 SinkOutcome::PassedThrough
             );
+        }
+
+        /// As `counters_of_an_older_generation_in_use_are_kept`, for the
+        /// Sink Table of a combo.
+        #[test]
+        fn sink_counters_of_an_older_generation_in_use_are_kept() {
+            let mut older = journal(MockFlash::new());
+            let fifth = |sink| combo(&[entry(1, 10)], &[sink_entry(8, sink), sink_entry(9, 5)]);
+            older.store(&fifth(20)).unwrap();
+            older.store(&fifth(700)).unwrap();
+            let mut flash = older.into_storage();
+            let mut newer = journal(MockFlash::new());
+            newer
+                .store(&combo(
+                    &[entry(1, 74), entry(2, 84)],
+                    &[sink_entry(8, 84), sink_entry(9, 69)],
+                ))
+                .unwrap();
+            let pair = newer.into_storage().data;
+            let mut pair = renumbered(&pair[..2048], 1);
+            let at = 1024 + RECORD_PAYLOAD_OFFSET;
+            let len = usize::from(u16::from_le_bytes([pair[1024 + 5], pair[1024 + 6]]));
+            let bytes = undecodable(&pair[at..at + len], 1);
+            pair[at..at + len].copy_from_slice(&bytes);
+            let pair = renumbered(&pair, 1);
+            flash.data[SECTOR..SECTOR + 2048].copy_from_slice(&pair);
+            let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
+            for _ in 0..2 {
+                let loaded = load(&mut journal).unwrap();
+                assert_eq!(counters(&loaded).as_slice(), &[74]);
+                assert_eq!(sink_counters(&loaded).as_slice(), &[700, 69]);
+                assert_eq!(journal.current.unwrap().generation, 2);
+                journal = GpProxyJournal::new(journal.into_storage(), 0, SECTOR as u32);
+            }
+        }
+
+        /// As `a_stored_counter_of_zero_does_not_move`, for the Sink Table.
+        #[test]
+        fn a_stored_sink_counter_of_zero_does_not_move() {
+            use zigbee_gp::sink::{DEFAULT_SINK_COUNTER_PERSIST_STRIDE as S, SinkConfig};
+            type TestSink = zigbee_gp::sink::Sink<GP_SINK_TABLE_ENTRIES, 4>;
+            let mut s = TestSink::new(SinkConfig::default());
+            s.import(sink_entry(SENSOR, 0), false).unwrap();
+            let mut flash = MockFlash::new();
+            // Both records of the pair with their commits, then the counter
+            // record without.
+            flash.programs_left = Some(5);
+            let mut journal = GpProxyJournal::<_, SECTOR>::new(flash, 0, SECTOR as u32);
+            assert!(journal.store(&combo(&[], s.entries())).is_err());
+            for boot in 0..3 {
+                let mut flash = journal.into_storage();
+                flash.programs_left = None;
+                journal = GpProxyJournal::new(flash, 0, SECTOR as u32);
+                let loaded = load(&mut journal).unwrap();
+                assert_eq!(sink_counters(&loaded).as_slice(), &[0], "boot {boot}");
+                let mut s = TestSink::new(SinkConfig::default());
+                s.restore(loaded.sink_entries().next().unwrap().unwrap())
+                    .unwrap();
+                assert_eq!(s.entries()[0].frame_counter, S - 1);
+                journal.store(&combo(&[], s.entries())).unwrap();
+            }
         }
 
         /// Sink entries carry their own exact flags (bit 7 index records).
