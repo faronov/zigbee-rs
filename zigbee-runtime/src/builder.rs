@@ -431,7 +431,7 @@ impl<M: MacDriver> DeviceBuilder<M> {
         self
     }
 
-    /// Set the channel mask for scanning.
+    /// Set the channel mask for scanning, also after a factory reset.
     pub fn channels(mut self, mask: ChannelMask) -> Self {
         self.channel_mask = mask;
         self
@@ -715,8 +715,7 @@ let _ = ZigbeeDevice::builder(MockMac::new([0; 8])).build_router();
         zdo.set_power_descriptor(zigbee_zdo::descriptors::PowerDescriptor::default());
 
         let mut bdb = BdbLayer::new(zdo);
-        bdb.attributes_mut().primary_channel_set = self.channel_mask;
-        bdb.attributes_mut().secondary_channel_set = ChannelMask(0);
+        bdb.set_channel_sets(self.channel_mask, ChannelMask(0));
         let identify_clusters = build_identify_clusters(&self.endpoints);
         let basic_cluster = BasicCluster::new_with_application_version(
             self.manufacturer_name,
@@ -906,8 +905,7 @@ let _ = ZigbeeDevice::builder(MockMac::new([0; 8])).build_router();
         let dst = dst.as_mut_ptr();
         unsafe {
             BdbLayer::write_into(core::ptr::addr_of_mut!((*dst).bdb), mac, device_type);
-            (*dst).bdb.attributes_mut().primary_channel_set = channel_mask;
-            (*dst).bdb.attributes_mut().secondary_channel_set = ChannelMask(0);
+            (*dst).bdb.set_channel_sets(channel_mask, ChannelMask(0));
 
             {
                 let zdo = (*dst).bdb.zdo_mut();

@@ -267,7 +267,16 @@ pub struct BdbLayer<M: MacDriver> {
     /// The next previous-network rejoin scans the widened BDB channel sets
     /// instead of only the last operating channel (set after a failure).
     rejoin_scan_widened: bool,
+    /// Primary and secondary channel set of the product: see
+    /// [`Self::set_channel_sets`].
+    product_channels: [zigbee_types::ChannelMask; 2],
 }
+
+/// What a product has that does not choose.
+const DEFAULT_CHANNELS: [zigbee_types::ChannelMask; 2] = [
+    attributes::BDB_PRIMARY_CHANNEL_SET,
+    attributes::BDB_SECONDARY_CHANNEL_SET,
+];
 
 impl<M: MacDriver> BdbLayer<M> {
     /// Create a new BDB layer wrapping the given ZDO layer.
@@ -299,6 +308,7 @@ impl<M: MacDriver> BdbLayer<M> {
             #[cfg(feature = "centralized-tclk")]
             tclk_exchange: None,
             rejoin_scan_widened: false,
+            product_channels: DEFAULT_CHANNELS,
         }
     }
 
@@ -332,6 +342,7 @@ impl<M: MacDriver> BdbLayer<M> {
             #[cfg(feature = "centralized-tclk")]
             core::ptr::addr_of_mut!((*slot).tclk_exchange).write(None);
             core::ptr::addr_of_mut!((*slot).rejoin_scan_widened).write(false);
+            core::ptr::addr_of_mut!((*slot).product_channels).write(DEFAULT_CHANNELS);
         }
     }
 
@@ -366,12 +377,33 @@ impl<M: MacDriver> BdbLayer<M> {
         self.attributes.node_is_on_a_network
     }
 
+    /// Choose the channels of the product: for now, and for the time after each
+    /// Leave and factory reset. Without a call these are the BDB defaults.
+    ///
+    /// The sets in [`Self::attributes`] are those in use. A resumed network or a
+    /// host narrows them there, and [`Self::restore_channel_sets`] ends that.
+    pub fn set_channel_sets(
+        &mut self,
+        primary: zigbee_types::ChannelMask,
+        secondary: zigbee_types::ChannelMask,
+    ) {
+        self.product_channels = [primary, secondary];
+        self.restore_channel_sets();
+    }
+
+    /// The network that narrowed the channels in use is left for good.
+    pub fn restore_channel_sets(&mut self) {
+        [
+            self.attributes.primary_channel_set,
+            self.attributes.secondary_channel_set,
+        ] = self.product_channels;
+    }
+
     /// Reset BDB attributes to factory defaults.
     ///
     /// Called as part of factory reset — restores the BDB attributes
-    /// to their default values and clears internal F&B state. The two channel
-    /// sets stay: they are the product's choice, made once when it is built, and
-    /// a reset device must not search on channels its product excludes.
+    /// to their default values and clears internal F&B state. The channel sets
+    /// go back to those of [`Self::set_channel_sets`].
     pub fn reset_attributes(&mut self) {
         // Never leak a pending ZDO request-response slot: cancel it before
         // the F&B state that references it is discarded.
@@ -385,11 +417,8 @@ impl<M: MacDriver> BdbLayer<M> {
                 _ => {}
             }
         }
-        self.attributes = BdbAttributes {
-            primary_channel_set: self.attributes.primary_channel_set,
-            secondary_channel_set: self.attributes.secondary_channel_set,
-            ..BdbAttributes::default()
-        };
+        self.attributes = BdbAttributes::default();
+        self.restore_channel_sets();
         #[cfg(any(feature = "finding-binding", feature = "finding-binding-target", test))]
         {
             self.fb_target_request = None;

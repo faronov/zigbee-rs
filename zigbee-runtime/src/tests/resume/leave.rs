@@ -559,3 +559,79 @@ fn unsecured_leave_is_ignored_on_a_secured_network() {
     assert!(block_on(device.process_incoming(&indication(frame), &mut [])).is_none());
     assert!(device.is_joined());
 }
+
+/// A resumed network narrows the search to its channel. That ends with a Leave
+/// or a factory reset: the device has to find a network elsewhere, on any channel of its
+/// product and on no other.
+#[test]
+fn a_restarted_device_that_left_searches_on_all_channels_of_its_product() {
+    use zigbee_mac::primitives::{PanDescriptor, SuperframeSpec, ZigbeeBeaconPayload};
+    use zigbee_types::{MacAddress, PanId};
+
+    const LIMITED: ChannelMask = ChannelMask(1 << 15 | 1 << 20);
+    for (channels, there, found) in [
+        (None, 20, true),
+        (None, 25, true),
+        (Some(LIMITED), 20, true),
+        (Some(LIMITED), 25, false),
+    ] {
+        for way in 0..4 {
+            let mut builder = ZigbeeDevice::builder(MockMac::new(IEEE_ADDRESS));
+            if let Some(channels) = channels {
+                builder = builder.channels(channels);
+            }
+            let mut device = builder.build();
+            let mut store = RamSecurityStateStore::new();
+            store.store(&commissioned_state()).unwrap();
+            block_on(device.start_or_resume_with_security_store(&mut store)).unwrap();
+            assert_eq!(
+                device.bdb().attributes().primary_channel_set,
+                ChannelMask(1 << 15),
+                "the network's own channel"
+            );
+
+            match way {
+                0 => {
+                    block_on(device.factory_reset(None));
+                    store = RamSecurityStateStore::new();
+                }
+                1 => block_on(device.factory_reset_with_security_store(&mut store)).unwrap(),
+                2 => block_on(device.local_factory_reset_with_security_store(&mut store)).unwrap(),
+                _ => {
+                    block_on(device.leave()).unwrap();
+                    store = RamSecurityStateStore::new();
+                }
+            }
+            device.mac_mut().add_beacon(PanDescriptor {
+                channel: there,
+                coord_address: MacAddress::Short(PanId(0x4321), COORDINATOR),
+                superframe_spec: SuperframeSpec {
+                    association_permit: true,
+                    pan_coordinator: true,
+                    ..Default::default()
+                },
+                lqi: 200,
+                security_use: false,
+                zigbee_beacon: ZigbeeBeaconPayload {
+                    protocol_id: 0,
+                    stack_profile: 2,
+                    protocol_version: 2,
+                    router_capacity: true,
+                    device_depth: 0,
+                    end_device_capacity: true,
+                    extended_pan_id: [9; 8],
+                    tx_offset: [0xFF; 3],
+                    update_id: 0,
+                },
+            });
+            // Nobody answers the join. That it was tried is enough.
+            assert!(block_on(device.start_or_resume_with_security_store(&mut store)).is_err());
+            let seen = device.steering_diagnostics();
+            assert_eq!(
+                (seen.networks_discovered > 0, seen.join_attempts > 0),
+                (found, found),
+                "{channels:?}, channel {there}, way {way}"
+            );
+        }
+    }
+}

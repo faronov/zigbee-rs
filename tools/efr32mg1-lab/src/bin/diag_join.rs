@@ -227,9 +227,9 @@ impl JoinApp {
             rtt_target::rprintln!("[EFR32][diag-join] bdb_init=err");
             return;
         }
-        self.device.bdb_mut().attributes_mut().primary_channel_set = BDB_POPULAR_CHANNEL_SET;
-        self.device.bdb_mut().attributes_mut().secondary_channel_set =
-            BDB_POPULAR_CHANNEL_FALLBACK_SET;
+        self.device
+            .bdb_mut()
+            .set_channel_sets(BDB_POPULAR_CHANNEL_SET, BDB_POPULAR_CHANNEL_FALLBACK_SET);
         if self.device.bdb_mut().network_steering().await.is_err() {
             let (started, completed, failed, dsn, state) =
                 self.device.mac_mut().phy().software_ack_snapshot();

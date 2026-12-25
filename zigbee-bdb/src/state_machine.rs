@@ -330,7 +330,8 @@ impl<M: MacDriver> BdbLayer<M> {
     /// Performs a full factory reset:
     /// 1. Leave the current network (if joined)
     /// 2. Clear all NWK, APS, and BDB state
-    /// 3. Reset the BDB attributes to defaults, except the channel sets
+    /// 3. Reset the BDB attributes to defaults, and the channel sets to those of
+    ///    the product ([`BdbLayer::set_channel_sets`])
     ///
     /// After factory reset the device is in a "fresh out of box" state
     /// and must be commissioned again.
@@ -911,8 +912,10 @@ mod tests {
         for announce in [true, false] {
             let mut bdb = restored_bdb(false);
             let (primary, secondary) = (zigbee_types::ChannelMask(1 << 24), zigbee_types::ChannelMask(1 << 20));
-            bdb.attributes_mut().primary_channel_set = primary;
-            bdb.attributes_mut().secondary_channel_set = secondary;
+            bdb.set_channel_sets(primary, secondary);
+            // In use only: a resumed network, or the mask of a host.
+            bdb.attributes_mut().primary_channel_set = zigbee_types::ChannelMask(1 << 15);
+            bdb.attributes_mut().secondary_channel_set = zigbee_types::ChannelMask(0);
             bdb.attributes_mut().scan_duration = 7;
             let result = if announce {
                 block_on(bdb.factory_reset())
