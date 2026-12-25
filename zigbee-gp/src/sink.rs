@@ -1230,6 +1230,32 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         self.table.push(entry).map_err(|_| Error::BufferFull)
     }
 
+    /// Undo what a frame did to the entry of a GPD: `entry`, a copy taken
+    /// before the frame, is put back exactly as it was, whether the GPD was
+    /// removed or commissioned again. Unlike [`restore`](Self::restore),
+    /// which is for a restart, this keeps the live frame counter, how it is
+    /// persisted and the last frames of an unprotected GPD. Groups follow the
+    /// entry; nothing is sent. Translations and an out-of-band key that the
+    /// frame took are not brought back.
+    pub fn reinstate(&mut self, entry: SinkEntry) -> Result<()> {
+        let groups = entry.group_ids();
+        let shared = |g: &u16| self.table.iter().any(|e| e.group_ids().contains(g));
+        let join: heapless::Vec<u16, MAX_SINK_GROUPS> =
+            groups.iter().copied().filter(|g| !shared(g)).collect();
+        match self.find(&entry.gpd_id) {
+            Some(i) => {
+                let old = core::mem::replace(&mut self.table[i], entry).group_ids();
+                self.release_groups(&old);
+            }
+            None => self.table.push(entry).map_err(|_| Error::BufferFull)?,
+        }
+        for g in join {
+            let _ = self.group_changes.push_back(GroupChange::Join(g));
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
     /// GPEP groups required by the Sink Table.
     pub fn required_groups(&self) -> impl Iterator<Item = u16> + '_ {
         self.table.iter().flat_map(|e| e.group_ids())
@@ -2568,12 +2594,16 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
         self.pending_index(gpd).is_some()
     }
 
-    /// End a commissioning in progress of a GPD that is removed.
-    fn cancel_pending(&mut self, gpd: &GpdId) {
+    /// End a commissioning of `gpd` in progress: a later frame does not
+    /// complete it. A pairing it has already stays. Whether there was one. A
+    /// Commissioning Reply that went out is the caller's to take back.
+    pub fn cancel_commissioning(&mut self, gpd: &GpdId) -> bool {
         self.stop_collecting(gpd);
-        if let Some(i) = self.pending_index(gpd) {
+        let pending = self.pending_index(gpd);
+        if let Some(i) = pending {
             self.pending.swap_remove(i);
         }
+        pending.is_some()
     }
 
     fn release_groups(&mut self, groups: &[u16]) {
@@ -2679,7 +2709,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
     /// RemoveGPD (gecko_sdk `decommissionGpd`). Returns whether it was
     /// paired.
     pub fn remove(&mut self, gpd: &GpdId) -> bool {
-        self.cancel_pending(gpd);
+        self.cancel_commissioning(gpd);
         let Some(i) = self.find(gpd) else {
             return false;
         };
@@ -4072,6 +4102,86 @@ mod tests {
         assert_eq!(rebooted.required_groups().next(), Some(derive_alias(&GPD)));
     }
 
+    /// Frames that count for a report are written in strides: the live
+    /// counter is ahead of the stored one.
+    #[test]
+    fn reinstating_an_entry_keeps_its_live_counter() {
+        let mut aes = SoftwareAesProvider;
+        let report = [0x02, 0x04, 0x00, 0x00, 0x29, 0x10, 0x09];
+        let mut s = commissioned();
+        for fc in 11..=30 {
+            let f = frame(SecurityLevel::Encrypted, fc, false, 0xA0, &report);
+            let outcome = s.on_gpdf(&mut aes, &f.gpdf(), fc * 1_000);
+            assert_ne!(outcome, SinkOutcome::Dropped(SinkDrop::Stale));
+        }
+        let before = s.entries()[0].clone();
+        assert!(before.frame_counter == 30 && before.persisted.counter < 30);
+        while s.take_group_change().is_some() {}
+        let group = derive_alias(&GPD);
+        for removed in [true, false] {
+            if removed {
+                assert!(s.remove_quietly(&GPD));
+                assert_eq!(s.take_group_change(), Some(GroupChange::Leave(group)));
+            } else {
+                s.table[0].frame_counter = 11;
+                s.table[0].device_id = 0x07;
+            }
+            s.reinstate(before.clone()).unwrap();
+            assert_eq!(s.entries(), core::slice::from_ref(&before));
+            let join = removed.then_some(GroupChange::Join(group));
+            assert_eq!(s.take_group_change(), join);
+            assert!(s.take_dirty());
+        }
+        let mut toggle = |fc, now| {
+            let f = frame(SecurityLevel::Encrypted, fc, false, 0x22, &[]);
+            s.on_gpdf(&mut aes, &f.gpdf(), now)
+        };
+        for old in [11, 29, 30] {
+            let outcome = toggle(old, 100_000 + old * 10_000);
+            assert_eq!(outcome, SinkOutcome::Dropped(SinkDrop::Stale), "{old}");
+        }
+        assert_eq!(toggle(31, 500_000), SinkOutcome::Translated);
+    }
+
+    #[test]
+    fn a_cancelled_commissioning_is_not_completed_and_leaves_the_pairing() {
+        let mut aes = SoftwareAesProvider;
+        for paired in [true, false] {
+            let mut s = if paired {
+                commissioned()
+            } else {
+                default_sink()
+            };
+            if !s.in_commissioning_mode() {
+                s.enter_commissioning(0, false).unwrap();
+            }
+            let payload = commissioning_payload(11, true);
+            let cn = commissioning_notification(3, true, cmd::COMMISSIONING, &payload, None);
+            let c = ServerCommand {
+                src_nwk: 0x1111,
+                unicast: false,
+                tsn: 0x42,
+                command_id: server_cmd::COMMISSIONING_NOTIFICATION,
+                payload: &cn,
+            };
+            let (_, outcome) = s.on_server_command(&mut aes, &c, 10_000).unwrap();
+            assert_eq!(outcome, Some(SinkOutcome::CommissioningReplySent));
+            assert!(s.is_pending(&GPD));
+            assert!(s.cancel_commissioning(&GPD) && !s.cancel_commissioning(&GPD));
+            assert!(!s.is_pending(&GPD));
+            assert_eq!(s.entries().len(), usize::from(paired));
+            // Without the cancel it would have completed the commissioning.
+            let toggle = frame(SecurityLevel::Encrypted, 12, false, 0x22, &[]);
+            let expected = if paired {
+                SinkOutcome::Translated
+            } else {
+                // Its key is gone with the commissioning.
+                SinkOutcome::Dropped(SinkDrop::AuthFailed)
+            };
+            assert_eq!(s.on_gpdf(&mut aes, &toggle.gpdf(), 20_000), expected);
+        }
+    }
+
     /// The entry as the runtime journals it: encoding plus counter mode.
     fn stored(s: &S) -> (heapless::Vec<u8, MAX_SINK_ENTRY_ENCODED_LEN>, bool) {
         let entry = &s.entries()[0];
@@ -4282,7 +4392,7 @@ impl<const N: usize, const Q: usize> Sink<N, Q> {
     /// proxies keep forwarding for it (e.g. another sink takes over). Reports
     /// [`SinkEvent::Decommissioned`] like [`remove`](Self::remove).
     pub fn remove_quietly(&mut self, gpd: &GpdId) -> bool {
-        self.cancel_pending(gpd);
+        self.cancel_commissioning(gpd);
         let Some(i) = self.find(gpd) else {
             return false;
         };
