@@ -730,8 +730,9 @@ fn script_cold_join(device: &mut ZigbeeDevice<MockMac, EndDevice>) {
 }
 
 /// `parent_information` 0x02 is a parent kept by End Device Timeout Requests
-/// alone: one that leaves them unanswered counts as lost after about 15 s. A
-/// longer run with a silent mock parent takes 0x03 (polls count as well).
+/// alone: the device stays awake for its answer, and one that leaves them
+/// unanswered counts as lost after about 15 s. A run that sleeps or takes
+/// longer, with a silent mock parent, takes 0x03 (polls count as well).
 fn commissioned_state(parent_information: u8) -> PersistentSecurityState {
     let mut state = PersistentSecurityState::empty();
     state.commissioned = true;
@@ -1525,7 +1526,7 @@ fn exercise_reporting_completion(activity: bool) {
     let diagnostics = RefCell::new(Vec::new());
     let status = RefCell::new(Vec::new());
     let store_calls = Cell::new(0);
-    let mut store = CountingStore::with_state(commissioned_state(0x02), &store_calls);
+    let mut store = CountingStore::with_state(commissioned_state(0x03), &store_calls);
     let mut profile = test_profile();
     let mut device = test_device(&profile, &BASE_POLICY);
     let reports = vec![
@@ -1845,7 +1846,7 @@ fn raw_ota_command_is_handled_before_generic_matching_and_activation_is_checkpoi
     let loads_at_handle = Cell::new(0);
     let checkpoint_before_activation = Cell::new(false);
     let mut store =
-        CountingStore::with_state_and_loads(commissioned_state(0x02), &store_calls, &load_calls);
+        CountingStore::with_state_and_loads(commissioned_state(0x03), &store_calls, &load_calls);
     let mut profile = test_profile();
     let mut device = test_device(&profile, &BASE_POLICY);
 
@@ -2763,7 +2764,7 @@ fn pending_work_is_bounded_and_persisting_work_starts_the_rejoin() {
     let diagnostics = RefCell::new(Vec::new());
     let status = RefCell::new(Vec::new());
     let store_calls = Cell::new(0);
-    let mut store = CountingStore::with_state(commissioned_state(0x02), &store_calls);
+    let mut store = CountingStore::with_state(commissioned_state(0x03), &store_calls);
     let mut profile = test_profile();
     let mut device = test_device(&profile, &BOUNDED_ACTIVE_POLICY);
     let pending_from;
@@ -4150,7 +4151,7 @@ fn an_aps_ack_wait_polls_on_every_fast_wake() {
     let diagnostics = RefCell::new(Vec::new());
     let status = RefCell::new(Vec::new());
     let store_calls = Cell::new(0);
-    let mut store = CountingStore::with_state(commissioned_state(0x02), &store_calls);
+    let mut store = CountingStore::with_state(commissioned_state(0x03), &store_calls);
     let mut profile = test_profile();
     let mut device = test_device(&profile, policy);
     let from;

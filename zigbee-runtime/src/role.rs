@@ -444,6 +444,13 @@ pub trait DeviceRole: sealed::Sealed + Sized {
         >,
     >;
 
+    /// Whether an answer to an End Device Timeout Request is due that the
+    /// device has to stay awake for. Always `false` for the other roles.
+    #[doc(hidden)]
+    fn ed_awaits_timeout_answer<M: MacDriver>(_device: &ZigbeeDevice<M, Self>) -> bool {
+        false
+    }
+
     /// Consume a client forced-poll request. Always `false` for the
     /// non-end-device roles, which never schedule a keepalive poll.
     #[doc(hidden)]
@@ -623,6 +630,11 @@ impl DeviceRole for EndDevice {
         >,
     > {
         device.run_sleepy_poll_with_security_store::<S, DEFER_RESET>(now_ms, clusters, store)
+    }
+
+    #[inline]
+    fn ed_awaits_timeout_answer<M: MacDriver>(device: &ZigbeeDevice<M, Self>) -> bool {
+        device.awaits_timeout_answer()
     }
 
     #[inline]

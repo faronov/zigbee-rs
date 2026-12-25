@@ -139,10 +139,12 @@ pub struct Nib {
     /// rejoin and walked down towards [`ED_TIMEOUT_ENUM_DEFAULT`] — never
     /// below — when the parent answers `INCORRECT_VALUE`.
     pub requested_end_device_timeout: u8,
-    /// Wrapping count of accepted End Device Timeout Responses.
+    /// Wrapping count of End Device Timeout Responses that settled a request:
+    /// acceptances, and refusals of the default, which leave nothing lower to
+    /// ask for.
     ///
     /// Not a spec attribute: it exists so the layer above can tell "the parent
-    /// accepted the request again" from "no response arrived" by comparing the
+    /// answered the request again" from "no response arrived" by comparing the
     /// negotiation fields around `process_incoming_nwk_frame`. A recurring
     /// keepalive to an already-negotiated parent changes nothing else, so
     /// without this the response wait could never be cancelled and every
@@ -379,8 +381,12 @@ impl Nib {
         self.parent_information = parent_information & PARENT_INFO_MASK;
         self.parent_information_valid = true;
         self.end_device_timeout = self.requested_end_device_timeout;
-        // Observable even when nothing else moved, which is the normal case
-        // for a recurring keepalive to an already-negotiated parent.
+        self.settle_end_device_timeout();
+    }
+
+    /// Make an answer observable even when nothing else moved, which is the
+    /// normal case for a recurring keepalive to an already-negotiated parent.
+    pub(crate) fn settle_end_device_timeout(&mut self) {
         self.end_device_timeout_accepts = self.end_device_timeout_accepts.wrapping_add(1);
     }
 

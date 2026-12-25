@@ -334,6 +334,37 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         R: crate::role::EndDeviceRole,
     {
         self.ed_timeout_mut().advance(elapsed_secs);
+        // The parent keeps the answer for about 8 s only, less than a slow
+        // poll period, and may not have had it ready at the first poll.
+        if elapsed_secs > 0 && self.awaits_timeout_answer() {
+            self.force_end_device_poll();
+        }
+    }
+
+    /// Whether a parent that has answered before owes an answer now. One that
+    /// never did may not know the command: a device must not stay awake for it
+    /// at every keepalive.
+    pub(crate) fn awaits_timeout_answer(&self) -> bool
+    where
+        R: crate::role::EndDeviceRole,
+    {
+        let state = self.ed_timeout();
+        (state.response_remaining_secs.is_some() || state.unanswered_rejoin_at.is_some())
+            && self.bdb.zdo().nwk().nib().parent_information_valid
+    }
+
+    /// The parent answered an End Device Timeout Request, if only to refuse:
+    /// it knows this device, so a rejoin for want of an answer is off.
+    pub(crate) fn note_timeout_answer(&mut self)
+    where
+        R: crate::role::EndDeviceRole,
+    {
+        if let Some(deadline) = self.ed_timeout_mut().unanswered_rejoin_at.take()
+            && self.secure_rejoin_retry_at == Some(SecureRejoinRetry::At(deadline))
+        {
+            log::info!("[Runtime] Parent answered after all — secure rejoin cancelled");
+            self.secure_rejoin_retry_at = None;
+        }
     }
 
     /// Run the due End Device Timeout work for this tick.
@@ -385,15 +416,21 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 // R22 §3.6.10.3: a parent that wants these requests as the
                 // keepalive answered before and does not now, so it no longer
                 // knows this device (parent link failure). It may still
-                // acknowledge every poll; that does not cancel this rejoin.
+                // acknowledge every poll; that does not cancel this rejoin. A
+                // late answer does, so the NWK layer keeps waiting for one.
                 log::warn!("[Runtime] Parent stopped answering the keepalive — secure rejoin");
-                self.bdb
-                    .zdo_mut()
-                    .nwk_mut()
-                    .cancel_ed_timeout_response_wait();
                 self.reset_end_device_keepalive();
-                if !self.secure_rejoin_pending() {
+                // A retry armed by failed polls becomes this one; one that
+                // something else armed stays as it is.
+                let by_polls = self.ed_timeout_mut().keepalive_rejoin_at.take().is_some();
+                let pending = self.secure_rejoin_pending();
+                if !pending {
                     self.schedule_secure_rejoin_retry();
+                }
+                if (by_polls || !pending)
+                    && let Some(SecureRejoinRetry::At(deadline)) = self.secure_rejoin_retry_at
+                {
+                    self.ed_timeout_mut().unanswered_rejoin_at = Some(deadline);
                 }
                 return;
             }
@@ -456,9 +493,10 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         if after.requested_end_device_timeout < before.requested_end_device_timeout {
             // Refused: retry immediately with the lowered enumeration. The NWK
             // layer floors the walk at the default, so this can never retry
-            // below it. A refusal that could not lower the enumeration any
-            // further leaves the bounded retransmission budget to run out.
+            // below it. A refusal of the default itself settles the
+            // negotiation (`end_device_timeout_accepts`).
             self.ed_timeout_mut().response_remaining_secs = None;
+            self.note_timeout_answer();
             self.send_ed_timeout_request_tracked().await;
             return;
         }
@@ -468,6 +506,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             // a recurring keepalive that re-confirmed an unchanged timeout.
             self.ed_timeout_mut().response_remaining_secs = None;
             self.ed_timeout_mut().retries_left = Self::ED_TIMEOUT_MAX_RETRIES;
+            self.note_timeout_answer();
             self.reset_end_device_keepalive();
             self.record_end_device_keepalive_success();
         }

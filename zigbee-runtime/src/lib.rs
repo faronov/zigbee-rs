@@ -494,6 +494,10 @@ pub struct EndDeviceTimeoutState {
     /// failures. A parent that acknowledges a poll before it is due
     /// disproves the evidence and cancels exactly that retry.
     pub(crate) keepalive_rejoin_at: Option<u32>,
+    /// Deadline of the secure-rejoin retry armed because the parent left the
+    /// End Device Timeout Request unanswered. Only an answer cancels it, not
+    /// an acknowledged poll.
+    pub(crate) unanswered_rejoin_at: Option<u32>,
 }
 
 impl EndDeviceTimeoutState {
@@ -507,6 +511,7 @@ impl EndDeviceTimeoutState {
             start_deferred: false,
             deferred_secs: 0,
             keepalive_rejoin_at: None,
+            unanswered_rejoin_at: None,
         }
     }
 
