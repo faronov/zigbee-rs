@@ -283,7 +283,7 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
     match id {
         ids::BKP_EXPORT_BEGIN => {
             let request = decode!(BkpExportBegin);
-            if port.state() != NetworkState::Up {
+            if port.state() != NetworkState::Up || port.devices_unknown() {
                 status(queues, Status::InvalidState);
                 return false;
             }
@@ -327,6 +327,10 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
                 status(queues, Status::NotFound);
                 return false;
             };
+            if port.devices_unknown() {
+                status(queues, Status::InvalidState);
+                return false;
+            }
             let limit = usize::from(request.max_bytes).clamp(32, MAX_EXPORT_CHUNK);
             let mut payload = [0u8; 2 + MAX_EXPORT_CHUNK];
             payload[0] = Status::Success.to_u8();
@@ -617,6 +621,7 @@ fn stage(restore: &mut Restore, record: &Record<'_>, facts: &StageFacts) -> Resu
                         attrs: link.attrs,
                         nwk,
                         child,
+                        rx_floor: link.rx_floor,
                     };
                     // A key takes the place of a keyless registration (that
                     // device is registered when it is heard).
@@ -650,6 +655,7 @@ fn stage(restore: &mut Restore, record: &Record<'_>, facts: &StageFacts) -> Resu
                         attrs: 2,
                         nwk,
                         child,
+                        rx_floor: 0,
                     });
                 }
             }
@@ -790,7 +796,10 @@ async fn commit<C: CoordinatorPort, P: NcpPlatform>(
         // exchanges with the Trust Center need the root.
         log::warn!("restore: hashed TCLK root not kept: {error:?}");
     }
-    let (on_ncp, host_backed) = restore_keys(port, &mut restore.keys, restore.host_backed);
+    // The network runs by now: without its devices' keys that is no restore
+    // the host may take for done. It restores again.
+    let (on_ncp, host_backed) =
+        restore_keys(port, &mut restore.keys, restore.host_backed).map_err(op_status)?;
     restore_groups(port, &restore.groups);
     let counters = port.frame_counters();
     Ok(BkpRestoreCommitRsp {
@@ -808,8 +817,8 @@ async fn commit<C: CoordinatorPort, P: NcpPlatform>(
 fn restore_keys<C: CoordinatorPort>(
     port: &mut C,
     keys: &mut [RestoredKey],
-    mut host_backed: u16,
-) -> (u16, u16) {
+    host_backed: u16,
+) -> Result<(u16, u16), OpError> {
     for key in keys.iter_mut() {
         // A device listed without a key: the EmberZNet Trust Center gave it
         // the key derived from the root (spec 7.5); without a root it is
@@ -821,25 +830,25 @@ fn restore_keys<C: CoordinatorPort>(
         }
     }
     let keys = &*keys;
-    let keyed = |index: usize| keys[index].origin != RESTORED_KEY_UNKNOWN;
     let (mut on_ncp, mut refused) = (0u16, 0u16);
-    // Each key keeps its origin and verification state: a factory-reset
-    // device re-pairing after the restore gets the global key, and a known
-    // device can secure-rejoin.
-    let stored = port.restore_link_keys(keys, &mut |index, taken| match taken {
-        Ok(()) => on_ncp += u16::from(keyed(index)),
-        Err(error) => {
-            log::warn!("restore: device not registered: {error:?}");
-            refused += u16::from(keyed(index));
-        }
-    });
-    if let Err(error) = stored {
-        log::warn!("restore: link keys not stored: {error:?}");
-        on_ncp = 0;
-        refused = (0..keys.len()).filter(|&index| keyed(index)).count() as u16;
-    }
-    host_backed = host_backed.saturating_add(refused);
-    (on_ncp, host_backed)
+    // Each key keeps its origin, verification state and incoming floor: a
+    // factory-reset device re-pairing after the restore gets the global key,
+    // and a known device can secure-rejoin.
+    port.restore_link_keys(
+        keys.len(),
+        &|index| keys.get(index).copied(),
+        &mut |index, taken| {
+            let keyed = u16::from(keys[index].origin != RESTORED_KEY_UNKNOWN);
+            match taken {
+                Ok(()) => on_ncp += keyed,
+                Err(error) => {
+                    log::warn!("restore: device not registered: {error:?}");
+                    refused += keyed;
+                }
+            }
+        },
+    )?;
+    Ok((on_ncp, host_backed.saturating_add(refused)))
 }
 
 /// Install the staged APS groups on the running network's (empty) group
@@ -868,6 +877,8 @@ fn op_status(error: OpError) -> Status {
         OpError::Unsupported => Status::UnsupportedCommand,
         OpError::InvalidParameter => Status::InvalidParameter,
         OpError::NoSpace => Status::NoSpace,
+        OpError::Conflict => Status::Conflict,
+        OpError::AlreadyExists => Status::AlreadyExists,
         OpError::Zigbee(_) => Status::Failure,
     }
 }

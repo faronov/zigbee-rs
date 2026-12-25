@@ -293,6 +293,10 @@ pub enum OpError {
     InvalidParameter,
     /// A table is full (`NO_SPACE`).
     NoSpace,
+    /// The entry is known with other contents, which stay (`CONFLICT`).
+    Conflict,
+    /// The entry was given twice (`ALREADY_EXISTS`).
+    AlreadyExists,
     /// Zigbee-level failure with its raw status.
     Zigbee(u8),
 }
@@ -581,21 +585,29 @@ pub trait CoordinatorPort {
     fn install_codes_only(&self) -> bool {
         false
     }
-    /// [`Self::restore_link_key`] of several devices (at most 64) with one
-    /// journal store where the port has it; `taken` is told what became of
-    /// each. An error is the store's: none of the others was taken.
+    /// The network is up, but the Trust Center lost its table (a journal
+    /// that can be neither written nor read) and reads it again at the next
+    /// step: what [`Self::device`] says until then is not to be told.
+    fn devices_unknown(&self) -> bool {
+        false
+    }
+    /// Fill in `count` devices (at most 64) the Trust Center does not have,
+    /// with their link keys and one journal store (`BKP_RESTORE_COMMIT`,
+    /// `TBL_PUSH`). A known device keeps what it has: with another key it is
+    /// refused ([`OpError::Conflict`]). `key` gives each by its place, more
+    /// than once; `taken` is told what became of each. An error is the
+    /// store's: none of the others was taken.
     fn restore_link_keys(
         &mut self,
-        keys: &[RestoredKey],
+        count: usize,
+        key: &dyn Fn(usize) -> Option<RestoredKey>,
         taken: &mut dyn FnMut(usize, Result<(), OpError>),
     ) -> Result<(), OpError> {
-        for (index, key) in keys.iter().enumerate() {
-            taken(index, self.restore_link_key(key));
-        }
-        Ok(())
+        let _ = (count, key, taken);
+        Err(OpError::Unsupported)
     }
-    /// Install a device link key from a backup with its origin,
-    /// verification state and address (`BKP_RESTORE_COMMIT`, `TBL_PUSH`).
+    /// Set a device's link key, in place of the one it has
+    /// (`SEC_ADD_LINK_KEY`).
     fn restore_link_key(&mut self, key: &RestoredKey) -> Result<(), OpError> {
         let _ = key;
         Err(OpError::Unsupported)
@@ -741,6 +753,9 @@ pub struct RestoredKey {
     pub nwk: Option<u16>,
     /// A child of the NCP (its parent is the NCP).
     pub child: bool,
+    /// `LinkBlock::rx_floor`: the highest APS frame counter received under
+    /// this key; 0 when none was.
+    pub rx_floor: u32,
 }
 
 /// A child of the NCP carried by a backup (`DEVICE` record with a child

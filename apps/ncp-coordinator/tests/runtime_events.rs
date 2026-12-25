@@ -3839,7 +3839,9 @@ fn stack_settings_on_the_system_endpoint_are_host_activity() {
 
 /// `TBL_PUSH` with `LINK_KEY_BATCH`: a key the Trust Center of the backup
 /// negotiated stays one (its device pairs again with the global key, #158),
-/// any other is the host's; a malformed one and a full table are told apart.
+/// any other is the host's; its incoming floor goes with it. A device the
+/// NCP knows with another key keeps it; that, an address given twice, a
+/// malformed key and a full table are told apart.
 #[test]
 fn pushed_link_keys_keep_what_they_were() {
     use zigbee_bdb::trust_center::{
@@ -3866,7 +3868,7 @@ fn pushed_link_keys_keep_what_they_were() {
                 attrs,
                 origin,
                 tx_counter: 0,
-                rx_floor: 0,
+                rx_floor: 50_000,
             }),
         })
     };
@@ -3901,8 +3903,9 @@ fn pushed_link_keys_keep_what_they_were() {
         let device = port.app().tc_table().device(&ieee)?;
         Some((device.key_origin, device.key_attributes))
     }
+    let expected_0 = Some((Origin::GeneratedUnique, Attributes::Verified));
     let expected = [
-        Some((Origin::GeneratedUnique, Attributes::Verified)),
+        expected_0,
         Some((Origin::EzspHashed, Attributes::Verified)),
         Some((Origin::InstallCode, Attributes::Unverified)),
         Some((Origin::ApplicationProvisioned, Attributes::Provisional)),
@@ -3913,16 +3916,37 @@ fn pushed_link_keys_keep_what_they_were() {
     for (i, expected) in expected.into_iter().enumerate() {
         assert_eq!(known(&port, ieee(i)), expected, "device {i}");
     }
+    assert_eq!(port.device(0).unwrap().link.unwrap().rx_floor, 50_000);
+    let results = push(
+        &mut port,
+        &[
+            record(0, own, 1, 0),
+            record(1, [0x43; 16], 2, 2),
+            record(6, own, 2, 2),
+            record(6, own, 2, 2),
+        ],
+    );
+    assert_eq!(
+        results,
+        [
+            Status::Success,
+            Status::Conflict,
+            Status::Success,
+            Status::AlreadyExists
+        ]
+    );
+    assert_eq!(known(&port, ieee(0)), expected_0);
+    assert_eq!(port.device(1).unwrap().link.unwrap().key, own);
     let mut next = 7;
     while next + 8 <= MAX_TRUST_CENTER_DEVICES {
         let records: Vec<_> = (next..next + 8).map(|i| record(i, own, 2, 2)).collect();
         assert_eq!(push(&mut port, &records), [Status::Success; 8]);
         next += 8;
     }
-    // Two places are left: the third device of the request has none.
-    let records: Vec<_> = (next..next + 3).map(|i| record(i, own, 2, 2)).collect();
+    // One place is left: the second device of the request has none.
+    let records = [record(next, own, 2, 2), record(next + 1, own, 2, 2)];
     assert_eq!(
         push(&mut port, &records),
-        [Status::Success, Status::Success, Status::NoSpace]
+        [Status::Success, Status::NoSpace]
     );
 }

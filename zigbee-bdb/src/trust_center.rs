@@ -283,6 +283,10 @@ pub enum TrustCenterError {
     /// [`MAX_NETWORK_KEY_DELIVERIES`] network keys already await delivery:
     /// the admission is refused for now (the device retries).
     NetworkKeyDeliveriesBusy,
+    /// The device is known with another link key, which stays.
+    DeviceKeyDiffers,
+    /// The device was given twice in one request.
+    DuplicateDevice,
 }
 
 /// A network key sent to a device and not yet used by it

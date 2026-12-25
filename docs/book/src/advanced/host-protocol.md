@@ -2686,12 +2686,22 @@ capability bit 24).
 | `0x0580` | `EVT_TBL_EPOCH_CHANGED` | NCP → host | `u32 new_epoch, u8 reason (1 factory reset, 2 restore, 3 NV re-initialized)` | event |
 | `0x0581` | `EVT_TBL_PAGING` | NCP → host | `u8 active, u16 cached, u16 capacity` | event (paging started or stopped) |
 
-**`TBL_PUSH` of link keys.** A DEVICE record with a link block puts the key
-into the Trust Center's table, replacing the one it has for that device: a
-key given before the device joins (`origin` 3), or one of a backup that a
-restore did not stage (9.4: a host restores more than 64 keys this way). Up
-to 16 records a request. With capability bit 28 `LINK_KEY_BATCH`:
+**`TBL_PUSH` of link keys.** A DEVICE record with a link block adds the
+device to the Trust Center's table: with a key given before it joins
+(`origin` 3), or one of a backup that a restore did not stage (9.4: a host
+restores more than 64 keys this way). Up to 16 records a request. With
+capability bit 28 `LINK_KEY_BATCH`:
 
+- It only fills in what the table does not have. A known device stays as it
+  is, counters included. With the same key the answer is `SUCCESS` and
+  nothing is written, so a request can be repeated. With another key it is
+  `CONFLICT`: the device got a new key since the backup. A device known
+  without its key (it rejoined before the key came) gets the key.
+  `SEC_ADD_LINK_KEY` replaces a key.
+- `rx_floor` is kept: no APS frame at or below it is accepted. 0 means that
+  none was received under the key.
+- A child of the NCP is known at its address from then on, as after a
+  restore.
 - `origin` 1 (install code), 2 (Trust Center generated) and 4 (EZSP-hashed)
   are kept with their `attrs`, as by a restore. Any other key is the host's,
   provisional; the default global key stays the default global key.
@@ -2699,17 +2709,23 @@ to 16 records a request. With capability bit 28 `LINK_KEY_BATCH`:
   up to 0.5 s on an ESP32-H2 with a full table, and the radio misses frames
   meanwhile: send several keys a request (8 fit any link profile) and leave
   about a second between two.
-- The status of each record is `NO_SPACE` (the table is full),
-  `INVALID_PARAMETER` (malformed) or `STORAGE_ERROR` (none was stored).
+- The other refusals are `NO_SPACE` (the table is full), `ALREADY_EXISTS`
+  (the same address earlier in the request), `INVALID_STATE` (the device is
+  being removed) and `INVALID_PARAMETER` (malformed). They concern their
+  record only. `STORAGE_ERROR` is told for each record that was to be
+  written; repeat it.
 
-Without the bit (NCP up to 0.1.13) every pushed key is the host's, each
-costs a journal write of its own, and every failure is `NO_SPACE`.
+Without the bit (NCP up to 0.1.13) a pushed key replaces the one the table
+has and is the host's, each key costs a journal write of its own, and every
+failure is `NO_SPACE`.
 
 **`TBL_READ` paging.** `cursor` is an entry index and `next_cursor` the
 first entry not sent (`FFFF` at the end); `max` is clamped to 1..8. A
 standalone NCP (8.1) reports `rev` 0 and no dirty bit; DEVICE entries of
 children are pinned, APS_GROUP entries never are. A page needs the network
-up (`INVALID_STATE` otherwise), like the export. Entries added or removed
+up (`INVALID_STATE` otherwise), like the export. After a journal failure
+that also kept the NCP from reading its table back, every command of this
+group and the export answer `INVALID_STATE` until it has. Entries added or removed
 between pages can shift the others by one, so a host that needs a
 consistent view (for example after its own `NWK_GROUP_MEMBERSHIP` calls)
 reads again from cursor 0. `TBL_STATS` of table `0x0D` reports `capacity`
@@ -3121,11 +3137,17 @@ appending fields.
 | `0x0613` | `BKP_RESTORE_COMMIT` | `u16 txn` | `u32 nwk_fc_start, u32 aps_fc_start, u16 link_keys_on_ncp, u16 link_keys_host_backed, u16 children` |
 | `0x0614` | `BKP_RESTORE_ABORT` | `u16 txn` | — |
 
-Notes: 1 `HOST_BACKED` (key not on the NCP: the host holds it, and writes it
-with `TBL_PUSH` after the commit where the NCP pages no tables, 8.5),
+Notes: 1 `HOST_BACKED` (key not staged, more than 64: the host holds it, and
+writes it with `TBL_PUSH` after the commit where the NCP pages no tables,
+8.5),
 2 `CHILD_DEMOTED` (child table full; kept as a non-child), 3 `IGNORED`
 (unknown record, or a record this NCP cannot hold, rule 8),
 4 `FLOOR_RAISED`.
+
+`COMMIT` answers `STORAGE_ERROR` when the staged link keys could not be
+stored. The network may already run then, without its devices' keys: the host
+restores again. An NCP up to 0.1.13 answers `SUCCESS` and counts those keys in
+`link_keys_host_backed` without a note.
 
 Rules:
 

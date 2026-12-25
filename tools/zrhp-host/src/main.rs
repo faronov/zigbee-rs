@@ -32,7 +32,8 @@
 //! --tables         TBL_STATS / TBL_READ / TBL_SYNC of the DEVICE table
 //! --push N[,BATCH[,FIRST[,PAUSE_MS]]] [--push-read 0xNWK]
 //!                  TBL_PUSH of N made-up devices with a link key (BATCH
-//!                  per request, default 1), timed; with --push-read a ZCL
+//!                  per request, default 1, at most 15), timed; with
+//!                  --push-read a ZCL
 //!                  read of that device's endpoint 1 runs all the time, to
 //!                  see what the NCP still does during its journal writes
 //! --unpush N[,FIRST]

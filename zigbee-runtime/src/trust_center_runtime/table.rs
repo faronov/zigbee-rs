@@ -54,11 +54,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             known_type,
         )?;
         if let Err(error) = self.commit() {
-            // `commit` reloaded the durable state; realign the policy table
-            // (a closed runtime rebuilds it on re-initialization).
-            if self.live {
-                self.restore_policy_device_from_state(address)?;
-            }
+            self.realign_after_failed_commit(device, address);
             return Err(error);
         }
         if network_key_pending {
@@ -266,6 +262,40 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             self.install_live_key(device, *address)?;
         }
         Ok(())
+    }
+
+    /// After a failed [`Self::commit`], which reloaded what the journal
+    /// has: the policy table and the live APS key follow it for `address`.
+    /// The journal may have the new entry (it was written, only its check
+    /// failed) or the old one. Where they cannot follow, the runtime closes;
+    /// a closed one rebuilds everything on re-initialization.
+    pub(super) fn realign_after_failed_commit<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        address: &IeeeAddress,
+    ) {
+        if !self.live {
+            return;
+        }
+        let known =
+            live_ref(&self.state, self.live).is_some_and(|state| state.device(address).is_some());
+        let aligned = self
+            .restore_policy_device_from_state(address)
+            .and_then(|()| {
+                if known {
+                    self.install_live_key(device, *address)
+                } else {
+                    device
+                        .aps_mut()
+                        .security_mut()
+                        .remove_key(address, ApsKeyType::TrustCenterLinkKey);
+                    Ok(())
+                }
+            });
+        if let Err(error) = aligned {
+            log::error!("[TC] Device not realigned with the journal: {error:?}");
+            self.live = false;
+        }
     }
 
     pub(super) fn restore_policy_device_from_state(

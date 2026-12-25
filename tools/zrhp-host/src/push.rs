@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use zigbee_zrhp::codec::List;
-use zigbee_zrhp::msg::data::EvtApsDataConfirm;
+use zigbee_zrhp::msg::data::{EvtApsDataConfirm, EvtApsDataIndication};
 use zigbee_zrhp::msg::diag::{DiagGetCounters, DiagGetCountersRsp};
 use zigbee_zrhp::msg::log::EvtLogRecord;
 use zigbee_zrhp::msg::tables::{TableKey, TblInvalidate, TblPush, TblPushRsp};
@@ -72,61 +72,128 @@ fn stack<S: ByteStream>(host: &mut Host<S>) -> Result<(u32, u32), String> {
 struct Reader {
     nwk: u16,
     seq: u8,
-    open: Option<(u16, Instant)>,
+    open: Option<Read>,
     next: Instant,
-    ok: usize,
-    failed: usize,
+    /// Answered by the device's Read Attributes response.
+    answered: usize,
+    /// Not taken by the NCP.
+    refused: usize,
+    /// Without the device's APS ACK.
+    undelivered: usize,
+    /// Without an answer after [`Self::TIMEOUT`], acknowledged or not.
+    unanswered: usize,
     slowest: Duration,
+}
+
+struct Read {
+    tid: u16,
+    sent: Instant,
 }
 
 impl Reader {
     const PAUSE: Duration = Duration::from_millis(100);
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn new(nwk: u16) -> Self {
+        Self {
+            nwk,
+            seq: 0,
+            open: None,
+            next: Instant::now(),
+            answered: 0,
+            refused: 0,
+            undelivered: 0,
+            unanswered: 0,
+            slowest: Duration::ZERO,
+        }
+    }
+
+    fn done(&mut self) -> Duration {
+        self.next = Instant::now() + Self::PAUSE;
+        self.open
+            .take()
+            .map_or(Duration::ZERO, |read| read.sent.elapsed())
+    }
 
     fn service<S: ByteStream>(&mut self, host: &mut Host<S>, started: Instant) {
-        while let Some(at) = host.inbox.iter().position(|m| m.kind == Kind::Event) {
-            let event = host.inbox.remove(at);
-            if event.msg_id == ids::EVT_LOG_RECORD
-                && let Ok(log) = event.raw().decode::<EvtLogRecord>()
-            {
-                println!(
-                    "  NCP [{} ms] {}",
-                    log.time_ms,
-                    log.text.as_str().unwrap_or("")
-                );
-            }
-            if event.msg_id != ids::EVT_APS_DATA_CONFIRM {
+        let at_ms = started.elapsed().as_millis();
+        while let Some(at) = host.inbox.iter().position(|m| {
+            m.kind == Kind::Event || (m.kind == Kind::Response && m.msg_id == ids::APS_DATA_REQUEST)
+        }) {
+            let message = host.inbox.remove(at);
+            let mine = |tid: u16| self.open.as_ref().is_some_and(|read| read.tid == tid);
+            if message.kind == Kind::Response {
+                if mine(message.tid) && !message.status().is_success() {
+                    self.refused += 1;
+                    println!("  {at_ms:>7} ms: read refused: {:?}", message.status());
+                    self.done();
+                }
                 continue;
             }
-            let Ok(confirm) = event.raw().decode::<EvtApsDataConfirm>() else {
-                continue;
-            };
-            let Some((_, sent)) = self.open.filter(|(tid, _)| *tid == confirm.req_tid) else {
-                continue;
-            };
-            self.open = None;
-            self.next = Instant::now() + Self::PAUSE;
-            self.slowest = self.slowest.max(sent.elapsed());
-            if confirm.status == 0 {
-                self.ok += 1;
-            } else {
-                self.failed += 1;
-                println!(
-                    "  {:>7} ms: read failed, status {} zb 0x{:02X} after {} ms",
-                    started.elapsed().as_millis(),
-                    confirm.status,
-                    confirm.zb_status,
-                    confirm.elapsed_ms
-                );
+            match message.msg_id {
+                ids::EVT_LOG_RECORD => {
+                    if let Ok(log) = message.raw().decode::<EvtLogRecord>() {
+                        println!(
+                            "  NCP [{} ms] {}",
+                            log.time_ms,
+                            log.text.as_str().unwrap_or("")
+                        );
+                    }
+                }
+                ids::EVT_APS_DATA_CONFIRM => {
+                    let Ok(confirm) = message.raw().decode::<EvtApsDataConfirm>() else {
+                        continue;
+                    };
+                    if mine(confirm.req_tid) && confirm.status != 0 {
+                        self.undelivered += 1;
+                        println!(
+                            "  {at_ms:>7} ms: read not delivered, status {} zb 0x{:02X} after {} ms",
+                            confirm.status, confirm.zb_status, confirm.elapsed_ms
+                        );
+                        self.done();
+                    }
+                }
+                ids::EVT_APS_DATA_INDICATION => {
+                    // Read Attributes response of this read.
+                    let answer = message
+                        .raw()
+                        .decode::<EvtApsDataIndication>()
+                        .is_ok_and(|i| {
+                            (i.src_nwk, i.cluster) == (self.nwk, 0x0000)
+                                && matches!(i.asdu.0, [_, seq, 0x01, ..] if *seq == self.seq)
+                        });
+                    if answer && self.open.is_some() {
+                        self.answered += 1;
+                        let took = self.done();
+                        self.slowest = self.slowest.max(took);
+                    }
+                }
+                _ => {}
             }
+        }
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|read| read.sent.elapsed() > Self::TIMEOUT)
+        {
+            self.unanswered += 1;
+            println!("  {at_ms:>7} ms: read not answered");
+            self.done();
         }
         if self.open.is_none() && Instant::now() >= self.next {
             self.seq = self.seq.wrapping_add(1);
             let zcl = [0x00, self.seq, 0x00, 0x05, 0x00];
             let tid = data_request(host, self.nwk, 1, 1, 0x0104, 0x0000, &zcl);
-            self.open = Some((tid, Instant::now()));
+            self.open = Some(Read {
+                tid,
+                sent: Instant::now(),
+            });
         }
     }
 }
+
+/// Most made-up records of one request: 41 bytes each, 633 in a message.
+const MAX_BATCH: usize = 15;
 
 /// `--push N[,BATCH[,FIRST[,PAUSE_MS]]]`.
 pub fn push<S: ByteStream>(
@@ -136,20 +203,17 @@ pub fn push<S: ByteStream>(
 ) -> Result<(), String> {
     let spec = numbers(spec)?;
     let count = spec[0];
-    let batch = spec.get(1).copied().unwrap_or(1).clamp(1, 16);
+    let batch = spec.get(1).copied().unwrap_or(1);
+    if count == 0 || !(1..=MAX_BATCH).contains(&batch) {
+        return Err(format!(
+            "--push: at least one device, 1 to {MAX_BATCH} a request"
+        ));
+    }
     let first = spec.get(2).copied().unwrap_or(0);
     let pause = Duration::from_millis(spec.get(3).copied().unwrap_or(0) as u64);
     println!("stack before (high water, size): {:?}", stack(host)?);
     let started = Instant::now();
-    let mut reader = reader.map(|nwk| Reader {
-        nwk,
-        seq: 0,
-        open: None,
-        next: started,
-        ok: 0,
-        failed: 0,
-        slowest: Duration::ZERO,
-    });
+    let mut reader = reader.map(Reader::new);
     let (mut accepted, mut times) = (0, Vec::new());
     let all: Vec<usize> = (first..first + count).collect();
     for chunk in all.chunks(batch) {
@@ -210,10 +274,12 @@ pub fn push<S: ByteStream>(
     );
     if let Some(reader) = reader {
         println!(
-            "reads meanwhile: {} answered, {} failed, slowest {} ms",
-            reader.ok,
-            reader.failed,
-            reader.slowest.as_millis()
+            "reads meanwhile: {} answered (slowest {} ms), {} refused, {} not delivered, {} not answered",
+            reader.answered,
+            reader.slowest.as_millis(),
+            reader.refused,
+            reader.undelivered,
+            reader.unanswered
         );
     }
     println!("stack after (high water, size): {:?}", stack(host)?);

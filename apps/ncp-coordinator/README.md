@@ -324,8 +324,8 @@ drop-counting stores (no leak, no double drop).
   (Trust Center records and children) and of the APS group table (`0x0D`,
   read-only, capability `APS_GROUP_TABLE`), `TBL_PUSH` (unique TCLK
   provisioning, and the keys a restore did not stage; the keys of a request
-  cost one journal store, and a negotiated key stays one: capability
-  `LINK_KEY_BATCH`), `TBL_INVALIDATE` (device deletion), `TBL_SYNC`;
+  cost one journal store, a negotiated key stays one, and a known device
+  keeps its key: capability `LINK_KEY_BATCH`), `TBL_INVALIDATE` (device deletion), `TBL_SYNC`;
   `EVT_TBL_EPOCH_CHANGED` after a wipe (reason 1) and a restore (reason 2).
 * `NWK_REMOVE_DEVICE` of a current child (flags bit0 and bit1 clear): the
   durable parent-side removal of the child journal asks it to leave (NWK

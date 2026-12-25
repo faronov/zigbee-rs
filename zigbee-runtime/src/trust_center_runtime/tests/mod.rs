@@ -49,6 +49,8 @@ impl TrustCenterDeviceStore for CountingStore {
 struct FailingStore {
     inner: RamTrustCenterDeviceStore,
     fail_next_store: bool,
+    /// The next store is written and then reported as failed.
+    fail_next_check: bool,
     fail_loads: bool,
 }
 
@@ -70,7 +72,11 @@ impl TrustCenterDeviceStore for FailingStore {
             self.fail_next_store = false;
             return Err(TrustCenterStoreError::Hardware);
         }
-        self.inner.store(state)
+        self.inner.store(state)?;
+        if core::mem::take(&mut self.fail_next_check) {
+            return Err(TrustCenterStoreError::Hardware);
+        }
+        Ok(())
     }
 
     fn clear(&mut self) -> Result<(), TrustCenterStoreError> {

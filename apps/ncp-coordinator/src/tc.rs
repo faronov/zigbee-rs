@@ -111,8 +111,13 @@ pub trait TcApp {
     /// The highest global outgoing APS counter any key may have used
     /// (live, or read from the journal while the stack is stopped).
     fn aps_counter_bound(&mut self) -> Result<u32, OpError>;
-    /// Restore `count` keys from a backup with origin, attributes and
-    /// location, with one journal store
+    /// The Trust Center runs with the table of its journal.
+    fn tc_initialized(&self) -> bool;
+    /// Set one key, in place of the one its device has
+    /// ([`zigbee_runtime::trust_center_runtime::TrustCenterRuntime::restore_link_key`]).
+    fn restore_link_key(&mut self, key: &LinkKeyRestore) -> Result<(), OpError>;
+    /// Fill in `count` devices the Trust Center does not have, with one
+    /// journal store
     /// ([`zigbee_runtime::trust_center_runtime::TrustCenterRuntime::restore_link_keys`]).
     fn restore_link_keys(
         &mut self,
@@ -360,6 +365,24 @@ where
             .map_err(|_| OpError::Storage)
     }
 
+    fn tc_initialized(&self) -> bool {
+        self.trust_center().is_initialized()
+    }
+
+    fn restore_link_key(&mut self, key: &LinkKeyRestore) -> Result<(), OpError> {
+        let (trust_center, device) = self.trust_center_and_device_mut();
+        trust_center
+            .restore_link_key(
+                device,
+                key.address,
+                key.key,
+                key.origin,
+                key.attributes,
+                key.location,
+            )
+            .map_err(link_key_error)
+    }
+
     fn restore_link_keys(
         &mut self,
         count: usize,
@@ -439,6 +462,7 @@ fn link_key_restore(key: &RestoredKey, global: &[u8; 16], own: [u8; 8]) -> Optio
             .nwk
             .filter(|_| key.child)
             .map(|nwk| (own, ShortAddress(nwk))),
+        incoming_floor: key.rx_floor,
     })
 }
 
@@ -448,6 +472,14 @@ fn link_key_error(error: TrustCenterRuntimeError) -> OpError {
         TrustCenterRuntimeError::Policy(TrustCenterError::DeviceTableFull) => OpError::NoSpace,
         TrustCenterRuntimeError::Policy(TrustCenterError::InvalidAddress) => {
             OpError::InvalidParameter
+        }
+        TrustCenterRuntimeError::Policy(TrustCenterError::DeviceKeyDiffers) => OpError::Conflict,
+        TrustCenterRuntimeError::Policy(TrustCenterError::DuplicateDevice) => {
+            OpError::AlreadyExists
+        }
+        // Its removal is under way.
+        TrustCenterRuntimeError::Policy(TrustCenterError::RequestNotPermitted) => {
+            OpError::InvalidState
         }
         _ => OpError::Storage,
     }
@@ -2090,15 +2122,23 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         self.app.install_codes_only()
     }
 
+    fn devices_unknown(&self) -> bool {
+        self.state() == NetworkState::Up && !self.app.tc_initialized()
+    }
+
     fn restore_link_key(&mut self, key: &RestoredKey) -> Result<(), OpError> {
-        let mut result = Ok(());
-        self.restore_link_keys(core::slice::from_ref(key), &mut |_, taken| result = taken)?;
-        result
+        if !self.running {
+            return Err(OpError::InvalidState);
+        }
+        let global = *self.app.device().aps().security().default_tc_link_key();
+        let key = link_key_restore(key, &global, self.ieee).ok_or(OpError::InvalidParameter)?;
+        self.app.restore_link_key(&key)
     }
 
     fn restore_link_keys(
         &mut self,
-        keys: &[RestoredKey],
+        count: usize,
+        key: &dyn Fn(usize) -> Option<RestoredKey>,
         taken: &mut dyn FnMut(usize, Result<(), OpError>),
     ) -> Result<(), OpError> {
         if !self.running {
@@ -2106,14 +2146,14 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         }
         let global = *self.app.device().aps().security().default_tc_link_key();
         let own = self.ieee;
-        for (index, key) in keys.iter().enumerate() {
-            if link_key_restore(key, &global, own).is_none() {
+        for index in 0..count {
+            if key(index).is_some_and(|key| link_key_restore(&key, &global, own).is_none()) {
                 taken(index, Err(OpError::InvalidParameter));
             }
         }
         self.app.restore_link_keys(
-            keys.len(),
-            &|index| link_key_restore(&keys[index], &global, own),
+            count,
+            &|index| link_key_restore(&key(index)?, &global, own),
             taken,
         )
     }
@@ -2377,6 +2417,14 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
 
     fn install_codes_only(&self) -> bool {
         (**self).install_codes_only()
+    }
+
+    fn tc_initialized(&self) -> bool {
+        (**self).tc_initialized()
+    }
+
+    fn restore_link_key(&mut self, key: &LinkKeyRestore) -> Result<(), OpError> {
+        (**self).restore_link_key(key)
     }
 
     fn restore_link_keys(

@@ -444,7 +444,191 @@ fn restored(address: IeeeAddress, key: u8, origin: TrustCenterKeyOrigin) -> Link
         origin,
         attributes: TrustCenterKeyAttributes::Verified,
         location: None,
+        incoming_floor: 0,
     }
+}
+
+fn fill_in<S: TrustCenterDeviceStore>(
+    runtime: &mut TrustCenterRuntime<S>,
+    device: &mut ZigbeeDevice<MockMac>,
+    keys: &[LinkKeyRestore],
+) -> std::vec::Vec<Result<(), TrustCenterRuntimeError>> {
+    let mut taken = std::vec![None; keys.len()];
+    let stored = runtime.restore_link_keys(
+        device,
+        keys.len(),
+        |index| keys.get(index).copied(),
+        |index, result| taken[index] = Some(result),
+    );
+    taken
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|| stored.map(|()| unreachable!())))
+        .collect()
+}
+
+/// The live incoming floor of `address`, once a frame was received.
+fn live_floor(device: &ZigbeeDevice<MockMac>, address: &IeeeAddress) -> Option<u32> {
+    device
+        .aps()
+        .security()
+        .find_key(address, ApsKeyType::TrustCenterLinkKey)
+        .filter(|entry| entry.incoming_frame_counter_valid)
+        .map(|entry| entry.incoming_frame_counter)
+}
+
+/// The incoming floor of a backup holds after the restore and after a
+/// restart of the coordinator.
+#[test]
+fn a_restored_key_keeps_its_incoming_floor() {
+    let (mut device, mut security_store) = coordinator_with_security_store();
+    let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+    block_on(runtime.initialize(&mut device)).unwrap();
+    // CHILD_B rejoined before its key came: it is known without one.
+    runtime
+        .restore_link_key(
+            &mut device,
+            CHILD_B,
+            [0; 16],
+            TrustCenterKeyOrigin::Unknown,
+            TrustCenterKeyAttributes::Verified,
+            Some((TC, ShortAddress(0x1234))),
+        )
+        .unwrap();
+    let keys = [CHILD_A, CHILD_B].map(|address| LinkKeyRestore {
+        incoming_floor: 50_000,
+        ..restored(address, 0x5A, TrustCenterKeyOrigin::GeneratedUnique)
+    });
+    assert_eq!(fill_in(&mut runtime, &mut device, &keys), [Ok(()), Ok(())]);
+    let entry = runtime.table().device(&CHILD_B).unwrap();
+    assert_eq!(
+        (entry.link_key, entry.short_address),
+        ([0x5A; 16], ShortAddress(0x1234))
+    );
+
+    let store = core::mem::take(runtime.store_mut());
+    let mut rebooted = restored_coordinator(&mut security_store);
+    let mut reloaded = TrustCenterRuntime::new(store);
+    block_on(reloaded.initialize(&mut rebooted)).unwrap();
+    for device in [&mut device, &mut rebooted] {
+        for address in [CHILD_A, CHILD_B] {
+            let security = device.aps_mut().security_mut();
+            assert!(
+                !security.incoming_floor_predates_key(&address, ApsKeyType::TrustCenterLinkKey)
+            );
+            for (counter, fresh) in [(49_999, false), (50_000, false), (50_001, true)] {
+                assert_eq!(
+                    security.check_frame_counter(&address, ApsKeyType::TrustCenterLinkKey, counter),
+                    fresh
+                );
+            }
+        }
+    }
+}
+
+/// A device the table has stays as it is: its counters, its key's origin
+/// and a key replacement under way. Only another key is refused, and the
+/// same address given twice.
+#[test]
+fn a_known_device_is_not_touched_by_a_restored_key() {
+    let mut device = coordinator();
+    let mut runtime = TrustCenterRuntime::new(CountingStore::default());
+    block_on(runtime.initialize(&mut device)).unwrap();
+    runtime
+        .restore_link_key(
+            &mut device,
+            CHILD_A,
+            [0x11; 16],
+            TrustCenterKeyOrigin::InstallCode,
+            TrustCenterKeyAttributes::Verified,
+            Some((TC, ShortAddress(0x1234))),
+        )
+        .unwrap();
+    // Received since the last checkpoint.
+    device.aps_mut().security_mut().commit_frame_counter(
+        &CHILD_A,
+        ApsKeyType::TrustCenterLinkKey,
+        101,
+    );
+    runtime
+        .table
+        .install_generated_trust_center_link_key(CHILD_A, [0x77; 16], 10)
+        .unwrap();
+    let before = *runtime.table().device(&CHILD_A).unwrap();
+    let stores = runtime.store.stores;
+
+    let same = LinkKeyRestore {
+        incoming_floor: 7,
+        ..restored(CHILD_A, 0x11, TrustCenterKeyOrigin::GeneratedUnique)
+    };
+    let other = restored(CHILD_A, 0x22, TrustCenterKeyOrigin::GeneratedUnique);
+    let differs = Err(TrustCenterError::DeviceKeyDiffers.into());
+    let twice = Err(TrustCenterError::DuplicateDevice.into());
+    assert_eq!(fill_in(&mut runtime, &mut device, &[same]), [Ok(())]);
+    assert_eq!(
+        fill_in(&mut runtime, &mut device, &[other, same]),
+        [differs, twice]
+    );
+    assert_eq!(runtime.store.stores, stores);
+    assert_eq!(*runtime.table().device(&CHILD_A).unwrap(), before);
+    assert_eq!(live_floor(&device, &CHILD_A), Some(101));
+    assert_eq!(live_tc_key(&device, &CHILD_A), Some([0x11; 16]));
+    assert!(runtime.table.has_pending_link_key_for(&CHILD_A));
+
+    // Of two keys for one new device the first counts.
+    let b = [0x31, 0x32].map(|key| restored(CHILD_B, key, TrustCenterKeyOrigin::GeneratedUnique));
+    assert_eq!(fill_in(&mut runtime, &mut device, &b), [Ok(()), twice]);
+    assert_eq!(live_tc_key(&device, &CHILD_B), Some([0x31; 16]));
+    assert_eq!(runtime.store.stores, stores + 1);
+}
+
+/// A key written after the restore finds its device in the restored child
+/// table: the device is a member where it is, and may do a Trust Center
+/// rejoin.
+#[test]
+fn a_key_filled_in_for_a_live_child_has_its_location_and_type() {
+    let mut device = coordinator();
+    let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+    block_on(runtime.initialize(&mut device)).unwrap();
+    restore_child_at(&mut device, CHILD_A, ShortAddress(0x4C21));
+    let keys = [CHILD_A, CHILD_B]
+        .map(|address| restored(address, 0x5A, TrustCenterKeyOrigin::GeneratedUnique));
+    assert_eq!(fill_in(&mut runtime, &mut device, &keys), [Ok(()), Ok(())]);
+    let child = runtime.table().device(&CHILD_A).unwrap();
+    assert_eq!(
+        (child.parent_address, child.short_address),
+        (TC, ShortAddress(0x4C21))
+    );
+    assert!(child.has_completed_admission());
+    let state = runtime.live_state().unwrap();
+    assert_eq!(state.device(&CHILD_A).unwrap().is_router, Some(false));
+    assert!(
+        !runtime
+            .table()
+            .device(&CHILD_B)
+            .unwrap()
+            .has_completed_admission()
+    );
+}
+
+/// The live counters are ahead of the stored ones until the next
+/// checkpoint. Storing the device again (here: its rejoin) keeps them.
+#[test]
+fn storing_a_device_again_does_not_lower_its_live_floor() {
+    let mut device = coordinator();
+    let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+    block_on(runtime.initialize(&mut device)).unwrap();
+    runtime
+        .provision_link_key(&mut device, CHILD_A, [0x11; 16])
+        .unwrap();
+    device.aps_mut().security_mut().commit_frame_counter(
+        &CHILD_A,
+        ApsKeyType::TrustCenterLinkKey,
+        101,
+    );
+    runtime
+        .upsert_table_device(&mut device, &CHILD_A, false)
+        .unwrap();
+    assert_eq!(live_floor(&device, &CHILD_A), Some(101));
 }
 
 /// The keys of a restore or a push cost one journal store, not one each;
@@ -478,36 +662,65 @@ fn restored_keys_are_stored_together() {
     }
 }
 
-/// A store that fails leaves the table and the live state as the journal
-/// has them, for every key of the call.
+/// After a store that failed, the table, the live APS keys and the journal
+/// hold the same keys: the old ones when nothing was written, the new ones
+/// when only the check after the write failed. A repeated call then finds
+/// its keys and writes nothing.
 #[test]
-fn a_failed_store_takes_none_of_the_restored_keys() {
-    let mut device = coordinator();
-    let mut runtime = TrustCenterRuntime::new(FailingStore::default());
-    block_on(runtime.initialize(&mut device)).unwrap();
-    runtime
-        .provision_link_key(&mut device, CHILD_A, [0x11; 16])
-        .unwrap();
-    let keys = [
-        restored(CHILD_A, 0x5A, TrustCenterKeyOrigin::GeneratedUnique),
-        restored(CHILD_B, 0x5C, TrustCenterKeyOrigin::GeneratedUnique),
-    ];
-    runtime.store.fail_next_store = true;
-    let result = runtime.restore_link_keys(
-        &mut device,
-        2,
-        |index| Some(keys[index]),
-        |index, _| panic!("key {index} was not stored"),
-    );
-    assert!(result.is_err());
-    let known = runtime.table().device(&CHILD_A).unwrap();
-    assert_eq!(known.link_key, [0x11; 16]);
-    assert_eq!(
-        known.key_origin,
-        TrustCenterKeyOrigin::ApplicationProvisioned
-    );
-    assert!(runtime.table().device(&CHILD_B).is_none());
-    assert!(runtime.live_state().unwrap().device(&CHILD_B).is_none());
+fn a_failed_store_leaves_table_live_keys_and_journal_alike() {
+    for written in [false, true] {
+        let mut device = coordinator();
+        let mut runtime = TrustCenterRuntime::new(FailingStore::default());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        runtime
+            .provision_link_key(&mut device, CHILD_B, [0x11; 16])
+            .unwrap();
+        let fail = |runtime: &mut TrustCenterRuntime<FailingStore>| {
+            runtime.store.fail_next_store = !written;
+            runtime.store.fail_next_check = written;
+        };
+        let alike = |runtime: &mut TrustCenterRuntime<FailingStore>,
+                     device: &ZigbeeDevice<MockMac>,
+                     address: IeeeAddress,
+                     key: Option<[u8; 16]>| {
+            let table = runtime.table().device(&address).map(|d| d.link_key);
+            let journal = runtime.store.inner.load().unwrap().unwrap();
+            let journal = journal.device(&address).map(|d| d.device.link_key);
+            assert_eq!(table, key, "written: {written}");
+            assert_eq!(journal, key, "written: {written}");
+            assert_eq!(live_tc_key(device, &address), key, "written: {written}");
+            assert!(runtime.is_initialized());
+        };
+
+        let new = [restored(
+            CHILD_A,
+            0x5A,
+            TrustCenterKeyOrigin::GeneratedUnique,
+        )];
+        fail(&mut runtime);
+        assert!(fill_in(&mut runtime, &mut device, &new)[0].is_err());
+        alike(
+            &mut runtime,
+            &device,
+            CHILD_A,
+            written.then_some([0x5A; 16]),
+        );
+
+        // The host sets another key for a known device.
+        fail(&mut runtime);
+        assert!(
+            runtime
+                .provision_link_key(&mut device, CHILD_B, [0x22; 16])
+                .is_err()
+        );
+        let key = if written { [0x22; 16] } else { [0x11; 16] };
+        alike(&mut runtime, &device, CHILD_B, Some(key));
+
+        // Again: a key that is there needs no store.
+        runtime.store.fail_next_store = written;
+        assert_eq!(fill_in(&mut runtime, &mut device, &new), [Ok(())]);
+        alike(&mut runtime, &device, CHILD_A, Some([0x5A; 16]));
+    }
 }
 
 /// A Trust Center rejoin would need the unknown key for the network key:
