@@ -148,6 +148,13 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                     self.derive_unknown_ezsp_key(device, &indication.device_address)?;
                     self.upsert_table_device(device, &indication.device_address, false)?;
                 }
+                if indication.status
+                    == zigbee_aps::apsme::ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin
+                {
+                    // Its parent decrypted the Rejoin Request: the device
+                    // holds the network key an admission still waits for.
+                    self.complete_initial_network_key(indication.device_address)?;
+                }
             }
             other => self.execute_action(device, other).await?,
         }

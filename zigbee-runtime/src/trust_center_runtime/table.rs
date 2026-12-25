@@ -58,6 +58,10 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             }
             stored.device = table_device;
             stored.network_key_pending |= network_key_pending;
+            if network_key_pending {
+                // A new admission: the removal was the previous one's.
+                stored.removal_pending = false;
+            }
             // A new admission's device type is learned again from its
             // announcement. A member's Trust Center rejoin keeps the type its
             // membership announced: after a restart before delivery that
@@ -96,6 +100,14 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         if network_key_pending {
             self.initial_key_attempts
                 .retain(|(peer, _)| peer != address);
+            if self.pending_device_replay_tombstone == Some(*address) {
+                self.pending_device_replay_tombstone = None;
+            }
+            if self.pending_delivery.is_some_and(|pending| {
+                pending.kind == TrustCenterDeliveryKind::RemoveDevice && pending.address == *address
+            }) {
+                self.cancel_delivery();
+            }
         }
         self.install_live_key(device, *address)
     }
