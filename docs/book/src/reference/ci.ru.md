@@ -1,5 +1,5 @@
 [English](ci.md) | **Русский**
-<!-- source: ci.md sha256:1c0700879a97 -->
+<!-- source: ci.md sha256:b4dba33159b4 -->
 
 # CI: какие задачи запускает pull request
 
@@ -77,7 +77,7 @@
 | изменение | что запускается |
 |---|---|
 | `docs/**`, `*.md` (не включённые в крейт) | только `repo-checks` |
-| `docs/book/**`, `docs/flasher/**`, `tools/flasher_site.py`, `tools/book_ru.py`, `tools/prepare-pages.py`, `site.yml` | сборка сайта (`deploy-site`, артефакт предпросмотра) |
+| `docs/book/**`, `docs/flasher/**`, `tools/flasher_site.py`, `tools/book_ru.py`, `tools/prepare-pages.py`, `site.yml`, `.github/actions/build-site` | сборка сайта (`deploy-site`, артефакт предпросмотра) |
 | `tools/test_*.py`, `tools/test_*.mjs`, инструменты выпуска в `tools/ncp-release/` | `repo-checks` (и задачи, которые запускают инструмент) |
 | `.github/workflows/ci.yml` или `build-tc32.yml` | задачи, текст которых изменился; изменение вне `jobs:` (триггеры, `env`, concurrency) запускает все задачи |
 | `.github/standalone-host.toml` | записи, которые изменение добавляет или правит |

@@ -58,8 +58,8 @@ SELECTED = {"ci": "ci.yml", "tc32": "build-tc32.yml"}
 ALWAYS = {"changes", "repo-checks", "main-report"}
 # The job whose matrix is filtered per crate (.github/standalone-host.toml).
 HOST_JOB = "standalone-host"
-# Workflows a job runs through `uses:`; their text is the job's.
-CALLED = re.compile(r"uses: \./(\.github/workflows/[\w.-]+\.ya?ml)")
+# Workflows and actions a job runs through `uses:`; their text is the job's.
+CALLED = re.compile(r"uses: \./(\.github/(?:workflows/[\w.-]+\.ya?ml|actions/[\w.-]+))")
 
 # A change to these runs every job: they define the selection, or every
 # cargo command reads them (the root manifest is the workspace root of
@@ -565,9 +565,14 @@ def packages() -> dict[str, list[str]]:
 def job_inputs(text: str) -> Inputs:
     """What a job's text names: the crates it builds and the paths it reads."""
     inputs = Inputs()
-    for wf in CALLED.findall(text):
-        inputs.paths.add(wf)
-        text += "\n" + (ROOT / wf).read_text()
+    called = CALLED.findall(text)
+    for path in called:
+        if "/actions/" in path:
+            path += "/action.yml"
+        inputs.paths.add(path)
+        more = (ROOT / path).read_text()
+        called += CALLED.findall(more)
+        text += "\n" + more
     text = _expand(text)
     lines = [l for l in text.splitlines() if not re.match(r"\s*(?:key:|#)", l)]
     text = _unvar("\n".join(lines))

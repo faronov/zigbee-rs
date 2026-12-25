@@ -69,7 +69,7 @@ A file a crate owns selects the jobs building that crate, except its
 | change | runs |
 |---|---|
 | `docs/**`, `*.md` (not included by a crate) | `repo-checks` only |
-| `docs/book/**`, `docs/flasher/**`, `tools/flasher_site.py`, `tools/book_ru.py`, `tools/prepare-pages.py`, `site.yml` | the site build (`deploy-site`, a preview artifact) |
+| `docs/book/**`, `docs/flasher/**`, `tools/flasher_site.py`, `tools/book_ru.py`, `tools/prepare-pages.py`, `site.yml`, `.github/actions/build-site` | the site build (`deploy-site`, a preview artifact) |
 | `tools/test_*.py`, `tools/test_*.mjs`, the release tooling in `tools/ncp-release/` | `repo-checks` (plus the jobs that run the tool) |
 | `.github/workflows/ci.yml` or `build-tc32.yml` | the jobs whose text changed; a change outside `jobs:` (triggers, `env`, concurrency) runs every job |
 | `.github/standalone-host.toml` | the entries it adds or edits |
