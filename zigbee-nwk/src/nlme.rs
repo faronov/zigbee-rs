@@ -1330,6 +1330,11 @@ impl<M: MacDriver> NwkLayer<M> {
                     // Authoritative parent assignment — renegotiate the R22
                     // End Device Timeout with the parent that accepted us.
                     self.nib.reset_end_device_timeout_negotiation();
+                    #[cfg(feature = "router")]
+                    {
+                        self.release_stray_polls(usize::MAX);
+                        self.stray_polls.hold_off();
+                    }
                     self.nib.extended_pan_id = network.extended_pan_id;
                     self.nib.pan_id = network.pan_id;
                     self.nib.logical_channel = network.logical_channel;
@@ -1527,6 +1532,8 @@ impl<M: MacDriver> NwkLayer<M> {
     }
 
     fn finish_leave(&mut self, rejoin: bool) {
+        #[cfg(feature = "router")]
+        self.end_stray_polls();
         self.joined = false;
         self.neighbors.reset();
         self.address_map.clear();
@@ -1779,6 +1786,8 @@ impl<M: MacDriver> NwkLayer<M> {
     /// Reset the NWK layer to initial state.
     pub fn nlme_reset(&mut self, warm_start: bool) -> Result<(), NwkStatus> {
         if !warm_start {
+            #[cfg(feature = "router")]
+            self.end_stray_polls();
             self.nib = Nib::new();
             self.neighbors.reset();
             self.address_map.clear();

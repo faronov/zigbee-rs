@@ -120,6 +120,9 @@ pub struct ParentAnnceOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChildPoll {
     pub source: MacAddress,
+    /// Whom the device polls, where the MAC reports it. A parent that listens
+    /// promiscuously hears the polls to other parents too.
+    pub destination: Option<MacAddress>,
     /// The ACK to this poll carried Frame Pending = 0: the child turned its
     /// receiver off, so the poll is not answered with data (the frame stays
     /// queued, Frame Pending armed, for the next poll).
@@ -134,6 +137,7 @@ impl From<MacAddress> for ChildPoll {
     fn from(source: MacAddress) -> Self {
         Self {
             source,
+            destination: None,
             acked_without_frame_pending: false,
             ack_frame_pending: None,
         }
@@ -144,6 +148,7 @@ impl From<&zigbee_mac::MlmeDataRequestIndication> for ChildPoll {
     fn from(indication: &zigbee_mac::MlmeDataRequestIndication) -> Self {
         Self {
             source: indication.source_address,
+            destination: Some(indication.destination_address),
             acked_without_frame_pending: indication.acked_without_frame_pending,
             ack_frame_pending: indication.ack_frame_pending,
         }
@@ -912,6 +917,7 @@ impl<M: MacDriver> NwkLayer<M> {
                 .find_short_by_ieee(&ieee_addr)
                 .filter(|previous| *previous != nwk_addr)
             {
+                self.stray_polls.forget_removed(previous);
                 use neighbor::Relationship::{Child, Parent, UnauthenticatedChild};
                 let relation = self
                     .neighbors
@@ -1038,6 +1044,9 @@ impl<M: MacDriver> NwkLayer<M> {
         if self.nib.security_enabled && !self.rx_authenticated {
             return;
         }
+        // A device that joined, there or here: not one that has yet to leave.
+        #[cfg(feature = "router")]
+        self.stray_polls.forget_removed(address);
         if let conflict::AddressCheck::Conflict { outcome } =
             self.note_address_information(address, ieee)
         {
@@ -1109,7 +1118,11 @@ impl<M: MacDriver> NwkLayer<M> {
         #[cfg(feature = "router")]
         self.security.age_replay_floors(elapsed_secs);
         #[cfg(feature = "router")]
-        self.stray_polls.age(elapsed_secs);
+        if self.can_route() {
+            self.stray_polls.age(elapsed_secs);
+        } else {
+            self.stray_polls.hold_off();
+        }
 
         // Route ages are wall-clock seconds, not maintenance-call counts.
         self.routing.age_by(elapsed_secs);
@@ -1465,6 +1478,17 @@ impl<M: MacDriver> NwkLayer<M> {
         })?;
         self.evict_child(short, ieee);
         Some(short)
+    }
+
+    /// The removed child that had the address `short` never took its Leave
+    /// request. If it polls again its removal is completed, instead of asking
+    /// it back (see `stray_poll`). Volatile: after a restart of this parent it
+    /// is a lost child like any other.
+    pub fn note_undelivered_removal(&mut self, short: ShortAddress) {
+        #[cfg(feature = "router")]
+        self.stray_polls.note_removed(short);
+        #[cfg(not(feature = "router"))]
+        let _ = short;
     }
 
     /// Remove one current child after its indirect Leave transaction was
@@ -2005,7 +2029,7 @@ impl<M: MacDriver> NwkLayer<M> {
             self.evict_child(short, &ieee);
         }
         #[cfg(feature = "router")]
-        self.release_stray_polls();
+        self.end_stray_polls();
     }
 
     /// Collect the IEEE addresses of every authenticated **end-device** child
@@ -2329,14 +2353,10 @@ impl<M: MacDriver> NwkLayer<M> {
         let address = MacAddress::Short(self.nib.pan_id, child);
         let armed = self.mac.set_indirect_data_pending(address, true);
         #[cfg(feature = "router")]
-        let armed = if armed.is_err()
-            && let Some(stray) = self.stray_polls.yield_armed()
-        {
-            self.disarm_stray(stray);
+        let armed = armed.or_else(|_| {
+            self.release_stray_polls(1);
             self.mac.set_indirect_data_pending(address, true)
-        } else {
-            armed
-        };
+        });
         if armed.is_err() {
             self.indirect.remove_slot(slot);
             return Err(NwkStatus::FrameNotBuffered);
@@ -2463,6 +2483,10 @@ impl<M: MacDriver> NwkLayer<M> {
         debug_assert_eq!(remaining_pending, more_pending);
         self.mac
             .set_indirect_data_pending(source, remaining_pending)?;
+        #[cfg(feature = "router")]
+        if stray {
+            self.stray_polls.set_armed(child, false);
+        }
         Ok(ChildPollOutcome::Delivered {
             child,
             more_pending: remaining_pending,
@@ -2540,7 +2564,7 @@ impl<M: MacDriver> NwkLayer<M> {
         }
         // The Association Response needs a Frame Pending entry of its own.
         #[cfg(feature = "router")]
-        self.release_stray_polls();
+        self.release_stray_polls(usize::MAX);
 
         let capability_info = CapabilityInfo::from_byte(capability_info);
         if !capability_info.allocate_address

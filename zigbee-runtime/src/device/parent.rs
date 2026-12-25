@@ -727,6 +727,43 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         Ok(child_store::ChildLeaveCascadeOutcome::Completed { rejoin })
     }
 
+    /// End a removal: evict the child if it is still one, and store that. One
+    /// that never took its Leave gets it when it polls again.
+    #[inline(never)]
+    fn complete_child_removal<S: child_store::ChildTableStore>(
+        &mut self,
+        store: &mut S,
+        table: &mut child_store::PersistentChildTable,
+        child_address: &IeeeAddress,
+        short_address: ShortAddress,
+        attempts: u8,
+        delivered: bool,
+    ) -> Result<child_store::ChildRemovalOutcome, child_store::ChildStoreError> {
+        let nwk = self.bdb.zdo_mut().nwk_mut();
+        nwk.remove_child_by_ieee(child_address);
+        if !delivered {
+            nwk.note_undelivered_removal(short_address);
+        }
+        if table.leave_cascade_pending() && self.trust_center_mode() == TrustCenterMode::Centralized
+        {
+            table.complete_removal_with_departure(child_address)?;
+        } else {
+            table.complete_removal(child_address)?;
+        }
+        store.store(table)?;
+        self.mark_child_table_persisted();
+        let state = R::parent_state_mut(&mut self.role_state);
+        state.pending_child_removal = table.pending_removal().is_some();
+        state.delivered_child_leave = None;
+        state.child_departure_pending = table.pending_departure().is_some();
+        Ok(child_store::ChildRemovalOutcome::Completed {
+            child_address: *child_address,
+            short_address: short_address.0,
+            attempts,
+            delivered,
+        })
+    }
+
     /// Service at most one durable parent-side Remove-Device transaction.
     ///
     /// The NWK Leave request is protected by the active network key. Failed
@@ -755,31 +792,22 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
             return Ok(child_store::ChildRemovalOutcome::None);
         };
         let child_address = pending.ieee_address;
-        let notify_departure = table.leave_cascade_pending()
-            && self.trust_center_mode() == TrustCenterMode::Centralized;
         let live_short = self.bdb.zdo().nwk().known_child_by_ieee(&child_address);
         let Some(short_address) = live_short else {
-            let delivered =
-                R::parent_state(&self.role_state).delivered_child_leave == Some(child_address);
-            if notify_departure {
-                table.complete_removal_with_departure(&child_address)?;
-            } else {
-                table.complete_removal(&child_address)?;
-            }
-            store.store(&table)?;
-            self.mark_child_table_persisted();
             let state = R::parent_state_mut(&mut self.role_state);
-            state.pending_child_removal = table.pending_removal().is_some();
-            state.delivered_child_leave = None;
+            let delivered = state.delivered_child_leave == Some(child_address);
+            let outcome = self.complete_child_removal(
+                store,
+                &mut table,
+                &child_address,
+                ShortAddress(pending.short_address),
+                pending.removal_attempts,
+                delivered,
+            )?;
+            let state = R::parent_state_mut(&mut self.role_state);
             state.child_reassignment_pending = table.pending_reassignment().is_some();
             state.delivered_child_reassignment = None;
-            state.child_departure_pending = table.pending_departure().is_some();
-            return Ok(child_store::ChildRemovalOutcome::Completed {
-                child_address,
-                short_address: pending.short_address,
-                attempts: pending.removal_attempts,
-                delivered,
-            });
+            return Ok(outcome);
         };
 
         if self
@@ -798,28 +826,14 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         }
 
         if pending.removal_attempts >= child_store::MAX_CHILD_REMOVAL_ATTEMPTS {
-            self.bdb
-                .zdo_mut()
-                .aps_mut()
-                .nwk_mut()
-                .remove_child_by_ieee(&child_address);
-            if notify_departure {
-                table.complete_removal_with_departure(&child_address)?;
-            } else {
-                table.complete_removal(&child_address)?;
-            }
-            store.store(&table)?;
-            self.mark_child_table_persisted();
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.pending_child_removal = table.pending_removal().is_some();
-            state.delivered_child_leave = None;
-            state.child_departure_pending = table.pending_departure().is_some();
-            return Ok(child_store::ChildRemovalOutcome::Completed {
-                child_address,
-                short_address: short_address.0,
-                attempts: pending.removal_attempts,
-                delivered: false,
-            });
+            return self.complete_child_removal(
+                store,
+                &mut table,
+                &child_address,
+                short_address,
+                pending.removal_attempts,
+                false,
+            );
         }
 
         let delivery = self
@@ -829,79 +843,48 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
             .nwk_mut()
             .send_leave_request(short_address, false, false)
             .await;
-        match delivery {
+        let error = match delivery {
             Ok(zigbee_nwk::LeaveRequestDelivery::Direct) => {
-                let attempts = pending.removal_attempts.saturating_add(1);
-                self.bdb
-                    .zdo_mut()
-                    .aps_mut()
-                    .nwk_mut()
-                    .remove_child_by_ieee(&child_address);
-                if notify_departure {
-                    table.complete_removal_with_departure(&child_address)?;
-                } else {
-                    table.complete_removal(&child_address)?;
-                }
-                store.store(&table)?;
-                self.mark_child_table_persisted();
-                let state = R::parent_state_mut(&mut self.role_state);
-                state.pending_child_removal = table.pending_removal().is_some();
-                state.child_departure_pending = table.pending_departure().is_some();
-                Ok(child_store::ChildRemovalOutcome::Completed {
-                    child_address,
-                    short_address: short_address.0,
-                    attempts,
-                    delivered: true,
-                })
+                return self.complete_child_removal(
+                    store,
+                    &mut table,
+                    &child_address,
+                    short_address,
+                    pending.removal_attempts.saturating_add(1),
+                    true,
+                );
             }
-            Ok(zigbee_nwk::LeaveRequestDelivery::Indirect) => {
-                let attempts = table.record_removal_failure(&child_address)?;
-                store.store(&table)?;
-                self.mark_child_table_persisted();
-                R::parent_state_mut(&mut self.role_state).pending_child_removal = true;
-                Ok(child_store::ChildRemovalOutcome::Pending {
-                    child_address,
-                    short_address: short_address.0,
-                    attempts,
-                })
-            }
-            Err(error) => {
-                let attempts = table.record_removal_failure(&child_address)?;
-                if attempts >= child_store::MAX_CHILD_REMOVAL_ATTEMPTS {
-                    self.bdb
-                        .zdo_mut()
-                        .aps_mut()
-                        .nwk_mut()
-                        .remove_child_by_ieee(&child_address);
-                    if notify_departure {
-                        table.complete_removal_with_departure(&child_address)?;
-                    } else {
-                        table.complete_removal(&child_address)?;
-                    }
-                    store.store(&table)?;
-                    self.mark_child_table_persisted();
-                    let state = R::parent_state_mut(&mut self.role_state);
-                    state.pending_child_removal = table.pending_removal().is_some();
-                    state.child_departure_pending = table.pending_departure().is_some();
-                    Ok(child_store::ChildRemovalOutcome::Completed {
-                        child_address,
-                        short_address: short_address.0,
-                        attempts,
-                        delivered: false,
-                    })
-                } else {
-                    store.store(&table)?;
-                    self.mark_child_table_persisted();
-                    R::parent_state_mut(&mut self.role_state).pending_child_removal = true;
-                    Ok(child_store::ChildRemovalOutcome::Retry {
-                        child_address,
-                        short_address: short_address.0,
-                        attempts,
-                        error,
-                    })
-                }
-            }
+            Ok(zigbee_nwk::LeaveRequestDelivery::Indirect) => None,
+            Err(error) => Some(error),
+        };
+        let attempts = table.record_removal_failure(&child_address)?;
+        if error.is_some() && attempts >= child_store::MAX_CHILD_REMOVAL_ATTEMPTS {
+            return self.complete_child_removal(
+                store,
+                &mut table,
+                &child_address,
+                short_address,
+                attempts,
+                false,
+            );
         }
+        store.store(&table)?;
+        self.mark_child_table_persisted();
+        R::parent_state_mut(&mut self.role_state).pending_child_removal = true;
+        let short_address = short_address.0;
+        Ok(match error {
+            None => child_store::ChildRemovalOutcome::Pending {
+                child_address,
+                short_address,
+                attempts,
+            },
+            Some(error) => child_store::ChildRemovalOutcome::Retry {
+                child_address,
+                short_address,
+                attempts,
+                error,
+            },
+        })
     }
 
     /// Whether the live child table differs from the last snapshot committed

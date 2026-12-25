@@ -271,6 +271,8 @@ impl<M: MacDriver> NwkLayer<M> {
         if !is_unicast_address(address) {
             return;
         }
+        #[cfg(feature = "router")]
+        self.stray_polls.hold_off();
         if self
             .pending_conflicts
             .iter()
@@ -395,6 +397,8 @@ impl<M: MacDriver> NwkLayer<M> {
     /// device to cancel its own broadcast when an identical one arrives during
     /// the jitter window).
     fn cancel_address_conflict_broadcast(&mut self, address: ShortAddress) {
+        #[cfg(feature = "router")]
+        self.stray_polls.hold_off();
         if let Some(index) = self
             .pending_conflicts
             .iter()

@@ -542,42 +542,49 @@ fn secured_rejoin_request(
     MacFrame::from_slice(&bytes[..aad_len + encrypted.len()]).unwrap()
 }
 
-/// A sleepy device whose parent was replaced by this NCP, restored without
-/// its child entry: its polls are answered with a Leave that asks it to
-/// rejoin, and its secured rejoin is admitted while joining is closed.
-#[test]
-fn a_device_the_restore_did_not_list_as_a_child_comes_back_by_itself() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    formed_port!(port);
-    let key = network_key(&port);
-    let device = ShortAddress(0x3C5B);
-    mac(&mut port).clear_tx_history();
+/// Seconds of the parent's maintenance clock.
+fn seconds<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>, secs: u16) {
+    let nwk = port.app_mut().device_mut().aps_mut().nwk_mut();
+    nwk.tick_router_maintenance(secs);
+}
 
-    child_polled(&mut port, device, Some(false));
-    steps(&mut port, 4);
-    assert_eq!(sent_to(&mut port, device), 0, "its receiver is off");
-    child_polled(&mut port, device, Some(true));
-    steps(&mut port, 4);
-    let leaves: Vec<_> = mac(&mut port)
+/// The Leave commands sent to `device` since the history was cleared.
+fn leaves_to<A: TcApp<Mac = MockMac>>(
+    port: &mut TcPort<A>,
+    key: &[u8; 16],
+    device: ShortAddress,
+) -> Vec<u8> {
+    mac(port)
         .tx_history()
         .iter()
         .filter(|tx| matches!(tx.dst, MacAddress::Short(_, dst) if dst == device))
-        .map(|tx| decrypt_sent(&key, tx.payload.as_slice()))
-        .collect();
-    assert_eq!(leaves.len(), 1);
-    assert_eq!(leaves[0].0.dst_addr, device);
-    // Rejoin (bit 5) and request (bit 6), not remove children (bit 7).
-    assert_eq!(leaves[0].1, [NwkCommandId::Leave as u8, 0x60]);
-    assert_eq!(port.take_device_event(), None, "not a departure");
+        .map(|tx| decrypt_sent(key, tx.payload.as_slice()).1)
+        .filter(|command| command[0] == NwkCommandId::Leave as u8)
+        .map(|command| command[1])
+        .collect()
+}
 
+fn is_child<A: TcApp>(port: &TcPort<A>, ieee: &[u8; 8]) -> bool {
+    let nwk = port.app().device().aps().nwk();
+    nwk.known_child_by_ieee(ieee).is_some()
+}
+
+/// `device` sends a secured Rejoin Request while joining is closed, fetches
+/// the answer and is admitted.
+fn rejoins<A: TcApp<Mac = MockMac>>(
+    port: &mut TcPort<A>,
+    key: &[u8; 16],
+    device: ShortAddress,
+    counter: u32,
+) {
     receive(
-        &mut port,
+        port,
         device,
         -48,
-        secured_rejoin_request(&key, (device, PEER_IEEE), 0x2000, 0x80 | 0x40),
+        secured_rejoin_request(key, (device, PEER_IEEE), counter, 0x80 | 0x40),
     );
-    child_polled(&mut port, device, Some(true));
-    steps(&mut port, 8);
+    child_polled(port, device, Some(true));
+    steps(port, 8);
     let Some(DeviceEvent::Joined {
         nwk,
         ieee,
@@ -593,6 +600,37 @@ fn a_device_the_restore_did_not_list_as_a_child_comes_back_by_itself() {
         (join_type, decision),
         (joined::JOIN_SECURED_REJOIN, joined::ADMITTED)
     );
+}
+
+/// A sleepy device whose parent was replaced by this NCP, restored without
+/// its child entry: its polls are answered with a Leave that asks it to
+/// rejoin, and its secured rejoin is admitted while joining is closed.
+#[test]
+fn a_device_the_restore_did_not_list_as_a_child_comes_back_by_itself() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let key = network_key(&port);
+    let device = ShortAddress(0x3C5B);
+    mac(&mut port).clear_tx_history();
+
+    // Not before the routers around are known.
+    for _ in 0..3 {
+        child_polled(&mut port, device, Some(true));
+        steps(&mut port, 4);
+    }
+    assert_eq!(sent_to(&mut port, device), 0);
+
+    seconds(&mut port, 180);
+    child_polled(&mut port, device, Some(false));
+    steps(&mut port, 4);
+    assert_eq!(sent_to(&mut port, device), 0, "its receiver is off");
+    child_polled(&mut port, device, Some(true));
+    steps(&mut port, 4);
+    // Rejoin (bit 5) and request (bit 6), not remove children (bit 7).
+    assert_eq!(leaves_to(&mut port, &key, device), [0x60]);
+    assert_eq!(port.take_device_event(), None, "not a departure");
+
+    rejoins(&mut port, &key, device, 0x2000);
 
     // A child now: its polls are served, no further Leave.
     let sent = sent_to(&mut port, device);
@@ -601,6 +639,37 @@ fn a_device_the_restore_did_not_list_as_a_child_comes_back_by_itself() {
         steps(&mut port, 2);
     }
     assert_eq!(sent_to(&mut port, device), sent);
+}
+
+/// A child removed on purpose that slept through all Leave requests: when it
+/// polls again its removal is completed, it is not asked back. Coming back
+/// by itself it is a child like any other.
+#[test]
+fn a_removed_child_that_missed_its_leave_is_not_invited_back() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let key = network_key(&port);
+    let device = ShortAddress(0x3C5B);
+    seconds(&mut port, 180);
+    rejoins(&mut port, &key, device, 0x2000);
+
+    assert_eq!(port.remove_child(PEER_IEEE), Ok(true));
+    for _ in 0..10 {
+        steps(&mut port, 4);
+        seconds(&mut port, 8);
+    }
+    assert!(!is_child(&port, &PEER_IEEE), "given up");
+    while port.take_device_event().is_some() {}
+    mac(&mut port).clear_tx_history();
+
+    child_polled(&mut port, device, Some(false));
+    steps(&mut port, 4);
+    child_polled(&mut port, device, Some(true));
+    steps(&mut port, 4);
+    assert_eq!(leaves_to(&mut port, &key, device), [0x40], "no rejoin");
+
+    rejoins(&mut port, &key, device, 0x3000);
+    assert!(is_child(&port, &PEER_IEEE));
 }
 
 /// The restored-network case seen on hardware: a sleepy child restored

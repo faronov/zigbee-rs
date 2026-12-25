@@ -16,7 +16,17 @@
 //! A poll carries no proof of who sent it. [`StrayPolls`] therefore bounds what
 //! polls can cost: a few devices at a time, a growing pause per device and a
 //! budget for all of them.
+//!
+//! Nor does the Leave say whom it is for (R22 §3.6.10.4.1: no destination IEEE
+//! address): a router that uses the same short address would obey it as well.
+//! So no Leave goes to an address that another device may hold
+//! (`NwkLayer::stray_poll_leave`), and none at all while the parent cannot
+//! know: for [`QUIET_SECS`] after its network started or an address conflict.
+//!
+//! A child that was removed on purpose and never took its Leave is not asked
+//! back: the same mechanism completes the removal ([`StrayPolls::note_removed`]).
 
+use crate::ChildPoll;
 use zigbee_types::ShortAddress;
 
 /// Devices followed at once.
@@ -32,8 +42,16 @@ const BUDGET_SECS: u16 = 8 * LEAVE_COST_SECS;
 const PAUSE_SECS: u16 = 60;
 const MAX_BACKOFF: u8 = 6;
 
-/// An armed device that has not polled for this long makes room for another.
-const ARMED_KEEP_SECS: u16 = 15 * 60;
+/// A device waiting for its second poll keeps its slot this long, whoever
+/// else polls: longer than the slowest usual poll, or a few devices that poll
+/// rarely would push each other out for ever.
+const WAITING_KEEP_SECS: u16 = 2 * 60 * 60;
+
+/// Twelve Link Status periods: the routers around are known again.
+const QUIET_SECS: u8 = 180;
+
+/// Removals remembered; the oldest gives way.
+const REMOVED: usize = 8;
 
 /// No device: the coordinator polls nobody.
 const FREE: ShortAddress = ShortAddress(0);
@@ -47,7 +65,8 @@ struct Slot {
     pause: u16,
     /// Leaves sent to it.
     leaves: u8,
-    /// Frame Pending is set for it.
+    /// Frame Pending is set for it: the MAC's entry is this slot's until the
+    /// MAC has cleared it.
     armed: bool,
 }
 
@@ -65,10 +84,11 @@ impl Slot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StrayAction {
     Ignore,
-    /// Set Frame Pending for the source, after clearing it for `displaced`.
-    Arm {
-        displaced: Option<ShortAddress>,
-    },
+    /// Set Frame Pending for the source, then [`StrayPolls::set_armed`].
+    Arm,
+    /// The source can have the slot of this device, whose Frame Pending has
+    /// to be cleared first.
+    Displace(ShortAddress),
     /// Its receiver is on: send the Leave.
     Leave,
 }
@@ -77,14 +97,19 @@ pub(crate) struct StrayPolls {
     slots: [Slot; SLOTS],
     /// Seconds of the budget used up; they run off with time.
     spent_secs: u16,
+    /// Seconds until the first Leave.
+    quiet_secs: u8,
+    /// Children removed on purpose that never took their Leave, newest first.
+    removed: [ShortAddress; REMOVED],
 }
 
 impl StrayPolls {
-    /// All zeros.
     pub(crate) const fn new() -> Self {
         Self {
             slots: [Slot::EMPTY; SLOTS],
             spent_secs: 0,
+            quiet_secs: QUIET_SECS,
+            removed: [FREE; REMOVED],
         }
     }
 
@@ -95,18 +120,20 @@ impl StrayPolls {
             slot.pause = slot.pause.saturating_sub(elapsed_secs);
         }
         self.spent_secs = self.spent_secs.saturating_sub(elapsed_secs);
+        self.quiet_secs = self.quiet_secs.saturating_sub(elapsed_secs.min(255) as u8);
     }
 
-    /// `acked_without_frame_pending` and `ack_frame_pending` as in
-    /// [`ChildPoll`](crate::ChildPoll). A MAC that does not report the ACK's
-    /// bit is trusted to have used the one armed before.
-    pub(crate) fn poll(
-        &mut self,
-        address: ShortAddress,
-        acked_without_frame_pending: bool,
-        ack_frame_pending: Option<bool>,
-    ) -> StrayAction {
-        let mut displaced = None;
+    /// Whose address is whose has to be learned (again): no Leave meanwhile.
+    pub(crate) fn hold_off(&mut self) {
+        self.quiet_secs = QUIET_SECS;
+    }
+
+    /// A MAC that does not report the bit of its ACK is trusted to have used
+    /// the one armed before.
+    pub(crate) fn poll(&mut self, address: ShortAddress, poll: &ChildPoll) -> StrayAction {
+        if self.quiet_secs != 0 {
+            return StrayAction::Ignore;
+        }
         if self.slot_mut(address).is_none() {
             let mut free = self.slot_mut(FREE);
             if free.is_none() {
@@ -115,7 +142,9 @@ impl StrayPolls {
             let Some(slot) = free else {
                 return StrayAction::Ignore;
             };
-            displaced = slot.armed.then_some(slot.address);
+            if slot.armed {
+                return StrayAction::Displace(slot.address);
+            }
             *slot = Slot {
                 address,
                 ..Slot::EMPTY
@@ -124,12 +153,12 @@ impl StrayPolls {
         let Some(slot) = self.slot_mut(address).filter(|slot| slot.pause == 0) else {
             return StrayAction::Ignore;
         };
-        let was_armed = slot.armed;
-        slot.armed = true;
-        slot.keep = ARMED_KEEP_SECS;
-        let listening = ack_frame_pending.unwrap_or(was_armed && !acked_without_frame_pending);
+        slot.keep = WAITING_KEEP_SECS;
+        let listening = poll
+            .ack_frame_pending
+            .unwrap_or(slot.armed && !poll.acked_without_frame_pending);
         if !listening {
-            return StrayAction::Arm { displaced };
+            return StrayAction::Arm;
         }
         if self.spent_secs > BUDGET_SECS - LEAVE_COST_SECS {
             return StrayAction::Ignore;
@@ -138,31 +167,68 @@ impl StrayPolls {
         StrayAction::Leave
     }
 
+    /// Whether the MAC now has Frame Pending set for the device.
+    #[inline(never)]
+    pub(crate) fn set_armed(&mut self, address: ShortAddress, armed: bool) {
+        if let Some(slot) = self.slot_mut(address) {
+            slot.armed = armed;
+        }
+    }
+
+    /// The device in slot `index`, if Frame Pending is set for it.
+    pub(crate) fn armed(&self, index: usize) -> Option<ShortAddress> {
+        let slot = self.slots.get(index)?;
+        slot.armed.then_some(slot.address)
+    }
+
+    pub(crate) const fn slots() -> usize {
+        SLOTS
+    }
+
     /// The device acknowledged its Leave: pause.
     #[inline(never)]
     pub(crate) fn leave_sent(&mut self, address: ShortAddress) {
         if let Some(slot) = self.slot_mut(address) {
-            slot.armed = false;
             slot.keep = PAUSE_SECS;
             slot.pause = PAUSE_SECS << slot.leaves;
             slot.leaves = (slot.leaves + 1).min(MAX_BACKOFF);
         }
     }
 
-    /// The device is a child (again), or could not be armed.
+    /// The device is a child (again). Its Frame Pending is not touched.
     #[inline(never)]
     pub(crate) fn forget(&mut self, address: ShortAddress) {
         if let Some(slot) = self.slot_mut(address) {
             *slot = Slot::EMPTY;
         }
+        self.forget_removed(address);
     }
 
-    /// Give up one armed device, whose Frame Pending entry a child needs.
-    pub(crate) fn yield_armed(&mut self) -> Option<ShortAddress> {
-        let slot = self.slots.iter_mut().find(|slot| slot.armed)?;
-        let address = slot.address;
-        *slot = Slot::EMPTY;
-        Some(address)
+    /// The child at `address` was removed and did not take its Leave.
+    #[inline(never)]
+    pub(crate) fn note_removed(&mut self, address: ShortAddress) {
+        self.forget_removed(address);
+        self.removed.rotate_right(1);
+        self.removed[0] = address;
+    }
+
+    pub(crate) fn is_removed(&self, address: ShortAddress) -> bool {
+        self.removed.contains(&address)
+    }
+
+    /// `address` no longer names the removed device.
+    #[inline(never)]
+    pub(crate) fn forget_removed(&mut self, address: ShortAddress) {
+        for removed in &mut self.removed {
+            if *removed == address {
+                *removed = FREE;
+            }
+        }
+    }
+
+    /// The network they were removed from is gone.
+    pub(crate) fn clear_removed(&mut self) {
+        self.removed = [FREE; REMOVED];
     }
 
     #[inline(never)]
@@ -174,50 +240,71 @@ impl StrayPolls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::vec::Vec;
 
     const A: ShortAddress = ShortAddress(0x2001);
 
-    /// Poll as an exact radio reports it: Frame Pending as armed before.
-    fn exact(polls: &mut StrayPolls, address: ShortAddress, armed: bool) -> StrayAction {
-        polls.poll(address, !armed, Some(armed))
+    fn after_the_quiet_time() -> StrayPolls {
+        let mut polls = StrayPolls::new();
+        polls.age(u16::from(QUIET_SECS));
+        polls
+    }
+
+    fn slot(polls: &StrayPolls, address: ShortAddress) -> Option<Slot> {
+        polls.slots.into_iter().find(|slot| slot.address == address)
+    }
+
+    /// A poll as an exact radio reports it, with what the NWK layer does
+    /// about it: whether the device was sent a Leave, which it acknowledged.
+    fn served(polls: &mut StrayPolls, address: ShortAddress) -> bool {
+        let armed = slot(polls, address).is_some_and(|slot| slot.armed);
+        let poll = ChildPoll {
+            ack_frame_pending: Some(armed),
+            ..zigbee_types::MacAddress::Short(zigbee_types::PanId(1), address).into()
+        };
+        let mut action = polls.poll(address, &poll);
+        if let StrayAction::Displace(owner) = action {
+            polls.set_armed(owner, false);
+            action = polls.poll(address, &poll);
+        }
+        match action {
+            StrayAction::Arm => polls.set_armed(address, true),
+            StrayAction::Leave => {
+                polls.leave_sent(address);
+                polls.set_armed(address, false);
+                return true;
+            }
+            StrayAction::Ignore => {}
+            StrayAction::Displace(_) => panic!("displaced twice"),
+        }
+        false
     }
 
     #[test]
     fn a_device_that_ignores_its_leave_is_asked_ever_less_often() {
-        let mut polls = StrayPolls::new();
-        let mut armed = false;
-        let mut leaves = std::vec::Vec::new();
+        let mut polls = after_the_quiet_time();
+        let mut leaves = Vec::new();
         // A poll every second for a day.
         for second in 0..86_400u32 {
-            match exact(&mut polls, A, armed) {
-                StrayAction::Arm { .. } => armed = true,
-                StrayAction::Leave => {
-                    polls.leave_sent(A);
-                    armed = false;
-                    leaves.push(second);
-                }
-                StrayAction::Ignore => {}
+            if served(&mut polls, A) {
+                leaves.push(second);
             }
             polls.age(1);
         }
-        let gaps: std::vec::Vec<u32> = leaves.windows(2).map(|w| w[1] - w[0]).collect();
+        let gaps: Vec<u32> = leaves.windows(2).map(|w| w[1] - w[0]).collect();
         assert_eq!(&gaps[..4], [61, 121, 241, 481], "{gaps:?}");
         assert!(gaps[6..].iter().all(|gap| *gap == 3841), "{gaps:?}");
     }
 
     #[test]
     fn many_addresses_share_one_budget() {
-        let mut polls = StrayPolls::new();
+        let mut polls = after_the_quiet_time();
         let mut sent = 0u32;
         // Every second a new address polls until it got its Leave.
         for second in 0..3_600u32 {
             let address = ShortAddress(0x1000 + second as u16);
-            if matches!(exact(&mut polls, address, false), StrayAction::Arm { .. })
-                && exact(&mut polls, address, true) == StrayAction::Leave
-            {
-                polls.leave_sent(address);
-                sent += 1;
-            }
+            served(&mut polls, address);
+            sent += u32::from(served(&mut polls, address));
             polls.age(1);
         }
         assert!(
@@ -228,12 +315,16 @@ mod tests {
 
     #[test]
     fn a_device_that_never_acknowledges_its_leave_costs_no_more_than_the_budget() {
-        let mut polls = StrayPolls::new();
-        exact(&mut polls, A, false);
+        let mut polls = after_the_quiet_time();
+        served(&mut polls, A);
+        let armed = ChildPoll {
+            ack_frame_pending: Some(true),
+            ..zigbee_types::MacAddress::Short(zigbee_types::PanId(1), A).into()
+        };
         let mut sent = 0u32;
         // Four polls a second for an hour, no `leave_sent`.
         for quarter in 0..4 * 3_600u32 {
-            if exact(&mut polls, A, true) == StrayAction::Leave {
+            if polls.poll(A, &armed) == StrayAction::Leave {
                 sent += 1;
             }
             if quarter % 4 == 3 {
@@ -246,41 +337,45 @@ mod tests {
         );
     }
 
+    /// Three times more devices than slots, one poll each every 20 minutes,
+    /// evenly spread, and none obeys its Leave: every one gets it.
     #[test]
-    fn a_device_that_sleeps_for_hours_keeps_its_slot_while_nobody_needs_it() {
-        let mut polls = StrayPolls::new();
-        assert_eq!(
-            exact(&mut polls, A, false),
-            StrayAction::Arm { displaced: None }
-        );
-        polls.age(4 * 3_600);
-        assert_eq!(exact(&mut polls, A, true), StrayAction::Leave);
+    fn devices_that_poll_rarely_do_not_push_each_other_out() {
+        const PERIOD: u32 = 20 * 60;
+        let devices = 3 * SLOTS as u32;
+        let mut polls = after_the_quiet_time();
+        let mut leaves = std::vec![0u32; devices as usize];
+        for second in 0..24 * 3_600u32 {
+            for index in 0..devices {
+                if second % PERIOD == index * PERIOD / devices {
+                    let address = ShortAddress(0x3000 + index as u16);
+                    leaves[index as usize] += u32::from(served(&mut polls, address));
+                }
+            }
+            polls.age(1);
+        }
+        assert!(leaves.iter().all(|count| *count > 0), "{leaves:?}");
     }
 
     #[test]
-    fn a_full_table_waits_for_a_stale_device_and_disarms_it() {
-        let mut polls = StrayPolls::new();
+    fn a_waiting_device_that_never_returns_gives_its_slot_up() {
+        let mut polls = after_the_quiet_time();
         for index in 0..SLOTS as u16 {
-            exact(&mut polls, ShortAddress(0x3000 + index), false);
-            polls.age(1);
+            served(&mut polls, ShortAddress(0x3000 + index));
         }
-        assert_eq!(exact(&mut polls, A, false), StrayAction::Ignore);
-        polls.age(ARMED_KEEP_SECS - SLOTS as u16);
-        assert_eq!(
-            exact(&mut polls, A, false),
-            StrayAction::Arm {
-                displaced: Some(ShortAddress(0x3000))
-            }
-        );
+        served(&mut polls, A);
+        assert!(slot(&polls, A).is_none(), "they were first");
+        polls.age(WAITING_KEEP_SECS);
+        served(&mut polls, A);
+        assert!(slot(&polls, A).is_some_and(|slot| slot.armed));
     }
 
     #[test]
     fn a_mac_that_does_not_report_its_ack_is_served_at_the_second_poll() {
-        let mut polls = StrayPolls::new();
-        assert_eq!(
-            polls.poll(A, false, None),
-            StrayAction::Arm { displaced: None }
-        );
-        assert_eq!(polls.poll(A, false, None), StrayAction::Leave);
+        let mut polls = after_the_quiet_time();
+        let poll = zigbee_types::MacAddress::Short(zigbee_types::PanId(1), A).into();
+        assert_eq!(polls.poll(A, &poll), StrayAction::Arm);
+        polls.set_armed(A, true);
+        assert_eq!(polls.poll(A, &poll), StrayAction::Leave);
     }
 }

@@ -298,12 +298,28 @@ needs no open network and keeps its keys and counters.
   knows of it. That poll sets Frame Pending for the device; its next poll gets
   the Leave, however much later it comes. Nothing is queued in between.
 - **Who gets none.** Children, joining and rejoining devices included (they
-  are in the child table before they poll with their short address), other
-  neighbors, polls with an extended address (they belong to an association),
-  and everyone while the network is not up or has no NWK security.
+  are in the child table before they poll with their short address), polls to
+  another parent, polls with an extended address (they belong to an
+  association), and everyone while the network is not up or has no NWK
+  security.
+- **Another device at that address.** The Leave does not name the device it is
+  for, so a router with the same short address would obey it too. None is sent
+  to an address of a neighbor or of a device reached through another router,
+  nor, while the neighbor table is full, to any address the parent knows. For
+  3 min after the network starts or is restored, and after an address conflict,
+  none is sent at all: the routers around have to be heard first.
+- **Removed devices.** A child that was removed on purpose but slept through
+  its three Leave requests is not asked back. When it polls again it gets the
+  Leave without rejoin, which completes the removal. The parent remembers the
+  last 8 such addresses, until a device joins at that address or the network
+  changes; not across its own restart. After one, the device is asked back like
+  a lost one, and the Trust Center or host that removed it has to do it again
+  (the zigbee-rs hub does, it keeps a list).
 - **Limits.** Anyone can send a poll. The parent follows 4 devices at a time
-  (8 in the full-size NCP), asks one device again after 1 min, then 2, 4 … 64
-  min, and sends at most 8 Leaves at once and one more every 15 s. The most
+  (8 in the full-size NCP) and keeps a place for 2 h for a device it has yet to
+  hear again; more devices wait their turn. It asks one device again after 1
+  min, then 2, 4 … 64 min, and sends at most 8 Leaves at once and one more
+  every 15 s. The most
   that polls can use up is 5,760 frame counters a day, six counter
   reservations in flash. A Frame Pending entry a real child needs is taken
   back.

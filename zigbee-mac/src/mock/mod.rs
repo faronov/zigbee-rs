@@ -64,6 +64,7 @@ pub struct MockMac {
     indirect_pending_history: Vec<(MacAddress, bool), 16>,
     /// Sources Frame Pending can be set for at once.
     frame_pending_slots: usize,
+    frame_pending_clear_failures: usize,
     joined_polls: u32,
     rx_queue: Vec<McpsDataIndication, 8>,
     command_queue: Vec<MacCommandEvent, 8>,
@@ -165,6 +166,7 @@ impl MockMac {
             orphan_responses: Vec::new(),
             indirect_pending_history: Vec::new(),
             frame_pending_slots: usize::MAX,
+            frame_pending_clear_failures: 0,
             joined_polls: 0,
             rx_queue: Vec::new(),
             command_queue: Vec::new(),
@@ -401,6 +403,11 @@ impl MockMac {
     /// source-match table does.
     pub fn set_frame_pending_slots(&mut self, slots: usize) {
         self.frame_pending_slots = slots;
+    }
+
+    /// Let the next `count` requests to clear Frame Pending fail.
+    pub fn set_frame_pending_clear_failures(&mut self, count: usize) {
+        self.frame_pending_clear_failures = count;
     }
 
     /// Whether Frame Pending is set for `source` now.
@@ -805,6 +812,10 @@ impl MacDriver for MockMac {
             && self.frame_pending_count() >= self.frame_pending_slots
         {
             return Err(MacError::TransactionOverflow);
+        }
+        if !pending && self.frame_pending_clear_failures > 0 {
+            self.frame_pending_clear_failures -= 1;
+            return Err(MacError::Other);
         }
         self.indirect_pending_history
             .push((child, pending))

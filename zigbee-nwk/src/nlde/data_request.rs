@@ -567,8 +567,6 @@ impl<M: MacDriver> NwkLayer<M> {
             return Err(NwkStatus::InvalidRequest);
         }
 
-        #[cfg(feature = "router")]
-        self.stray_polls.forget(request_address);
         let header = self.one_hop_command_header(request_address, Some(child_ieee), secured);
         let sequence = header.seq_number;
         let command = [
@@ -595,6 +593,9 @@ impl<M: MacDriver> NwkLayer<M> {
                 &frame[..frame_len],
                 IndirectFrameKind::RejoinResponse,
             )?;
+            // Frame Pending is the queued response's from here on.
+            #[cfg(feature = "router")]
+            self.stray_polls.forget(request_address);
             return Ok(RejoinResponseDelivery::Indirect);
         }
 
