@@ -911,7 +911,10 @@ mod tests {
     fn a_factory_reset_keeps_the_channels_of_the_product() {
         for announce in [true, false] {
             let mut bdb = restored_bdb(false);
-            let (primary, secondary) = (zigbee_types::ChannelMask(1 << 24), zigbee_types::ChannelMask(1 << 20));
+            let (primary, secondary) = (
+                zigbee_types::ChannelMask(1 << 24),
+                zigbee_types::ChannelMask(1 << 20),
+            );
             bdb.set_channel_sets(primary, secondary);
             // In use only: a resumed network, or the mask of a host.
             bdb.attributes_mut().primary_channel_set = zigbee_types::ChannelMask(1 << 15);

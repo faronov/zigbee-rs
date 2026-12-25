@@ -566,7 +566,7 @@ fn unsecured_leave_is_ignored_on_a_secured_network() {
 #[test]
 fn a_restarted_device_that_left_searches_on_all_channels_of_its_product() {
     use zigbee_mac::primitives::{PanDescriptor, SuperframeSpec, ZigbeeBeaconPayload};
-    use zigbee_types::{MacAddress, PanId};
+    use zigbee_types::{ChannelMask, MacAddress, PanId};
 
     const LIMITED: ChannelMask = ChannelMask(1 << 15 | 1 << 20);
     for (channels, there, found) in [
