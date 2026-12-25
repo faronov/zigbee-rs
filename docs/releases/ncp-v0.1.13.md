@@ -99,12 +99,12 @@ then the radio was updated, and nothing else was done.
   the test board sends such a press once, without an acknowledgement. Sent three
   times, none was missing.
 - **A joined router** (ZBBridge-PR2) answered 10 of 10 reads. Seen once and not
-  explained: when that router came back after 19 minutes away, the first 6 reads
-  failed with "no route", then all were answered. Four tries to repeat it, with
-  shorter absences and a restart of the radio, gave 10 of 10 each time.
+  explained: when that router came back after about an hour away, the first 6
+  reads failed with "no route", then all were answered. Four tries to repeat it,
+  with shorter absences and a restart of the radio, gave 10 of 10 each time.
 - The Thread BR board is in daily use, so only the update, an announced and a
-  hard restart, the network and the counters were checked there. Its two devices
-  were heard again afterwards.
+  hard restart, the network and the counters were checked there. The IKEA remote
+  on it was heard again afterwards.
 
 ### Not run on this version
 
