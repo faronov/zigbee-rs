@@ -542,6 +542,67 @@ fn secured_rejoin_request(
     MacFrame::from_slice(&bytes[..aad_len + encrypted.len()]).unwrap()
 }
 
+/// A sleepy device whose parent was replaced by this NCP, restored without
+/// its child entry: its polls are answered with a Leave that asks it to
+/// rejoin, and its secured rejoin is admitted while joining is closed.
+#[test]
+fn a_device_the_restore_did_not_list_as_a_child_comes_back_by_itself() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let key = network_key(&port);
+    let device = ShortAddress(0x3C5B);
+    mac(&mut port).clear_tx_history();
+
+    child_polled(&mut port, device, Some(false));
+    steps(&mut port, 4);
+    assert_eq!(sent_to(&mut port, device), 0, "its receiver is off");
+    child_polled(&mut port, device, Some(true));
+    steps(&mut port, 4);
+    let leaves: Vec<_> = mac(&mut port)
+        .tx_history()
+        .iter()
+        .filter(|tx| matches!(tx.dst, MacAddress::Short(_, dst) if dst == device))
+        .map(|tx| decrypt_sent(&key, tx.payload.as_slice()))
+        .collect();
+    assert_eq!(leaves.len(), 1);
+    assert_eq!(leaves[0].0.dst_addr, device);
+    // Rejoin (bit 5) and request (bit 6), not remove children (bit 7).
+    assert_eq!(leaves[0].1, [NwkCommandId::Leave as u8, 0x60]);
+    assert_eq!(port.take_device_event(), None, "not a departure");
+
+    receive(
+        &mut port,
+        device,
+        -48,
+        secured_rejoin_request(&key, (device, PEER_IEEE), 0x2000, 0x80 | 0x40),
+    );
+    child_polled(&mut port, device, Some(true));
+    steps(&mut port, 8);
+    let Some(DeviceEvent::Joined {
+        nwk,
+        ieee,
+        join_type,
+        decision,
+        ..
+    }) = port.take_device_event()
+    else {
+        panic!("it rejoined");
+    };
+    assert_eq!((nwk, ieee), (device.0, PEER_IEEE));
+    assert_eq!(
+        (join_type, decision),
+        (joined::JOIN_SECURED_REJOIN, joined::ADMITTED)
+    );
+
+    // A child now: its polls are served, no further Leave.
+    let sent = sent_to(&mut port, device);
+    for _ in 0..4 {
+        child_polled(&mut port, device, Some(false));
+        steps(&mut port, 2);
+    }
+    assert_eq!(sent_to(&mut port, device), sent);
+}
+
 /// The restored-network case seen on hardware: a sleepy child restored
 /// into the child table without a Trust Center record or key (an EZSP
 /// backup) rejoins secured with the network key while joining is closed.

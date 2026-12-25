@@ -282,6 +282,38 @@ Host/runtime tests cover role splitting and protocol vectors. Timing-sensitive
 forwarding, child admission, indirect delivery, and multi-router behavior
 still require independent packet captures and HIL.
 
+### Devices that poll but are no children
+
+A parent can lose a child that does not know it: a coordinator restored
+without the child's entry, a replaced or reset radio, a child aged out. The
+radio still acknowledges its polls, so the child stays, and nothing sent to it
+arrives. As R22 §3.6.10.4 requires, a router or the coordinator answers a poll
+from a short address it does not know with a NWK Leave request that asks the
+device to rejoin (NWK-secured, unicast, radius 1, rejoin 1, remove children 0,
+no destination IEEE address). The device then does a secured rejoin, which
+needs no open network and keeps its keys and counters.
+
+- **When it goes out.** A sleepy device only listens after an ACK with Frame
+  Pending set, and the radio has acknowledged the first poll before the stack
+  knows of it. That poll sets Frame Pending for the device; its next poll gets
+  the Leave, however much later it comes. Nothing is queued in between.
+- **Who gets none.** Children, joining and rejoining devices included (they
+  are in the child table before they poll with their short address), other
+  neighbors, polls with an extended address (they belong to an association),
+  and everyone while the network is not up or has no NWK security.
+- **Limits.** Anyone can send a poll. The parent follows 4 devices at a time
+  (8 in the full-size NCP), asks one device again after 1 min, then 2, 4 … 64
+  min, and sends at most 8 Leaves at once and one more every 15 s. The most
+  that polls can use up is 5,760 frame counters a day, six counter
+  reservations in flash. A Frame Pending entry a real child needs is taken
+  back.
+
+| radio | Frame Pending for an unknown device |
+|---|---|
+| ESP32-H2/C5/C6, ESP32-S31 (ESP-IDF driver), EFR32 Series 2 (`isr-ack`), nRF52, TLSR8258, CC26x2, BL702 | yes, from the second poll on |
+| STM32WB | the coprocessor holds the frame for about 7.7 s, so only a device that polls more often gets it |
+| EFR32 Series 1, PHY62x2 | no: these have no Frame Pending table and cannot serve sleepy children at all |
+
 ## Validation status
 
 | product | validation |

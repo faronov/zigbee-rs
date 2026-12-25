@@ -11,6 +11,8 @@ use crate::frames::{
 use crate::nlde::{is_nwk_broadcast, is_unicast_address};
 #[cfg(feature = "router")]
 use crate::routing::routing_random_sample;
+#[cfg(feature = "router")]
+use crate::{ChildPoll, stray_poll::StrayAction};
 use crate::{IndirectFrameKind, LeaveRequestDelivery, NwkLayer, NwkStatus};
 use zigbee_mac::MacDriver;
 #[cfg(not(feature = "router"))]
@@ -67,6 +69,87 @@ impl<M: MacDriver> NwkLayer<M> {
         } else {
             LeaveRequestDelivery::Direct
         })
+    }
+
+    /// For a poll from `device`, which is no child of this parent: build the
+    /// Leave request of R22 §3.6.10.4.1 if its receiver is on, else arrange
+    /// that it is at a later poll (see [`crate::stray_poll`]).
+    ///
+    /// Only for a short address that no neighbor holds. Extended-address
+    /// polls never get here: they belong to an association, and the NWK
+    /// header needs a short destination.
+    #[cfg(feature = "router")]
+    #[inline(never)]
+    pub(crate) fn stray_poll_leave(
+        &mut self,
+        device: ShortAddress,
+        poll: &ChildPoll,
+        frame: &mut [u8; crate::nlde::MAX_NWK_FRAME],
+    ) -> Option<usize> {
+        if !self.can_route()
+            || !self.nib.security_enabled
+            || !is_unicast_address(device)
+            || device == ShortAddress::COORDINATOR
+            || device == self.nib.network_address
+            || self.neighbors.find_by_short(device).is_some()
+        {
+            return None;
+        }
+        match self.stray_polls.poll(
+            device,
+            poll.acked_without_frame_pending,
+            poll.ack_frame_pending,
+        ) {
+            StrayAction::Ignore => return None,
+            StrayAction::Arm { displaced } => {
+                if let Some(displaced) = displaced {
+                    self.disarm_stray(displaced);
+                }
+                let address = MacAddress::Short(self.nib.pan_id, device);
+                if self.mac.set_indirect_data_pending(address, true).is_err() {
+                    self.stray_polls.forget(device);
+                }
+                return None;
+            }
+            StrayAction::Leave => {}
+        }
+
+        let header = self.one_hop_command_header(device, None, true);
+        let leave = LeaveCommand {
+            remove_children: false,
+            request: true,
+            rejoin: true,
+        };
+        log::info!("[NWK] 0x{:04X} is no child: Leave, rejoin", device.0);
+        // No key, or no counter reserved: tried again at a later poll.
+        self.build_nwk_frame(
+            &header,
+            &[NwkCommandId::Leave as u8, leave.serialize()],
+            frame,
+        )
+        .ok()
+    }
+
+    /// Clear Frame Pending for a device that is no child, unless it became
+    /// one that has a frame waiting.
+    #[cfg(feature = "router")]
+    #[inline(never)]
+    pub(crate) fn disarm_stray(&mut self, device: ShortAddress) {
+        if !self.indirect.has_pending(device) {
+            let _ = self
+                .mac
+                .set_indirect_data_pending(MacAddress::Short(self.nib.pan_id, device), false);
+        }
+    }
+
+    /// Give every Frame Pending entry of devices that are no children back
+    /// to the MAC. They are armed again at their next poll.
+    #[cfg(feature = "router")]
+    #[inline(never)]
+    pub(crate) fn release_stray_polls(&mut self) {
+        while let Some(device) = self.stray_polls.yield_armed() {
+            self.disarm_stray(device);
+        }
     }
 
     /// Build and send a NWK command frame.
@@ -232,20 +315,7 @@ impl<M: MacDriver> NwkLayer<M> {
             } else {
                 IndirectFrameKind::Data
             };
-            let Some(slot) =
-                self.indirect
-                    .enqueue_tagged_with_slot(next_hop, &buf[..total_len], kind)
-            else {
-                return Err(NwkStatus::FrameNotBuffered);
-            };
-            if self
-                .mac
-                .set_indirect_data_pending(MacAddress::Short(self.nib.pan_id, next_hop), true)
-                .is_err()
-            {
-                self.indirect.remove_slot(slot);
-                return Err(NwkStatus::FrameNotBuffered);
-            }
+            self.queue_indirect(next_hop, &buf[..total_len], kind)?;
             return Ok(true);
         }
 

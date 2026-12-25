@@ -1878,3 +1878,269 @@ fn child_polls_are_recorded_for_the_host() {
     parent.clear_host_departures();
     assert_eq!(parent.take_host_poll(), None);
 }
+
+// ── Polls of devices that are not this parent's children (R22 §3.6.10.4) ──
+
+/// A poll from `source` whose ACK carried Frame Pending as the parent's MAC
+/// had it set, as a radio that reports it does.
+#[cfg(feature = "router")]
+fn polled(parent: &mut NwkLayer<MockMac>, source: MacAddress) -> crate::ChildPollOutcome {
+    let pending = parent.mac.frame_pending(source);
+    block_on(parent.service_child_data_request(crate::ChildPoll {
+        source,
+        acked_without_frame_pending: !pending,
+        ack_frame_pending: Some(pending),
+    }))
+    .unwrap()
+}
+
+#[cfg(feature = "router")]
+const POLLER: MacAddress = MacAddress::Short(PAN, ORIGIN);
+
+#[cfg(feature = "router")]
+const LEAVE_SENT: crate::ChildPollOutcome = crate::ChildPollOutcome::Delivered {
+    child: ORIGIN,
+    more_pending: false,
+    kind: crate::IndirectFrameKind::Leave,
+};
+
+/// The Leave a parent sends to a device it does not know.
+#[cfg(feature = "router")]
+fn leave_for_a_stray(parent: &mut NwkLayer<MockMac>) -> heapless::Vec<u8, 128> {
+    assert_eq!(
+        polled(parent, POLLER),
+        crate::ChildPollOutcome::UnknownChild
+    );
+    assert_eq!(polled(parent, POLLER), LEAVE_SENT);
+    recorded_frame(parent, parent.mac.tx_history().len() - 1)
+}
+
+#[test]
+#[cfg(feature = "router")]
+fn an_unknown_poller_is_asked_to_rejoin_once_its_receiver_is_on() {
+    for device_type in [DeviceType::Coordinator, DeviceType::Router] {
+        let mut parent = secured_node(device_type, OUR_ADDR, RELAY_IEEE);
+        parent.nib.permit_joining = false;
+
+        // Its first poll was acknowledged with "no data": it sleeps already.
+        assert_eq!(
+            polled(&mut parent, POLLER),
+            crate::ChildPollOutcome::UnknownChild
+        );
+        assert!(parent.mac.tx_history().is_empty());
+        assert_eq!(
+            parent.nib.outgoing_frame_counter, 0,
+            "no counter for a frame that is not sent"
+        );
+        assert!(parent.mac.frame_pending(POLLER));
+
+        // However long it sleeps, the next poll fetches the Leave.
+        maintain(&mut parent, 600);
+        assert_eq!(polled(&mut parent, POLLER), LEAVE_SENT);
+        let (header, aux, payload) = decrypt_recorded(&recorded_frame(&parent, 0));
+        assert_eq!((header.dst_addr, header.src_addr), (ORIGIN, OUR_ADDR));
+        assert_eq!(header.radius, 1, "R22 §3.4.4.2");
+        assert_eq!(header.src_ieee, Some(RELAY_IEEE));
+        assert_eq!(header.dst_ieee, None, "R22 §3.6.10.4.1");
+        assert_eq!(aux.source_address, RELAY_IEEE);
+        assert_eq!(
+            payload.as_slice(),
+            [NwkCommandId::Leave as u8, leave_request(true).serialize()]
+        );
+        assert_eq!(parent.nib.outgoing_frame_counter, 1);
+
+        // Then it is left alone for a while, whatever it does.
+        for _ in 0..50 {
+            assert_eq!(
+                polled(&mut parent, POLLER),
+                crate::ChildPollOutcome::UnknownChild
+            );
+        }
+        assert!(!parent.mac.frame_pending(POLLER));
+        assert_eq!(parent.mac.tx_history().len(), 1);
+        assert_eq!(parent.nib.outgoing_frame_counter, 1);
+    }
+}
+
+/// The Leave ends the device's stay with this parent only: it asks for a
+/// rejoin, with the network key and the counters it has.
+#[test]
+#[cfg(feature = "router")]
+fn an_end_device_obeys_that_leave_and_keeps_its_key_and_counters() {
+    let mut parent = secured_node(DeviceType::Coordinator, OUR_ADDR, RELAY_IEEE);
+    let leave = leave_for_a_stray(&mut parent);
+
+    let mut device = secured_node(DeviceType::EndDevice, ORIGIN, ORIGIN_IEEE);
+    device.nib.parent_address = OUR_ADDR;
+    device.nib.outgoing_frame_counter = 77;
+    assert!(block_on(device.process_incoming_nwk_frame(&leave, 42)).is_none());
+    assert_eq!(
+        device.take_command_outcome(),
+        Some(NwkCommandOutcome::LeaveRequested {
+            src: OUR_ADDR,
+            rejoin: true,
+            remove_children: false,
+        })
+    );
+    assert_eq!(
+        device.security.active_key().map(|key| key.key),
+        Some(NETWORK_KEY)
+    );
+    assert_eq!(device.nib.network_address, ORIGIN);
+    assert_eq!(device.nib.outgoing_frame_counter, 77);
+}
+
+/// A lost Leave (no MAC ACK) is repeated at the next poll.
+#[test]
+#[cfg(feature = "router")]
+fn a_leave_the_device_did_not_acknowledge_is_sent_again() {
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    polled(&mut parent, POLLER);
+    parent.mac.set_tx_failures(1);
+    let lost = crate::ChildPoll {
+        source: POLLER,
+        acked_without_frame_pending: false,
+        ack_frame_pending: Some(true),
+    };
+    assert!(block_on(parent.service_child_data_request(lost)).is_err());
+    assert!(parent.mac.frame_pending(POLLER));
+    assert_eq!(polled(&mut parent, POLLER), LEAVE_SENT);
+}
+
+/// Children, also those still joining, other neighbors, association polls,
+/// other networks and a parent that is not on a secured network: no Leave,
+/// and no Frame Pending.
+#[test]
+#[cfg(feature = "router")]
+fn only_unknown_devices_of_the_running_secured_network_are_asked_to_rejoin() {
+    let quiet = |mut parent: NwkLayer<MockMac>, source: MacAddress, what: &str| {
+        for _ in 0..4 {
+            let outcome = polled(&mut parent, source);
+            assert!(outcome != LEAVE_SENT, "{what}");
+            assert!(!parent.mac.frame_pending(source), "{what}");
+        }
+        assert!(parent.mac.tx_history().is_empty(), "{what}");
+    };
+    let parent = || secured_node(DeviceType::Coordinator, OUR_ADDR, RELAY_IEEE);
+
+    let mut child = parent();
+    assert!(child.restore_child(ORIGIN_IEEE, ORIGIN, false, true, false, 8));
+    quiet(child, POLLER, "a child");
+
+    let mut joining = parent();
+    joining.nib.permit_joining = true;
+    let assigned = joining
+        .handle_child_association(ORIGIN_IEEE, 0x80)
+        .expect("associated");
+    assert!(joining.child_is_unauthenticated(assigned));
+    quiet(
+        joining,
+        MacAddress::Short(PAN, assigned),
+        "a device without the network key yet",
+    );
+
+    let mut rejoining = parent();
+    rejoining.nib.permit_joining = true;
+    let assigned = rejoining
+        .handle_child_rejoin(ORIGIN, ORIGIN_IEEE, 0x80, false)
+        .expect("a Trust Center rejoin");
+    quiet(
+        rejoining,
+        MacAddress::Short(PAN, assigned),
+        "a Trust Center rejoin in progress",
+    );
+
+    let mut router = parent();
+    router.routing.update_route(ORIGIN, ORIGIN, 1).unwrap();
+    neighbour_with_cost(&mut router, ORIGIN, 1);
+    quiet(router, POLLER, "a neighbor router");
+
+    quiet(
+        parent(),
+        MacAddress::Extended(PAN, ORIGIN_IEEE),
+        "an association poll",
+    );
+    quiet(
+        parent(),
+        MacAddress::Short(PanId(0x4321), ORIGIN),
+        "another PAN",
+    );
+    quiet(
+        parent(),
+        MacAddress::Short(PAN, ShortAddress(0xFFFE)),
+        "no address",
+    );
+    quiet(node(DeviceType::Router, OUR_ADDR), POLLER, "no security");
+    let mut down = parent();
+    down.joined = false;
+    quiet(down, POLLER, "a network that is not up");
+}
+
+/// A device armed for the Leave that rejoins on its own gets its Rejoin
+/// Response at that poll, and is a child afterwards.
+#[test]
+#[cfg(feature = "router")]
+fn a_device_that_rejoins_on_its_own_gets_no_leave() {
+    let mut parent = secured_node(DeviceType::Coordinator, OUR_ADDR, RELAY_IEEE);
+    polled(&mut parent, POLLER);
+
+    let assigned = parent
+        .handle_child_rejoin(ORIGIN, ORIGIN_IEEE, 0x80, true)
+        .expect("a secured rejoin while joining is closed");
+    assert_eq!(assigned, ORIGIN, "it keeps its address");
+    block_on(parent.send_rejoin_response(ORIGIN, ORIGIN_IEEE, assigned, 0, true, false)).unwrap();
+    assert!(matches!(
+        polled(&mut parent, POLLER),
+        crate::ChildPollOutcome::Delivered {
+            kind: crate::IndirectFrameKind::RejoinResponse,
+            ..
+        }
+    ));
+    for _ in 0..4 {
+        assert_eq!(polled(&mut parent, POLLER), crate::ChildPollOutcome::NoData);
+    }
+    assert!(!parent.mac.frame_pending(POLLER));
+}
+
+/// A rejoin ends the pause: lost once more, the device is told at once.
+#[test]
+#[cfg(feature = "router")]
+fn a_device_lost_again_after_its_rejoin_does_not_wait_out_the_old_pause() {
+    let mut parent = secured_node(DeviceType::Coordinator, OUR_ADDR, RELAY_IEEE);
+    leave_for_a_stray(&mut parent);
+    let assigned = parent
+        .handle_child_rejoin(ORIGIN, ORIGIN_IEEE, 0x80, true)
+        .unwrap();
+    block_on(parent.send_rejoin_response(ORIGIN, ORIGIN_IEEE, assigned, 0, true, false)).unwrap();
+    polled(&mut parent, POLLER);
+
+    assert_eq!(parent.remove_child_by_ieee(&ORIGIN_IEEE), Some(ORIGIN));
+    leave_for_a_stray(&mut parent);
+}
+
+/// The radio's Frame Pending table is for the children: with it full, a
+/// device that is no child gives up its entry.
+#[test]
+#[cfg(feature = "router")]
+fn a_child_takes_the_frame_pending_entry_of_an_unknown_device() {
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    parent.mac.set_frame_pending_slots(1);
+    assert!(parent.restore_child(DEST_IEEE, PEER, false, true, false, 8));
+    polled(&mut parent, POLLER);
+    assert!(parent.mac.frame_pending(POLLER));
+
+    parent.enqueue_indirect_for_child(PEER, &[1, 2, 3]).unwrap();
+    assert!(parent.mac.frame_pending(MacAddress::Short(PAN, PEER)));
+    assert!(!parent.mac.frame_pending(POLLER));
+    // And it cannot take the child's.
+    polled(&mut parent, POLLER);
+    assert!(parent.mac.frame_pending(MacAddress::Short(PAN, PEER)));
+    assert!(!parent.mac.frame_pending(POLLER));
+    // Nor can another child: its frame is refused, not left in the queue.
+    assert!(parent.restore_child(ORIGIN_IEEE, FAR, false, true, false, 8));
+    assert_eq!(
+        parent.enqueue_indirect_for_child(FAR, &[4]),
+        Err(NwkStatus::FrameNotBuffered)
+    );
+    assert!(!parent.indirect_queue().has_pending(FAR));
+}

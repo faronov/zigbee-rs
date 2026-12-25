@@ -156,6 +156,9 @@ pub enum ChildPollOutcome {
     /// Extended-address polls are reserved for the MAC-owned Association
     /// Response transaction and are intentionally not drained here.
     AssociationResponsePoll,
+    /// The source is no child of this parent. As soon as its receiver is on,
+    /// it is sent a Leave that asks it to rejoin (R22 §3.6.10.4), reported as
+    /// [`Self::Delivered`] with [`IndirectFrameKind::Leave`].
     UnknownChild,
     NoData,
     Delivered {
@@ -411,6 +414,9 @@ pub struct NwkLayer<M: MacDriver> {
     /// Observed poll intervals of sleepy children (indirect hold).
     #[cfg(feature = "adaptive-indirect")]
     poll_estimates: poll_estimate::PollEstimates,
+    /// Devices that poll this parent without being its children.
+    #[cfg(feature = "router")]
+    stray_polls: stray_poll::StrayPolls,
     /// Link status periodic timer counter (seconds).
     link_status_counter: u16,
     /// Flag: link status should be sent in next async context.
@@ -522,6 +528,8 @@ impl<M: MacDriver> NwkLayer<M> {
             indirect: indirect::IndirectQueue::new(),
             #[cfg(feature = "adaptive-indirect")]
             poll_estimates: poll_estimate::PollEstimates::new(),
+            #[cfg(feature = "router")]
+            stray_polls: stray_poll::StrayPolls::new(),
             link_status_counter: 0,
             link_status_due: false,
             concentrator: routing::Concentrator::new(),
@@ -608,6 +616,8 @@ impl<M: MacDriver> NwkLayer<M> {
                 core::ptr::addr_of_mut!((*slot).poll_estimates),
                 poll_estimate::PollEstimates::new,
             );
+            #[cfg(feature = "router")]
+            core::ptr::addr_of_mut!((*slot).stray_polls).write(stray_poll::StrayPolls::new());
             core::ptr::addr_of_mut!((*slot).link_status_counter).write(0);
             core::ptr::addr_of_mut!((*slot).link_status_due).write(false);
             core::ptr::addr_of_mut!((*slot).concentrator).write(routing::Concentrator::new());
@@ -1098,6 +1108,8 @@ impl<M: MacDriver> NwkLayer<M> {
         // Replay-floor silence feeds stale-floor eviction (router only).
         #[cfg(feature = "router")]
         self.security.age_replay_floors(elapsed_secs);
+        #[cfg(feature = "router")]
+        self.stray_polls.age(elapsed_secs);
 
         // Route ages are wall-clock seconds, not maintenance-call counts.
         self.routing.age_by(elapsed_secs);
@@ -1992,6 +2004,8 @@ impl<M: MacDriver> NwkLayer<M> {
         for (short, ieee) in children {
             self.evict_child(short, &ieee);
         }
+        #[cfg(feature = "router")]
+        self.release_stray_polls();
     }
 
     /// Collect the IEEE addresses of every authenticated **end-device** child
@@ -2290,22 +2304,44 @@ impl<M: MacDriver> NwkLayer<M> {
         if !is_sleepy_child {
             return Err(NwkStatus::UnknownDevice);
         }
-        let Some(slot) = self.indirect.enqueue_tagged_with_slot(child, frame, kind) else {
-            return Err(NwkStatus::FrameNotBuffered);
-        };
+        let _slot = self.queue_indirect(child, frame, kind)?;
         #[cfg(feature = "adaptive-indirect")]
         if let Some(hold) = self.sleepy_child_hold_secs(child) {
-            self.indirect.set_ttl(slot, hold);
+            self.indirect.set_ttl(_slot, hold);
         }
-        if self
-            .mac
-            .set_indirect_data_pending(MacAddress::Short(self.nib.pan_id, child), true)
-            .is_err()
+        Ok(())
+    }
+
+    /// Queue `frame` until `child` polls and set the MAC's Frame Pending for
+    /// it, or do neither. Returns the slot. If the radio's Frame Pending table
+    /// is full, a device that is no child gives up its entry.
+    #[inline(never)]
+    pub(crate) fn queue_indirect(
+        &mut self,
+        child: ShortAddress,
+        frame: &[u8],
+        kind: IndirectFrameKind,
+    ) -> Result<usize, NwkStatus> {
+        let slot = self
+            .indirect
+            .enqueue_tagged_with_slot(child, frame, kind)
+            .ok_or(NwkStatus::FrameNotBuffered)?;
+        let address = MacAddress::Short(self.nib.pan_id, child);
+        let armed = self.mac.set_indirect_data_pending(address, true);
+        #[cfg(feature = "router")]
+        let armed = if armed.is_err()
+            && let Some(stray) = self.stray_polls.yield_armed()
         {
+            self.disarm_stray(stray);
+            self.mac.set_indirect_data_pending(address, true)
+        } else {
+            armed
+        };
+        if armed.is_err() {
             self.indirect.remove_slot(slot);
             return Err(NwkStatus::FrameNotBuffered);
         }
-        Ok(())
+        Ok(slot)
     }
 
     /// Seconds a data frame for `child` stays queued (`adaptive-indirect`):
@@ -2353,29 +2389,38 @@ impl<M: MacDriver> NwkLayer<M> {
         let MacAddress::Short(pan_id, child) = source else {
             return Ok(ChildPollOutcome::AssociationResponsePoll);
         };
-        if pan_id != self.nib.pan_id
-            || (self.known_child_short(&source).is_none() && !self.indirect.has_pending(child))
-        {
+        if pan_id != self.nib.pan_id {
             return Ok(ChildPollOutcome::UnknownChild);
         }
-        // R22 MAC Data Poll keepalive: a poll from a directly-attached
-        // authenticated end-device child refreshes its End Device Timeout
-        // deadline, whether or not any indirect data is waiting. Advertised to
-        // the child through `PARENT_INFO_MAC_DATA_POLL_KEEPALIVE`.
-        self.refresh_child_keepalive_by_short(child);
-        #[cfg(feature = "adaptive-indirect")]
-        self.poll_estimates
-            .note_poll(child, self.mac.monotonic_micros());
-        crate::host_events::host_event!(self.host_note_poll(&source, poll.ack_frame_pending));
-        // The ACK to this poll said "no data" (the frame was queued after the
-        // hardware acknowledged it), so the child has turned its receiver
-        // off: a frame sent now is acknowledged by its radio and dropped by
-        // its stack. It stays queued, Frame Pending armed, for the next poll.
-        if acked_without_frame_pending {
-            return Ok(ChildPollOutcome::NoData);
-        }
         let mut refreshed = [0u8; nlde::MAX_NWK_FRAME];
-        let (kind, len) = {
+        let stray = self.known_child_short(&source).is_none() && !self.indirect.has_pending(child);
+        let (kind, len) = if stray {
+            #[cfg(feature = "router")]
+            let leave = self.stray_poll_leave(child, &poll, &mut refreshed);
+            #[cfg(not(feature = "router"))]
+            let leave = None;
+            let Some(len) = leave else {
+                return Ok(ChildPollOutcome::UnknownChild);
+            };
+            (IndirectFrameKind::Leave, len)
+        } else {
+            // R22 MAC Data Poll keepalive: a poll from a directly-attached
+            // authenticated end-device child refreshes its End Device Timeout
+            // deadline, whether or not any indirect data is waiting. Advertised
+            // to the child through `PARENT_INFO_MAC_DATA_POLL_KEEPALIVE`.
+            self.refresh_child_keepalive_by_short(child);
+            #[cfg(feature = "adaptive-indirect")]
+            self.poll_estimates
+                .note_poll(child, self.mac.monotonic_micros());
+            crate::host_events::host_event!(self.host_note_poll(&source, poll.ack_frame_pending));
+            // The ACK to this poll said "no data" (the frame was queued after
+            // the hardware acknowledged it), so the child has turned its
+            // receiver off: a frame sent now is acknowledged by its radio and
+            // dropped by its stack. It stays queued, Frame Pending armed, for
+            // the next poll.
+            if acked_without_frame_pending {
+                return Ok(ChildPollOutcome::NoData);
+            }
             let Some(frame) = self.indirect.peek(child) else {
                 self.mac.set_indirect_data_pending(source, false)?;
                 return Ok(ChildPollOutcome::NoData);
@@ -2410,6 +2455,10 @@ impl<M: MacDriver> NwkLayer<M> {
             return Err(error);
         }
 
+        #[cfg(feature = "router")]
+        if stray {
+            self.stray_polls.leave_sent(child);
+        }
         let remaining_pending = self.indirect.complete_one(child).unwrap_or(false);
         debug_assert_eq!(remaining_pending, more_pending);
         self.mac
@@ -2489,6 +2538,9 @@ impl<M: MacDriver> NwkLayer<M> {
         if !self.nib.permit_joining {
             return Err(NwkStatus::NotPermitted);
         }
+        // The Association Response needs a Frame Pending entry of its own.
+        #[cfg(feature = "router")]
+        self.release_stray_polls();
 
         let capability_info = CapabilityInfo::from_byte(capability_info);
         if !capability_info.allocate_address
@@ -2893,6 +2945,11 @@ pub(crate) const fn ncp_capacity(default: usize, ncp: usize) -> usize {
 /// Device departures for a network co-processor host (declared last: keeps
 /// the line numbers above, which panic locations embed, unchanged).
 pub mod host_events;
+
+/// Polls of devices that are not this parent's children (declared last, as
+/// above).
+#[cfg(feature = "router")]
+mod stray_poll;
 
 /// Three-tier table capacity: `default`, `ncp` with `ncp-capacity`, and
 /// `compact` with `ncp-capacity-compact` (a coordinator NCP on a part with
