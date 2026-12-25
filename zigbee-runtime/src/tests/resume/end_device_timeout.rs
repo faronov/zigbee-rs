@@ -288,6 +288,42 @@ fn an_unanswered_negotiation_retries_twice_and_falls_back_to_the_default() {
     );
 }
 
+/// R22 §3.6.10.3: no End Device Timeout Response from a parent whose only
+/// keepalive is the request means the parent no longer knows this device. It
+/// still acknowledges the polls, which must not hide that.
+#[test]
+fn a_request_only_parent_that_stops_answering_triggers_the_secure_rejoin() {
+    let (mut device, _store) = resumed_end_device(negotiated_state(0x02, true, 14));
+    for _ in 0..3 {
+        assert!(!device.secure_rejoin_pending(), "two repeats first");
+        let _ = block_on(device.tick(30, &mut []));
+    }
+    assert!(device.secure_rejoin_pending());
+    block_on(device.poll()).unwrap();
+    assert!(
+        device.secure_rejoin_pending(),
+        "an acknowledged poll does not cancel it"
+    );
+    assert!(
+        device.is_joined(),
+        "it stays usable until the rejoin starts"
+    );
+
+    // A parent that never answered may not know the command at all, and one
+    // that ages its children by their polls needs no answer.
+    for (info, valid) in [(0x00, false), (0x01, true), (0x03, true)] {
+        let (mut device, _store) = resumed_end_device(negotiated_state(info, valid, 14));
+        for _ in 0..6 {
+            device.ed_timeout_mut().keepalive_remaining_secs = Some(0);
+            let _ = block_on(device.tick(30, &mut []));
+        }
+        assert!(
+            !device.secure_rejoin_pending(),
+            "info=0x{info:02X} valid={valid}"
+        );
+    }
+}
+
 #[test]
 fn a_repeat_acceptance_cancels_the_response_wait_without_retransmitting() {
     // A bit1-only parent is kept alive by the request itself, so every

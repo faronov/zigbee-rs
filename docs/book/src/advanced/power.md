@@ -150,7 +150,9 @@ can keep a battery device awake, via `SensorPolicy::recovery`
 - **Parent-loss evidence.** An APS-acknowledged report that exhausts its
   retries (`report_aps_ack`), or pending protocol work that outlives
   `max_active_ms` (30 s), counts one strike; MAC-level poll failures are
-  still handled by the runtime. `parent_loss_strikes` (3) consecutive
+  still handled by the runtime, and so is a parent that no longer answers
+  the End Device Timeout Requests it asked for as keepalive (R22 §3.6.10.3).
+  `parent_loss_strikes` (3) consecutive
   strikes start a rejoin. This catches a parent that ACKs MAC polls but
   delivers nothing end to end.
 - **Staged rejoin.** Secure rejoin on the current channel, then on all

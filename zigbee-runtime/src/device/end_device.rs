@@ -378,6 +378,25 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 self.send_ed_timeout_request_tracked().await;
                 return;
             }
+            let nib = self.bdb.zdo().nwk().nib();
+            if nib.parent_information_valid
+                && self.end_device_keepalive_method() == KeepaliveMethod::TimeoutRequest
+            {
+                // R22 §3.6.10.3: a parent that wants these requests as the
+                // keepalive answered before and does not now, so it no longer
+                // knows this device (parent link failure). It may still
+                // acknowledge every poll; that does not cancel this rejoin.
+                log::warn!("[Runtime] Parent stopped answering the keepalive — secure rejoin");
+                self.bdb
+                    .zdo_mut()
+                    .nwk_mut()
+                    .cancel_ed_timeout_response_wait();
+                self.reset_end_device_keepalive();
+                if !self.secure_rejoin_pending() {
+                    self.schedule_secure_rejoin_retry();
+                }
+                return;
+            }
             // Give up on this negotiation round: the parent information stays
             // invalid and the recurring keepalive falls back to the default
             // enumeration a R22 parent applies anyway. The join is untouched.

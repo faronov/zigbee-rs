@@ -729,6 +729,9 @@ fn script_cold_join(device: &mut ZigbeeDevice<MockMac, EndDevice>) {
     }
 }
 
+/// `parent_information` 0x02 is a parent kept by End Device Timeout Requests
+/// alone: one that leaves them unanswered counts as lost after about 15 s. A
+/// longer run with a silent mock parent takes 0x03 (polls count as well).
 fn commissioned_state(parent_information: u8) -> PersistentSecurityState {
     let mut state = PersistentSecurityState::empty();
     state.commissioned = true;
@@ -1395,7 +1398,7 @@ fn slow_polls_keep_the_slow_cadence_after_an_off_phase_wait() {
     let diagnostics = RefCell::new(Vec::new());
     let status = RefCell::new(Vec::new());
     let store_calls = Cell::new(0);
-    let mut store = CountingStore::with_state(commissioned_state(0x02), &store_calls);
+    let mut store = CountingStore::with_state(commissioned_state(0x03), &store_calls);
     let mut profile = test_profile();
     let mut device = test_device(&profile, &OFF_PHASE_SLOW_POLICY);
 
@@ -1470,7 +1473,7 @@ fn a_report_deadline_residue_requests_a_one_ms_wait_at_the_slow_depth() {
     let diagnostics = RefCell::new(Vec::new());
     let status = RefCell::new(Vec::new());
     let store_calls = Cell::new(0);
-    let mut store = CountingStore::with_state(commissioned_state(0x02), &store_calls);
+    let mut store = CountingStore::with_state(commissioned_state(0x03), &store_calls);
     let mut profile = test_profile();
     let mut device = test_device(&profile, &RESIDUE_POLICY);
 
@@ -2954,7 +2957,7 @@ fn poll_control_server_drives_check_in_and_fast_poll() {
     let diagnostics = RefCell::new(Vec::new());
     let status = RefCell::new(Vec::new());
     let store_calls = Cell::new(0);
-    let mut store = CountingStore::with_state(commissioned_state(0x02), &store_calls);
+    let mut store = CountingStore::with_state(commissioned_state(0x03), &store_calls);
     let mut profile = DeviceProfile::new(
         1,
         0x0104,
@@ -3185,7 +3188,7 @@ where
     let diagnostics = RefCell::new(Vec::new());
     let status = RefCell::new(Vec::new());
     let store_calls = Cell::new(0);
-    let mut store = CountingStore::with_state(commissioned_state(0x02), &store_calls);
+    let mut store = CountingStore::with_state(commissioned_state(0x03), &store_calls);
     let mut profile = profile;
     let mut device = test_device(&profile, policy);
     let from;
@@ -3405,7 +3408,7 @@ fn a_requested_fast_poll_window_is_cut_at_its_limit() {
     let diagnostics = RefCell::new(Vec::new());
     let status = RefCell::new(Vec::new());
     let store_calls = Cell::new(0);
-    let mut store = CountingStore::with_state(commissioned_state(0x02), &store_calls);
+    let mut store = CountingStore::with_state(commissioned_state(0x03), &store_calls);
     let mut profile = DeviceProfile::new(
         1,
         0x0104,
@@ -4888,7 +4891,7 @@ fn simulate_interview(
     let heartbeats = Cell::new(0);
     let diagnostics = RefCell::new(Vec::new());
     let store_calls = Cell::new(0);
-    let mut store = CountingStore::with_state(commissioned_state(0x02), &store_calls);
+    let mut store = CountingStore::with_state(commissioned_state(0x03), &store_calls);
     let mut profile = test_profile();
     let mut device = test_device(&profile, policy);
     let total = requests.len();
@@ -5123,7 +5126,7 @@ fn poll_control_fast_poll_stop_closes_the_activity_window() {
     let diagnostics = RefCell::new(Vec::new());
     let status = RefCell::new(Vec::new());
     let store_calls = Cell::new(0);
-    let mut store = CountingStore::with_state(commissioned_state(0x02), &store_calls);
+    let mut store = CountingStore::with_state(commissioned_state(0x03), &store_calls);
     let mut profile = DeviceProfile::new(
         1,
         0x0104,
