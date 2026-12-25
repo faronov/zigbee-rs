@@ -51,7 +51,8 @@ class Selection(unittest.TestCase):
 
     def test_the_book_and_the_flasher_build_the_site_only(self):
         for f in ("docs/book/src/introduction.md", "docs/flasher/dmax.js", "docs/flasher/strings.ru.js",
-                  "tools/flasher_site.py", "tools/book_ru.py", "tools/prepare-pages.py"):
+                  "tools/flasher_site.py", "tools/book_ru.py", "tools/prepare-pages.py",
+                  ".github/actions/build-site/action.yml"):
             self.assertEqual(selected([f]), ({"deploy-site"}, set()), f)
 
     def test_a_stack_crate_runs_the_stack_and_every_image_that_links_it(self):

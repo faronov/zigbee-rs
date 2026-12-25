@@ -14,7 +14,16 @@ name: Site refresh
 #   - every 6 hours, which picks up hub releases without that token: it
 #     compares the live releases.json fingerprint and does nothing when the
 #     release set is unchanged;
-#   - by hand (`force` rebuilds even when unchanged).
+#   - by hand.
+#
+# Hubs see a release only once this has run, so a release needs one job, not
+# three that each wait for a runner (42 minutes for hub-v0.7.7, 4 of them
+# work). That job builds and deploys, so the build steps run with
+# `pages: write` and `id-token: write`. What limits them: it runs only here,
+# from master (the github-pages environment deploys from no other branch),
+# never for a pull request; it builds a commit of master only; the checkouts
+# keep no token; every action is pinned by commit, every download by version
+# and hash (.github/actions/build-site).
 
 on:
     release:
@@ -29,10 +38,6 @@ on:
                 description: Why (shown in the run)
                 required: false
                 default: manual
-            force:
-                description: Rebuild even if the release set is unchanged
-                type: boolean
-                default: false
 
 permissions:
     contents: read
@@ -53,17 +58,13 @@ jobs:
                   GH_TOKEN: ${{ github.token }}
               run: gh workflow run site-refresh.yml -R "$GITHUB_REPOSITORY" --ref master -f reason="release ${{ github.event.release.tag_name }}"
 
-    resolve:
+    # The schedule only: most of its runs have nothing to do.
+    changed:
         name: Release set changed?
-        if: github.event_name != 'release' && github.ref == 'refs/heads/master'
+        if: github.event_name == 'schedule'
         runs-on: ubuntu-latest
         outputs:
             changed: ${{ steps.resolve.outputs.changed }}
-            revision: ${{ steps.resolve.outputs.revision }}
-            sensor_run_id: ${{ steps.resolve.outputs.sensor_run_id }}
-            esp32c6_result: ${{ steps.resolve.outputs.esp32c6_result }}
-            esp32h2_result: ${{ steps.resolve.outputs.esp32h2_result }}
-            bl702_result: ${{ steps.resolve.outputs.bl702_result }}
         steps:
             - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
               with:
@@ -72,26 +73,65 @@ jobs:
             - id: resolve
               env:
                   GITHUB_TOKEN: ${{ github.token }}
-                  FORCE: ${{ inputs.force && '--force' || '' }}
-              run: |
-                  echo "event: $GITHUB_EVENT_NAME ${{ inputs.reason }}${{ github.event.client_payload.tag }}"
-                  python3 tools/flasher_site.py resolve $FORCE
+              run: python3 tools/flasher_site.py resolve
 
-    site:
-        name: Site
-        needs: resolve
-        if: needs.resolve.outputs.changed == 'true'
+    refresh:
+        name: Build and deploy
+        needs: changed
+        if: >-
+            !cancelled() && github.ref == 'refs/heads/master' && github.event_name != 'release' &&
+            (github.event_name != 'schedule' || needs.changed.outputs.changed == 'true')
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
         permissions:
             contents: read
             actions: read
             pages: write
             id-token: write
-        uses: ./.github/workflows/site.yml
-        with:
-            revision: ${{ needs.resolve.outputs.revision }}
-            sensor_run_id: ${{ needs.resolve.outputs.sensor_run_id }}
-            esp32c6_result: ${{ needs.resolve.outputs.esp32c6_result }}
-            esp32h2_result: ${{ needs.resolve.outputs.esp32h2_result }}
-            bl702_result: ${{ needs.resolve.outputs.bl702_result }}
-            deploy: true
-            expect_live_revision: ${{ needs.resolve.outputs.revision }}
+        # The group ci.yml's deploy uses (site.yml), held from the look at the
+        # live site to the deploy: no newer deploy comes in between.
+        concurrency:
+            group: pages
+            cancel-in-progress: false
+        environment:
+            name: github-pages
+            url: ${{ steps.deployment.outputs.page_url }}
+        steps:
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+              with:
+                  persist-credentials: false
+                  sparse-checkout: |
+                      /.github/actions/build-site/
+                      /tools/flasher_site.py
+                  sparse-checkout-cone-mode: false
+            - name: The live site's revision, a commit of master
+              id: resolve
+              env:
+                  GITHUB_TOKEN: ${{ github.token }}
+                  REASON: ${{ inputs.reason }}${{ github.event.client_payload.tag }}
+              run: |
+                  echo "event: $GITHUB_EVENT_NAME $REASON"
+                  python3 tools/flasher_site.py resolve --force
+                  revision=$(sed -n 's/^revision=//p' "$GITHUB_OUTPUT")
+                  status=$(GH_TOKEN="$GITHUB_TOKEN" gh api "repos/$GITHUB_REPOSITORY/compare/$revision...$GITHUB_SHA" --jq .status)
+                  case "$status" in
+                    ahead|identical) ;;
+                    *) echo "::error::the live site's revision $revision is not on master ($status)"; exit 1 ;;
+                  esac
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+              with:
+                  persist-credentials: false
+                  ref: ${{ steps.resolve.outputs.revision }}
+                  path: site-src
+            - uses: ./.github/actions/build-site
+              with:
+                  revision: ${{ steps.resolve.outputs.revision }}
+                  sensor_run_id: ${{ steps.resolve.outputs.sensor_run_id }}
+                  esp32c6_result: ${{ steps.resolve.outputs.esp32c6_result }}
+                  esp32h2_result: ${{ steps.resolve.outputs.esp32h2_result }}
+                  bl702_result: ${{ steps.resolve.outputs.bl702_result }}
+            - name: Setup Pages
+              uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+            - name: Deploy to GitHub Pages
+              id: deployment
+              uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

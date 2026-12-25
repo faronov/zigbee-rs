@@ -693,6 +693,11 @@ The Pages build copies them onto the site instead:
   with *Contents: read and write* on zigbee-rs); without it, the six-hourly
   schedule picks the release up. The schedule compares a fingerprint of the
   release set with the live `releases.json` and does nothing when it is
-  unchanged; *Run workflow* with *force* rebuilds by hand.
-- A refresh deploys only while the live site still has the revision it
-  started from, so it never replaces a newer CI deploy.
+  unchanged; *Run workflow* rebuilds by hand.
+- A refresh is one job, so a release waits for a runner once: hubs see it only
+  after the deploy. The build steps (`.github/actions/build-site`, which
+  `site.yml` uses too) therefore run with the deploy's rights (`pages: write`,
+  `id-token: write`), from `master` only and for a commit of `master` only.
+  The previews of pull requests build without them.
+- A refresh keeps CI's deploy waiting until it is done, so it never replaces a
+  newer one.
