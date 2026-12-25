@@ -540,6 +540,10 @@ impl<M: MacDriver> NwkLayer<M> {
                 // A refusal carries no usable parent information, so any
                 // previously validated advertisement stays untouched.
                 let lowered = self.nib.lower_requested_end_device_timeout();
+                if !lowered {
+                    // Nothing left to ask for, but the parent did answer.
+                    self.nib.settle_end_device_timeout();
+                }
                 log::warn!(
                     "[NWK] ED Timeout refused; requested enum now {} (lowered={})",
                     self.nib.requested_end_device_timeout,

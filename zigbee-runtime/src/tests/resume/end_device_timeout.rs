@@ -288,6 +288,135 @@ fn an_unanswered_negotiation_retries_twice_and_falls_back_to_the_default() {
     );
 }
 
+/// R22 §3.6.10.3: no End Device Timeout Response from a parent whose only
+/// keepalive is the request means the parent no longer knows this device. It
+/// still acknowledges the polls, which must not hide that.
+#[test]
+fn a_request_only_parent_that_stops_answering_triggers_the_secure_rejoin() {
+    let (mut device, _store) = resumed_end_device(negotiated_state(0x02, true, 14));
+    for _ in 0..3 {
+        assert!(!device.secure_rejoin_pending(), "two repeats first");
+        let _ = block_on(device.tick(30, &mut []));
+    }
+    assert!(device.secure_rejoin_pending());
+    block_on(device.poll()).unwrap();
+    assert!(
+        device.secure_rejoin_pending(),
+        "an acknowledged poll does not cancel it"
+    );
+    assert!(
+        device.is_joined(),
+        "it stays usable until the rejoin starts"
+    );
+
+    // A parent that never answered may not know the command at all, and one
+    // that ages its children by their polls needs no answer.
+    for (info, valid) in [(0x00, false), (0x01, true), (0x03, true)] {
+        let (mut device, _store) = resumed_end_device(negotiated_state(info, valid, 14));
+        for _ in 0..6 {
+            device.ed_timeout_mut().keepalive_remaining_secs = Some(0);
+            let _ = block_on(device.tick(30, &mut []));
+        }
+        assert!(
+            !device.secure_rejoin_pending(),
+            "info=0x{info:02X} valid={valid}"
+        );
+    }
+}
+
+/// A device whose request-only parent has left three requests unanswered.
+fn unanswered_end_device() -> ZigbeeDevice<MockMac> {
+    let (mut device, _store) = resumed_end_device(negotiated_state(0x02, true, 14));
+    for _ in 0..3 {
+        let _ = block_on(device.tick(30, &mut []));
+    }
+    assert!(device.secure_rejoin_pending());
+    device
+}
+
+/// The parent keeps its answer for about 8 s, less than a slow poll period:
+/// the device stays awake for it and polls every second, no more often.
+#[test]
+fn an_answer_that_is_due_keeps_the_device_polling() {
+    let (mut device, _store) = resumed_end_device(negotiated_state(0x02, true, 14));
+    assert!(device.has_pending_protocol_work());
+    for _ in 0..3 {
+        let _ = block_on(device.tick(1, &mut []));
+        assert!(!device.take_forced_poll(), "one poll per second");
+        let polls = device.mac().joined_poll_count();
+        let _ = block_on(device.tick(0, &mut []));
+        assert_eq!(device.mac().joined_poll_count(), polls);
+    }
+    assert_eq!(device.mac().joined_poll_count(), 3);
+    device
+        .mac_mut()
+        .enqueue_poll_response(ed_timeout_response(0x00, 0x02, 1));
+    let _ = block_on(device.tick(1, &mut []));
+    assert!(!device.has_pending_protocol_work());
+    assert!(!device.secure_rejoin_pending());
+
+    // Not for a parent that never answered: that would be every keepalive.
+    let (device, _store) = resumed_end_device(negotiated_state(0x00, false, 8));
+    assert!(device.ed_timeout().response_remaining_secs.is_some());
+    assert!(!device.has_pending_protocol_work());
+}
+
+/// An answer in the seconds before the rejoin starts shows that the parent
+/// knows the device. Rejoining could cost it its place: a parent that is full
+/// does not offer itself.
+#[test]
+fn a_late_answer_cancels_the_rejoin_for_want_of_one() {
+    for (status, info) in [(0x00, 0x02), (0x01, 0x00)] {
+        let mut device = unanswered_end_device();
+        device
+            .mac_mut()
+            .enqueue_poll_response(ed_timeout_response(status, info, 1));
+        let _ = block_on(device.tick(1, &mut []));
+        assert!(!device.secure_rejoin_pending(), "status {status}");
+    }
+
+    // A rejoin that something else asked for since stays.
+    let mut device = unanswered_end_device();
+    device.secure_rejoin_retry_at = Some(crate::SecureRejoinRetry::Due);
+    device.note_timeout_answer();
+    assert!(device.secure_rejoin_pending());
+}
+
+/// A retry armed by failed polls is cancelled by the next acknowledged one.
+/// With the request unanswered as well it is not.
+#[test]
+fn an_unanswered_request_takes_over_the_retry_of_failed_polls() {
+    let (mut device, _store) = resumed_end_device(negotiated_state(0x02, true, 14));
+    device.ed_timeout_mut().retries_left = 0;
+    device.ed_timeout_mut().response_remaining_secs = Some(0);
+    device.mac_mut().set_poll_failures(3);
+    for _ in 0..3 {
+        assert!(block_on(device.poll()).is_err());
+    }
+    assert!(device.ed_timeout().keepalive_rejoin_at.is_some());
+    block_on(device.service_end_device_timeout());
+    block_on(device.poll()).unwrap();
+    assert!(device.secure_rejoin_pending());
+}
+
+/// A parent that refuses even the default timeout answers all the same.
+#[test]
+fn a_refusal_is_an_answer() {
+    let (mut device, _store) = resumed_end_device(negotiated_state(0x02, true, 8));
+    let nib = device.bdb.zdo_mut().nwk_mut().nib_mut();
+    nib.requested_end_device_timeout = ED_TIMEOUT_ENUM_DEFAULT;
+    for counter in 1..=12 {
+        device
+            .mac_mut()
+            .enqueue_poll_response(ed_timeout_response(0x01, 0x00, counter));
+        let _ = block_on(device.tick(6, &mut []));
+        assert!(!device.secure_rejoin_pending());
+        assert_eq!(device.ed_timeout().response_remaining_secs, None);
+        device.ed_timeout_mut().keepalive_remaining_secs = Some(0);
+        let _ = block_on(device.tick(0, &mut []));
+    }
+}
+
 #[test]
 fn a_repeat_acceptance_cancels_the_response_wait_without_retransmitting() {
     // A bit1-only parent is kept alive by the request itself, so every

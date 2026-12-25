@@ -53,6 +53,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             || self.secure_rejoin_pending()
             || self.pending_action.is_some()
             || !self.pending_responses.is_empty()
+            || R::ed_awaits_timeout_answer(self)
     }
 
     /// Request (or stop requesting) an APS acknowledgement on unicast
