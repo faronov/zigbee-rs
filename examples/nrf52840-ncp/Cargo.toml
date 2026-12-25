@@ -32,11 +32,11 @@ dk-usb = ["nrf52840-ncp-product/dk", "usb", "log-info"]
 gtw360 = ["gtw360-board", "log-info"]
 # The same behind devbis/nrf-ncp's MCUboot (release 2.9.2-20251110), for an
 # upload over the gateway's own UART. Its slot is smaller than the image with
-# the informational log: warnings and errors only.
+# the informational log, and the warnings (36 KB) left it 0.5 KB: errors only.
 gtw360-mcuboot = [
     "gtw360-board",
     "nrf52840-ncp-product/gtw360-mcuboot",
-    "log/release_max_level_warn",
+    "log/release_max_level_error",
 ]
 # What both have in common; not a board to select.
 gtw360-board = [
