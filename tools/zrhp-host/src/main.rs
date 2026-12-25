@@ -11,6 +11,8 @@
 //! zrhp-host --serial /dev/cu.usbmodemXXXXXXXXXXXX --baud 460800 smoke
 //! ```
 //!
+//! `--tcp HOST:PORT` takes a serial port that is served over TCP.
+//!
 //! `--serial` opens the port directly with DTR and RTS asserted (the Thread
 //! BR bridge maps the esptool DTR/RTS reset; both asserted keeps the H2
 //! running). `--write-chunk 64` splits every write into separate USB
@@ -28,6 +30,13 @@
 //! --restore FILE   BKP_RESTORE of FILE (network must not be running:
 //!                  after a reset, without --form); margins 10 000/10 000
 //! --tables         TBL_STATS / TBL_READ / TBL_SYNC of the DEVICE table
+//! --push N[,BATCH[,FIRST[,PAUSE_MS]]] [--push-read 0xNWK]
+//!                  TBL_PUSH of N made-up devices with a link key (BATCH
+//!                  per request, default 1), timed; with --push-read a ZCL
+//!                  read of that device's endpoint 1 runs all the time, to
+//!                  see what the NCP still does during its journal writes
+//! --unpush N[,FIRST]
+//!                  TBL_INVALIDATE of the devices --push made up
 //! --group OP,0xGROUP,EP
 //!                  NWK_GROUP_MEMBERSHIP (1 add, 2 remove, 3 clear)
 //! --group-table    TBL_STATS / every TBL_READ page of the APS group table
@@ -63,6 +72,7 @@
 
 mod checks;
 mod gp;
+mod push;
 
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -196,6 +206,40 @@ impl Serial {
             println!("serial: discarded {stale} B received before this session");
         }
         Ok(Self { port, write_chunk })
+    }
+}
+
+/// A serial port served over TCP (raw bytes).
+struct Tcp(std::net::TcpStream);
+
+impl Tcp {
+    fn open(address: &str) -> Result<Self, String> {
+        let stream = std::net::TcpStream::connect(address).map_err(|e| e.to_string())?;
+        stream.set_nodelay(true).map_err(|e| e.to_string())?;
+        Ok(Self(stream))
+    }
+}
+
+impl ByteStream for Tcp {
+    fn write(&mut self, data: &[u8]) -> Result<(), String> {
+        std::io::Write::write_all(&mut self.0, data).map_err(|e| e.to_string())
+    }
+
+    fn read(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        self.0
+            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))
+            .map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 4096];
+        match std::io::Read::read(&mut self.0, &mut buf) {
+            Ok(0) => Err("the TCP peer closed the connection".into()),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(buf)
+            }
+            Err(e) if matches!(e.kind(), WouldBlock | TimedOut) => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 
@@ -1475,6 +1519,14 @@ fn main() {
     };
     let stream: Box<dyn ByteStream> = if let Some(device) = value("--hwlab") {
         Box::new(Hwlab { device })
+    } else if let Some(address) = value("--tcp") {
+        match Tcp::open(&address) {
+            Ok(tcp) => Box::new(tcp),
+            Err(error) => {
+                eprintln!("{address}: {error}");
+                std::process::exit(2)
+            }
+        }
     } else if let Some(path) = value("--serial") {
         let baud = value("--baud").map_or(460_800, |b| b.parse().unwrap_or(460_800));
         let write_chunk = value("--write-chunk").map_or(0, |n| n.parse().unwrap_or(0));
@@ -1487,7 +1539,7 @@ fn main() {
         }
     } else {
         eprintln!(
-            "usage: zrhp-host (--hwlab uart/<port> | --serial <path> [--baud N]) smoke [--form]"
+            "usage: zrhp-host (--hwlab uart/<port> | --serial <path> [--baud N] | --tcp <host:port>) smoke [--form]"
         );
         std::process::exit(2)
     };
@@ -1537,6 +1589,16 @@ fn main() {
         }
         if args.iter().any(|a| a == "--tables") {
             tables(&mut host)?;
+        }
+        if let Some(spec) = value("--push") {
+            let reader = value("--push-read")
+                .map(|v| u16::from_str_radix(v.trim_start_matches("0x"), 16))
+                .transpose()
+                .map_err(|_| "--push-read 0xNWK")?;
+            push::push(&mut host, &spec, reader)?;
+        }
+        if let Some(spec) = value("--unpush") {
+            push::unpush(&mut host, &spec)?;
         }
         if args.iter().any(|a| a == "--fw-slots") {
             fw_slots(&mut host)?;
