@@ -330,7 +330,8 @@ impl<M: MacDriver> BdbLayer<M> {
     /// Performs a full factory reset:
     /// 1. Leave the current network (if joined)
     /// 2. Clear all NWK, APS, and BDB state
-    /// 3. Reset all BDB attributes to defaults
+    /// 3. Reset the BDB attributes to defaults, and the channel sets to those of
+    ///    the product ([`BdbLayer::set_channel_sets`])
     ///
     /// After factory reset the device is in a "fresh out of box" state
     /// and must be commissioned again.
@@ -378,7 +379,7 @@ impl<M: MacDriver> BdbLayer<M> {
         // the APS outgoing frame counter is kept.
         self.zdo.aps_mut().aib_mut().forget_trust_center();
 
-        // Step 4: Reset all BDB attributes to defaults
+        // Step 4: Reset the BDB attributes to defaults
         self.reset_attributes();
 
         log::info!("[BDB] Factory reset complete — device is in fresh state");
@@ -902,6 +903,35 @@ mod tests {
         assert!(block_on(bdb.leave_and_rejoin()).is_err());
         assert_eq!(bdb.attributes().primary_channel_set, primary);
         assert!(!bdb.is_on_network());
+    }
+
+    /// A TLSR8258 plug limited to one channel searched on all sixteen after its
+    /// reset button was held.
+    #[test]
+    fn a_factory_reset_keeps_the_channels_of_the_product() {
+        for announce in [true, false] {
+            let mut bdb = restored_bdb(false);
+            let (primary, secondary) = (
+                zigbee_types::ChannelMask(1 << 24),
+                zigbee_types::ChannelMask(1 << 20),
+            );
+            bdb.set_channel_sets(primary, secondary);
+            // In use only: a resumed network, or the mask of a host.
+            bdb.attributes_mut().primary_channel_set = zigbee_types::ChannelMask(1 << 15);
+            bdb.attributes_mut().secondary_channel_set = zigbee_types::ChannelMask(0);
+            bdb.attributes_mut().scan_duration = 7;
+            let result = if announce {
+                block_on(bdb.factory_reset())
+            } else {
+                block_on(bdb.factory_reset_locally())
+            };
+            assert_eq!(result, Ok(()));
+            let attributes = bdb.attributes();
+            assert_eq!(attributes.primary_channel_set, primary);
+            assert_eq!(attributes.secondary_channel_set, secondary);
+            assert_eq!(attributes.scan_duration, 3, "the rest is reset");
+            assert!(!attributes.node_is_on_a_network);
+        }
     }
 
     #[test]

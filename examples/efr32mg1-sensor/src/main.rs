@@ -175,7 +175,8 @@ fn build_device(
             |ep| profile.configure_endpoint(ep),
         )
         .build_into(DEVICE.uninit());
-    device.bdb_mut().attributes_mut().primary_channel_set = BDB_POPULAR_CHANNEL_SET;
-    device.bdb_mut().attributes_mut().secondary_channel_set = BDB_POPULAR_CHANNEL_FALLBACK_SET;
+    device
+        .bdb_mut()
+        .set_channel_sets(BDB_POPULAR_CHANNEL_SET, BDB_POPULAR_CHANNEL_FALLBACK_SET);
     device
 }

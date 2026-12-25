@@ -312,8 +312,8 @@ Verify-Key и замены ключа; исчерпанные лимиты ил�
 ```rust
 // Configure and run steering
 bdb.attributes_mut().commissioning_mode = CommissioningMode::STEERING;
-bdb.attributes_mut().primary_channel_set = BDB_PRIMARY_CHANNEL_SET;
-bdb.attributes_mut().secondary_channel_set = BDB_SECONDARY_CHANNEL_SET;
+// The product's channels, also after a factory reset
+bdb.set_channel_sets(BDB_PRIMARY_CHANNEL_SET, BDB_SECONDARY_CHANNEL_SET);
 
 // Option A: Run the full state machine (recommended)
 bdb.commission().await?;
