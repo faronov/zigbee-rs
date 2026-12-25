@@ -63,6 +63,143 @@ fn an_undelivered_network_key_is_resent_only_until_the_join_timeout() {
     }
 }
 
+/// A joiner that failed at this node joins again through a router just
+/// after its first deadline, before the coordinator polled: the removal and
+/// the replay clean-up of the first attempt do not end the second.
+#[test]
+fn a_failed_joiners_deadline_does_not_end_its_join_through_a_router() {
+    let mut device = coordinator();
+    lenient(&mut device);
+    let router = add_child(&mut device, CHILD_A);
+    let first = add_child(&mut device, CHILD_B);
+    let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+    block_on(runtime.initialize(&mut device)).unwrap();
+    join(&mut runtime, &mut device, CHILD_A, router);
+    begin_join(&mut runtime, &mut device, CHILD_B, first);
+    device.aps_mut().nwk_mut().remove_child_by_ieee(&CHILD_B);
+    let timeout = u32::from(device.bdb().attributes().trust_center_node_join_timeout);
+    block_on(device.mac_mut().delay_micros((timeout + 1) * 1_000_000));
+
+    let second = join_through_router(&mut runtime, &mut device);
+    assert_eq!(runtime.pending_device_replay_tombstone(), None);
+    assert_eq!(runtime.pending_local_child_removal(&device), None);
+    run_seconds(&mut runtime, &mut device, 2 * timeout);
+    assert_admitted_on_the_global_key(&mut runtime, &device, CHILD_B, (CHILD_A, second));
+    assert!(device.mac().tx_history().is_empty(), "no Remove-Device");
+}
+
+/// A member that is being removed (its unique key verified, the coordinator
+/// restarted meanwhile) comes back with a Trust Center rejoin, to this node
+/// or to a router, with joining closed or open. A rejoin is no pairing: it
+/// gets no network key, and its removal goes to where it is now.
+#[test]
+fn a_trust_center_rejoin_does_not_end_a_removal() {
+    use zigbee_bdb::trust_center::{TrustCenterKeyAttributes, TrustCenterKeyOrigin};
+    // (joining open, at a router)
+    for case in [(false, false), (false, true), (true, false), (true, true)] {
+        let (joining_open, at_router) = case;
+        let (mut device, mut security_store) = coordinator_with_security_store();
+        lenient(&mut device);
+        let router = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        join(&mut runtime, &mut device, CHILD_A, router);
+        let short = if at_router {
+            join_through_router(&mut runtime, &mut device)
+        } else {
+            let short = add_child(&mut device, CHILD_B);
+            join(&mut runtime, &mut device, CHILD_B, short);
+            short
+        };
+        let mut saved = runtime.store_mut().load().unwrap().unwrap();
+        let stored = saved.device_mut(&CHILD_B).unwrap();
+        stored.device.link_key = [0xA5; 16];
+        stored.device.key_origin = TrustCenterKeyOrigin::GeneratedUnique;
+        stored.device.key_attributes = TrustCenterKeyAttributes::Verified;
+        stored.removal_pending = true;
+        let mut store = RamTrustCenterDeviceStore::new();
+        store.store(&saved).unwrap();
+
+        let mut rebooted = restored_coordinator(&mut security_store);
+        lenient(&mut rebooted);
+        restore_child_at(&mut rebooted, CHILD_A, router);
+        if !at_router {
+            restore_child_at(&mut rebooted, CHILD_B, short);
+        }
+        rebooted.aps_mut().nwk_mut().nib_mut().permit_joining = joining_open;
+        let mut runtime = TrustCenterRuntime::new(store);
+        block_on(runtime.initialize_with_security_store(&mut rebooted, &mut security_store))
+            .unwrap();
+        rebooted.mac_mut().clear_tx_history();
+        block_on(runtime.handle_indication(
+            &mut rebooted,
+            ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                source_address: if at_router { CHILD_A } else { TC },
+                device_address: CHILD_B,
+                device_short_address: short,
+                status: ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin,
+            }),
+        ))
+        .unwrap();
+        let stored = *runtime.live_state().unwrap().device(&CHILD_B).unwrap();
+        assert!(stored.removal_pending, "{case:?}: still being removed");
+        assert!(!stored.network_key_pending, "{case:?}: no network key");
+        // The Remove-Device to its router; its own parent asks it to leave.
+        assert_eq!(
+            rebooted.mac().tx_history().len(),
+            usize::from(at_router),
+            "{case:?}"
+        );
+        if at_router {
+            complete_pending_submission(&mut runtime, &mut rebooted);
+        } else {
+            assert_eq!(
+                runtime.pending_local_child_removal(&rebooted),
+                Some(CHILD_B)
+            );
+            rebooted.aps_mut().nwk_mut().remove_child_by_ieee(&CHILD_B);
+            block_on(runtime.poll(&mut rebooted)).unwrap();
+        }
+        assert_eq!(
+            runtime.pending_device_replay_tombstone(),
+            Some(CHILD_B),
+            "{case:?}"
+        );
+        runtime
+            .complete_pending_device_revocation(&mut rebooted, CHILD_B)
+            .unwrap();
+        assert!(
+            runtime.table().device(&CHILD_B).is_none(),
+            "{case:?}: removed"
+        );
+    }
+}
+
+/// A secured rejoin proves the network key an admission still waits for: its
+/// deadline ends. Without it the device would be removed as undelivered.
+#[test]
+fn a_secured_rejoin_ends_the_network_key_deadline() {
+    let mut device = coordinator();
+    lenient(&mut device);
+    let short = add_child(&mut device, CHILD_A);
+    let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+    block_on(runtime.initialize(&mut device)).unwrap();
+    begin_join(&mut runtime, &mut device, CHILD_A, short);
+    assert!(device.aps_mut().nwk_mut().authorize_child(short));
+    block_on(runtime.handle_indication(
+        &mut device,
+        ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+            source_address: TC,
+            device_address: CHILD_A,
+            device_short_address: short,
+            status: ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin,
+        }),
+    ))
+    .unwrap();
+    run_seconds(&mut runtime, &mut device, 60);
+    assert_admitted_on_the_global_key(&mut runtime, &device, CHILD_A, (TC, short));
+}
+
 /// A child of this node restored from a backup with a key that is not
 /// verified (here the well-known one of a legacy device) has not
 /// announced itself to this Trust Center: the restored child table gives

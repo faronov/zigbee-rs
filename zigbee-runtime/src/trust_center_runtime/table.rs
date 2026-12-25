@@ -10,17 +10,40 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         address: &IeeeAddress,
         network_key_pending: bool,
     ) -> Result<(), TrustCenterRuntimeError> {
-        self.upsert_table_device_typed(device, address, network_key_pending, None)
+        self.upsert_table_device_typed(device, address, network_key_pending, false, None)
+    }
+
+    /// [`Self::upsert_table_device`] for a device that associated: a new
+    /// admission, whose network key is to be sent. A removal still pending
+    /// was the previous attempt's or membership's and ends. No rejoin does
+    /// that: the device never left.
+    pub(super) fn admit_associated_device<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        address: &IeeeAddress,
+    ) -> Result<(), TrustCenterRuntimeError> {
+        self.upsert_table_device_typed(device, address, true, true, None)?;
+        if self.pending_device_replay_tombstone == Some(*address) {
+            self.pending_device_replay_tombstone = None;
+        }
+        if self.pending_delivery.is_some_and(|pending| {
+            pending.kind == TrustCenterDeliveryKind::RemoveDevice && pending.address == *address
+        }) {
+            self.cancel_delivery();
+        }
+        Ok(())
     }
 
     /// [`Self::upsert_table_device`] with the device type known from
     /// elsewhere than an announcement (`known_type`: a restored child's,
     /// [`restored_child_type`]), kept where no announced type is stored.
+    /// `ends_removal`: see [`Self::admit_associated_device`].
     pub(super) fn upsert_table_device_typed<M: MacDriver>(
         &mut self,
         device: &mut ZigbeeDevice<M>,
         address: &IeeeAddress,
         network_key_pending: bool,
+        ends_removal: bool,
         known_type: Option<bool>,
     ) -> Result<(), TrustCenterRuntimeError> {
         if self.table.device(address).is_some_and(needs_private_key) {
@@ -58,6 +81,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             }
             stored.device = table_device;
             stored.network_key_pending |= network_key_pending;
+            stored.removal_pending &= !ends_removal;
             // A new admission's device type is learned again from its
             // announcement. A member's Trust Center rejoin keeps the type its
             // membership announced: after a restart before delivery that

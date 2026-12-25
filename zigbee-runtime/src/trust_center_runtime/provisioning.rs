@@ -110,7 +110,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         self.table
             .restore_link_key(address, key, origin, attributes, location)?;
         let child_type = restored_child_type(device, &address, location);
-        self.upsert_table_device_typed(device, &address, false, child_type)
+        self.upsert_table_device_typed(device, &address, false, false, child_type)
     }
 
     /// Forget a device at the host's request (`TBL_INVALIDATE`, spec 8.3

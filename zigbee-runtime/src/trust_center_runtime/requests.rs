@@ -94,6 +94,33 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             let result = self.resume_unknown_removal(device).await;
             return self.defer_transport_error(result);
         }
+        // A device that is being removed gets no network key for a Trust
+        // Center rejoin: its removal goes to where it is now.
+        if indication.status
+            == zigbee_aps::apsme::ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin
+            && live_ref(&self.state, self.live)
+                .and_then(|state| state.device(&indication.device_address))
+                .is_some_and(|stored| stored.removal_pending)
+        {
+            log::warn!("[TC] Trust Center rejoin of a device being removed: refused");
+            #[cfg(feature = "host-passthrough")]
+            self.host_events.update_device(indication, false, false);
+            if self.pending_delivery.is_some_and(|delivery| {
+                delivery.kind == TrustCenterDeliveryKind::RemoveDevice
+                    && delivery.address == indication.device_address
+            }) {
+                // Sent to the old parent: it does not remove it here.
+                self.cancel_delivery();
+            }
+            self.stage_removal(
+                device,
+                indication.device_address,
+                indication.source_address,
+                indication.device_short_address,
+            )?;
+            let result = self.resume_removal(device, indication.device_address).await;
+            return self.defer_transport_error(result);
+        }
         let action = match self.table.handle_update_device(policy, indication) {
             Ok(action) => action,
             Err(error) => {
@@ -133,7 +160,13 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         self.follow_parent_route(device, &indication, &action);
         match action {
             TrustCenterAction::TransportNetworkKey { device_address, .. } => {
-                self.upsert_table_device(device, &device_address, true)?;
+                if indication.status
+                    == zigbee_aps::apsme::ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin
+                {
+                    self.admit_associated_device(device, &device_address)?;
+                } else {
+                    self.upsert_table_device(device, &device_address, true)?;
+                }
                 let result = self.resume_network_key(device, device_address).await;
                 self.defer_transport_error(result)?;
             }
@@ -147,6 +180,13 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                     #[cfg(feature = "ncp-capacity")]
                     self.derive_unknown_ezsp_key(device, &indication.device_address)?;
                     self.upsert_table_device(device, &indication.device_address, false)?;
+                }
+                if indication.status
+                    == zigbee_aps::apsme::ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin
+                {
+                    // Its parent decrypted the Rejoin Request: the device
+                    // holds the network key an admission still waits for.
+                    self.complete_initial_network_key(indication.device_address)?;
                 }
             }
             other => self.execute_action(device, other).await?,

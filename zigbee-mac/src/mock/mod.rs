@@ -60,6 +60,8 @@ pub struct MockMac {
     tx_history_before_reset: Vec<TxRecord, 16>,
     beacon_responses: Vec<MlmeBeaconResponse, 8>,
     association_responses: Vec<MlmeAssociateResponse, 8>,
+    /// See [`Self::hold_association_deliveries`].
+    association_deliveries_held: bool,
     orphan_responses: Vec<MlmeOrphanResponse, 8>,
     indirect_pending_history: Vec<(MacAddress, bool), 16>,
     /// Sources Frame Pending can be set for at once.
@@ -163,6 +165,7 @@ impl MockMac {
             tx_history_before_reset: Vec::new(),
             beacon_responses: Vec::new(),
             association_responses: Vec::new(),
+            association_deliveries_held: false,
             orphan_responses: Vec::new(),
             indirect_pending_history: Vec::new(),
             frame_pending_slots: usize::MAX,
@@ -389,6 +392,13 @@ impl MockMac {
         &self.association_responses
     }
 
+    /// Whether Association Responses wait for the test to report their
+    /// delivery ([`Self::enqueue_command_event`]), as for a sleepy device that
+    /// has not polled yet, instead of being delivered at once.
+    pub fn hold_association_deliveries(&mut self, hold: bool) {
+        self.association_deliveries_held = hold;
+    }
+
     /// Every MLME-ORPHAN.response this MAC was asked to emit, including the
     /// "not my child" decisions that transmit nothing.
     pub fn orphan_responses(&self) -> &[MlmeOrphanResponse] {
@@ -543,6 +553,9 @@ impl MacDriver for MockMac {
         self.association_responses
             .push(rsp.clone())
             .map_err(|_| MacError::TransactionOverflow)?;
+        if self.association_deliveries_held {
+            return Ok(());
+        }
         self.command_queue
             .push(MacCommandEvent::AssociationResponseDelivery(
                 MlmeAssociateResponseDelivery {

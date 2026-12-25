@@ -29,7 +29,7 @@ use zigbee_aps::security::{
 use zigbee_mac::mock::MockMac;
 use zigbee_mac::primitives::{
     AssociationStatus, MacFrame, McpsDataIndication, MlmeAssociateIndication,
-    MlmeDataRequestIndication,
+    MlmeAssociateResponseDelivery, MlmeDataRequestIndication,
 };
 use zigbee_mac::{CapabilityInfo, MacCommandEvent, PlatformServices};
 use zigbee_nwk::frames::{NwkCommandId, NwkFrameControl, NwkFrameType, NwkHeader};
@@ -3374,6 +3374,182 @@ fn a_wrong_install_key_join_is_resent_only_until_the_join_timeout() {
     mac(&mut port).clear_tx_history();
     run_seconds(&mut port, 120);
     assert!(transport_key_frames(mac(&mut port)).is_empty());
+}
+
+/// `ieee` associates at the MAC and fetches the answer 0.7 s later, as a
+/// sleepy device does: only then the Trust Center hears of it. A step every
+/// tenth of a second; returns its address after a second.
+fn associate_slowly<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>, ieee: [u8; 8]) -> ShortAddress {
+    let pan = pan(port);
+    mac(port).hold_association_deliveries(true);
+    mac(port).enqueue_command_event(MacCommandEvent::AssociationRequest(
+        MlmeAssociateIndication {
+            device_address: ieee,
+            coordinator_address: MacAddress::Short(pan, ShortAddress::COORDINATOR),
+            capability_info: rx_on_end_device(),
+            lqi: 180,
+            security_use: false,
+        },
+    ));
+    for tenth in 0..10 {
+        if tenth == 7 {
+            let response = mac(port).association_responses().last().unwrap().clone();
+            assert_eq!(response.status, AssociationStatus::Success);
+            mac(port).enqueue_command_event(MacCommandEvent::AssociationResponseDelivery(
+                MlmeAssociateResponseDelivery {
+                    device_address: ieee,
+                    short_address: response.short_address,
+                    status: response.status,
+                    result: Ok(()),
+                },
+            ));
+        }
+        steps(port, 1);
+        pollster::block_on(mac(port).delay_micros(100_000));
+    }
+    let response = mac(port).association_responses().last().unwrap();
+    response.short_address
+}
+
+/// NWK Leave commands the NCP sent since the history was cleared.
+fn sent_leaves<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>, key: &[u8; 16]) -> usize {
+    mac(port)
+        .tx_history()
+        .iter()
+        .filter(|tx| {
+            NwkHeader::parse(tx.payload.as_slice()).is_some_and(|(header, _)| {
+                header.frame_control.security
+                    && header.frame_control.frame_type == NwkFrameType::Command as u8
+                    && decrypt_sent(key, tx.payload.as_slice()).1[0] == NwkCommandId::Leave as u8
+            })
+        })
+        .count()
+}
+
+/// zigbee-rs#160: a joiner that never used its network key associates again
+/// around the 15 s deadline of that attempt. The deadline ends the first
+/// attempt only: the second is admitted, stays, and has its own deadline.
+/// Another joiner that fails meanwhile is removed at its own time.
+#[test]
+fn a_join_deadline_ends_only_its_own_attempt() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for finishes in [true, false] {
+        // The second association, in tenths of a second after the first.
+        for tenths in 100..=165 {
+            let case = format!("again after {tenths} tenths, finishes {finishes}");
+            formed_port!(port);
+            let key = network_key(&port);
+            pollster::block_on(port.permit_join(200, 0x0000)).unwrap();
+            associate_slowly(&mut port, PEER_IEEE);
+            associate_slowly(&mut port, IEEE_B);
+            for _ in 20..tenths {
+                pollster::block_on(mac(&mut port).delay_micros(100_000));
+                steps(&mut port, 1);
+            }
+            mac(&mut port).clear_tx_history();
+            let second = associate_slowly(&mut port, PEER_IEEE);
+            assert!(
+                !transport_key_frames(mac(&mut port)).is_empty(),
+                "{case}: the second attempt gets the network key"
+            );
+            if finishes {
+                receive(
+                    &mut port,
+                    second,
+                    -40,
+                    device_annce_frame(&key, second, PEER_IEEE, 0x8C, 1),
+                );
+            }
+            run_seconds(&mut port, 11);
+            let record = port.app().tc_table().device(&PEER_IEEE).copied();
+            assert_eq!(
+                record.map(|record| record.short_address),
+                Some(second),
+                "{case}: still admitted, 12 s after its association"
+            );
+            assert!(
+                port.app().tc_table().device(&IEEE_B).is_none(),
+                "{case}: the other joiner's deadline expired"
+            );
+            run_seconds(&mut port, 30);
+            assert_eq!(
+                port.app().tc_table().device(&PEER_IEEE).is_some(),
+                finishes,
+                "{case}: 42 s after its association"
+            );
+            assert_eq!(is_child(&port, &PEER_IEEE), finishes, "{case}");
+            assert_eq!(sent_leaves(&mut port, &key), 0, "{case}");
+        }
+    }
+}
+
+/// An unsecured NWK Rejoin Request, the start of a Trust Center rejoin.
+fn trust_center_rejoin_request(source: (ShortAddress, [u8; 8]), capability: u8) -> MacFrame {
+    let header = NwkHeader {
+        frame_control: NwkFrameControl {
+            frame_type: NwkFrameType::Command as u8,
+            protocol_version: 0x02,
+            src_ieee_present: true,
+            ..Default::default()
+        },
+        dst_addr: ShortAddress(0),
+        src_addr: source.0,
+        radius: 1,
+        seq_number: 0x5A,
+        dst_ieee: None,
+        src_ieee: Some(source.1),
+        multicast_control: None,
+        source_route: None,
+    };
+    let mut bytes = [0u8; 64];
+    let len = header.serialize(&mut bytes);
+    bytes[len..len + 2].copy_from_slice(&[NwkCommandId::RejoinRequest as u8, capability]);
+    MacFrame::from_slice(&bytes[..len + 2]).unwrap()
+}
+
+/// The host removes a child and the device starts a Trust Center rejoin
+/// before it saw the Leave: it goes, with joining closed or open. It gets no
+/// network key once its record is forgotten too, as the hub does with every
+/// removal; until then an open window still admits it to its old membership.
+#[test]
+fn a_trust_center_rejoin_does_not_undo_the_hosts_removal() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for joining_open in [false, true] {
+        for forgotten in [false, true] {
+            let case = format!("joining open {joining_open}, record forgotten {forgotten}");
+            formed_port!(port);
+            let key = network_key(&port);
+            let child = associate(&mut port, PEER_IEEE);
+            receive(
+                &mut port,
+                child,
+                -40,
+                device_annce_frame(&key, child, PEER_IEEE, 0x8C, 1),
+            );
+            run_seconds(&mut port, 20);
+            assert!(is_child(&port, &PEER_IEEE), "{case}");
+            assert!(port.app().tc_table().device(&PEER_IEEE).is_some());
+            pollster::block_on(port.permit_join(if joining_open { 200 } else { 0 }, 0)).unwrap();
+            mac(&mut port).clear_tx_history();
+
+            assert_eq!(port.remove_child(PEER_IEEE), Ok(true));
+            if forgotten {
+                assert_eq!(port.forget_device(PEER_IEEE), Ok(true));
+            }
+            receive(
+                &mut port,
+                child,
+                -40,
+                trust_center_rejoin_request((child, PEER_IEEE), 0xCC),
+            );
+            run_seconds(&mut port, 60);
+            assert!(!is_child(&port, &PEER_IEEE), "{case}");
+            assert_eq!(sent_leaves(&mut port, &key), 1, "{case}");
+            if forgotten || !joining_open {
+                assert!(transport_key_frames(mac(&mut port)).is_empty(), "{case}");
+            }
+        }
+    }
 }
 
 #[test]
