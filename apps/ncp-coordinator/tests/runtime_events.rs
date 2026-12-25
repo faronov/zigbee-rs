@@ -3483,6 +3483,75 @@ fn a_join_deadline_ends_only_its_own_attempt() {
     }
 }
 
+/// An unsecured NWK Rejoin Request, the start of a Trust Center rejoin.
+fn trust_center_rejoin_request(source: (ShortAddress, [u8; 8]), capability: u8) -> MacFrame {
+    let header = NwkHeader {
+        frame_control: NwkFrameControl {
+            frame_type: NwkFrameType::Command as u8,
+            protocol_version: 0x02,
+            src_ieee_present: true,
+            ..Default::default()
+        },
+        dst_addr: ShortAddress(0),
+        src_addr: source.0,
+        radius: 1,
+        seq_number: 0x5A,
+        dst_ieee: None,
+        src_ieee: Some(source.1),
+        multicast_control: None,
+        source_route: None,
+    };
+    let mut bytes = [0u8; 64];
+    let len = header.serialize(&mut bytes);
+    bytes[len..len + 2].copy_from_slice(&[NwkCommandId::RejoinRequest as u8, capability]);
+    MacFrame::from_slice(&bytes[..len + 2]).unwrap()
+}
+
+/// The host removes a child and the device starts a Trust Center rejoin
+/// before it saw the Leave: it goes, with joining closed or open. It gets no
+/// network key once its record is forgotten too, as the hub does with every
+/// removal; until then an open window still admits it to its old membership.
+#[test]
+fn a_trust_center_rejoin_does_not_undo_the_hosts_removal() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for joining_open in [false, true] {
+        for forgotten in [false, true] {
+            let case = format!("joining open {joining_open}, record forgotten {forgotten}");
+            formed_port!(port);
+            let key = network_key(&port);
+            let child = associate(&mut port, PEER_IEEE);
+            receive(
+                &mut port,
+                child,
+                -40,
+                device_annce_frame(&key, child, PEER_IEEE, 0x8C, 1),
+            );
+            run_seconds(&mut port, 20);
+            assert!(is_child(&port, &PEER_IEEE), "{case}");
+            assert!(port.app().tc_table().device(&PEER_IEEE).is_some());
+            pollster::block_on(port.permit_join(if joining_open { 200 } else { 0 }, 0)).unwrap();
+            mac(&mut port).clear_tx_history();
+
+            assert_eq!(port.remove_child(PEER_IEEE), Ok(true));
+            if forgotten {
+                assert_eq!(port.forget_device(PEER_IEEE), Ok(true));
+            }
+            receive(
+                &mut port,
+                child,
+                -40,
+                trust_center_rejoin_request((child, PEER_IEEE), 0xCC),
+            );
+            run_seconds(&mut port, 60);
+            assert!(!is_child(&port, &PEER_IEEE), "{case}");
+            assert_eq!(sent_leaves(&mut port, &key), 1, "{case}");
+            if forgotten || !joining_open {
+                assert!(transport_key_frames(mac(&mut port)).is_empty(), "{case}");
+            }
+        }
+    }
+}
+
 #[test]
 fn an_install_key_join_transports_the_network_key_under_it() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
