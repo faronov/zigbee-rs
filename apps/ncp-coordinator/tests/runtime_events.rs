@@ -3836,3 +3836,93 @@ fn stack_settings_on_the_system_endpoint_are_host_activity() {
     );
     let _ = session.host.response(set);
 }
+
+/// `TBL_PUSH` with `LINK_KEY_BATCH`: a key the Trust Center of the backup
+/// negotiated stays one (its device pairs again with the global key, #158),
+/// any other is the host's; a malformed one and a full table are told apart.
+#[test]
+fn pushed_link_keys_keep_what_they_were() {
+    use zigbee_bdb::trust_center::{
+        MAX_TRUST_CENTER_DEVICES, TrustCenterKeyAttributes as Attributes,
+        TrustCenterKeyOrigin as Origin,
+    };
+    use zigbee_zrhp::msg::tables::{TblPush, TblPushRsp};
+    use zigbee_zrhp::records::{DeviceRecord, LinkBlock, Record, record_type};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let (mut session, ncp_caps) = Session::negotiated_with(&mut port, 0);
+    assert_ne!(ncp_caps & caps::LINK_KEY_BATCH, 0);
+    let ieee = |i: usize| [i as u8, (i >> 8) as u8, 0x55, 0x66, 0x77, 0x88, 0x99, 0xD0];
+    let record = |i: usize, key: [u8; 16], origin: u8, attrs: u8| {
+        Record::Device(DeviceRecord {
+            ieee: Ieee(ieee(i)),
+            nwk: 0xFFFF,
+            flags: 0,
+            child: None,
+            link: Some(LinkBlock {
+                key,
+                key_seq: 0,
+                attrs,
+                origin,
+                tx_counter: 0,
+                rx_floor: 0,
+            }),
+        })
+    };
+    let mut push = |port: &mut TcPort<_>, records: &[Record<'static>]| -> Vec<Status> {
+        let tid = session.host.request(&TblPush {
+            table: record_type::DEVICE,
+            flags: 0,
+            records: List::new(records),
+        });
+        session.exchange(port);
+        let response = session.host.response(tid);
+        let response = response.raw().decode_response::<TblPushRsp>().unwrap();
+        let results = response.body.unwrap().results;
+        results.iter().map(|result| result.status).collect()
+    };
+    let own = [0x42; 16];
+    let results = push(
+        &mut port,
+        &[
+            record(0, own, 2, 2),
+            record(1, own, 4, 2),
+            record(2, own, 1, 1),
+            record(3, own, 3, 2),
+            record(4, own, 0, 2),
+            record(5, DEFAULT_TC_LINK_KEY, 0, 0),
+            record(6, own, 2, 7),
+        ],
+    );
+    assert_eq!(results[..6], [Status::Success; 6]);
+    assert_eq!(results[6], Status::InvalidParameter);
+    fn known<A: TcApp>(port: &TcPort<A>, ieee: [u8; 8]) -> Option<(Origin, Attributes)> {
+        let device = port.app().tc_table().device(&ieee)?;
+        Some((device.key_origin, device.key_attributes))
+    }
+    let expected = [
+        Some((Origin::GeneratedUnique, Attributes::Verified)),
+        Some((Origin::EzspHashed, Attributes::Verified)),
+        Some((Origin::InstallCode, Attributes::Unverified)),
+        Some((Origin::ApplicationProvisioned, Attributes::Provisional)),
+        Some((Origin::ApplicationProvisioned, Attributes::Provisional)),
+        Some((Origin::DefaultGlobal, Attributes::Provisional)),
+        None,
+    ];
+    for (i, expected) in expected.into_iter().enumerate() {
+        assert_eq!(known(&port, ieee(i)), expected, "device {i}");
+    }
+    let mut next = 7;
+    while next + 8 <= MAX_TRUST_CENTER_DEVICES {
+        let records: Vec<_> = (next..next + 8).map(|i| record(i, own, 2, 2)).collect();
+        assert_eq!(push(&mut port, &records), [Status::Success; 8]);
+        next += 8;
+    }
+    // Two places are left: the third device of the request has none.
+    let records: Vec<_> = (next..next + 3).map(|i| record(i, own, 2, 2)).collect();
+    assert_eq!(
+        push(&mut port, &records),
+        [Status::Success, Status::Success, Status::NoSpace]
+    );
+}

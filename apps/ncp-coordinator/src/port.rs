@@ -542,11 +542,6 @@ pub trait CoordinatorPort {
         let _ = index;
         None
     }
-    /// Provision a unique Trust Center link key before the device joins.
-    fn put_link_key(&mut self, ieee: [u8; 8], key: [u8; 16]) -> Result<(), OpError> {
-        let _ = (ieee, key);
-        Err(OpError::Unsupported)
-    }
     /// `INSTALL_CODES` capability: `add_install_code` is implemented.
     fn install_codes_supported(&self) -> bool {
         false
@@ -586,8 +581,21 @@ pub trait CoordinatorPort {
     fn install_codes_only(&self) -> bool {
         false
     }
+    /// [`Self::restore_link_key`] of several devices (at most 64) with one
+    /// journal store where the port has it; `taken` is told what became of
+    /// each. An error is the store's: none of the others was taken.
+    fn restore_link_keys(
+        &mut self,
+        keys: &[RestoredKey],
+        taken: &mut dyn FnMut(usize, Result<(), OpError>),
+    ) -> Result<(), OpError> {
+        for (index, key) in keys.iter().enumerate() {
+            taken(index, self.restore_link_key(key));
+        }
+        Ok(())
+    }
     /// Install a device link key from a backup with its origin,
-    /// verification state and address (`BKP_RESTORE_COMMIT`).
+    /// verification state and address (`BKP_RESTORE_COMMIT`, `TBL_PUSH`).
     fn restore_link_key(&mut self, key: &RestoredKey) -> Result<(), OpError> {
         let _ = key;
         Err(OpError::Unsupported)

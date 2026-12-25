@@ -46,6 +46,38 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         ends_removal: bool,
         known_type: Option<bool>,
     ) -> Result<(), TrustCenterRuntimeError> {
+        self.upsert_unstored(
+            device,
+            address,
+            network_key_pending,
+            ends_removal,
+            known_type,
+        )?;
+        if let Err(error) = self.commit() {
+            // `commit` reloaded the durable state; realign the policy table
+            // (a closed runtime rebuilds it on re-initialization).
+            if self.live {
+                self.restore_policy_device_from_state(address)?;
+            }
+            return Err(error);
+        }
+        if network_key_pending {
+            self.initial_key_attempts
+                .retain(|(peer, _)| peer != address);
+        }
+        self.install_live_key(device, *address)
+    }
+
+    /// The live state's entry of [`Self::upsert_table_device_typed`]: the
+    /// caller commits it before anything else happens, or drops it.
+    pub(super) fn upsert_unstored<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        address: &IeeeAddress,
+        network_key_pending: bool,
+        ends_removal: bool,
+        known_type: Option<bool>,
+    ) -> Result<(), TrustCenterRuntimeError> {
         if self.table.device(address).is_some_and(needs_private_key) {
             // Every path draws the private key before registering; a zero
             // key here would be a known one: drop the entry rather than keep
@@ -106,22 +138,10 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             pending_link_key: None,
         }) {
             // The device is pushed before validation: drop it on a refusal.
-            self.discard();
+            state.remove(address);
             return Err(error.into());
         }
-        if let Err(error) = self.commit() {
-            // `commit` reloaded the durable state; realign the policy table
-            // (a closed runtime rebuilds it on re-initialization).
-            if self.live {
-                self.restore_policy_device_from_state(address)?;
-            }
-            return Err(error);
-        }
-        if network_key_pending {
-            self.initial_key_attempts
-                .retain(|(peer, _)| peer != address);
-        }
-        self.install_live_key(device, *address)
+        Ok(())
     }
 
     /// `TrustCenterTable::tick` abandons an unfinished replacement key

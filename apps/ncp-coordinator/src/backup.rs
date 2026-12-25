@@ -503,7 +503,7 @@ pub(crate) async fn commit_staged<C: CoordinatorPort, P: NcpPlatform>(
 ) -> bool {
     // Committed in place: the staged keys (2 KiB) are never moved onto
     // the stack or into the future.
-    let result = match state.restore.as_ref() {
+    let result = match state.restore.as_mut() {
         Some(restore) => commit(restore, port, platform).await,
         None => Err(Status::NotFound),
     };
@@ -719,7 +719,7 @@ fn stage_group(
 const ZIGBEE_ALLIANCE_09: [u8; 16] = *b"ZigBeeAlliance09";
 
 async fn commit<C: CoordinatorPort, P: NcpPlatform>(
-    restore: &Restore,
+    restore: &mut Restore,
     port: &mut C,
     platform: &mut P,
 ) -> Result<BkpRestoreCommitRsp, Status> {
@@ -790,7 +790,7 @@ async fn commit<C: CoordinatorPort, P: NcpPlatform>(
         // exchanges with the Trust Center need the root.
         log::warn!("restore: hashed TCLK root not kept: {error:?}");
     }
-    let (on_ncp, host_backed) = restore_keys(port, &restore.keys, restore.host_backed);
+    let (on_ncp, host_backed) = restore_keys(port, &mut restore.keys, restore.host_backed);
     restore_groups(port, &restore.groups);
     let counters = port.frame_counters();
     Ok(BkpRestoreCommitRsp {
@@ -807,39 +807,38 @@ async fn commit<C: CoordinatorPort, P: NcpPlatform>(
 #[inline(never)]
 fn restore_keys<C: CoordinatorPort>(
     port: &mut C,
-    keys: &[RestoredKey],
+    keys: &mut [RestoredKey],
     mut host_backed: u16,
 ) -> (u16, u16) {
-    let mut on_ncp = 0u16;
-    for key in keys {
-        // The key keeps its origin and verification state: a factory-reset
-        // device re-pairing after the restore gets the global key, and a
-        // known device can secure-rejoin.
-        if key.origin == RESTORED_KEY_UNKNOWN {
-            // A device listed without a key: the EmberZNet Trust Center
-            // gave it the key derived from the root (spec 7.5); without a
-            // root it is known with an unknown key.
-            let restored = match port.derive_ezsp_key(key.ieee) {
-                Some(derived) => RestoredKey {
-                    key: derived,
-                    origin: 4,
-                    attrs: 2,
-                    ..*key
-                },
-                None => *key,
-            };
-            match port.restore_link_key(&restored) {
-                Ok(()) if restored.origin != RESTORED_KEY_UNKNOWN => on_ncp += 1,
-                Ok(()) => {}
-                Err(error) => log::warn!("restore: device not registered: {error:?}"),
-            }
-            continue;
-        }
-        match port.restore_link_key(key) {
-            Ok(()) => on_ncp += 1,
-            Err(_) => host_backed = host_backed.saturating_add(1),
+    for key in keys.iter_mut() {
+        // A device listed without a key: the EmberZNet Trust Center gave it
+        // the key derived from the root (spec 7.5); without a root it is
+        // known with an unknown key.
+        if key.origin == RESTORED_KEY_UNKNOWN
+            && let Some(derived) = port.derive_ezsp_key(key.ieee)
+        {
+            (key.key, key.origin, key.attrs) = (derived, 4, 2);
         }
     }
+    let keys = &*keys;
+    let keyed = |index: usize| keys[index].origin != RESTORED_KEY_UNKNOWN;
+    let (mut on_ncp, mut refused) = (0u16, 0u16);
+    // Each key keeps its origin and verification state: a factory-reset
+    // device re-pairing after the restore gets the global key, and a known
+    // device can secure-rejoin.
+    let stored = port.restore_link_keys(keys, &mut |index, taken| match taken {
+        Ok(()) => on_ncp += u16::from(keyed(index)),
+        Err(error) => {
+            log::warn!("restore: device not registered: {error:?}");
+            refused += u16::from(keyed(index));
+        }
+    });
+    if let Err(error) = stored {
+        log::warn!("restore: link keys not stored: {error:?}");
+        on_ncp = 0;
+        refused = (0..keys.len()).filter(|&index| keyed(index)).count() as u16;
+    }
+    host_backed = host_backed.saturating_add(refused);
     (on_ncp, host_backed)
 }
 

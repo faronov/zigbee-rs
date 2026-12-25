@@ -112,6 +112,21 @@ impl From<SecurityStoreError> for TrustCenterRuntimeError {
     }
 }
 
+/// Most keys [`TrustCenterRuntime::restore_link_keys`] takes at once.
+pub const MAX_RESTORED_TOGETHER: usize = 64;
+
+/// A device's link key as a backup or the host carries it
+/// ([`TrustCenterRuntime::restore_link_keys`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkKeyRestore {
+    pub address: IeeeAddress,
+    pub key: [u8; 16],
+    pub origin: zigbee_bdb::trust_center::TrustCenterKeyOrigin,
+    pub attributes: zigbee_bdb::trust_center::TrustCenterKeyAttributes,
+    /// Parent and short address, where they are known.
+    pub location: Option<(IeeeAddress, ShortAddress)>,
+}
+
 /// Owns the authoritative per-device Trust Center state for one Coordinator.
 pub struct TrustCenterRuntime<S> {
     store: S,

@@ -497,9 +497,9 @@ TID — из собственного 16-битного счётчика каж�
 
 `SYS_NEGOTIATE` выбирает **мажорную** версию; **минорные** только добавляют
 ID и поля в конце (лишние байты игнорируются). Раскладки `RESET_*`,
-`SYS_NEGOTIATE` и `EVT_NCP_READY` заморожены. Биты возможностей `u64` (0–27,
+`SYS_NEGOTIATE` и `EVT_NCP_READY` заморожены. Биты возможностей `u64` (0–28,
 например `KEY_EXPORT`, `HOST_BACKED_TABLES`, `GREEN_POWER_SINK`,
-`INSTALL_KEYS`) и ёмкости `{u8 id, u32 value}` (ID 1–22) —
+`INSTALL_KEYS`, `LINK_KEY_BATCH`) и ёмкости `{u8 id, u32 value}` (ID 1–22) —
 [в таблицах](host-protocol.md#66-versioning-and-capabilities).
 
 ### 6.7 Назначение endpoint’ов
@@ -798,7 +798,7 @@ GP_PROXY, `0x0B` GP_SINK (только чтение), `0x0D` APS_GROUP (толь
 |---|---|---|---|
 | `0x0501` | `TBL_LOOKUP` | NCP → хост | Найти запись по IEEE или NWK |
 | `0x0502` | `TBL_WRITEBACK` | NCP → хост | Записать NEW/UPDATE/EVICT/DELETE; `SUCCESS` только после долговременной фиксации |
-| `0x0503` | `TBL_PUSH` | хост → NCP | Загрузить записи (pin, force) |
+| `0x0503` | `TBL_PUSH` | хост → NCP | Загрузить записи (pin, force), например ключи связи, которые не взяло восстановление; с `LINK_KEY_BATCH` (бит 28) ключи одного запроса сохраняются одной записью журнала, а согласованный ключ остаётся согласованным |
 | `0x0504` | `TBL_INVALIDATE` | хост → NCP | Удалить запись |
 | `0x0505` | `TBL_SYNC` | хост → NCP | Сверка эпох и `rev`, повтор грязных writeback |
 | `0x0506` | `TBL_READ` | хост → NCP | Постраничное чтение таблицы |

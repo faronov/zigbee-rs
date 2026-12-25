@@ -47,7 +47,9 @@ use zigbee_runtime::host_passthrough::{self, HostEndpointError};
 use zigbee_runtime::profile::ApplicationProfile;
 use zigbee_runtime::role::Router;
 use zigbee_runtime::security_store::{PersistentSecurityState, SecurityStateStore};
-use zigbee_runtime::trust_center_runtime::{GlobalApsCheckpoint, TrustCenterHostEvent};
+use zigbee_runtime::trust_center_runtime::{
+    GlobalApsCheckpoint, LinkKeyRestore, TrustCenterHostEvent, TrustCenterRuntimeError,
+};
 use zigbee_runtime::trust_center_store::TrustCenterDeviceStore;
 use zigbee_types::ShortAddress;
 
@@ -90,8 +92,6 @@ pub trait TcApp {
     fn tc_ieee_by_short(&self, short: u16) -> Option<[u8; 8]>;
     /// The Trust Center device table.
     fn tc_table(&self) -> &zigbee_bdb::trust_center::TrustCenterTable;
-    /// Provision a unique TCLK before join (durable).
-    fn provision_link_key(&mut self, ieee: [u8; 8], key: [u8; 16]) -> Result<(), OpError>;
     /// Durably provision the key derived from an install code (with its
     /// CRC) before the device joins; returns the key.
     fn provision_install_code(&mut self, ieee: [u8; 8], code: &[u8]) -> Result<[u8; 16], OpError>;
@@ -111,14 +111,14 @@ pub trait TcApp {
     /// The highest global outgoing APS counter any key may have used
     /// (live, or read from the journal while the stack is stopped).
     fn aps_counter_bound(&mut self) -> Result<u32, OpError>;
-    /// Restore a key from a backup with origin, attributes and location.
-    fn restore_link_key(
+    /// Restore `count` keys from a backup with origin, attributes and
+    /// location, with one journal store
+    /// ([`zigbee_runtime::trust_center_runtime::TrustCenterRuntime::restore_link_keys`]).
+    fn restore_link_keys(
         &mut self,
-        ieee: [u8; 8],
-        key: [u8; 16],
-        origin: zigbee_bdb::trust_center::TrustCenterKeyOrigin,
-        attributes: zigbee_bdb::trust_center::TrustCenterKeyAttributes,
-        location: Option<([u8; 8], u16)>,
+        count: usize,
+        key: &dyn Fn(usize) -> Option<LinkKeyRestore>,
+        taken: &mut dyn FnMut(usize, Result<(), OpError>),
     ) -> Result<(), OpError>;
     /// The EmberZNet hashed-TCLK root of a restored network.
     fn ezsp_hashed_root(&self) -> Option<[u8; 16]>;
@@ -302,13 +302,6 @@ where
         self.trust_center().table()
     }
 
-    fn provision_link_key(&mut self, ieee: [u8; 8], key: [u8; 16]) -> Result<(), OpError> {
-        let (trust_center, device) = self.trust_center_and_device_mut();
-        trust_center
-            .provision_link_key(device, ieee, key)
-            .map_err(|_| OpError::Storage)
-    }
-
     fn provision_install_code(&mut self, ieee: [u8; 8], code: &[u8]) -> Result<[u8; 16], OpError> {
         use zigbee_bdb::trust_center::TrustCenterError;
         use zigbee_runtime::trust_center_runtime::TrustCenterRuntimeError;
@@ -367,25 +360,18 @@ where
             .map_err(|_| OpError::Storage)
     }
 
-    fn restore_link_key(
+    fn restore_link_keys(
         &mut self,
-        ieee: [u8; 8],
-        key: [u8; 16],
-        origin: zigbee_bdb::trust_center::TrustCenterKeyOrigin,
-        attributes: zigbee_bdb::trust_center::TrustCenterKeyAttributes,
-        location: Option<([u8; 8], u16)>,
+        count: usize,
+        key: &dyn Fn(usize) -> Option<LinkKeyRestore>,
+        taken: &mut dyn FnMut(usize, Result<(), OpError>),
     ) -> Result<(), OpError> {
         let (trust_center, device) = self.trust_center_and_device_mut();
         trust_center
-            .restore_link_key(
-                device,
-                ieee,
-                key,
-                origin,
-                attributes,
-                location.map(|(parent, short)| (parent, ShortAddress(short))),
-            )
-            .map_err(|_| OpError::Storage)
+            .restore_link_keys(device, count, key, |index, result| {
+                taken(index, result.map_err(link_key_error));
+            })
+            .map_err(link_key_error)
     }
 
     fn ezsp_hashed_root(&self) -> Option<[u8; 16]> {
@@ -402,6 +388,68 @@ where
     fn derive_ezsp_key(&mut self, ieee: [u8; 8]) -> Option<[u8; 16]> {
         let (trust_center, device) = self.trust_center_and_device_mut();
         trust_center.derive_ezsp_link_key(device, &ieee)
+    }
+}
+
+/// What the Trust Center keeps of a restored or pushed key; `None` when it is
+/// malformed. `global` is its default global link key, `own` its address.
+fn link_key_restore(key: &RestoredKey, global: &[u8; 16], own: [u8; 8]) -> Option<LinkKeyRestore> {
+    use zigbee_bdb::trust_center::{TrustCenterKeyAttributes, TrustCenterKeyOrigin};
+    let (origin, attributes) = if key.key == *global {
+        // The default global key (origin 0 in an export of this NCP, or
+        // relabelled "imported" by a host): a legacy device admitted
+        // without a link-key exchange. It stays one, provisional, so it
+        // may still request a unique key.
+        (
+            TrustCenterKeyOrigin::DefaultGlobal,
+            TrustCenterKeyAttributes::Provisional,
+        )
+    } else {
+        let origin = match key.origin {
+            1 => TrustCenterKeyOrigin::InstallCode,
+            2 => TrustCenterKeyOrigin::GeneratedUnique,
+            3 => TrustCenterKeyOrigin::ApplicationProvisioned,
+            4 => TrustCenterKeyOrigin::EzspHashed,
+            crate::port::RESTORED_KEY_UNKNOWN => TrustCenterKeyOrigin::Unknown,
+            // Origin 0 names the global key; any other key is malformed.
+            _ => return None,
+        };
+        let attributes = match key.attrs {
+            0 => TrustCenterKeyAttributes::Provisional,
+            1 => TrustCenterKeyAttributes::Unverified,
+            2 => TrustCenterKeyAttributes::Verified,
+            _ => return None,
+        };
+        (origin, attributes)
+    };
+    Some(LinkKeyRestore {
+        address: key.ieee,
+        // An unknown key is not the caller's: the runtime draws a private
+        // one (no APS standing, see `TrustCenterKeyOrigin::Unknown`).
+        key: if origin == TrustCenterKeyOrigin::Unknown {
+            [0; 16]
+        } else {
+            key.key
+        },
+        origin,
+        attributes,
+        // The parent of a non-child is not in the backup: its location
+        // stays unknown until it is heard (its next Update-Device).
+        location: key
+            .nwk
+            .filter(|_| key.child)
+            .map(|nwk| (own, ShortAddress(nwk))),
+    })
+}
+
+fn link_key_error(error: TrustCenterRuntimeError) -> OpError {
+    use zigbee_bdb::trust_center::TrustCenterError;
+    match error {
+        TrustCenterRuntimeError::Policy(TrustCenterError::DeviceTableFull) => OpError::NoSpace,
+        TrustCenterRuntimeError::Policy(TrustCenterError::InvalidAddress) => {
+            OpError::InvalidParameter
+        }
+        _ => OpError::Storage,
     }
 }
 
@@ -1986,13 +2034,6 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         })
     }
 
-    fn put_link_key(&mut self, ieee: [u8; 8], key: [u8; 16]) -> Result<(), OpError> {
-        if !self.running {
-            return Err(OpError::InvalidState);
-        }
-        self.app.provision_link_key(ieee, key)
-    }
-
     fn install_codes_supported(&self) -> bool {
         true
     }
@@ -2050,50 +2091,31 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
     }
 
     fn restore_link_key(&mut self, key: &RestoredKey) -> Result<(), OpError> {
-        use zigbee_bdb::trust_center::{TrustCenterKeyAttributes, TrustCenterKeyOrigin};
+        let mut result = Ok(());
+        self.restore_link_keys(core::slice::from_ref(key), &mut |_, taken| result = taken)?;
+        result
+    }
+
+    fn restore_link_keys(
+        &mut self,
+        keys: &[RestoredKey],
+        taken: &mut dyn FnMut(usize, Result<(), OpError>),
+    ) -> Result<(), OpError> {
         if !self.running {
             return Err(OpError::InvalidState);
         }
         let global = *self.app.device().aps().security().default_tc_link_key();
-        let (origin, attributes) = if key.key == global {
-            // The default global key (origin 0 in an export of this NCP, or
-            // relabelled "imported" by a host): a legacy device admitted
-            // without a link-key exchange. It stays one, provisional, so it
-            // may still request a unique key.
-            (
-                TrustCenterKeyOrigin::DefaultGlobal,
-                TrustCenterKeyAttributes::Provisional,
-            )
-        } else {
-            let origin = match key.origin {
-                1 => TrustCenterKeyOrigin::InstallCode,
-                2 => TrustCenterKeyOrigin::GeneratedUnique,
-                3 => TrustCenterKeyOrigin::ApplicationProvisioned,
-                4 => TrustCenterKeyOrigin::EzspHashed,
-                crate::port::RESTORED_KEY_UNKNOWN => TrustCenterKeyOrigin::Unknown,
-                // Origin 0 names the global key; any other key is malformed.
-                _ => return Err(OpError::InvalidParameter),
-            };
-            let attributes = match key.attrs {
-                0 => TrustCenterKeyAttributes::Provisional,
-                1 => TrustCenterKeyAttributes::Unverified,
-                2 => TrustCenterKeyAttributes::Verified,
-                _ => return Err(OpError::InvalidParameter),
-            };
-            (origin, attributes)
-        };
-        // An unknown key is not the caller's: the runtime draws a private
-        // one (no APS standing, see `TrustCenterKeyOrigin::Unknown`).
-        let value = if origin == TrustCenterKeyOrigin::Unknown {
-            [0; 16]
-        } else {
-            key.key
-        };
-        // The parent of a non-child is not in the backup: its location
-        // stays unknown until it is heard (its next Update-Device).
-        let location = key.nwk.filter(|_| key.child).map(|nwk| (self.ieee, nwk));
-        self.app
-            .restore_link_key(key.ieee, value, origin, attributes, location)
+        let own = self.ieee;
+        for (index, key) in keys.iter().enumerate() {
+            if link_key_restore(key, &global, own).is_none() {
+                taken(index, Err(OpError::InvalidParameter));
+            }
+        }
+        self.app.restore_link_keys(
+            keys.len(),
+            &|index| link_key_restore(&keys[index], &global, own),
+            taken,
+        )
     }
 
     fn ezsp_hashed_supported(&self) -> bool {
@@ -2333,10 +2355,6 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
         (**self).tc_table()
     }
 
-    fn provision_link_key(&mut self, ieee: [u8; 8], key: [u8; 16]) -> Result<(), OpError> {
-        (**self).provision_link_key(ieee, key)
-    }
-
     fn provision_install_code(&mut self, ieee: [u8; 8], code: &[u8]) -> Result<[u8; 16], OpError> {
         (**self).provision_install_code(ieee, code)
     }
@@ -2361,15 +2379,13 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
         (**self).install_codes_only()
     }
 
-    fn restore_link_key(
+    fn restore_link_keys(
         &mut self,
-        ieee: [u8; 8],
-        key: [u8; 16],
-        origin: zigbee_bdb::trust_center::TrustCenterKeyOrigin,
-        attributes: zigbee_bdb::trust_center::TrustCenterKeyAttributes,
-        location: Option<([u8; 8], u16)>,
+        count: usize,
+        key: &dyn Fn(usize) -> Option<LinkKeyRestore>,
+        taken: &mut dyn FnMut(usize, Result<(), OpError>),
     ) -> Result<(), OpError> {
-        (**self).restore_link_key(ieee, key, origin, attributes, location)
+        (**self).restore_link_keys(count, key, taken)
     }
 
     fn ezsp_hashed_root(&self) -> Option<[u8; 16]> {

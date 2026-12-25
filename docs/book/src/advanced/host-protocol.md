@@ -1235,7 +1235,7 @@ Capability bits (`u64`, NCP → host):
 | 22 | `UART_FLOW_CONTROL` (RTS/CTS active on this link) | 23 | `ACTIVE_SCAN` (`NWK_ACTIVE_SCAN`) |
 | 24 | `APS_GROUP_TABLE` (`TBL_READ`/`TBL_STATS` of table `0x0D`, `BKP_EXPORT_BEGIN` flags bit3, `APS_GROUP` restore; 8.5, 9.3–9.5) | 25 | `CHILD_POLL_EVENTS` (`EVT_CHILD_POLL` once the host sets `host_caps` bit4; config `0x000B`; 7.2) |
 | 26 | `ROUTE_RECORD_EVENTS` (the image can report Route Records: `EVT_ROUTE_RECORD` once the host sets `host_caps` bit5, and only while the concentrator runs, config `0x000D` mode ≠ 0; 7.2) | 27 | `INSTALL_KEYS` (`SEC_SET_INSTALL_KEY`, `NWK_PERMIT_JOIN` flags bit1, capacity 22, DIAG `0x0506`; 7.2, 7.5) |
-| 28–63 | reserved | | |
+| 28 | `LINK_KEY_BATCH` (`TBL_PUSH` stores the link keys of a request together and keeps the origin of a negotiated key; 8.5) | 29–63 | reserved |
 
 Capacities (`{u8 id, u32 value}` list):
 
@@ -2686,6 +2686,25 @@ capability bit 24).
 | `0x0580` | `EVT_TBL_EPOCH_CHANGED` | NCP → host | `u32 new_epoch, u8 reason (1 factory reset, 2 restore, 3 NV re-initialized)` | event |
 | `0x0581` | `EVT_TBL_PAGING` | NCP → host | `u8 active, u16 cached, u16 capacity` | event (paging started or stopped) |
 
+**`TBL_PUSH` of link keys.** A DEVICE record with a link block puts the key
+into the Trust Center's table, replacing the one it has for that device: a
+key given before the device joins (`origin` 3), or one of a backup that a
+restore did not stage (9.4: a host restores more than 64 keys this way). Up
+to 16 records a request. With capability bit 28 `LINK_KEY_BATCH`:
+
+- `origin` 1 (install code), 2 (Trust Center generated) and 4 (EZSP-hashed)
+  are kept with their `attrs`, as by a restore. Any other key is the host's,
+  provisional; the default global key stays the default global key.
+- The keys of one request are stored with one journal write. The write takes
+  up to 0.5 s on an ESP32-H2 with a full table, and the radio misses frames
+  meanwhile: send several keys a request (8 fit any link profile) and leave
+  about a second between two.
+- The status of each record is `NO_SPACE` (the table is full),
+  `INVALID_PARAMETER` (malformed) or `STORAGE_ERROR` (none was stored).
+
+Without the bit (NCP up to 0.1.13) every pushed key is the host's, each
+costs a journal write of its own, and every failure is `NO_SPACE`.
+
 **`TBL_READ` paging.** `cursor` is an entry index and `next_cursor` the
 first entry not sent (`FFFF` at the end); `max` is clamped to 1..8. A
 standalone NCP (8.1) reports `rev` 0 and no dirty bit; DEVICE entries of
@@ -3102,7 +3121,8 @@ appending fields.
 | `0x0613` | `BKP_RESTORE_COMMIT` | `u16 txn` | `u32 nwk_fc_start, u32 aps_fc_start, u16 link_keys_on_ncp, u16 link_keys_host_backed, u16 children` |
 | `0x0614` | `BKP_RESTORE_ABORT` | `u16 txn` | — |
 
-Notes: 1 `HOST_BACKED` (key not cached on the NCP; the host must hold it),
+Notes: 1 `HOST_BACKED` (key not on the NCP: the host holds it, and writes it
+with `TBL_PUSH` after the commit where the NCP pages no tables, 8.5),
 2 `CHILD_DEMOTED` (child table full; kept as a non-child), 3 `IGNORED`
 (unknown record, or a record this NCP cannot hold, rule 8),
 4 `FLOOR_RAISED`.

@@ -437,6 +437,79 @@ fn an_undeliverable_application_key_expires_even_across_a_reboot() {
     );
 }
 
+fn restored(address: IeeeAddress, key: u8, origin: TrustCenterKeyOrigin) -> LinkKeyRestore {
+    LinkKeyRestore {
+        address,
+        key: [key; 16],
+        origin,
+        attributes: TrustCenterKeyAttributes::Verified,
+        location: None,
+    }
+}
+
+/// The keys of a restore or a push cost one journal store, not one each;
+/// a refused one does not keep the others out.
+#[test]
+fn restored_keys_are_stored_together() {
+    let mut device = coordinator();
+    let mut runtime = TrustCenterRuntime::new(CountingStore::default());
+    block_on(runtime.initialize(&mut device)).unwrap();
+    let keys = [
+        restored(CHILD_A, 0x5A, TrustCenterKeyOrigin::GeneratedUnique),
+        restored([0; 8], 0x5B, TrustCenterKeyOrigin::GeneratedUnique),
+        restored(CHILD_B, 0x5C, TrustCenterKeyOrigin::EzspHashed),
+    ];
+    let before = runtime.store.stores;
+    let mut taken = [None; 4];
+    runtime
+        .restore_link_keys(
+            &mut device,
+            4,
+            |index| keys.get(index).copied(),
+            |index, result| taken[index] = Some(result.is_ok()),
+        )
+        .unwrap();
+    assert_eq!(taken, [Some(true), Some(false), Some(true), None]);
+    assert_eq!(runtime.store.stores, before + 1);
+    let stored = runtime.store.inner.load().unwrap().unwrap();
+    for key in [keys[0], keys[2]] {
+        let device = stored.device(&key.address).unwrap().device;
+        assert_eq!((device.link_key, device.key_origin), (key.key, key.origin));
+    }
+}
+
+/// A store that fails leaves the table and the live state as the journal
+/// has them, for every key of the call.
+#[test]
+fn a_failed_store_takes_none_of_the_restored_keys() {
+    let mut device = coordinator();
+    let mut runtime = TrustCenterRuntime::new(FailingStore::default());
+    block_on(runtime.initialize(&mut device)).unwrap();
+    runtime
+        .provision_link_key(&mut device, CHILD_A, [0x11; 16])
+        .unwrap();
+    let keys = [
+        restored(CHILD_A, 0x5A, TrustCenterKeyOrigin::GeneratedUnique),
+        restored(CHILD_B, 0x5C, TrustCenterKeyOrigin::GeneratedUnique),
+    ];
+    runtime.store.fail_next_store = true;
+    let result = runtime.restore_link_keys(
+        &mut device,
+        2,
+        |index| Some(keys[index]),
+        |index, _| panic!("key {index} was not stored"),
+    );
+    assert!(result.is_err());
+    let known = runtime.table().device(&CHILD_A).unwrap();
+    assert_eq!(known.link_key, [0x11; 16]);
+    assert_eq!(
+        known.key_origin,
+        TrustCenterKeyOrigin::ApplicationProvisioned
+    );
+    assert!(runtime.table().device(&CHILD_B).is_none());
+    assert!(runtime.live_state().unwrap().device(&CHILD_B).is_none());
+}
+
 /// A Trust Center rejoin would need the unknown key for the network key:
 /// refused without a command, and the restored child entry stays.
 #[test]

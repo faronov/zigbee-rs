@@ -74,6 +74,9 @@ pub mod caps {
     /// capacity [`super::capacity::INSTALL_KEY_TABLE`] and DIAG counter
     /// `0x0506`.
     pub const INSTALL_KEYS: u64 = 1 << 27;
+    /// `TBL_PUSH` stores the link keys of one request together, and a key
+    /// the Trust Center negotiated keeps its origin and state.
+    pub const LINK_KEY_BATCH: u64 = 1 << 28;
 }
 
 /// Host capability bits (`host_caps`, 8.8).

@@ -99,18 +99,88 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         attributes: zigbee_bdb::trust_center::TrustCenterKeyAttributes,
         location: Option<(IeeeAddress, ShortAddress)>,
     ) -> Result<(), TrustCenterRuntimeError> {
+        let key = LinkKeyRestore {
+            address,
+            key,
+            origin,
+            attributes,
+            location,
+        };
+        let mut result = Ok(());
+        self.restore_link_keys(device, 1, |_| Some(key), |_, taken| result = taken)?;
+        result
+    }
+
+    /// [`Self::restore_link_key`] of `count` devices (at most
+    /// [`MAX_RESTORED_TOGETHER`]) with one journal store: a store writes
+    /// the whole table, and the radio hears little meanwhile.
+    ///
+    /// `key` gives each key by its place, more than once; `None` skips it.
+    /// `taken` is told what became of each: one that is refused (a full
+    /// table) does not keep the others out. An error is the store's: none
+    /// of the others was taken.
+    pub fn restore_link_keys<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        count: usize,
+        key: impl Fn(usize) -> Option<LinkKeyRestore>,
+        mut taken: impl FnMut(usize, Result<(), TrustCenterRuntimeError>),
+    ) -> Result<(), TrustCenterRuntimeError> {
         self.require_initialized_network(device)?;
+        let count = count.min(MAX_RESTORED_TOGETHER);
+        let mut unstored = 0u64;
+        for index in 0..count {
+            let Some(key) = key(index) else { continue };
+            match self.restore_unstored(device, &key) {
+                Ok(()) => unstored |= 1 << index,
+                Err(error) => taken(index, Err(error)),
+            }
+        }
+        if unstored == 0 {
+            return Ok(());
+        }
+        let unstored = |index: &usize| unstored & (1 << index) != 0;
+        if let Err(error) = self.commit() {
+            // `commit` reloaded the durable state; realign the policy table
+            // (a closed runtime rebuilds it on re-initialization).
+            if self.live {
+                for key in (0..count).filter(unstored).filter_map(&key) {
+                    self.restore_policy_device_from_state(&key.address)?;
+                }
+            }
+            return Err(error);
+        }
+        for index in (0..count).filter(unstored) {
+            if let Some(key) = key(index) {
+                taken(index, self.install_live_key(device, key.address));
+            }
+        }
+        Ok(())
+    }
+
+    /// One key of [`Self::restore_link_keys`] in the table and the live
+    /// state, not stored yet. A refused one leaves both as they were.
+    fn restore_unstored<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        key: &LinkKeyRestore,
+    ) -> Result<(), TrustCenterRuntimeError> {
+        let address = &key.address;
         // A device restored without its key gets a private one (see
         // `TrustCenterKeyOrigin::Unknown`), never the caller's.
-        let key = if origin == zigbee_bdb::trust_center::TrustCenterKeyOrigin::Unknown {
+        let value = if key.origin == zigbee_bdb::trust_center::TrustCenterKeyOrigin::Unknown {
             private_unknown_key(device)?
         } else {
-            key
+            key.key
         };
         self.table
-            .restore_link_key(address, key, origin, attributes, location)?;
-        let child_type = restored_child_type(device, &address, location);
-        self.upsert_table_device_typed(device, &address, false, false, child_type)
+            .restore_link_key(*address, value, key.origin, key.attributes, key.location)?;
+        let child_type = restored_child_type(device, address, key.location);
+        let result = self.upsert_unstored(device, address, false, false, child_type);
+        if result.is_err() {
+            self.restore_policy_device_from_state(address)?;
+        }
+        result
     }
 
     /// Forget a device at the host's request (`TBL_INVALIDATE`, spec 8.3
