@@ -62,6 +62,9 @@ pub struct MockMac {
     association_responses: Vec<MlmeAssociateResponse, 8>,
     orphan_responses: Vec<MlmeOrphanResponse, 8>,
     indirect_pending_history: Vec<(MacAddress, bool), 16>,
+    /// Sources Frame Pending can be set for at once.
+    frame_pending_slots: usize,
+    frame_pending_clear_failures: usize,
     joined_polls: u32,
     rx_queue: Vec<McpsDataIndication, 8>,
     command_queue: Vec<MacCommandEvent, 8>,
@@ -162,6 +165,8 @@ impl MockMac {
             association_responses: Vec::new(),
             orphan_responses: Vec::new(),
             indirect_pending_history: Vec::new(),
+            frame_pending_slots: usize::MAX,
+            frame_pending_clear_failures: 0,
             joined_polls: 0,
             rx_queue: Vec::new(),
             command_queue: Vec::new(),
@@ -392,6 +397,36 @@ impl MockMac {
 
     pub fn indirect_pending_history(&self) -> &[(MacAddress, bool)] {
         &self.indirect_pending_history
+    }
+
+    /// Limit the sources Frame Pending can be set for at once, as a radio's
+    /// source-match table does.
+    pub fn set_frame_pending_slots(&mut self, slots: usize) {
+        self.frame_pending_slots = slots;
+    }
+
+    /// Let the next `count` requests to clear Frame Pending fail.
+    pub fn set_frame_pending_clear_failures(&mut self, count: usize) {
+        self.frame_pending_clear_failures = count;
+    }
+
+    /// Whether Frame Pending is set for `source` now.
+    pub fn frame_pending(&self, source: MacAddress) -> bool {
+        self.indirect_pending_history
+            .iter()
+            .rev()
+            .find(|(address, _)| *address == source)
+            .is_some_and(|(_, pending)| *pending)
+    }
+
+    fn frame_pending_count(&self) -> usize {
+        let history = &self.indirect_pending_history;
+        (0..history.len())
+            .filter(|&index| {
+                let (address, pending) = history[index];
+                pending && !history[index + 1..].iter().any(|(a, _)| *a == address)
+            })
+            .count()
     }
 
     pub fn association_permit(&self) -> bool {
@@ -772,6 +807,16 @@ impl MacDriver for MockMac {
         child: MacAddress,
         pending: bool,
     ) -> Result<(), MacError> {
+        if pending
+            && !self.frame_pending(child)
+            && self.frame_pending_count() >= self.frame_pending_slots
+        {
+            return Err(MacError::TransactionOverflow);
+        }
+        if !pending && self.frame_pending_clear_failures > 0 {
+            self.frame_pending_clear_failures -= 1;
+            return Err(MacError::Other);
+        }
         self.indirect_pending_history
             .push((child, pending))
             .map_err(|_| MacError::TransactionOverflow)

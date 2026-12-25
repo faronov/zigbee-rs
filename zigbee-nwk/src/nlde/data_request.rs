@@ -512,6 +512,42 @@ impl<M: MacDriver> NwkLayer<M> {
         self.build_nwk_frame(&header, &plaintext, output)
     }
 
+    /// Header of a NWK command from this parent to a device one hop away.
+    ///
+    /// The parent's own IEEE address rides in it: R22 §3.4.4.2 (Leave),
+    /// §3.4.7.2 (Rejoin Response: the child ties the new parent's short
+    /// address to its EUI), §3.4.12.2 (End Device Timeout Response) and
+    /// §3.6.1.9.1 (every NWK command) ask for it.
+    #[inline(never)]
+    pub(crate) fn one_hop_command_header(
+        &mut self,
+        dst_addr: ShortAddress,
+        dst_ieee: Option<IeeeAddress>,
+        security: bool,
+    ) -> NwkHeader {
+        NwkHeader {
+            frame_control: NwkFrameControl {
+                frame_type: NwkFrameType::Command as u8,
+                protocol_version: 0x02,
+                discover_route: 0,
+                multicast: false,
+                security,
+                source_route: false,
+                dst_ieee_present: dst_ieee.is_some(),
+                src_ieee_present: true,
+                end_device_initiator: false,
+            },
+            dst_addr,
+            src_addr: self.nib.network_address,
+            radius: 1,
+            seq_number: self.nib.next_seq(),
+            dst_ieee,
+            src_ieee: Some(self.nib.ieee_address),
+            multicast_control: None,
+            source_route: None,
+        }
+    }
+
     /// Send a one-hop Rejoin Response using exactly the security state of the
     /// corresponding request.
     ///
@@ -531,31 +567,8 @@ impl<M: MacDriver> NwkLayer<M> {
             return Err(NwkStatus::InvalidRequest);
         }
 
-        let sequence = self.nib.next_seq();
-        let header = NwkHeader {
-            frame_control: NwkFrameControl {
-                frame_type: NwkFrameType::Command as u8,
-                protocol_version: 0x02,
-                discover_route: 0,
-                multicast: false,
-                security: secured,
-                source_route: false,
-                dst_ieee_present: true,
-                // R22 §3.4.7.2: the parent's own IEEE address rides in the
-                // header so the child can tie the new parent's short address
-                // to its EUI (and §3.6.1.9.1 asks it of every NWK command).
-                src_ieee_present: true,
-                end_device_initiator: false,
-            },
-            dst_addr: request_address,
-            src_addr: self.nib.network_address,
-            radius: 1,
-            seq_number: sequence,
-            dst_ieee: Some(child_ieee),
-            src_ieee: Some(self.nib.ieee_address),
-            multicast_control: None,
-            source_route: None,
-        };
+        let header = self.one_hop_command_header(request_address, Some(child_ieee), secured);
+        let sequence = header.seq_number;
         let command = [
             NwkCommandId::RejoinResponse as u8,
             assigned_address.0 as u8,
@@ -575,24 +588,14 @@ impl<M: MacDriver> NwkLayer<M> {
             // application or lifecycle data already queued for the child.
             self.indirect
                 .remove_kind(request_address, IndirectFrameKind::RejoinResponse);
-            let Some(slot) = self.indirect.enqueue_tagged_with_slot(
+            self.queue_indirect(
                 request_address,
                 &frame[..frame_len],
                 IndirectFrameKind::RejoinResponse,
-            ) else {
-                return Err(NwkStatus::FrameNotBuffered);
-            };
-            if self
-                .mac
-                .set_indirect_data_pending(
-                    MacAddress::Short(self.nib.pan_id, request_address),
-                    true,
-                )
-                .is_err()
-            {
-                self.indirect.remove_slot(slot);
-                return Err(NwkStatus::FrameNotBuffered);
-            }
+            )?;
+            // Frame Pending is the queued response's from here on.
+            #[cfg(feature = "router")]
+            self.stray_polls.forget(request_address);
             return Ok(RejoinResponseDelivery::Indirect);
         }
 
@@ -714,30 +717,9 @@ impl<M: MacDriver> NwkLayer<M> {
             return Err(NwkStatus::InvalidRequest);
         }
 
-        let sequence = self.nib.next_seq();
-        let header = NwkHeader {
-            frame_control: NwkFrameControl {
-                frame_type: NwkFrameType::Command as u8,
-                protocol_version: 0x02,
-                discover_route: 0,
-                multicast: false,
-                security: self.nib.security_enabled,
-                source_route: false,
-                dst_ieee_present: true,
-                // R22 §3.4.12.2: the source IEEE address of the issuing
-                // parent is mandatory.
-                src_ieee_present: true,
-                end_device_initiator: false,
-            },
-            dst_addr: child,
-            src_addr: self.nib.network_address,
-            radius: 1,
-            seq_number: sequence,
-            dst_ieee: Some(child_ieee),
-            src_ieee: Some(self.nib.ieee_address),
-            multicast_control: None,
-            source_route: None,
-        };
+        let header =
+            self.one_hop_command_header(child, Some(child_ieee), self.nib.security_enabled);
+        let sequence = header.seq_number;
         let command = [NwkCommandId::EdTimeoutResponse as u8, status, parent_info];
         let mut frame = [0u8; MAX_NWK_FRAME];
         let frame_len = self.build_nwk_frame(&header, &command, &mut frame)?;
@@ -745,17 +727,7 @@ impl<M: MacDriver> NwkLayer<M> {
         if !rx_on_when_idle {
             // The response is keyed on the child's own short address so its
             // next poll retrieves it, exactly like the Rejoin Response path.
-            let Some(slot) = self.indirect.enqueue_with_slot(child, &frame[..frame_len]) else {
-                return Err(NwkStatus::FrameNotBuffered);
-            };
-            if self
-                .mac
-                .set_indirect_data_pending(MacAddress::Short(self.nib.pan_id, child), true)
-                .is_err()
-            {
-                self.indirect.remove_slot(slot);
-                return Err(NwkStatus::FrameNotBuffered);
-            }
+            self.queue_indirect(child, &frame[..frame_len], IndirectFrameKind::Data)?;
             return Ok(());
         }
 

@@ -11,6 +11,8 @@ use crate::frames::{
 use crate::nlde::{is_nwk_broadcast, is_unicast_address};
 #[cfg(feature = "router")]
 use crate::routing::routing_random_sample;
+#[cfg(feature = "router")]
+use crate::{ChildPoll, stray_poll::StrayAction};
 use crate::{IndirectFrameKind, LeaveRequestDelivery, NwkLayer, NwkStatus};
 use zigbee_mac::MacDriver;
 #[cfg(not(feature = "router"))]
@@ -67,6 +69,122 @@ impl<M: MacDriver> NwkLayer<M> {
         } else {
             LeaveRequestDelivery::Direct
         })
+    }
+
+    /// For a poll from `device`, which is no child of this parent: build the
+    /// Leave request of R22 §3.6.10.4.1 if its receiver is on, else arrange
+    /// that it is at a later poll (see [`crate::stray_poll`]).
+    ///
+    /// Extended-address polls never get here: they belong to an association,
+    /// and the NWK header needs a short destination.
+    #[cfg(feature = "router")]
+    #[inline(never)]
+    pub(crate) fn stray_poll_leave(
+        &mut self,
+        device: ShortAddress,
+        poll: &ChildPoll,
+        frame: &mut [u8; crate::nlde::MAX_NWK_FRAME],
+    ) -> Option<usize> {
+        if !self.can_route()
+            || !self.nib.security_enabled
+            || !is_unicast_address(device)
+            || device == ShortAddress::COORDINATOR
+            || device == self.nib.network_address
+            || poll.destination.is_some_and(|parent| {
+                parent != MacAddress::Short(self.nib.pan_id, self.nib.network_address)
+                    && parent != MacAddress::Extended(self.nib.pan_id, self.nib.ieee_address)
+            })
+            || self.may_be_another_device(device)
+        {
+            return None;
+        }
+        let mut action = self.stray_polls.poll(device, poll);
+        if let StrayAction::Displace(owner) = action {
+            if !self.disarm_stray(owner) {
+                return None;
+            }
+            action = self.stray_polls.poll(device, poll);
+        }
+        match action {
+            StrayAction::Ignore | StrayAction::Displace(_) => return None,
+            StrayAction::Arm => {
+                let address = MacAddress::Short(self.nib.pan_id, device);
+                let armed = self.mac.set_indirect_data_pending(address, true).is_ok();
+                self.stray_polls.set_armed(device, armed);
+                return None;
+            }
+            StrayAction::Leave => {}
+        }
+
+        let rejoin = !self.stray_polls.is_removed(device);
+        let header = self.one_hop_command_header(device, None, true);
+        let leave = LeaveCommand {
+            remove_children: false,
+            request: true,
+            rejoin,
+        };
+        log::info!("[NWK] 0x{:04X} is no child: Leave", device.0);
+        // No key, or no counter reserved: tried again at a later poll.
+        self.build_nwk_frame(
+            &header,
+            &[NwkCommandId::Leave as u8, leave.serialize()],
+            frame,
+        )
+        .ok()
+    }
+
+    /// Whether a device other than a lost child may hold `address`: a Leave
+    /// without a destination IEEE address would reach it too.
+    ///
+    /// The address map alone is no evidence, a lost child is in it as well.
+    /// A router in reach that is missing among the neighbors because their
+    /// table is full counts, though.
+    #[cfg(feature = "router")]
+    fn may_be_another_device(&self, address: ShortAddress) -> bool {
+        self.neighbors.find_by_short(address).is_some()
+            || self.routing.next_hop(address).is_some()
+            || (self.neighbors.len() >= crate::neighbor::MAX_NEIGHBORS
+                && self.address_map.ieee_of(address).is_some())
+    }
+
+    /// Clear Frame Pending for a device that is no child, unless it became
+    /// one that has a frame waiting. `false`: the MAC still has the entry,
+    /// and so does the device's slot.
+    #[cfg(feature = "router")]
+    #[inline(never)]
+    pub(crate) fn disarm_stray(&mut self, device: ShortAddress) -> bool {
+        let address = MacAddress::Short(self.nib.pan_id, device);
+        let cleared = self.indirect.has_pending(device)
+            || self.mac.set_indirect_data_pending(address, false).is_ok();
+        if cleared {
+            self.stray_polls.set_armed(device, false);
+        }
+        cleared
+    }
+
+    /// Give up to `count` Frame Pending entries of devices that are no
+    /// children back to the MAC. They are armed again at their next poll.
+    #[cfg(feature = "router")]
+    #[inline(never)]
+    pub(crate) fn release_stray_polls(&mut self, mut count: usize) {
+        for index in 0..crate::stray_poll::StrayPolls::slots() {
+            if count > 0
+                && let Some(device) = self.stray_polls.armed(index)
+                && self.disarm_stray(device)
+            {
+                count -= 1;
+            }
+        }
+    }
+
+    /// The network is given up or replaced. To be called while the MAC still
+    /// has its PAN ID: it clears Frame Pending for the current PAN only.
+    #[cfg(feature = "router")]
+    #[inline(never)]
+    pub(crate) fn end_stray_polls(&mut self) {
+        self.release_stray_polls(usize::MAX);
+        self.stray_polls.hold_off();
+        self.stray_polls.clear_removed();
     }
 
     /// Build and send a NWK command frame.
@@ -232,20 +350,7 @@ impl<M: MacDriver> NwkLayer<M> {
             } else {
                 IndirectFrameKind::Data
             };
-            let Some(slot) =
-                self.indirect
-                    .enqueue_tagged_with_slot(next_hop, &buf[..total_len], kind)
-            else {
-                return Err(NwkStatus::FrameNotBuffered);
-            };
-            if self
-                .mac
-                .set_indirect_data_pending(MacAddress::Short(self.nib.pan_id, next_hop), true)
-                .is_err()
-            {
-                self.indirect.remove_slot(slot);
-                return Err(NwkStatus::FrameNotBuffered);
-            }
+            self.queue_indirect(next_hop, &buf[..total_len], kind)?;
             return Ok(true);
         }
 
@@ -1331,7 +1436,10 @@ impl<M: MacDriver> NwkLayer<M> {
     /// R22 §3.6.1.13.2 has the coordinator reissue `MLME-START.request` with
     /// the new PAN identifier; a router only has to retune the MAC PIB, since
     /// it is not the beacon-issuing PAN coordinator.
-    async fn apply_pan_id(&mut self, new_pan_id: PanId) -> Result<(), NwkStatus> {
+    pub(crate) async fn apply_pan_id(&mut self, new_pan_id: PanId) -> Result<(), NwkStatus> {
+        // The MAC clears Frame Pending for its current PAN only.
+        #[cfg(feature = "router")]
+        self.release_stray_polls(usize::MAX);
         #[cfg(feature = "router")]
         if self.device_type == crate::DeviceType::Coordinator {
             self.mac

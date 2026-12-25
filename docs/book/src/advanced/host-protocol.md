@@ -3188,7 +3188,11 @@ Rules:
 
    The window restarts at every restore and every reboot. A child that has
    left is therefore only dropped after one full window of NCP uptime
-   without a restore. A host that restores (or reboots the NCP) more often
+   without a restore. A device whose `DEVICE` record has no child block, or
+   whose block was `CHILD_DEMOTED`, but which still polls the NCP is asked to
+   rejoin (NCP after 0.1.12; `coordinator-router.md`, "Devices that poll but
+   are no children"): `EVT_DEVICE_JOINED` with join type 1 follows. A host
+   that restores (or reboots the NCP) more often
    than a child's timeout re-creates it each time: before a restore it
    should drop the child block of a device it has not heard from for longer
    than that device's timeout (8 → 256 min).
