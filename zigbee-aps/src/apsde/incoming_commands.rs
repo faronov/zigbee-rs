@@ -5,6 +5,65 @@ use super::*;
 
 // ── APSDE-DATA service implementation ───────────────────────────
 
+/// Whether the JoinerTLVs an R23 parent appends to Update-Device (R23
+/// §4.4.11.2.5) pass the general TLV rules (Annex I.2). Their content is not
+/// used here.
+#[cfg(feature = "router")]
+fn joiner_tlvs_well_formed(tlvs: &[u8]) -> bool {
+    if !complete_tlvs(tlvs, false) {
+        return false;
+    }
+    let mut rest = tlvs;
+    while let Some((tag, value, next)) = split_tlv(rest) {
+        if is_encapsulation_tlv(tag) && !complete_tlvs(value, true) {
+            return false;
+        }
+        rest = next;
+    }
+    true
+}
+
+/// Whether `tlvs` is nothing but complete TLVs, none of them twice except the
+/// Manufacturer Specific one (Annex I.2.1). An encapsulation TLV may not
+/// contain another one (Annex I.2.6).
+#[cfg(feature = "router")]
+fn complete_tlvs(tlvs: &[u8], encapsulated: bool) -> bool {
+    const MANUFACTURER_SPECIFIC: u8 = 64;
+    let mut seen = [0u8; 32];
+    let mut rest = tlvs;
+    while !rest.is_empty() {
+        let Some((tag, _, next)) = split_tlv(rest) else {
+            return false;
+        };
+        let (byte, bit) = (usize::from(tag / 8), 1 << (tag % 8));
+        if seen[byte] & bit != 0 && tag != MANUFACTURER_SPECIFIC
+            || encapsulated && is_encapsulation_tlv(tag)
+        {
+            return false;
+        }
+        seen[byte] |= bit;
+        rest = next;
+    }
+    true
+}
+
+/// Tag, value and what follows of the first TLV; the length octet is one less
+/// than the length of the value (Annex I.1).
+#[cfg(feature = "router")]
+fn split_tlv(tlvs: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let [tag, length, rest @ ..] = tlvs else {
+        return None;
+    };
+    let (value, next) = rest.split_at_checked(usize::from(*length) + 1)?;
+    Some((*tag, value, next))
+}
+
+/// Joiner Encapsulation and Beacon Appendix Encapsulation.
+#[cfg(feature = "router")]
+fn is_encapsulation_tlv(tag: u8) -> bool {
+    matches!(tag, 72 | 73)
+}
+
 impl<M: MacDriver> ApsLayer<M> {
     /// Handle an incoming APS Confirm-Key command (R21+ §4.7.3.6).
     ///
@@ -229,9 +288,10 @@ impl<M: MacDriver> ApsLayer<M> {
             return;
         };
         let aps_required = self.has_unique_trust_center_link_key(&source_address);
-        if !self.valid_data_key_security(source_address, security, aps_required) || data.len() != 11
-        {
-            if data.len() != 11 {
+        let well_formed =
+            data.len() == 11 || data.len() > 11 && joiner_tlvs_well_formed(&data[11..]);
+        if !self.valid_data_key_security(source_address, security, aps_required) || !well_formed {
+            if !well_formed {
                 self.ignore_security_command();
             }
             return;
