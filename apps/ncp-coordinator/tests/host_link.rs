@@ -23,8 +23,12 @@ use zigbee_zcl::DeviceId;
 use zigbee_zrhp::codec::{Bytes8, Rest};
 use zigbee_zrhp::link::LinkConfig;
 use zigbee_zrhp::msg::data::{ApsDataRequest, ApsDst, EvtApsDataConfirm};
-use zigbee_zrhp::msg::log::{EvtLogDropped, EvtLogRecord};
-use zigbee_zrhp::msg::network::{EvtNetworkState, NwkForm, NwkGetInfoRsp, NwkInit, NwkInitRsp};
+use zigbee_zrhp::msg::diag::{DiagGetCounters, DiagGetCountersRsp, DiagResetCounters};
+use zigbee_zrhp::msg::log::{EvtLogDropped, EvtLogRecord, LogConfig};
+use zigbee_zrhp::msg::network::{
+    EvtNetworkState, NwkEnergyScan, NwkForm, NwkGetInfoRsp, NwkInit, NwkInitRsp,
+    NwkSetManufacturerCode,
+};
 use zigbee_zrhp::msg::security::{
     EvtFcCheckpoint, SecGetFrameCountersRsp, SecGetNetworkKey, SecLockKeyExport,
 };
@@ -523,6 +527,17 @@ fn a_uart_revert_waits_for_a_busy_transmitter() {
 /// `pipe`, `log`, `now` and an `exchange!()` macro in the caller.
 macro_rules! negotiated_session {
     ($ncp:ident, $host:ident, $port:ident, $pipe:ident, $log:ident, $now:ident) => {
+        negotiated_session!(
+            $ncp,
+            $host,
+            $port,
+            $pipe,
+            $log,
+            $now,
+            LinkConfig::desktop_host()
+        );
+    };
+    ($ncp:ident, $host:ident, $port:ident, $pipe:ident, $log:ident, $now:ident, $config:expr) => {
         let mut security = RamSecurityStateStore::new();
         let mut gp_store = zigbee_runtime::gp_store::RamGpProxyStore::new();
         let mut profile = profile();
@@ -542,7 +557,7 @@ macro_rules! negotiated_session {
         let mut $pipe = Pipe::default();
         let mut $now = 1_000u64;
         let mut $ncp = Ncp::<8>::new(identity(), 0xC0FF_EE03, $now);
-        let mut $host = Host::new($now);
+        let mut $host = Host::with_config($now, $config);
         exchange(
             &mut $ncp, &mut $host, &mut $port, &mut $pipe, &$log, &mut $now,
         );
@@ -558,6 +573,167 @@ macro_rules! negotiated_session {
         );
         let _: SysNegotiateRsp = $host.response(negotiate).body();
     };
+}
+
+/// A desktop host that grants no credit for ZIGBEE: the NCP can send neither
+/// events nor responses there until it does.
+fn host_without_zigbee_credit() -> LinkConfig {
+    LinkConfig {
+        initial_credits: [0, 4, 0, 4, 4, 2],
+        ..LinkConfig::desktop_host()
+    }
+}
+
+/// `count` measurements of one channel: a progress event for each, then the
+/// result.
+fn energy_scan(count: u8) -> NwkEnergyScan {
+    NwkEnergyScan {
+        channel_mask: 1 << 15,
+        duration_exp: 0,
+        count,
+    }
+}
+
+/// Spec 5.9, 6.2: events never take the room of the answers, and an endpoint
+/// that is blocked does not hold up another one. A host whose outstanding
+/// answers stay within `host_response_bytes` gets every one of them.
+#[test]
+fn every_request_is_answered_behind_blocked_events() {
+    negotiated_session!(
+        ncp,
+        host,
+        port,
+        pipe,
+        log,
+        now,
+        host_without_zigbee_credit()
+    );
+    // More progress events than the queue holds, and nobody reads them.
+    let scan = host.request(&energy_scan(200));
+    for _ in 0..30 {
+        exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now);
+    }
+    // Within the smallest budget (384 B): 48 answers of 8 B on each.
+    let blocked: Vec<u16> = (0..46)
+        .map(|_| host.request(&NwkSetManufacturerCode { code: 0x6D6B }))
+        .collect();
+    let free: Vec<u16> = (0..48)
+        .map(|_| host.request(&SysEcho { data: Rest(&[]) }))
+        .collect();
+    exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now);
+    for tid in free {
+        assert_eq!(host.response(tid).status(), 0, "SYSTEM is not blocked");
+    }
+    assert!(host.inbox.is_empty(), "{:?}", host.inbox);
+
+    host.link.release_credit(Endpoint::Zigbee, 8);
+    for _ in 0..4 {
+        exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now);
+    }
+    assert_eq!(host.response(scan).status(), 0);
+    for tid in blocked {
+        assert_eq!(host.response(tid).status(), 0);
+    }
+}
+
+/// Spec 5.11: events the old session did not take are lost, and told. Both
+/// kinds: still queued, and sent but not acknowledged.
+#[test]
+fn events_lost_with_a_session_are_reported_to_the_next_one() {
+    for config in [host_without_zigbee_credit(), LinkConfig::desktop_host()] {
+        negotiated_session!(ncp, host, port, pipe, log, now, config);
+        exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now);
+        // Three measurements and the result; the host never hears of them.
+        host.request(&energy_scan(3));
+        host.pump(now, &mut pipe);
+        for _ in 0..8 {
+            now += 1_000;
+            ncp.service(now, &mut pipe, &mut port, &log);
+            while pollster::block_on(ncp.drive(&mut port, || 0)) {}
+            ncp.service(now, &mut pipe, &mut port, &log);
+        }
+        pipe.to_host.clear();
+        pipe.to_ncp.clear();
+
+        let mut host = Host::new(now);
+        exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now);
+        let ready = host.event(ids::EVT_NCP_READY).expect("EVT_NCP_READY");
+        let ready: EvtNcpReady = ready.event();
+        assert!(
+            ready.dropped_indications >= 4,
+            "{}",
+            ready.dropped_indications
+        );
+    }
+}
+
+/// `LOG_CONFIG` (spec 7.10) travels on LOG: the host needs a credit there.
+#[test]
+fn a_host_can_send_log_config() {
+    negotiated_session!(ncp, host, port, pipe, log, now);
+    for _ in 0..3 {
+        let config = host.request(&LogConfig {
+            level: 4,
+            module_mask: 0,
+        });
+        exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now);
+        assert_eq!(host.response(config).status(), 0);
+    }
+}
+
+/// `SYS_SET_UART` (spec 7.1): the answer leaves at the old rate, also
+/// without a delay and with other answers queued before it.
+#[test]
+fn a_uart_switch_waits_for_its_own_answer() {
+    negotiated_session!(ncp, host, port, pipe, log, now);
+    pipe.uart = Some((921_600, true));
+    for _ in 0..8 {
+        host.request(&SysEcho {
+            data: Rest(&[0; 64]),
+        });
+    }
+    let switch = host.request(&SysSetUart {
+        baud: 2_000_000,
+        flow: 1,
+        apply_delay_ms: 0,
+    });
+    host.pump(now, &mut pipe);
+    while pipe.uart_applied.is_empty() {
+        now += 1_000;
+        assert!(now < 1_000_000, "never switched");
+        ncp.service(now, &mut pipe, &mut port, &log);
+        if pipe.uart_applied.is_empty() {
+            host.pump(now, &mut pipe);
+        }
+    }
+    pipe.to_host = std::mem::take(&mut pipe.unread_at_apply);
+    host.pump(now, &mut pipe);
+    assert_eq!(host.response(switch).status(), 0, "sent before the switch");
+}
+
+/// Spec 7.8: a reset covers the link's counters, and a read before it in the
+/// same frame still sees the old values.
+#[test]
+fn a_counter_reset_covers_the_link_and_keeps_its_place() {
+    negotiated_session!(ncp, host, port, pipe, log, now);
+    for _ in 0..5 {
+        host.request(&SysEcho { data: Rest(&[]) });
+        exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now);
+    }
+    let before = host.request(&DiagGetCounters { group_mask: 1 });
+    let reset = host.request(&DiagResetCounters { group_mask: 1 });
+    exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now);
+    assert_eq!(host.response(reset).status(), 0);
+    let after = host.request(&DiagGetCounters { group_mask: 1 });
+    exchange(&mut ncp, &mut host, &mut port, &mut pipe, &log, &mut now);
+    let mut tx_frames = |tid| {
+        let response = host.response(tid);
+        let counters: DiagGetCountersRsp = response.body();
+        let id = |c: &zigbee_zrhp::msg::diag::Counter| c.id == 0x0101;
+        counters.counters.iter().find(id).unwrap().value
+    };
+    let (before, after) = (tx_frames(before), tx_frames(after));
+    assert!(before >= 7 && after <= 3, "{before} then {after}");
 }
 
 /// Z1 (spec 6.2): a burst of requests whose responses exceed the NCP's
