@@ -135,18 +135,18 @@ pub fn start(banner: &str) -> Started {
 
     let identity = Identity::read();
     if let Err(error) = trim {
-        log::error!("[CC26X2] trim/identity failed: {error:?} ({identity:?})");
+        log::error!("trim/identity failed: {error:?} ({identity:?})");
         halt()
     }
     if let Err(error) = cc26x2_hal::setup::start_xosc_hf() {
-        log::error!("[CC26X2] XOSC_HF start failed: {error:?}");
+        log::error!("XOSC_HF start failed: {error:?}");
         halt()
     }
     // One image for every dongle: XOSC_LF from the CCFG, RCOSC_LF when the
     // crystal does not qualify in time (some ZBDongle-P V1.3 units).
     let lf = cc26x2_hal::setup::start_lf_clock(cc26x2_hal::setup::XOSC_LF_TIMEOUT_MS);
     log::info!(
-        "[CC26X2] {} on {} ({}, PG{} pkg {} {} KiB, PA20 {}), LF {:?}",
+        "{} on {} ({}, PG{} pkg {} {} KiB, PA20 {}), LF {:?}",
         banner,
         cc26x2_dongle::BOARD_NAME,
         cc26x2_dongle::MCU_PART,
