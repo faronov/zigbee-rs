@@ -87,6 +87,8 @@ pub enum TrustCenterRuntimeError {
     NetworkKeyRotationNotPrepared,
     NetworkKeyActivationFailed,
     RouterListIncomplete,
+    /// The AES engine failed on a key of the EZSP hashed root.
+    KeyDerivationFailed,
     Store(TrustCenterStoreError),
     Policy(TrustCenterError),
     Aps(ApsStatus),
@@ -130,6 +132,17 @@ pub struct LinkKeyRestore {
     pub incoming_floor: u32,
     /// Whether it is a router, where the backup says so (a child's).
     pub is_router: Option<bool>,
+}
+
+/// The network of [`TrustCenterRuntime::install_database`].
+#[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstalledNetwork {
+    pub extended_pan_id: IeeeAddress,
+    /// The first outgoing APS counter.
+    pub aps_start: u32,
+    /// The EZSP hashed link-key root.
+    pub hashed_root: Option<zigbee_aps::security::AesKey>,
 }
 
 /// Owns the authoritative per-device Trust Center state for one Coordinator.

@@ -758,22 +758,6 @@ async fn commit<C: CoordinatorPort, P: NcpPlatform>(
     if new_ieee.is_some() && !platform.ieee_rewritable() {
         return Err(Status::SecurityError);
     }
-    if port.state() == NetworkState::Up {
-        // Rule 1, restore begun with the network up: it served while the
-        // records were staged and stops only now that they are complete
-        // (its outgoing counters are retained by the wipe). Locally: the
-        // restored network is often this one, and its routers must not hear
-        // the coordinator leave.
-        await_out_of_line!(port.leave_reset(false)).map_err(op_status)?;
-    }
-    // Rule 7: the IEEE override first, so the network is stored under the
-    // EUI-64 the radio will use.
-    if let Some(ieee) = new_ieee {
-        platform
-            .set_ieee_override(Some(ieee))
-            .map_err(crate::firmware::status_of)?;
-        port.set_ieee(ieee).await.map_err(op_status)?;
-    }
     let image = NetworkImage {
         pan_id: network.pan_id,
         ext_pan_id: network.ext_pan_id,
@@ -787,6 +771,18 @@ async fn commit<C: CoordinatorPort, P: NcpPlatform>(
         nwk_fc_start,
         aps_fc_start,
     };
+    // Rule 1, restore begun with the network up: it served while the
+    // records were staged and stops only now that they are complete.
+    await_out_of_line!(port.clear_for_network(&image)).map_err(op_status)?;
+    // Rule 7: the IEEE override before the network, so that it is stored
+    // under the EUI-64 the radio will use; after the end of the old one,
+    // which belongs to the EUI-64 it had.
+    if let Some(ieee) = new_ieee {
+        platform
+            .set_ieee_override(Some(ieee))
+            .map_err(crate::firmware::status_of)?;
+        port.set_ieee(ieee).await.map_err(op_status)?;
+    }
     // The staged keys keep their origin, verification state and incoming
     // floor: a factory-reset device re-pairing after the restore gets the
     // global key, and a known device can secure-rejoin.

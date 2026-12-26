@@ -3151,8 +3151,13 @@ writes it with `TBL_PUSH` after the commit where the NCP pages no tables,
 4 `FLOOR_RAISED`.
 
 `COMMIT` answers `STORAGE_ERROR` when the staged link keys could not be
-stored. There is no network then: the host restores again. An NCP up to 0.1.13 answers `SUCCESS` and counts those keys in
-`link_keys_host_backed` without a note.
+stored, or a key of the hashed root could not be derived. There is no network
+then: the host restores again. An NCP up to 0.1.13 answers `SUCCESS` and
+counts those keys in `link_keys_host_backed` without a note.
+
+`COMMIT` answers `INVALID_PARAMETER` when a frame counter would start less
+than 2²⁰ below its end. Nothing has changed then, and a running network goes
+on.
 
 Rules:
 
@@ -3180,13 +3185,16 @@ Rules:
    - `aps_fc_start = max(TC_LINK_KEY.tx_counter, max(DEVICE.link.tx),
      RS_PARAMS.aps_fc_limit) + aps_margin`;
    - both reservations are committed before the response.
-5. `COMMIT` is **atomic and power-cut safe**: it writes the Trust Center's
-   table with the keys and the APS counter, then the children, and the
-   network's own record last. After a power cut or a failure before that
-   record there is no network, after it the complete one; only the groups
-   (rule 8) are written later. An NCP up to 0.1.13 writes the network first:
-   a power cut can leave it without its devices' keys and APS counter, so the
-   host repeats an interrupted restore. `COMMIT` increments `table_epoch`, emits
+5. `COMMIT` is **atomic and power-cut safe**: it ends the old network and
+   clears the children, groups and Green Power devices, whatever an earlier
+   attempt has left. Then it writes the Trust Center's table with the keys and
+   the APS counter, the children, and the network's own record last. After a
+   power cut or a failure before that record there is no network, after it the
+   complete one; only the groups (rule 8) are written later. An NCP without a
+   network never forms one by itself. An NCP up to 0.1.13 writes the network
+   first: a power cut can leave it without its devices' keys and APS counter,
+   so the host repeats an interrupted restore. `COMMIT` increments
+   `table_epoch`, emits
    `EVT_TBL_EPOCH_CHANGED`, writes the IEEE override if allowed, and either
    starts the network (bit1) or leaves it for `NWK_INIT`.
 6. Margins:

@@ -493,9 +493,17 @@ pub trait CoordinatorPort {
     // ── Network images, Trust Center devices (formation parameters,
     //    TABLES, BACKUP) ──────────────────────────────────────────────
 
-    /// Replace the network in NV with `image` (and the NCP's `children`)
-    /// and start it (host formation parameters, `BKP_RESTORE_COMMIT`). Only
-    /// while the stack is stopped. An error before the network is in NV
+    /// End the network there is, running or not, for `image` to follow with
+    /// [`Self::install_network`]. Nothing is transmitted. An image that
+    /// could not start is refused before anything changes.
+    async fn clear_for_network(&mut self, image: &NetworkImage) -> Result<(), OpError> {
+        let _ = image;
+        Err(OpError::Unsupported)
+    }
+
+    /// Write `image` (and the NCP's `children`) to NV and start it (host
+    /// formation parameters, `BKP_RESTORE_COMMIT`), after
+    /// [`Self::clear_for_network`]. An error before the network is in NV
     /// leaves none there.
     async fn install_network(
         &mut self,

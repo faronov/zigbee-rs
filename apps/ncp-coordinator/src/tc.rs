@@ -48,7 +48,8 @@ use zigbee_runtime::profile::ApplicationProfile;
 use zigbee_runtime::role::Router;
 use zigbee_runtime::security_store::{PersistentSecurityState, SecurityStateStore};
 use zigbee_runtime::trust_center_runtime::{
-    GlobalApsCheckpoint, LinkKeyRestore, TrustCenterHostEvent, TrustCenterRuntimeError,
+    GlobalApsCheckpoint, InstalledNetwork, LinkKeyRestore, TrustCenterHostEvent,
+    TrustCenterRuntimeError,
 };
 use zigbee_runtime::trust_center_store::TrustCenterDeviceStore;
 use zigbee_types::ShortAddress;
@@ -78,10 +79,15 @@ pub trait TcApp {
     fn device_and_store_mut(&mut self) -> (&mut ZigbeeDevice<Self::Mac, Router>, &mut Self::Store);
     async fn initialize(&mut self) -> Result<(), RouterAppError>;
     async fn step(&mut self) -> Result<StepEvents, RouterAppError>;
-    /// Clear every durable network, child, APS and Trust Center state.
-    /// `announce_leave`: broadcast a NWK Leave first (only an explicit host
-    /// request does); otherwise nothing is transmitted.
-    async fn wipe(&mut self, announce_leave: bool) -> Result<(), RouterAppError>;
+    /// End the network; none is formed until the host asks for it
+    /// ([`TrustCenterCoordinatorApp::end_network`]). `announce_leave`:
+    /// broadcast a NWK Leave first (only an explicit host request does);
+    /// otherwise nothing is transmitted.
+    async fn end_network(
+        &mut self,
+        announce_leave: bool,
+        keep_trust_center: bool,
+    ) -> Result<(), RouterAppError>;
     /// Allow `initialize` again after a wipe (see
     /// `TrustCenterCoordinatorApp::rearm_initialize`).
     fn rearm_initialize(&mut self) -> bool;
@@ -133,12 +139,10 @@ pub trait TcApp {
     /// ([`zigbee_runtime::trust_center_runtime::TrustCenterRuntime::install_database`]).
     fn install_tc_database(
         &mut self,
-        ext_pan_id: [u8; 8],
-        aps_start: u32,
-        root: Option<[u8; 16]>,
+        network: InstalledNetwork,
         count: usize,
         key: &dyn Fn(usize) -> Option<LinkKeyRestore>,
-        taken: &mut dyn FnMut(usize, Result<(), OpError>),
+        taken: &mut dyn FnMut(usize, Result<bool, OpError>),
     ) -> Result<(), OpError>;
     /// The key derived from the root for `ieee`; `None` without a root.
     fn derive_ezsp_key(&mut self, ieee: [u8; 8]) -> Option<[u8; 16]>;
@@ -217,12 +221,12 @@ where
         TrustCenterCoordinatorApp::step(self).await
     }
 
-    async fn wipe(&mut self, announce_leave: bool) -> Result<(), RouterAppError> {
-        if announce_leave {
-            self.urgent_factory_reset_and_recommission().await
-        } else {
-            self.urgent_local_reset_and_recommission().await
-        }
+    async fn end_network(
+        &mut self,
+        announce_leave: bool,
+        keep_trust_center: bool,
+    ) -> Result<(), RouterAppError> {
+        TrustCenterCoordinatorApp::end_network(self, announce_leave, keep_trust_center).await
     }
 
     fn rearm_initialize(&mut self) -> bool {
@@ -414,24 +418,16 @@ where
 
     fn install_tc_database(
         &mut self,
-        ext_pan_id: [u8; 8],
-        aps_start: u32,
-        root: Option<[u8; 16]>,
+        network: InstalledNetwork,
         count: usize,
         key: &dyn Fn(usize) -> Option<LinkKeyRestore>,
-        taken: &mut dyn FnMut(usize, Result<(), OpError>),
+        taken: &mut dyn FnMut(usize, Result<bool, OpError>),
     ) -> Result<(), OpError> {
         let (trust_center, device) = self.trust_center_and_device_mut();
         trust_center
-            .install_database(
-                device,
-                ext_pan_id,
-                aps_start,
-                root,
-                count,
-                key,
-                |index, result| taken(index, result.map_err(link_key_error)),
-            )
+            .install_database(device, network, count, key, |index, result| {
+                taken(index, result.map_err(link_key_error))
+            })
             .map_err(link_key_error)
     }
 
@@ -696,6 +692,11 @@ impl<A: TcApp> TcPort<A> {
     /// for the host.
     pub async fn step(&mut self) -> Result<(), RouterAppError> {
         if !self.running {
+            return Err(RouterAppError::NotInitialized);
+        }
+        if !self.app.device().is_joined() {
+            // A step without a network would form one: only the host does.
+            self.stopped();
             return Err(RouterAppError::NotInitialized);
         }
         self.apply_trust_center_policy();
@@ -1433,13 +1434,14 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
             attributes.primary_channel_set = zigbee_types::ChannelMask(params.channel_mask);
         }
         // A wipe in this session (`NWK_LEAVE_RESET`) consumed the one
-        // initialization.
-        self.app.rearm_initialize();
-        self.app
-            .initialize()
-            .await
-            .map_err(|_| OpError::Zigbee(0x01))?;
+        // initialization. One that failed is finished first.
+        if !self.app.rearm_initialize() {
+            self.end_network(false, false).await?;
+            self.app.rearm_initialize();
+        }
+        let started = self.app.initialize().await;
         self.stored = stored_network(&mut self.app);
+        started.map_err(|_| OpError::Zigbee(0x01))?;
         if !self.app.device().is_joined() {
             // Formation failed: no stack to step; the host may retry.
             return Err(OpError::Zigbee(0x01));
@@ -1577,25 +1579,8 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
     }
 
     async fn leave_reset(&mut self, announce_leave: bool) -> Result<(), OpError> {
-        if self.stored.is_some() {
-            self.retain_counter_bounds()?;
-        }
-        self.app
-            .wipe(announce_leave)
-            .await
-            .map_err(|_| OpError::Storage)?;
-        host_passthrough::clear();
-        self.app
-            .device_mut()
-            .aps_mut()
-            .nwk_mut()
-            .clear_host_departures();
-        while self.app.take_tc_event().is_some() {}
-        self.fail_pending_acks();
-        self.running = false;
-        self.concentrator_started = false;
-        self.stored = None;
-        Ok(())
+        self.retain_counter_bounds()?;
+        self.end_network(announce_leave, false).await
     }
 
     fn ack_slots_available(&self) -> Option<usize> {
@@ -1923,15 +1908,7 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         Some(self)
     }
 
-    async fn install_network(
-        &mut self,
-        image: &NetworkImage,
-        children: &[RestoredChild],
-        trust_center: &TrustCenterImage<'_>,
-    ) -> Result<InstalledKeys, OpError> {
-        if self.running {
-            return Err(OpError::InvalidState);
-        }
+    async fn clear_for_network(&mut self, image: &NetworkImage) -> Result<(), OpError> {
         if !(11..=26).contains(&image.channel)
             || matches!(image.pan_id, 0x0000 | 0xFFFF)
             || image.network_key == [0; 16]
@@ -1944,13 +1921,38 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         // next may reuse the same keys (a restore of its own backup), so it
         // starts above them whatever the image says.
         self.retain_counter_bounds()?;
-        if self.stored.is_some() {
-            // The previous network's NWK, child, APS and Trust Center state,
-            // wiped locally: the network about to be installed is often the
-            // same one, and its routers must not hear its coordinator leave.
-            self.app.wipe(false).await.map_err(|_| OpError::Storage)?;
-            host_passthrough::clear();
-            self.stored = None;
+        let nwk = image.nwk_fc_start.max(self.retained_nwk_bound);
+        let aps = image.aps_fc_start.max(self.retained_aps_bound);
+        // The APS counter starts above the first NWK reservation.
+        if nwk.max(aps) > u32::MAX - MIN_COUNTERS_LEFT {
+            log::warn!("no frame counters left for this network");
+            return Err(OpError::InvalidParameter);
+        }
+        self.end_network(false, true).await
+    }
+
+    /// The last three steps of the order a network is replaced in:
+    ///
+    /// 1. the security record ends the old network and keeps its counter
+    ///    limits;
+    /// 2. the child, APS and Green Power tables are cleared;
+    /// 3. the Trust Center's database replaces the old one, in one store;
+    /// 4. the child table, also an empty one;
+    /// 5. the security record of the new network.
+    ///
+    /// Steps 1 and 2 ([`CoordinatorPort::clear_for_network`]) are done for
+    /// every new network, whatever NV seems to hold: a power cut or a failed
+    /// store can have left a part of another one. A network exists with the
+    /// last write only, and it is complete then. A Trust Center database
+    /// found without a network is only ever replaced or erased.
+    async fn install_network(
+        &mut self,
+        image: &NetworkImage,
+        children: &[RestoredChild],
+        trust_center: &TrustCenterImage<'_>,
+    ) -> Result<InstalledKeys, OpError> {
+        if self.running || stored_network(&mut self.app).is_some() {
+            return Err(OpError::InvalidState);
         }
         let mut state = PersistentSecurityState::empty();
         state.commissioned = true;
@@ -1969,18 +1971,16 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         // commissioned record never holds 0).
         state.global_counter_limit = image.nwk_fc_start.max(self.retained_nwk_bound).max(1);
         state.validate().map_err(|_| OpError::InvalidParameter)?;
-        // The network's record comes last: it makes the network exist. A
-        // power cut or a failure before it leaves none, one after it the
-        // complete one, which the start below takes over as after a reboot.
         let keys = self.store_trust_center(image, children, trust_center)?;
-        if !children.is_empty() {
-            store_child_table(&mut self.app, image.ext_pan_id, children)?;
-        }
-        {
+        store_child_table(&mut self.app, image.ext_pan_id, children)?;
+        let stored = {
             let (_, store) = self.app.device_and_store_mut();
-            store.store(&state).map_err(|_| OpError::Storage)?;
-        }
+            store.store(&state)
+        };
+        // Also after an error: the record can be there all the same.
         self.stored = stored_network(&mut self.app);
+        stored.map_err(|_| OpError::Storage)?;
+        // The start takes the network over as after a reboot.
         let attributes = self.app.device_mut().bdb_mut().attributes_mut();
         if image.channel_mask != 0 {
             attributes.primary_channel_set = zigbee_types::ChannelMask(image.channel_mask);
@@ -2302,6 +2302,7 @@ impl<A: TcApp> TcPort<A> {
             nwk_fc_start: 0,
             aps_fc_start: 0,
         };
+        self.clear_for_network(&image).await?;
         self.install_network(&image, &[], &TrustCenterImage::default())
             .await
             .map(|_| ())
@@ -2358,8 +2359,14 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
         (**self).step().await
     }
 
-    async fn wipe(&mut self, announce_leave: bool) -> Result<(), RouterAppError> {
-        (**self).wipe(announce_leave).await
+    async fn end_network(
+        &mut self,
+        announce_leave: bool,
+        keep_trust_center: bool,
+    ) -> Result<(), RouterAppError> {
+        (**self)
+            .end_network(announce_leave, keep_trust_center)
+            .await
     }
 
     fn rearm_initialize(&mut self) -> bool {
@@ -2464,14 +2471,12 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
 
     fn install_tc_database(
         &mut self,
-        ext_pan_id: [u8; 8],
-        aps_start: u32,
-        root: Option<[u8; 16]>,
+        network: InstalledNetwork,
         count: usize,
         key: &dyn Fn(usize) -> Option<LinkKeyRestore>,
-        taken: &mut dyn FnMut(usize, Result<(), OpError>),
+        taken: &mut dyn FnMut(usize, Result<bool, OpError>),
     ) -> Result<(), OpError> {
-        (**self).install_tc_database(ext_pan_id, aps_start, root, count, key, taken)
+        (**self).install_tc_database(network, count, key, taken)
     }
 
     fn derive_ezsp_key(&mut self, ieee: [u8; 8]) -> Option<[u8; 16]> {
@@ -2483,7 +2488,43 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
     }
 }
 
+/// What must be left of both outgoing frame counters for a network to be
+/// installed: more than its first start reserves, so that it starts, and
+/// starts again.
+const MIN_COUNTERS_LEFT: u32 = 1 << 20;
+
 impl<A: TcApp> TcPort<A> {
+    /// Ends the network (see [`TrustCenterCoordinatorApp::end_network`]). The
+    /// port is stopped afterwards whatever fails: a half-ended network is
+    /// not stepped.
+    async fn end_network(
+        &mut self,
+        announce_leave: bool,
+        keep_trust_center: bool,
+    ) -> Result<(), OpError> {
+        let ended = self
+            .app
+            .end_network(announce_leave, keep_trust_center)
+            .await;
+        host_passthrough::clear();
+        self.app
+            .device_mut()
+            .aps_mut()
+            .nwk_mut()
+            .clear_host_departures();
+        while self.app.take_tc_event().is_some() {}
+        self.stopped();
+        ended.map_err(|_| OpError::Storage)
+    }
+
+    /// The stack runs no network any more; NV says whether there is one.
+    fn stopped(&mut self) {
+        self.fail_pending_acks();
+        self.running = false;
+        self.concentrator_started = false;
+        self.stored = stored_network(&mut self.app);
+    }
+
     /// Folds the outgoing counter bounds of the network in NV into the
     /// session bounds: the durable NWK reservation (kept by a wipe as a
     /// factory-new tombstone) and the global APS counter. Its own frame: the
@@ -2528,15 +2569,16 @@ impl<A: TcApp> TcPort<A> {
             keys[index].origin != crate::port::RESTORED_KEY_UNKNOWN || hashed_root.is_some()
         };
         let mut stored = 0;
-        let aps_start = image.aps_fc_start.max(self.retained_aps_bound);
         self.app.install_tc_database(
-            image.ext_pan_id,
-            aps_start,
-            hashed_root,
+            InstalledNetwork {
+                extended_pan_id: image.ext_pan_id,
+                aps_start: image.aps_fc_start.max(self.retained_aps_bound),
+                hashed_root,
+            },
             keys.len(),
             &key,
-            &mut |index, taken| match taken {
-                Ok(()) => stored += u16::from(keyed(index)),
+            &mut |_, taken| match taken {
+                Ok(known) => stored += u16::from(known),
                 Err(error) => log::warn!("restore: device not registered: {error:?}"),
             },
         )?;

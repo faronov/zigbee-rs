@@ -173,56 +173,63 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
     }
 
     /// Write the database of a network that is about to be installed (an NCP
-    /// restore), with one store: the first outgoing APS counter, the EZSP
-    /// hashed link-key root and `count` devices (at most
-    /// [`MAX_RESTORED_TOGETHER`]). The runtime is closed, before and after:
+    /// restore), with one store: what `network` says and `count` devices (at
+    /// most [`MAX_RESTORED_TOGETHER`]). The runtime is closed, before and after:
     /// it takes the database over when it is initialized on that network,
     /// as after a restart. The caller stores the network's own record last.
     ///
-    /// `key` and `taken` are as for [`Self::restore_link_keys`]; a device
-    /// without a key gets the one derived from `root`. With an error nothing
-    /// was taken.
+    /// `key` is as for [`Self::restore_link_keys`]. `taken` is called for each
+    /// key with whether the device's key is known, or why it was refused. A
+    /// device without a key gets the one derived from the hashed root. With an
+    /// error nothing was taken.
     #[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
     pub fn install_database<M: MacDriver>(
         &mut self,
         device: &mut ZigbeeDevice<M>,
-        extended_pan_id: IeeeAddress,
-        aps_start: u32,
-        root: Option<zigbee_aps::security::AesKey>,
+        network: InstalledNetwork,
         count: usize,
         key: impl Fn(usize) -> Option<LinkKeyRestore>,
-        mut taken: impl FnMut(usize, Result<(), TrustCenterRuntimeError>),
+        mut taken: impl FnMut(usize, Result<bool, TrustCenterRuntimeError>),
     ) -> Result<(), TrustCenterRuntimeError> {
         use zigbee_bdb::trust_center::{TrustCenterKeyAttributes, TrustCenterKeyOrigin};
         if self.live {
             return Err(TrustCenterError::RequestNotPermitted.into());
         }
-        // The start on that network reserves from here: it must not fail.
-        reserve_end(aps_start)?;
         self.table.clear();
-        self.state.reset(extended_pan_id);
-        self.state.set_ezsp_hashed_link_key_root(root);
-        self.state.set_global_aps_limit(aps_start);
+        self.state.reset(network.extended_pan_id);
+        self.state
+            .set_ezsp_hashed_link_key_root(network.hashed_root);
+        self.state.set_global_aps_limit(network.aps_start);
         // The entries are made as on a running one. No network runs: nothing
         // else uses the state before it is closed again.
         self.live = true;
+        let mut derived_all = true;
         for index in 0..count.min(MAX_RESTORED_TOGETHER) {
             let Some(mut new) = key(index) else { continue };
-            if new.origin == TrustCenterKeyOrigin::Unknown
-                && let Some(derived) = self.derive_ezsp_link_key(device, &new.address)
-            {
+            if new.origin == TrustCenterKeyOrigin::Unknown && network.hashed_root.is_some() {
+                let Some(derived) = self.derive_ezsp_link_key(device, &new.address) else {
+                    derived_all = false;
+                    break;
+                };
                 new.key = derived;
                 new.origin = TrustCenterKeyOrigin::EzspHashed;
                 new.attributes = TrustCenterKeyAttributes::Verified;
             }
             let filled = self.fill_in_once(device, &key, index, &new);
-            taken(index, filled.map(|_| ()));
+            taken(
+                index,
+                filled.map(|_| new.origin != TrustCenterKeyOrigin::Unknown),
+            );
         }
-        let stored = self.store.store(&self.state);
+        let stored = if derived_all {
+            self.store.store(&self.state).map_err(Into::into)
+        } else {
+            Err(TrustCenterRuntimeError::KeyDerivationFailed)
+        };
         self.live = false;
         self.state.reset([0; 8]);
         self.table.clear();
-        stored.map_err(Into::into)
+        stored
     }
 
     /// [`Self::fill_in_unstored`] of the key at `index`, once per device.
