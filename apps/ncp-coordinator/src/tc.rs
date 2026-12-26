@@ -2222,6 +2222,34 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         self.app.install_codes_only()
     }
 
+    fn device_fingerprint(&self) -> u32 {
+        // FNV-1a.
+        let mix = |hash: u32, bytes: &[u8]| {
+            bytes.iter().fold(hash, |hash, byte| {
+                (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
+            })
+        };
+        let table = self.app.tc_table();
+        // The two parts of [`Self::device`], in its order.
+        let hash =
+            table
+                .devices()
+                .filter(|device| device.active)
+                .fold(0x811C_9DC5, |hash, device| {
+                    let hash = mix(hash, &device.ieee_address);
+                    mix(mix(hash, &device.link_key), &[1])
+                });
+        self.app
+            .device()
+            .aps()
+            .nwk()
+            .live_children()
+            .filter(|entry| table.device(&entry.ieee_address).is_none_or(|d| !d.active))
+            .fold(hash, |hash, entry| {
+                mix(mix(hash, &entry.ieee_address), &[2])
+            })
+    }
+
     fn devices_unknown(&self) -> bool {
         self.state() == NetworkState::Up && !self.app.tc_initialized()
     }
