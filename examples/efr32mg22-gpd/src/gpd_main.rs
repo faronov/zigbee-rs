@@ -90,6 +90,11 @@ pub async fn run(profile: GpdProfile) -> ! {
     });
     efr32s2_hal::time_driver::init(rtcc);
     power::set_em2_debug(cfg!(feature = "em2-debug"));
+    // After a fault: rest before anything else runs.
+    efr32s2_hal::fault::sleep_after_fault(|| {
+        log::error!("[GPD] restart after a fault: resting 30 s");
+        crate::vcom_log::flush();
+    });
 
     let mut led = led0.into_led();
     let mut supply = supply.into_monitor();

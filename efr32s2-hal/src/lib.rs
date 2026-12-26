@@ -46,6 +46,7 @@ pub mod clock;
 pub mod crypto;
 pub mod delay;
 pub mod devinfo;
+pub mod fault;
 pub mod flash;
 pub mod gecko_bootloader;
 pub mod gpio;

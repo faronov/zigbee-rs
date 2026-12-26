@@ -1,0 +1,54 @@
+# Static stack gate for the EFR32MG22 end-device images
+# (examples/efr32mg22-sensor: sensor and End Device, plain and behind the
+# zigbee-rs loader).
+# Usage: tools/esp32-ncp-stack-gate.py ELF @tools/efr32mg22-sensor-stack-gate.args
+#
+# Heuristic static bound, not a whole-program proof. `stack-paint` measures
+# the used stack on hardware; MSPLIM turns an overflow the bound misses into
+# a restart (efr32s2-hal `fault`).
+
+# cortex-m-rt: the main stack is all RAM above .bss/.uninit, `_stack_end`
+# (= __euninit) .. `_stack_start` (top of the 32 KiB SRAM). No guard word.
+--stack-low
+_stack_end
+--stack-top
+_stack_start
+--data-end
+__euninit
+--guard
+0
+
+# 2026-12-26, the tightest image (sensor behind the loader): 16 508 B of
+# stack. Worst path: a rejoin whose Transport-Key is decrypted, 13 704 B
+# with direct calls (gap 2 804 B), 14 888 B resolved (gap 1 620 B).
+--min-gap
+1024
+
+# Frames above 4 KiB must be reviewed. `init_profile` builds the OTA profile
+# by value: boot only, a sibling of the other composition steps.
+--max-frame
+4096
+--frame-allow
+efr32mg22_sensor::init_profile=5632
+
+# Task context: `main` runs the executor, which polls the main task through
+# a pointer. Every `log!` reaches the VCOM logger through `dyn Log`.
+--entry
+^main$
+--entry
+TaskStorage<efr32mg22_(sensor|ed)::____embassy_main_task::\{closure#0\}>>::poll$
+--task-extra
+VcomLogger as log::Log>::log$
+
+# Interrupts: the NVIC vectors straight to the handlers; each preempting
+# handler adds a Cortex-M33 exception frame with lazy FP state (26 words)
+# and the alignment word. Every bound handler counts once.
+--trap-frame
+108
+--irq-handler
+^(?!OUTLINED_FUNCTION_)[A-Z][A-Z0-9_]+$
+
+# dyn-future polls resolved from the vtables each function loads.
+--resolve-indirect
+--resolved-min-gap
+512

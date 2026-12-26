@@ -3648,6 +3648,14 @@ jobs:
             fi
           done
           NM="$NM" ./tools/check-role-symbols.sh leaf "$DIR/efr32mg22-sensor" "$DIR/efr32mg22-ed"
+          # Static stack budget (main task, nested interrupts, dyn-future
+          # polls resolved) against the RAM left above .uninit.
+          for ELF in "$DIR/efr32mg22-sensor" "$DIR/efr32mg22-ed" \
+              examples/efr32mg22-sensor/target/zrs-boot/thumbv8m.main-none-eabihf/release/efr32mg22-sensor \
+              examples/efr32mg22-sensor/target/zrs-boot/thumbv8m.main-none-eabihf/release/efr32mg22-ed; do
+            LLVM_BIN_DIR="$(dirname "$NM")" python3 tools/esp32-ncp-stack-gate.py \
+              "$ELF" @tools/efr32mg22-sensor-stack-gate.args
+          done
       - name: Upload EFR32MG22 firmware
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

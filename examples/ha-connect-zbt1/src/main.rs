@@ -73,6 +73,13 @@ async fn main(_spawner: Spawner) {
         halt()
     });
     efr32s2_hal::time_driver::init(rtcc);
+    // After a fault: rest before the radio starts. On mains, so awake.
+    if efr32s2_hal::fault::take_restart_mark() {
+        log::error!("[ZBT1] restart after a fault: resting 30 s");
+        embassy_time::block_for(embassy_time::Duration::from_millis(u64::from(
+            efr32s2_hal::fault::RESTART_PAUSE_MS,
+        )));
+    }
 
     log::info!(
         "[ZBT1] {} on {} ({}), CTUNE {}, TX {} dBm",

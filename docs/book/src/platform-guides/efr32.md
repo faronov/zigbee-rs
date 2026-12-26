@@ -241,6 +241,39 @@ Problems found on xG21 (ZBT-1):
   MSC, SYSCFG, USART, I2C, LDMA, TIMER) were compared and are either gated
   by chip or additive xG22 fields.
 
+### Stack limit and faults (every Series 2 firmware)
+
+`efr32s2_hal::stack_limit_and_hard_fault!` sets the core's stack limit
+(`MSPLIM`) to the end of the stack at reset. A stack overflow is then a
+HardFault at the instruction that caused it. Before, it overwrote statics:
+the AES engine's DMA descriptors, radio buffers, key state.
+
+The HardFault handler starts on an empty stack (from the very top). It writes
+the cause to the log, `HARDFAULT STACK OVERFLOW pc=… lr=…` or
+`HARDFAULT pc=… lr=…`, and **restarts the chip**. So does a panic. The MG21,
+MG22 and ZBT-1 images used to stop until someone reset them. MG24 images
+record the cause first (see below), log it at the next start and restart
+without a pause: they are on mains.
+
+**A pause of 30 s after each fault** (MG21, MG22, ZBT-1). A fault that is still
+there comes back, so a node may restart again and again; there is no limit to
+that, but at most 2 880 restarts a day. The handler leaves a mark in RAM and
+resets at once, which switches the radio off. The next boot finds the mark,
+logs `restart after a fault: resting 30 s` and waits before it starts the
+radio:
+
+- sleepy sensors and Green Power Devices in EM2. On the BRD4183A that is the
+  measured EM2 floor of about 9.1 µA, 0.3 mAs for the pause;
+- mains roles awake.
+
+Then the node resumes its network from the journal. A fault before that point
+of the boot (clocks, log, RTCC) restarts without the pause. The current of the
+MG21 images was not measured.
+
+Checked in QEMU's Cortex-M33 (an overflow in a call, in an interrupt and in
+the entry of the HardFault itself; a fault without an overflow; the mark). Not
+run on hardware yet, neither the handler nor the pause.
+
 ### EFR32MG22 BRD4183A (hardware-proven)
 
 | item | value |
@@ -273,8 +306,21 @@ humidity reports, and resume from the security journal.
 9.1 µA. These figures are without DC-DC and without putting the MX25 SPI
 flash into deep power-down.
 
-**Stack.** High-water marks are 9.9 KiB for a fresh join and 11.2 KiB for
-resume. The linked stack is 17.6 KiB.
+**Stack.** Measured high-water marks are 9.9 KiB for a fresh join and
+11.2 KiB for resume. The deepest path was not measured: a rejoin whose
+Transport-Key is decrypted. CI bounds it from the code
+(`tools/esp32-ncp-stack-gate.py` with
+`tools/efr32mg22-sensor-stack-gate.args`):
+
+| image | linked stack | deepest path | spare |
+|---|---:|---:|---:|
+| sensor | 17,532 B | 13,352 B | 4,180 B |
+| sensor behind the loader | 16,508 B | 14,888 B | 1,620 B |
+| End Device | 18,556 B | 12,528 B | 6,028 B |
+
+The path includes the logger and all interrupts nested. The sensor keeps it
+that short with `zigbee-runtime/in-place-futures` and a composition in steps
+(`init_profile`, `init_device`, `init_security`, `init_app`).
 
 ### EFR32MG21 BRD4181A
 

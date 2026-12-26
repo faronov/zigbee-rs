@@ -57,6 +57,10 @@ async fn main(_spawner: Spawner) {
     // Representative EM2 current unless the lab feature asks for SWD/RTT
     // access while asleep.
     power::set_em2_debug(cfg!(feature = "em2-debug"));
+    // After a fault: rest before the radio starts.
+    efr32s2_hal::fault::sleep_after_fault(|| {
+        log::error!("[ZBT1] restart after a fault: resting 30 s")
+    });
     compose(started.radio, started.flash).run().await
 }
 
