@@ -148,8 +148,6 @@ pub struct NeighborEntry {
     /// a record, whatever this says.
     #[cfg(feature = "router")]
     pub route_recorded: bool,
-    /// Extended PAN ID of neighbor's network
-    pub extended_pan_id: IeeeAddress,
     /// Whether this entry is occupied
     pub active: bool,
 }
@@ -179,7 +177,6 @@ impl NeighborEntry {
             awaiting_link_status: false,
             #[cfg(feature = "router")]
             route_recorded: false,
-            extended_pan_id: [0; 8],
             active: false,
         }
     }
