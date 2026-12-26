@@ -46,6 +46,34 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         ends_removal: bool,
         known_type: Option<bool>,
     ) -> Result<(), TrustCenterRuntimeError> {
+        self.upsert_unstored(
+            device,
+            address,
+            network_key_pending,
+            ends_removal,
+            known_type,
+        )?;
+        if let Err(error) = self.commit() {
+            self.realign_after_failed_commit(device, address);
+            return Err(error);
+        }
+        if network_key_pending {
+            self.initial_key_attempts
+                .retain(|(peer, _)| peer != address);
+        }
+        self.install_live_key(device, *address)
+    }
+
+    /// The live state's entry of [`Self::upsert_table_device_typed`]: the
+    /// caller commits it before anything else happens, or drops it.
+    pub(super) fn upsert_unstored<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        address: &IeeeAddress,
+        network_key_pending: bool,
+        ends_removal: bool,
+        known_type: Option<bool>,
+    ) -> Result<(), TrustCenterRuntimeError> {
         if self.table.device(address).is_some_and(needs_private_key) {
             // Every path draws the private key before registering; a zero
             // key here would be a known one: drop the entry rather than keep
@@ -106,22 +134,10 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             pending_link_key: None,
         }) {
             // The device is pushed before validation: drop it on a refusal.
-            self.discard();
+            state.remove(address);
             return Err(error.into());
         }
-        if let Err(error) = self.commit() {
-            // `commit` reloaded the durable state; realign the policy table
-            // (a closed runtime rebuilds it on re-initialization).
-            if self.live {
-                self.restore_policy_device_from_state(address)?;
-            }
-            return Err(error);
-        }
-        if network_key_pending {
-            self.initial_key_attempts
-                .retain(|(peer, _)| peer != address);
-        }
-        self.install_live_key(device, *address)
+        Ok(())
     }
 
     /// `TrustCenterTable::tick` abandons an unfinished replacement key
@@ -246,6 +262,40 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             self.install_live_key(device, *address)?;
         }
         Ok(())
+    }
+
+    /// After a failed [`Self::commit`], which reloaded what the journal
+    /// has: the policy table and the live APS key follow it for `address`.
+    /// The journal may have the new entry (it was written, only its check
+    /// failed) or the old one. Where they cannot follow, the runtime closes;
+    /// a closed one rebuilds everything on re-initialization.
+    pub(super) fn realign_after_failed_commit<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        address: &IeeeAddress,
+    ) {
+        if !self.live {
+            return;
+        }
+        let known =
+            live_ref(&self.state, self.live).is_some_and(|state| state.device(address).is_some());
+        let aligned = self
+            .restore_policy_device_from_state(address)
+            .and_then(|()| {
+                if known {
+                    self.install_live_key(device, *address)
+                } else {
+                    device
+                        .aps_mut()
+                        .security_mut()
+                        .remove_key(address, ApsKeyType::TrustCenterLinkKey);
+                    Ok(())
+                }
+            });
+        if let Err(error) = aligned {
+            log::error!("[TC] Device not realigned with the journal: {error:?}");
+            self.live = false;
+        }
     }
 
     pub(super) fn restore_policy_device_from_state(

@@ -323,7 +323,9 @@ drop-counting stores (no leak, no double drop).
 * TABLES (standalone mode, 8.1): `TBL_READ`/`TBL_STATS` of the DEVICE table
   (Trust Center records and children) and of the APS group table (`0x0D`,
   read-only, capability `APS_GROUP_TABLE`), `TBL_PUSH` (unique TCLK
-  provisioning), `TBL_INVALIDATE` (device deletion), `TBL_SYNC`;
+  provisioning, and the keys a restore did not stage; the keys of a request
+  cost one journal store, a negotiated key stays one, and a known device
+  keeps its key: capability `LINK_KEY_BATCH`), `TBL_INVALIDATE` (device deletion), `TBL_SYNC`;
   `EVT_TBL_EPOCH_CHANGED` after a wipe (reason 1) and a restore (reason 2).
 * `NWK_REMOVE_DEVICE` of a current child (flags bit0 and bit1 clear): the
   durable parent-side removal of the child journal asks it to leave (NWK
@@ -334,7 +336,8 @@ drop-counting stores (no leak, no double drop).
 * BACKUP: export (`NODE`, `NETWORK`, keys, `DEVICE` records, `APS_GROUP`
   records with flags bit3, `RS_PARAMS`, `END` with CRC-32C, generated per
   read) and restore (records validated per 9.4 rule 2, staged in RAM with up
-  to 64 link keys, 64 children and 16 APS groups, `END` checked at commit,
+  to 64 link keys (the host pushes further ones after the commit), 64
+  children and 16 APS groups, `END` checked at commit,
   counter rules 4/6 including the 2²⁰ unknown-TCLK margin, IEEE override
   with flags bit0; children are written to the durable child table before
   the resume and keep their parent and short address; groups beyond the

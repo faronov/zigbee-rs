@@ -519,6 +519,20 @@ fn exchange<A: ncp_coordinator_app::tc::TcApp>(
 macro_rules! setup {
     ($ncp:ident, $host:ident, $port:ident, $platform:ident, $pipe:ident, $log:ident, $now:ident,
      $exchange:ident) => {
+        setup!(
+            $ncp,
+            $host,
+            $port,
+            $platform,
+            $pipe,
+            $log,
+            $now,
+            $exchange,
+            RamTrustCenterDeviceStore::new()
+        );
+    };
+    ($ncp:ident, $host:ident, $port:ident, $platform:ident, $pipe:ident, $log:ident, $now:ident,
+     $exchange:ident, $trust_center:expr) => {
         let mut security = RamSecurityStateStore::new();
         let mut gp_store = zigbee_runtime::gp_store::RamGpProxyStore::new();
         let mut profile = profile();
@@ -527,7 +541,7 @@ macro_rules! setup {
         let mut app = TrustCenterCoordinatorApp::new(
             node,
             PersistentChildren::new(RamChildTableStore::new()),
-            RamTrustCenterDeviceStore::new(),
+            $trust_center,
             &POLICY,
             RouterParts::new(NoStatus, NoSupervisor, NoDiagnostics),
         )
@@ -586,6 +600,218 @@ macro_rules! setup {
         );
         assert_eq!(negotiated.capacity(capacity::TX_POWER_MAX_DBM), Some(10));
     };
+}
+
+/// What a [`FaultyTrustCenter`] does with a store that has `DEVICE_IEEE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// Nothing is written.
+    Write,
+    /// Written, but the check after it fails.
+    Check,
+    /// Nothing is written, and the journal cannot be read either.
+    Dead,
+}
+
+struct FaultyTrustCenter<'f> {
+    inner: RamTrustCenterDeviceStore,
+    fault: &'f core::cell::Cell<Fault>,
+}
+
+impl zigbee_runtime::trust_center_store::TrustCenterDeviceStore for FaultyTrustCenter<'_> {
+    fn load_into(
+        &mut self,
+        state: &mut zigbee_runtime::trust_center_store::PersistentTrustCenterState,
+    ) -> Result<bool, zigbee_runtime::trust_center_store::TrustCenterStoreError> {
+        if self.fault.get() == Fault::Dead {
+            return Err(zigbee_runtime::trust_center_store::TrustCenterStoreError::Hardware);
+        }
+        self.inner.load_into(state)
+    }
+
+    fn store(
+        &mut self,
+        state: &zigbee_runtime::trust_center_store::PersistentTrustCenterState,
+    ) -> Result<(), zigbee_runtime::trust_center_store::TrustCenterStoreError> {
+        let fault = self.fault.get();
+        if state.device(&DEVICE_IEEE).is_none() || fault == Fault::None {
+            return self.inner.store(state);
+        }
+        if fault == Fault::Check {
+            self.inner.store(state)?;
+        }
+        if fault != Fault::Dead {
+            self.fault.set(Fault::None);
+        }
+        Err(zigbee_runtime::trust_center_store::TrustCenterStoreError::Hardware)
+    }
+
+    fn clear(&mut self) -> Result<(), zigbee_runtime::trust_center_store::TrustCenterStoreError> {
+        self.inner.clear()
+    }
+}
+
+/// A push whose store fails says so for the keys that were to be stored, and
+/// only for them. A Trust Center that lost its table with it answers no
+/// table read and no backup until it has read its journal again.
+#[test]
+fn a_failed_store_of_pushed_keys_is_told_apart() {
+    let fault = core::cell::Cell::new(Fault::None);
+    setup!(
+        ncp,
+        host,
+        port,
+        platform,
+        pipe,
+        log,
+        now,
+        exchange,
+        FaultyTrustCenter {
+            inner: RamTrustCenterDeviceStore::new(),
+            fault: &fault,
+        }
+    );
+    let form = host.request(&form_request(0x5EA7, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let malformed = Record::Device(DeviceRecord {
+        ieee: Ieee([0x77; 8]),
+        nwk: 0xFFFF,
+        flags: 0,
+        child: None,
+        link: Some(LinkBlock {
+            key: [0x44; 16],
+            key_seq: 0,
+            attrs: 7,
+            origin: 2,
+            tx_counter: 0,
+            rx_floor: 0,
+        }),
+    });
+    let records = [malformed, device_push(DEVICE_IEEE, DEVICE_KEY)];
+    macro_rules! push {
+        () => {
+            host.request(&TblPush {
+                table: record_type::DEVICE,
+                flags: 0,
+                records: List::new(&records),
+            })
+        };
+    }
+    macro_rules! pushed {
+        ($push:expr) => {{
+            let push = host.response($push);
+            let push: TblPushRsp = push.body();
+            push.results.iter().map(|r| r.status).collect::<Vec<_>>()
+        }};
+    }
+    let failed = [Status::InvalidParameter, Status::StorageError];
+
+    fault.set(Fault::Write);
+    let tid = push!();
+    exchange!();
+    assert_eq!(pushed!(tid), failed);
+    assert!(port.device(0).is_none());
+
+    // In one frame: the read must not show what was not stored.
+    fault.set(Fault::Dead);
+    let tid = push!();
+    let read = host.request(&TblRead {
+        table: record_type::DEVICE,
+        cursor: 0,
+        max: 8,
+    });
+    let export = host.request(&BkpExportBegin { flags: 0x03 });
+    exchange!();
+    assert_eq!(pushed!(tid), failed);
+    let invalid = Status::InvalidState.to_u8();
+    assert_eq!(host.response(read).status(), invalid);
+    assert_eq!(host.response(export).status(), invalid);
+
+    fault.set(Fault::None);
+    pollster::block_on(port.step()).unwrap();
+    let read = host.request(&TblRead {
+        table: record_type::DEVICE,
+        cursor: 0,
+        max: 8,
+    });
+    exchange!();
+    let read = host.response(read);
+    let read: TblReadRsp = read.body();
+    assert_eq!(read.entries.iter().count(), 0);
+
+    fault.set(Fault::Check);
+    let tid = push!();
+    exchange!();
+    assert_eq!(pushed!(tid), failed);
+    // It is there; a store would fail again.
+    fault.set(Fault::Write);
+    let tid = push!();
+    exchange!();
+    assert_eq!(pushed!(tid), [Status::InvalidParameter, Status::Success]);
+}
+
+/// A restore whose keys could not be stored fails: they are not the host's
+/// to write later.
+#[test]
+fn a_restore_whose_keys_are_not_stored_fails() {
+    let fault = core::cell::Cell::new(Fault::None);
+    setup!(
+        ncp,
+        host,
+        port,
+        platform,
+        pipe,
+        log,
+        now,
+        exchange,
+        FaultyTrustCenter {
+            inner: RamTrustCenterDeviceStore::new(),
+            fault: &fault,
+        }
+    );
+    let form = host.request(&form_request(0x5EA7, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let stream = export_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+    );
+    let mut keyed = device_push(DEVICE_IEEE, [0x5A; 16]);
+    if let Record::Device(DeviceRecord {
+        link: Some(link), ..
+    }) = &mut keyed
+    {
+        (link.origin, link.attrs) = (2, 2);
+    }
+    let backup = with_records(&stream, &[tlv(&keyed)]);
+    for (fault_now, status) in [
+        (Fault::Write, Status::StorageError),
+        (Fault::None, Status::Success),
+    ] {
+        fault.set(fault_now);
+        let restore = host.request(&BkpRestoreBegin {
+            flags: 0,
+            nwk_margin: 0,
+            aps_margin: 0,
+            expected_records: 0,
+        });
+        exchange!();
+        let txn = host.response(restore).body::<BkpRestoreBeginRsp>().txn;
+        let mut payload = txn.to_le_bytes().to_vec();
+        payload.extend_from_slice(&backup);
+        let put = host.request_raw(ids::BKP_RESTORE_PUT, &payload);
+        let commit = host.request(&BkpRestoreCommit { txn });
+        exchange!();
+        assert_eq!(host.response(put).status(), 0);
+        assert_eq!(host.response(commit).status(), status.to_u8());
+    }
 }
 
 fn form_request(pan_id: u16, channel_mask: u32) -> NwkForm {
@@ -1555,7 +1781,7 @@ fn restore_keeps_ncp_children_and_their_keys() {
             attrs: 2,
             origin: 2,
             tx_counter: 0,
-            rx_floor: 0,
+            rx_floor: 50_000,
         }),
     });
     let mut encoded = [0u8; 64];
@@ -1598,6 +1824,7 @@ fn restore_keeps_ncp_children_and_their_keys() {
     assert_eq!(view.nwk, Some(0x4C21));
     assert_eq!(view.child, Some((0x80, 9)));
     let link = view.link.expect("restored key");
+    assert_eq!(link.rx_floor, 50_000);
     assert_eq!(link.key, DEVICE_KEY);
     // A verified generated key stays one (not "provisioned"): a
     // factory-reset device re-pairing gets the network key under the

@@ -87,8 +87,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         self.upsert_table_device(device, &address, false)
     }
 
-    /// Restore a device's link key from a backup with its origin,
-    /// verification state and location
+    /// Set a device's link key with its origin, verification state and
+    /// location, in place of the one it has
     /// ([`zigbee_bdb::trust_center::TrustCenterTable::restore_link_key`]).
     pub fn restore_link_key<M: MacDriver>(
         &mut self,
@@ -111,6 +111,127 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             .restore_link_key(address, key, origin, attributes, location)?;
         let child_type = restored_child_type(device, &address, location);
         self.upsert_table_device_typed(device, &address, false, false, child_type)
+    }
+
+    /// Fill in the devices of a backup the table does not have, `count` of
+    /// them (at most [`MAX_RESTORED_TOGETHER`]), with one journal store: a
+    /// store writes the whole table, and the radio hears little meanwhile.
+    ///
+    /// A device that is known stays as it is: with the same key it counts as
+    /// taken and nothing is written, with another one it is refused
+    /// ([`TrustCenterError::DeviceKeyDiffers`]: it joined since). Only a key
+    /// the table does not know ([`TrustCenterDevice::link_key_known`], a
+    /// device that rejoined before its key came) is filled in.
+    ///
+    /// `key` gives each key by its place, more than once; `None` skips it.
+    /// `taken` is told what became of each: one that is refused does not keep
+    /// the others out. An error is the store's: none of those `taken` was not
+    /// told about counts as taken. The journal may still have them (it was
+    /// written, only its check failed); a repeated call finds them then.
+    ///
+    /// [`TrustCenterDevice::link_key_known`]: zigbee_bdb::trust_center::TrustCenterDevice::link_key_known
+    pub fn restore_link_keys<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        count: usize,
+        key: impl Fn(usize) -> Option<LinkKeyRestore>,
+        mut taken: impl FnMut(usize, Result<(), TrustCenterRuntimeError>),
+    ) -> Result<(), TrustCenterRuntimeError> {
+        self.require_initialized_network(device)?;
+        let count = count.min(MAX_RESTORED_TOGETHER);
+        let mut unstored = 0u64;
+        for index in 0..count {
+            let Some(new) = key(index) else { continue };
+            let twice = (0..index)
+                .filter_map(&key)
+                .any(|earlier| earlier.address == new.address);
+            let filled = if twice {
+                Err(TrustCenterError::DuplicateDevice.into())
+            } else {
+                self.fill_in_unstored(device, &new)
+            };
+            match filled {
+                Ok(true) => unstored |= 1 << index,
+                Ok(false) => taken(index, Ok(())),
+                Err(error) => taken(index, Err(error)),
+            }
+        }
+        if unstored == 0 {
+            return Ok(());
+        }
+        let unstored = |index: &usize| unstored & (1 << index) != 0;
+        if let Err(error) = self.commit() {
+            for key in (0..count).filter(unstored).filter_map(&key) {
+                self.realign_after_failed_commit(device, &key.address);
+            }
+            return Err(error);
+        }
+        for index in (0..count).filter(unstored) {
+            if let Some(key) = key(index) {
+                // Only a private key can be there: its counters are not this
+                // key's.
+                device
+                    .aps_mut()
+                    .security_mut()
+                    .remove_key(&key.address, ApsKeyType::TrustCenterLinkKey);
+                taken(index, self.install_live_key(device, key.address));
+            }
+        }
+        Ok(())
+    }
+
+    /// One key of [`Self::restore_link_keys`] in the table and the live
+    /// state, not stored yet; `false` when there is nothing to store. A
+    /// refused one leaves both as they were.
+    fn fill_in_unstored<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        key: &LinkKeyRestore,
+    ) -> Result<bool, TrustCenterRuntimeError> {
+        let address = &key.address;
+        let unknown = key.origin == zigbee_bdb::trust_center::TrustCenterKeyOrigin::Unknown;
+        if let Some(known) = self.table.device(address) {
+            if unknown || (known.link_key_known() && known.link_key == key.key) {
+                return Ok(false);
+            }
+            if known.link_key_known() {
+                return Err(TrustCenterError::DeviceKeyDiffers.into());
+            }
+            if live_ref(&self.state, self.live)
+                .and_then(|state| state.device(address))
+                .is_some_and(|stored| stored.removal_pending)
+            {
+                return Err(TrustCenterError::RequestNotPermitted.into());
+            }
+        }
+        // A device restored without its key gets a private one (see
+        // `TrustCenterKeyOrigin::Unknown`), never the caller's.
+        let value = if unknown {
+            private_unknown_key(device)?
+        } else {
+            key.key
+        };
+        // A child is where the restored child table has it.
+        let location = key.location.or_else(|| {
+            let nwk = device.aps().nwk();
+            nwk.live_children()
+                .find(|child| child.ieee_address == *address)
+                .map(|child| (nwk.nib().ieee_address, child.network_address))
+        });
+        self.table
+            .restore_link_key(*address, value, key.origin, key.attributes, location)?;
+        let child_type = restored_child_type(device, address, location);
+        if let Err(error) = self.upsert_unstored(device, address, false, false, child_type) {
+            self.restore_policy_device_from_state(address)?;
+            return Err(error);
+        }
+        if let Some(stored) = live_mut(&mut self.state, self.live)?.device_mut(address)
+            && !unknown
+        {
+            stored.incoming_frame_counter = key.incoming_floor;
+            stored.incoming_frame_counter_valid = key.incoming_floor != 0;
+        }
+        Ok(true)
     }
 
     /// Forget a device at the host's request (`TBL_INVALIDATE`, spec 8.3

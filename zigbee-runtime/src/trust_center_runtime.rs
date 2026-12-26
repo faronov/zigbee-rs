@@ -112,6 +112,24 @@ impl From<SecurityStoreError> for TrustCenterRuntimeError {
     }
 }
 
+/// Most keys [`TrustCenterRuntime::restore_link_keys`] takes at once.
+pub const MAX_RESTORED_TOGETHER: usize = 64;
+
+/// A device's link key as a backup or the host carries it
+/// ([`TrustCenterRuntime::restore_link_keys`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkKeyRestore {
+    pub address: IeeeAddress,
+    pub key: [u8; 16],
+    pub origin: zigbee_bdb::trust_center::TrustCenterKeyOrigin,
+    pub attributes: zigbee_bdb::trust_center::TrustCenterKeyAttributes,
+    /// Parent and short address, where they are known.
+    pub location: Option<(IeeeAddress, ShortAddress)>,
+    /// The highest APS frame counter already received under this key: no
+    /// frame at or below it is accepted. 0: none was received.
+    pub incoming_floor: u32,
+}
+
 /// Owns the authoritative per-device Trust Center state for one Coordinator.
 pub struct TrustCenterRuntime<S> {
     store: S,
@@ -488,19 +506,38 @@ fn install_key<M: MacDriver>(
         // runtime): a fresh one, for this boot only.
         key = private_unknown_key(device)?;
     }
-    let reservation = ApsFrameCounterReservation::new(
+    let (mut outgoing, mut incoming) = (
         stored.outgoing_frame_counter,
-        stored.outgoing_frame_counter_limit,
-    )
-    .ok_or(TrustCenterRuntimeError::CounterExhausted)?;
+        stored
+            .incoming_frame_counter_valid
+            .then_some(stored.incoming_frame_counter),
+    );
+    // The live counters run ahead of the stored ones until the next
+    // checkpoint: the same key never goes back.
+    if let Some(live) = device
+        .aps()
+        .security()
+        .find_key(&stored.device.ieee_address, ApsKeyType::TrustCenterLinkKey)
+        .filter(|live| live.key == key)
+    {
+        let last = stored.outgoing_frame_counter_limit.saturating_sub(1);
+        outgoing = outgoing.max(live.outgoing_frame_counter.min(last));
+        incoming = incoming.max(
+            live.incoming_frame_counter_valid
+                .then_some(live.incoming_frame_counter),
+        );
+    }
+    let reservation =
+        ApsFrameCounterReservation::new(outgoing, stored.outgoing_frame_counter_limit)
+            .ok_or(TrustCenterRuntimeError::CounterExhausted)?;
     let entry = ApsLinkKeyEntry {
         partner_address: stored.device.ieee_address,
         key,
         key_type: ApsKeyType::TrustCenterLinkKey,
         outgoing_frame_counter: reservation.current(),
         outgoing_frame_counter_limit: reservation.limit(),
-        incoming_frame_counter: stored.incoming_frame_counter,
-        incoming_frame_counter_valid: stored.incoming_frame_counter_valid,
+        incoming_frame_counter: incoming.unwrap_or(0),
+        incoming_frame_counter_valid: incoming.is_some(),
     };
     device
         .aps_mut()

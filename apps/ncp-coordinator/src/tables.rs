@@ -8,8 +8,10 @@
 //! * `TBL_READ` / `TBL_STATS` of the APS group table (`APS_GROUP`, `0x0D`,
 //!   capability `APS_GROUP_TABLE`), read-only: it is written with
 //!   `NWK_GROUP_MEMBERSHIP`;
-//! * `TBL_PUSH` of DEVICE records with a link block (unique TCLK provisioned
-//!   before join), `TBL_INVALIDATE` (host deletion, I5);
+//! * `TBL_PUSH` of DEVICE records with a link block: devices the table does
+//!   not have (a unique TCLK given before join, or one a restore did not
+//!   stage: capability `LINK_KEY_BATCH`), `TBL_INVALIDATE` (host deletion,
+//!   I5);
 //! * `TBL_SYNC`: epoch and counts.
 //!
 //! `TBL_READ` pages by entry index: `next_cursor` is the first entry not
@@ -39,7 +41,7 @@ use zigbee_zrhp::records::{
 use zigbee_zrhp::types::{Endpoint, Ieee, Status};
 
 use crate::ncp::QUEUE_BYTES;
-use crate::port::{CoordinatorPort, DeviceView, GroupView, NetworkState, OpError};
+use crate::port::{CoordinatorPort, DeviceView, GroupView, NetworkState, OpError, RestoredKey};
 
 /// Most entries one `TBL_READ` response carries (DEVICE ≤ 46 B each,
 /// APS_GROUP ≤ 19 B).
@@ -124,6 +126,10 @@ pub(crate) fn dispatch_tables<C: CoordinatorPort>(
                 }
             }
         };
+    }
+    if port.devices_unknown() {
+        status(queues, Status::InvalidState);
+        return;
     }
     match id {
         ids::TBL_READ => {
@@ -221,33 +227,7 @@ pub(crate) fn dispatch_tables<C: CoordinatorPort>(
                 status(queues, Status::UnsupportedCommand);
                 return;
             }
-            let mut results: Vec<PushResult, 16> = Vec::new();
-            for record in request.records.iter() {
-                let result = match record {
-                    Record::Device(DeviceRecord {
-                        ieee,
-                        link: Some(link),
-                        ..
-                    }) => match port.put_link_key(ieee.0, link.key) {
-                        Ok(()) => Status::Success,
-                        Err(OpError::InvalidState) => Status::InvalidState,
-                        Err(OpError::Unsupported) => Status::UnsupportedCommand,
-                        Err(_) => Status::NoSpace,
-                    },
-                    // Identity only: the NCP learns addresses from traffic.
-                    Record::Device(_) => Status::Success,
-                    _ => Status::InvalidParameter,
-                };
-                if results
-                    .push(PushResult {
-                        status: result,
-                        rev: 0,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+            let results = push_devices(&request.records, port);
             let response = TblPushRsp {
                 results: List::new(&results),
             };
@@ -289,6 +269,64 @@ pub(crate) fn dispatch_tables<C: CoordinatorPort>(
         _ => status(queues, Status::UnsupportedCommand),
     }
 }
+
+/// Most records one `TBL_PUSH` carries.
+const MAX_PUSH_RECORDS: usize = 16;
+
+/// `TBL_PUSH` of DEVICE records: the devices the Trust Center does not have
+/// go into its table with one journal store (capability `LINK_KEY_BATCH`).
+#[inline(never)]
+fn push_devices<C: CoordinatorPort>(
+    records: &List<'_, Record<'_>>,
+    port: &mut C,
+) -> Vec<PushResult, MAX_PUSH_RECORDS> {
+    let key = |index: usize| match records.iter().nth(index)? {
+        Record::Device(DeviceRecord {
+            ieee,
+            link: Some(link),
+            ..
+        }) => {
+            // What the Trust Center negotiated, or derived, keeps its origin
+            // and state (a key from a backup). Any other key is the host's,
+            // given before the device joins with it.
+            let (origin, attrs) = match link.origin {
+                1 | 2 | 4 => (link.origin, link.attrs),
+                _ => (3, 0),
+            };
+            Some(RestoredKey {
+                ieee: ieee.0,
+                key: link.key,
+                origin,
+                attrs,
+                nwk: None,
+                child: false,
+                rx_floor: link.rx_floor,
+            })
+        }
+        _ => None,
+    };
+    let mut results: Vec<PushResult, MAX_PUSH_RECORDS> = Vec::new();
+    for record in records.iter().take(MAX_PUSH_RECORDS) {
+        let status = match record {
+            // Until the port says what became of it.
+            Record::Device(DeviceRecord { link: Some(_), .. }) => PENDING,
+            // Identity only: the NCP learns addresses from traffic.
+            Record::Device(_) => Status::Success,
+            _ => Status::InvalidParameter,
+        };
+        let _ = results.push(PushResult { status, rev: 0 });
+    }
+    let stored = port.restore_link_keys(results.len(), &key, &mut |index, taken| {
+        results[index].status = crate::ncp::op_status(taken);
+    });
+    for result in results.iter_mut().filter(|r| r.status == PENDING) {
+        result.status = crate::ncp::op_status(stored.and(Err(OpError::Storage)));
+    }
+    results
+}
+
+/// A record of [`push_devices`] without an outcome yet; never sent.
+const PENDING: Status = Status::InProgress;
 
 /// One `TBL_READ` page from `request.cursor` (the entry index): at most
 /// `request.max` (1..=[`MAX_READ_ENTRIES`]) entries written by `entry`

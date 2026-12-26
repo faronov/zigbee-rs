@@ -1061,7 +1061,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 }
                 // Green Power combo (spec 7.11).
                 let (gp_caps, gp_sink_table, gp_proxy_table) = crate::gp::negotiate_facts(port);
-                ncp_caps |= gp_caps | caps::BACKUP_RESTORE;
+                ncp_caps |= gp_caps | caps::BACKUP_RESTORE | caps::LINK_KEY_BATCH;
                 if port.install_codes_supported() {
                     ncp_caps |= caps::INSTALL_CODES;
                 }
@@ -1847,6 +1847,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                         attrs: request.attrs,
                         nwk: None,
                         child: false,
+                        rx_floor: 0,
                     }))
                 };
                 status_only(queues, status);
@@ -2954,6 +2955,8 @@ pub(crate) fn op_status(result: Result<(), OpError>) -> Status {
         Err(OpError::Unsupported) => Status::UnsupportedCommand,
         Err(OpError::InvalidParameter) => Status::InvalidParameter,
         Err(OpError::NoSpace) => Status::NoSpace,
+        Err(OpError::Conflict) => Status::Conflict,
+        Err(OpError::AlreadyExists) => Status::AlreadyExists,
         Err(OpError::Zigbee(_)) => Status::Failure,
     }
 }
