@@ -65,7 +65,7 @@ security-journal=^<zigbee_runtime::security_journal::SecurityStateJournal<=1792
 --chain-budget
 child-journal=^<zigbee_runtime::child_store::ChildTableJournal<=3840
 --chain-budget
-aps-journal=^<zigbee_runtime::aps_table_store::ApsTableJournal<|persist_aps_tables_if_dirty=5888
+aps-journal=^<zigbee_runtime::aps_table_store::ApsTableJournal<|persist_aps_tables_if_dirty=6144
 --chain-budget
 reporting=send_due_reports=3840
 --chain-budget
