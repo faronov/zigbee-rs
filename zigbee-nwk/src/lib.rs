@@ -1004,13 +1004,17 @@ impl<M: MacDriver> NwkLayer<M> {
     }
 
     /// Commit a parent-selected replacement address while preserving the
-    /// child's authenticated relationship and timeout state.
+    /// child's authenticated relationship and timeout state. `false`, and
+    /// nothing changed: no such child, or a neighbor has the new address.
     pub fn reassign_child_address(
         &mut self,
         old_address: ShortAddress,
         new_address: ShortAddress,
         ieee_address: IeeeAddress,
     ) -> bool {
+        if self.neighbors.find_by_short(new_address).is_some() {
+            return false;
+        }
         let Some(entry) = self.neighbors.find_by_short_mut(old_address) else {
             return false;
         };

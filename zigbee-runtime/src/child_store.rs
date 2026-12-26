@@ -478,26 +478,31 @@ impl PersistentChildTable {
 
     /// Durably stage a replacement address before sending the unsolicited
     /// Rejoin Response required for a child-address conflict.
+    ///
+    /// `Ok(false)`: the child has a transaction already, or the address is
+    /// taken. A conflict that remains is reported again.
     pub fn stage_reassignment(
         &mut self,
         ieee_address: &IeeeAddress,
         new_short_address: u16,
     ) -> Result<bool, ChildStoreError> {
-        let Some(child) = self
+        let Some(index) = self
             .children
-            .iter_mut()
-            .find(|child| child.ieee_address == *ieee_address)
+            .iter()
+            .position(|child| child.ieee_address == *ieee_address)
         else {
             return Ok(false);
         };
-        if child.reassignment_address == Some(new_short_address) {
+        let child = &mut self.children[index];
+        if child.reassignment_address.is_some() || child.removal_pending || child.departure_pending
+        {
             return Ok(false);
         }
-        if child.reassignment_address.is_some() || child.removal_pending {
-            return Err(ChildStoreError::Corrupt);
-        }
         child.reassignment_address = Some(new_short_address);
-        self.validate()?;
+        if self.validate().is_err() {
+            self.children[index].reassignment_address = None;
+            return Ok(false);
+        }
         Ok(true)
     }
 
@@ -506,6 +511,15 @@ impl PersistentChildTable {
         self.children
             .iter()
             .find(|child| child.reassignment_address.is_some())
+    }
+
+    /// Drop a reassignment; the child keeps its address.
+    pub fn withdraw_reassignment(&mut self, ieee_address: &IeeeAddress) {
+        for child in &mut self.children {
+            if child.ieee_address == *ieee_address {
+                child.reassignment_address = None;
+            }
+        }
     }
 
     /// Commit a delivered child-address reassignment.
@@ -530,6 +544,8 @@ impl PersistentChildTable {
 
     /// Retain a departed child until its parent has notified the centralized
     /// Trust Center with Update-Device(DeviceLeft).
+    ///
+    /// `Ok(false)` for a child with another transaction: it is here again.
     pub fn stage_departure(
         &mut self,
         mut departed: PersistentChild,
@@ -539,11 +555,11 @@ impl PersistentChildTable {
             .iter_mut()
             .find(|child| child.ieee_address == departed.ieee_address)
         {
-            if child.departure_pending {
+            if child.departure_pending
+                || child.removal_pending
+                || child.reassignment_address.is_some()
+            {
                 return Ok(false);
-            }
-            if child.removal_pending || child.reassignment_address.is_some() {
-                return Err(ChildStoreError::Corrupt);
             }
             child.departure_pending = true;
             self.validate()?;
@@ -589,12 +605,13 @@ impl PersistentChildTable {
 
     /// Stage a durable remove-children cascade. Existing per-child transactions
     /// are superseded because leaving the network removes every child.
+    ///
+    /// Of two requests, the one without rejoin wins.
     pub fn stage_leave_cascade(&mut self, rejoin: bool) -> Result<bool, ChildStoreError> {
         if self.leave_cascade_pending {
-            if self.leave_cascade_rejoin != rejoin {
-                return Err(ChildStoreError::Corrupt);
-            }
-            return Ok(false);
+            let changed = self.leave_cascade_rejoin && !rejoin;
+            self.leave_cascade_rejoin &= rejoin;
+            return Ok(changed);
         }
         self.leave_cascade_pending = true;
         self.leave_cascade_rejoin = rejoin;
@@ -1729,6 +1746,16 @@ mod tests {
         assert!(decoded.leave_cascade_pending());
         assert!(decoded.leave_cascade_rejoin());
         assert!(decoded.children().all(|child| child.removal_pending));
+    }
+
+    #[test]
+    fn of_two_leave_requests_the_one_without_rejoin_wins() {
+        let mut original = table(&[child(1, 0x0002, 8)]);
+        assert!(original.stage_leave_cascade(true).unwrap());
+        assert!(!original.stage_leave_cascade(true).unwrap());
+        assert!(original.stage_leave_cascade(false).unwrap());
+        assert!(!original.stage_leave_cascade(true).unwrap());
+        assert!(!original.leave_cascade_rejoin());
     }
 
     #[test]
