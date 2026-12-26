@@ -367,6 +367,7 @@ fn aps_decrypt_incoming<P>(
     security: &mut crate::security::ApsSecurity,
     nwk_src_ieee: Option<IeeeAddress>,
     nwk_has_active_key: bool,
+    own_address: IeeeAddress,
     tc_address: IeeeAddress,
     nwk_payload: &[u8],
     consumed: usize,
@@ -400,6 +401,13 @@ where
         sec_hdr.source_address = nwk_src_ieee
             .and_then(nonzero_ieee)
             .or_else(|| nonzero_ieee(tc_address));
+    }
+    // A device never secures a frame for itself. The coordinator is its own
+    // Trust Center and has no link key with itself, so a frame in its name
+    // would pass under the well-known key with Trust Center authority.
+    if sec_hdr.source_address == Some(own_address) {
+        log::warn!("[APS] rejecting a secured frame in our own name");
+        return None;
     }
     let aps_security_source = sec_hdr.source_address;
     aps_diag!(

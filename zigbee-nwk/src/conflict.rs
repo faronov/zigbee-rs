@@ -87,7 +87,8 @@ pub enum AddressCheck {
 ///
 /// R22 §3.6.1.9.3: an end device — or any device whose address was assigned by
 /// its parent rather than picked stochastically — rejoins to obtain a new
-/// address; a stochastically addressed router picks a new one itself.
+/// address; a stochastically addressed router picks a new one itself. The
+/// coordinator does neither.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressConflictResolution {
     /// Rejoin the network to be given a new address.
@@ -95,6 +96,9 @@ pub enum AddressConflictResolution {
     /// Pick a new address locally with
     /// [`NwkLayer::assign_new_local_address`].
     NewLocalAddress,
+    /// Keep the address: 0x0000 is the coordinator's by definition (R22
+    /// §3.6.1.7), so the other device is the one that must move.
+    Keep,
 }
 
 impl<M: MacDriver> NwkLayer<M> {
@@ -243,14 +247,11 @@ impl<M: MacDriver> NwkLayer<M> {
 
     /// R22 §3.6.1.9.3 resolution branch for a conflict on the local address.
     fn local_conflict_resolution(&self) -> AddressConflictResolution {
-        if self.device_type == DeviceType::EndDevice
+        if self.device_type == DeviceType::Coordinator {
+            AddressConflictResolution::Keep
+        } else if self.device_type == DeviceType::EndDevice
             || self.nib.address_assign != crate::nib::AddressAssignMethod::Stochastic
         {
-            AddressConflictResolution::Rejoin
-        } else if self.device_type == DeviceType::Coordinator {
-            // The coordinator has no parent to rejoin through and 0x0000 is its
-            // address by definition (R22 §3.6.1.7): the offending device is the
-            // one that must move, which the broadcast above tells it to do.
             AddressConflictResolution::Rejoin
         } else {
             AddressConflictResolution::NewLocalAddress

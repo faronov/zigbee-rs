@@ -128,12 +128,14 @@ impl<M: MacDriver> ApsLayer<M> {
         if aps_secured {
             let nwk_src_ieee = self.nwk.find_ieee_by_short(nwk_src);
             let nwk_has_active_key = self.nwk.security().active_key().is_some();
+            let own_address = self.nwk.nib().ieee_address;
             let tc_address = self.aib.aps_trust_center_address;
             let outcome = aps_decrypt_incoming(
                 self.nwk.mac_mut(),
                 &mut self.security,
                 nwk_src_ieee,
                 nwk_has_active_key,
+                own_address,
                 tc_address,
                 nwk_payload,
                 consumed,
