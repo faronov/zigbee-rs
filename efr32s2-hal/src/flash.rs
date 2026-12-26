@@ -154,7 +154,7 @@ impl NorFlash for Efr32s2Flash {
 
         let mut page = from;
         while page < to {
-            erase_page_ram(page)?;
+            with_quiet_radio(|| erase_page_ram(page))?;
             page += FLASH_PAGE_SIZE as u32;
         }
         Ok(())
@@ -174,7 +174,7 @@ impl NorFlash for Efr32s2Flash {
             let page_remaining = FLASH_PAGE_SIZE - address as usize % FLASH_PAGE_SIZE;
             let burst_len = remaining.len().min(page_remaining);
             let burst = &remaining[..burst_len];
-            program_burst_ram(address, burst)?;
+            with_quiet_radio(|| program_burst_ram(address, burst))?;
             verify(address, burst)?;
             address += burst_len as u32;
             remaining = &remaining[burst_len..];
@@ -255,6 +255,18 @@ impl<const START: u32, const SIZE: usize> NorFlash for FlashPartition<START, SIZ
         self.flash
             .write(Self::physical_offset(offset, bytes.len())?, bytes)
     }
+}
+
+/// Run a flash operation, which stalls every interrupt handler, while no
+/// Imm-Ack is in flight and none can start (`isr-ack` images; the wait is
+/// bounded, see `radio::flash_begin`).
+fn with_quiet_radio<T>(operation: impl FnOnce() -> T) -> T {
+    #[cfg(all(feature = "isr-ack", target_arch = "arm", target_os = "none"))]
+    let begun = crate::radio::flash_begin();
+    let result = operation();
+    #[cfg(all(feature = "isr-ack", target_arch = "arm", target_os = "none"))]
+    crate::radio::flash_end(begun);
+    result
 }
 
 /// Read back a programmed burst.

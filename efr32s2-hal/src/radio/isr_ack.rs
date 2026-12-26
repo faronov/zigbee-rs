@@ -78,6 +78,11 @@
 //! without further locking, so they must not preempt each other: [`init`]
 //! gives `TIMER0` the `FRC` priority.
 //!
+//! A flash erase or program stalls every handler (they run from flash) for up
+//! to about 12 ms. [`flash_begin`] lets the ACK in flight end first, within
+//! [`FLASH_ACK_WAIT_US`], and keeps the lines masked; a frame that ends during
+//! the stall is aged from its start as in a lock, so it gets no late ACK.
+//!
 //! The task only delivers queued frames, so an ACK decision always precedes
 //! delivery.
 
@@ -131,6 +136,12 @@ const ACK_AIRTIME_US: u32 = 352;
 const TX_END_POLL_US: u32 = 4;
 /// `TXDONE` must come this long after the TX start.
 const ACK_TX_TIMEOUT_US: u32 = 1_000;
+/// A flash operation waits this long for the ACK in flight to be reported
+/// sent (its regular end comes at most 181 + 352 us after its start), then
+/// switches the transmitter off. Every wait of the other steps has a limit of
+/// its own, too: with a radio that reports nothing and a synthesizer that does
+/// not lock, the operation starts less than 3 ms late.
+const FLASH_ACK_WAIT_US: u32 = 700;
 /// MHR bytes the interrupt reads (the longest Data Request MHR is 23).
 const HEADER_LEN: usize = 24;
 /// Grace for BUFC to store a frame the FRC already reported done (the
@@ -251,6 +262,8 @@ struct InFlight {
     /// `rx_at`.
     rx_on: bool,
     rx_at: u32,
+    /// Do not wait for `TXDONE` any longer.
+    give_up: bool,
 }
 
 impl InFlight {
@@ -270,6 +283,7 @@ impl InFlight {
         sent: false,
         rx_on: false,
         rx_at: 0,
+        give_up: false,
     };
 }
 
@@ -555,6 +569,55 @@ pub(super) fn unlock(radio: &mut Radio) {
     }
 }
 
+/// Before a flash operation: no ACK is in flight afterwards and none starts
+/// until [`flash_end`]. `false` (nothing to undo) before the radio runs.
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), allow(dead_code))]
+pub(crate) fn flash_begin() -> bool {
+    if unsafe { read(NVIC_ISER1) } & FRC_IRQ_BIT == 0 {
+        return false;
+    }
+    mask();
+    // SAFETY: both lines are masked.
+    let s = unsafe { shared() };
+    if s.ack.step != Step::Idle {
+        run_out(
+            s,
+            us_to_cycles(FLASH_ACK_WAIT_US),
+            |_| cycles(),
+            |s| (s.ack.step != Step::Idle).then_some(s.ack.at),
+            |s, give_up| {
+                s.ack.give_up = give_up;
+                step(s);
+            },
+        );
+        alarm::clear();
+        unsafe { write(NVIC_ICPR0, TIMER0_IRQ_BIT) };
+    }
+    if !s.oldest_valid {
+        s.oldest = cycles();
+        s.oldest_valid = true;
+    }
+    true
+}
+
+/// After a flash operation: hand the radio back to its handlers.
+#[cfg_attr(not(all(target_arch = "arm", target_os = "none")), allow(dead_code))]
+pub(crate) fn flash_end(begun: bool) {
+    if !begun {
+        return;
+    }
+    // SAFETY: both lines are still masked.
+    let s = unsafe { shared() };
+    unsafe {
+        if complete_frame_at_head() {
+            write(NVIC_ISPR1, FRC_IRQ_BIT);
+        } else {
+            s.oldest_valid = false;
+        }
+        unmask();
+    }
+}
+
 pub(super) fn rx_lost() -> bool {
     RX_LOST.load(Ordering::Relaxed)
 }
@@ -705,6 +768,39 @@ fn advance(s: &mut Shared, wait: bool) {
     alarm::clear();
 }
 
+/// Take every remaining step of `s`, each when it is `due`. Steps are told to
+/// give up once `limit` cycles have passed: from then on each must lead to the
+/// next, so this ends whatever the radio reports.
+fn run_out<S>(
+    s: &mut S,
+    limit: u32,
+    now: impl Fn(&S) -> u32,
+    due: impl Fn(&S) -> Option<u32>,
+    mut step: impl FnMut(&mut S, bool),
+) {
+    let begun = now(s);
+    while let Some(at) = due(s) {
+        while after(at, now(s)) {}
+        let give_up = now(s).wrapping_sub(begun) >= limit;
+        step(s, give_up);
+    }
+}
+
+/// How the ACK on the air ended, from the FRC's `flags`: `Some(sent)`, or
+/// `None` while it is still to be waited for (`on_air` cycles so far).
+fn ack_outcome(flags: u32, on_air: u32, give_up: bool) -> Option<bool> {
+    if flags & FRC_IF_TXDONE != 0 {
+        Some(true)
+    } else if flags & (FRC_IF_TXABORTED | FRC_IF_TXUF) != 0
+        || on_air >= us_to_cycles(ACK_TX_TIMEOUT_US)
+        || give_up
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Run the step that is due.
 fn step(s: &mut Shared) {
     match s.ack.step {
@@ -753,13 +849,8 @@ fn step(s: &mut Shared) {
         }
         Step::TxEnd => {
             let flags = unsafe { read(L.frc + FRC_IF) };
-            let sent = if flags & FRC_IF_TXDONE != 0 {
-                true
-            } else if flags & (FRC_IF_TXABORTED | FRC_IF_TXUF) != 0
-                || cycles().wrapping_sub(s.ack.start) >= us_to_cycles(ACK_TX_TIMEOUT_US)
-            {
-                false
-            } else {
+            let on_air = cycles().wrapping_sub(s.ack.start);
+            let Some(sent) = ack_outcome(flags, on_air, s.ack.give_up) else {
                 s.ack.at = cycles().wrapping_add(us_to_cycles(TX_END_POLL_US));
                 return;
             };
@@ -1257,6 +1348,92 @@ mod tests {
                 assert_eq!(tx_start_due(0, start), start.wrapping_sub(margin));
             }
         }
+    }
+
+    /// The steps of an ACK as [`run_out`] sees them; every look at the clock
+    /// takes one cycle.
+    struct FakeAck {
+        now: core::cell::Cell<u32>,
+        step: Step,
+        at: u32,
+        tx_start: u32,
+        /// `TXDONE` comes this long after the TX start, if ever.
+        done_after: Option<u32>,
+        sent: Option<bool>,
+    }
+
+    /// Run a fake ACK out from `begin`; the cycles it took and its outcome.
+    fn run_fake(begin: u32, done_after: Option<u32>) -> (u32, Option<bool>) {
+        let mut ack = FakeAck {
+            now: core::cell::Cell::new(begin),
+            step: Step::TxStart,
+            at: begin.wrapping_add(us_to_cycles(ACK_START_US)),
+            tx_start: 0,
+            done_after,
+            sent: None,
+        };
+        run_out(
+            &mut ack,
+            us_to_cycles(FLASH_ACK_WAIT_US),
+            |ack| {
+                ack.now.set(ack.now.get().wrapping_add(1));
+                ack.now.get()
+            },
+            |ack| (ack.step != Step::Idle).then_some(ack.at),
+            |ack, give_up| {
+                let now = ack.now.get();
+                match ack.step {
+                    Step::TxStart => {
+                        ack.tx_start = now;
+                        ack.step = Step::TxEnd;
+                        ack.at = now.wrapping_add(us_to_cycles(ACK_AIRTIME_US));
+                    }
+                    Step::TxEnd => {
+                        let on_air = now.wrapping_sub(ack.tx_start);
+                        let done = ack.done_after.is_some_and(|after| on_air >= after);
+                        let flags = if done { FRC_IF_TXDONE } else { 0 };
+                        ack.sent = ack_outcome(flags, on_air, give_up);
+                        if ack.sent.is_some() {
+                            ack.step = Step::Idle;
+                        } else {
+                            ack.at = now.wrapping_add(us_to_cycles(TX_END_POLL_US));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            },
+        );
+        (ack.now.get().wrapping_sub(begin), ack.sent)
+    }
+
+    #[test]
+    fn a_flash_operation_waits_for_the_ack_but_not_for_ever() {
+        for begin in [0, 1 << 31, u32::MAX - 100] {
+            // The ACK ends as it should: it is waited for.
+            let (took, sent) = run_fake(begin, Some(us_to_cycles(ACK_AIRTIME_US + 5)));
+            assert_eq!(sent, Some(true));
+            assert!(took < us_to_cycles(560), "{took}");
+            // The radio never reports the end.
+            let (took, sent) = run_fake(begin, None);
+            assert_eq!(sent, Some(false));
+            assert!(took >= us_to_cycles(FLASH_ACK_WAIT_US));
+            assert!(took < us_to_cycles(FLASH_ACK_WAIT_US + 10), "{took}");
+        }
+    }
+
+    /// A frame that ended while a flash erase stalled the handlers is aged
+    /// from the stall's start: no ACK 12 ms late.
+    #[test]
+    fn a_frame_of_a_flash_stall_gets_no_late_ack() {
+        let stall = 90_000;
+        let entry = stall + us_to_cycles(12_000);
+        assert_eq!(ack_start(stall, entry), None);
+        // A short program burst leaves time for it.
+        let entry = stall + us_to_cycles(100);
+        assert_eq!(
+            ack_start(stall, entry),
+            Some(entry + us_to_cycles(ACK_START_US))
+        );
     }
 
     /// A frame that completed while the task held the radio may have ended
