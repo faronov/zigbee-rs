@@ -450,28 +450,51 @@ pub const REMOTE_INDIRECT_HOLD_US: u32 = 7_680_000;
 /// runtime happens to call [`ApsLayer::age_dup_table`].
 #[derive(Debug, Clone, Copy)]
 struct ApsDuplicateEntry {
+    /// [`frame_fingerprint`] of the frame, or of the first block: a later
+    /// message that has the same counter again is none of its repeats.
+    fingerprint: u32,
+    accepted_at_us: u32,
     src_addr: u16,
     aps_counter: u8,
+    kind: DuplicateKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuplicateKind {
+    /// The slot is free.
+    Free,
+    Frame,
     /// A *completed fragmented* transaction: every later block with this
     /// (source, APS counter) is a retransmission caused by a lost
     /// acknowledgement (R22 §2.2.8.4.5.2).
-    fragmented: bool,
-    /// Checksum of an unfragmented frame's cluster and payload: a later
-    /// message that has the same counter again is none of its repeats.
-    content: u16,
-    accepted_at_us: u32,
-    active: bool,
+    #[cfg_attr(not(feature = "fragmentation"), allow(dead_code))]
+    Fragmented,
 }
+
+/// What a retransmission has in common with the original and hardly any other
+/// frame: the APS header (delivery mode, endpoints or group, cluster, profile,
+/// counter and, for a first block, the number of blocks) and the content.
+pub(crate) fn frame_fingerprint(header: &[u8], payload: &[u8]) -> u32 {
+    zigbee_types::crc32_update(zigbee_types::crc32_update(u32::MAX, header), payload)
+}
+
+/// Longest pause between two copies of one frame at a sleepy device: its
+/// parent holds the first for up to [`MAX_HOLD_SECS`], the sender waits that
+/// long and `apscAckWaitDuration` before it repeats it, and the repeat waits
+/// for the next poll, which comes within the hold or finds nothing.
+///
+/// [`MAX_HOLD_SECS`]: zigbee_nwk::indirect::MAX_HOLD_SECS
+const SLEEPY_REPEAT_US: u32 =
+    APS_ACK_WAIT_DURATION_US + 2 * zigbee_nwk::indirect::MAX_HOLD_SECS as u32 * 1_000_000;
 
 impl ApsDuplicateEntry {
     const fn empty() -> Self {
         Self {
+            fingerprint: 0,
+            accepted_at_us: 0,
             src_addr: 0,
             aps_counter: 0,
-            fragmented: false,
-            content: 0,
-            accepted_at_us: 0,
-            active: false,
+            kind: DuplicateKind::Free,
         }
     }
 }
@@ -481,14 +504,16 @@ impl ApsDuplicateEntry {
 /// [`ApsLayer::abort_data_persistence`]).
 #[derive(Debug, Clone, Copy)]
 enum ApsRxRollback {
-    /// Duplicate-rejection entry recorded for an accepted frame.
-    Duplicate { src_addr: u16, aps_counter: u8 },
-    /// A fragment block recorded in an in-progress reassembly session.
+    /// Slot of the duplicate-rejection entry recorded for an accepted frame.
+    Duplicate { slot: u8 },
+    /// A fragment block recorded in an in-progress reassembly session, and
+    /// the slot of the entry if it completed the transaction.
     #[cfg(feature = "fragmentation")]
     FragmentBlock {
         src_addr: u16,
         aps_counter: u8,
         block: u8,
+        slot: Option<u8>,
     },
 }
 
@@ -602,8 +627,8 @@ pub struct ApsLayer<M: MacDriver> {
     group_table: group::GroupTable,
     /// APS security material
     security: security::ApsSecurity,
-    /// APS frame counter (outgoing)
-    aps_counter: u8,
+    /// APS counter of the next outgoing frame, `None` before the first one
+    aps_counter: Option<u8>,
     security_handshake_stats: ApsSecurityHandshakeStats,
     /// Pending APS ACK to send after processing incoming frame
     pending_aps_ack: Option<PendingApsAck>,
@@ -677,7 +702,7 @@ impl<M: MacDriver> ApsLayer<M> {
             binding_table: binding::BindingTable::new(),
             group_table: group::GroupTable::new(),
             security: security::ApsSecurity::new(),
-            aps_counter: 0,
+            aps_counter: None,
             security_handshake_stats: ApsSecurityHandshakeStats::default(),
             pending_aps_ack: None,
             #[cfg(any(feature = "router", test))]
@@ -732,7 +757,7 @@ impl<M: MacDriver> ApsLayer<M> {
                 core::ptr::addr_of_mut!((*slot).security),
                 security::ApsSecurity::new,
             );
-            core::ptr::addr_of_mut!((*slot).aps_counter).write(0);
+            core::ptr::addr_of_mut!((*slot).aps_counter).write(None);
             core::ptr::addr_of_mut!((*slot).security_handshake_stats)
                 .write(ApsSecurityHandshakeStats::default());
             core::ptr::addr_of_mut!((*slot).pending_aps_ack).write(None);
@@ -780,10 +805,19 @@ impl<M: MacDriver> ApsLayer<M> {
     }
 
     /// Get the next APS counter value (wrapping).
+    ///
+    /// It starts anywhere: a receiver that knew this device before its restart
+    /// would take the same values for repeats. The start only has to differ
+    /// from boot to boot, not be secret, so it comes from the NWK jitter mixer
+    /// and the time of the first frame, and no platform entropy harvester is
+    /// linked for it.
     pub fn next_aps_counter(&mut self) -> u8 {
-        let c = self.aps_counter;
-        self.aps_counter = self.aps_counter.wrapping_add(1);
-        c
+        let counter = self.aps_counter.unwrap_or_else(|| {
+            let now = self.nwk.mac().monotonic_micros();
+            zigbee_nwk::routing::routing_random_sample(now) as u8
+        });
+        self.aps_counter = Some(counter.wrapping_add(1));
+        counter
     }
 
     pub fn security_handshake_stats(&self) -> ApsSecurityHandshakeStats {
@@ -908,33 +942,18 @@ impl<M: MacDriver> ApsLayer<M> {
     pub fn abort_data_persistence(&mut self) {
         self.pending_data_replay = None;
         match self.pending_rx_rollback.take() {
-            Some(ApsRxRollback::Duplicate {
-                src_addr,
-                aps_counter,
-            }) => {
-                for entry in self.dup_table.iter_mut() {
-                    if entry.active
-                        && entry.src_addr == src_addr
-                        && entry.aps_counter == aps_counter
-                    {
-                        entry.active = false;
-                    }
-                }
+            Some(ApsRxRollback::Duplicate { slot }) => {
+                self.dup_table[usize::from(slot)].kind = DuplicateKind::Free;
             }
             #[cfg(feature = "fragmentation")]
             Some(ApsRxRollback::FragmentBlock {
                 src_addr,
                 aps_counter,
                 block,
+                slot,
             }) => {
-                for entry in self.dup_table.iter_mut() {
-                    if entry.active
-                        && entry.fragmented
-                        && entry.src_addr == src_addr
-                        && entry.aps_counter == aps_counter
-                    {
-                        entry.active = false;
-                    }
+                if let Some(slot) = slot {
+                    self.dup_table[usize::from(slot)].kind = DuplicateKind::Free;
                 }
                 self.fragment_rx
                     .rollback_block(src_addr, aps_counter, block);
@@ -943,25 +962,29 @@ impl<M: MacDriver> ApsLayer<M> {
         }
     }
 
-    /// `apsDuplicateRejectionTimeout` in microseconds of the monotonic clock.
+    /// `apsDuplicateRejectionTimeout` in microseconds of the monotonic clock,
+    /// at least [`SLEEPY_REPEAT_US`] for a device that polls for its frames.
     fn duplicate_rejection_timeout_us(&self) -> u32 {
-        u32::from(self.aib.aps_duplicate_rejection_timeout).saturating_mul(1000)
+        let timeout = u32::from(self.aib.aps_duplicate_rejection_timeout) * 1000;
+        if self.nwk.rx_on_when_idle() {
+            timeout
+        } else {
+            timeout.max(SLEEPY_REPEAT_US)
+        }
     }
 
     fn dup_entry_live(entry: &ApsDuplicateEntry, now: u32, timeout_us: u32) -> bool {
-        entry.active && now.wrapping_sub(entry.accepted_at_us) < timeout_us
+        entry.kind != DuplicateKind::Free && now.wrapping_sub(entry.accepted_at_us) < timeout_us
     }
 
-    /// Look up a live duplicate-rejection entry.
-    ///
-    /// `fragmented` selects the transaction kind: an unfragmented frame and a
-    /// fragmented transaction (`content` 0) never match each other's entries.
+    /// Look up a live duplicate-rejection entry: of the frame or first block
+    /// with this fingerprint, or of any fragmented transaction (`None`).
     fn find_duplicate(
         &self,
         src_addr: u16,
         aps_counter: u8,
-        content: u16,
-        fragmented: bool,
+        kind: DuplicateKind,
+        fingerprint: Option<u32>,
     ) -> Option<usize> {
         let now = self.nwk.mac().monotonic_micros();
         let timeout = self.duplicate_rejection_timeout_us();
@@ -969,61 +992,61 @@ impl<M: MacDriver> ApsLayer<M> {
             Self::dup_entry_live(entry, now, timeout)
                 && entry.src_addr == src_addr
                 && entry.aps_counter == aps_counter
-                && entry.content == content
-                && entry.fragmented == fragmented
+                && entry.kind == kind
+                && fingerprint.is_none_or(|fingerprint| entry.fingerprint == fingerprint)
         })
     }
 
     /// Record an accepted transaction in the duplicate-rejection table,
-    /// reusing an expired slot first and otherwise the oldest one.
-    fn record_duplicate(&mut self, src_addr: u16, aps_counter: u8, content: u16, fragmented: bool) {
+    /// reusing an expired slot first and otherwise the oldest one. Returns the
+    /// slot.
+    fn record_duplicate(
+        &mut self,
+        src_addr: u16,
+        aps_counter: u8,
+        kind: DuplicateKind,
+        fingerprint: u32,
+    ) -> u8 {
         let now = self.nwk.mac().monotonic_micros();
         let timeout = self.duplicate_rejection_timeout_us();
-        let mut best: Option<(usize, u32)> = None;
+        let (mut slot, mut oldest) = (0, 0);
         for (i, entry) in self.dup_table.iter().enumerate() {
             if !Self::dup_entry_live(entry, now, timeout) {
-                best = Some((i, u32::MAX));
+                slot = i;
                 break;
             }
             let waited = now.wrapping_sub(entry.accepted_at_us);
-            if best.is_none_or(|(_, oldest)| waited >= oldest) {
-                best = Some((i, waited));
+            if waited >= oldest {
+                (slot, oldest) = (i, waited);
             }
         }
-        if let Some((idx, _)) = best {
-            self.dup_table[idx] = ApsDuplicateEntry {
-                src_addr,
-                aps_counter,
-                fragmented,
-                content,
-                accepted_at_us: now,
-                active: true,
-            };
-        }
+        self.dup_table[slot] = ApsDuplicateEntry {
+            fingerprint,
+            accepted_at_us: now,
+            src_addr,
+            aps_counter,
+            kind,
+        };
+        slot as u8
     }
 
-    /// Check if an unfragmented APS frame is a duplicate. Returns true if
-    /// duplicate. If not a duplicate, records it in the table.
+    /// Record an unfragmented frame. `None`: it is a duplicate.
     ///
     /// An entry stays live for `apsDuplicateRejectionTimeout` milliseconds of
     /// the platform monotonic clock (R22 §2.2.8.4.2) after the last copy: its
     /// sender, which repeats it, may do so once more.
-    pub fn is_aps_duplicate(
+    pub(crate) fn admit_frame(
         &mut self,
         src_addr: u16,
         aps_counter: u8,
-        cluster_id: u16,
-        payload: &[u8],
-    ) -> bool {
-        let content = payload.iter().fold(cluster_id, |sum, byte| {
-            sum.rotate_left(5) ^ u16::from(*byte)
-        });
-        if let Some(index) = self.find_duplicate(src_addr, aps_counter, content, false) {
-            self.dup_table[index].accepted_at_us = self.nwk.mac().monotonic_micros();
-            return true;
+        fingerprint: u32,
+    ) -> Option<u8> {
+        let kind = DuplicateKind::Frame;
+        if let Some(slot) = self.find_duplicate(src_addr, aps_counter, kind, Some(fingerprint)) {
+            self.dup_table[slot].accepted_at_us = self.nwk.mac().monotonic_micros();
+            return None;
         }
-        self.record_duplicate(src_addr, aps_counter, content, false);
-        false
+        Some(self.record_duplicate(src_addr, aps_counter, kind, fingerprint))
     }
 
     /// Whether APS holds work with a sub-second deadline: an acknowledged
@@ -1070,8 +1093,8 @@ impl<M: MacDriver> ApsLayer<M> {
         let now = self.nwk.mac().monotonic_micros();
         let timeout = self.duplicate_rejection_timeout_us();
         for entry in self.dup_table.iter_mut() {
-            if entry.active && !Self::dup_entry_live(entry, now, timeout) {
-                entry.active = false;
+            if !Self::dup_entry_live(entry, now, timeout) {
+                entry.kind = DuplicateKind::Free;
             }
         }
         #[cfg(feature = "fragmentation")]
@@ -1860,7 +1883,7 @@ mod write_into_tests {
             storage.assume_init_mut()
         };
         assert_eq!(aps.consecutive_ack_failures(), 0);
-        assert_eq!(aps.next_aps_counter(), 0);
+        assert_eq!(aps.aps_counter, None);
         assert!(aps.binding_table().is_empty());
         assert!(aps.group_table().is_empty());
         assert!(aps.security().key_table().is_empty());

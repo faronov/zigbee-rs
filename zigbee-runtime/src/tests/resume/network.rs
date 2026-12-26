@@ -629,19 +629,18 @@ fn unacknowledged_fragmented_send_reports_no_ack_from_maintenance() {
     let mut device = resumed_router();
     let zcl = [0x5A; 150];
     block_on(device.send_zcl_frame(COORDINATOR, 1, 1, 0x0000, &zcl)).unwrap();
-    assert_eq!(device.mac().tx_history().len(), 1, "a whole window is sent");
+    assert_eq!(device.mac().tx_history().len(), 1, "one block at a time");
 
+    // Block 0 and its repeats, then the whole message as often.
     let mut confirm = None;
-    for _ in 0..=zigbee_aps::fragment::APSC_MAX_FRAME_RETRIES + 1 {
+    for _ in 0..2 * (1 + zigbee_aps::fragment::APSC_MAX_FRAME_RETRIES) {
+        assert!(confirm.is_none());
         block_on(zigbee_mac::PlatformServices::delay_micros(
             device.mac_mut(),
             zigbee_aps::APS_ACK_WAIT_DURATION_US,
         ));
         block_on(device.run_aps_maintenance());
         confirm = device.take_fragmented_send_confirm();
-        if confirm.is_some() {
-            break;
-        }
     }
     assert_eq!(
         confirm

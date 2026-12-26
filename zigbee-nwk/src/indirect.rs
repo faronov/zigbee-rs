@@ -13,6 +13,10 @@ pub const MAX_INDIRECT: usize = crate::ncp_capacity(8, 16);
 #[cfg(not(feature = "router"))]
 pub const MAX_INDIRECT: usize = 0;
 
+/// Longest time a parent of this stack keeps a frame for a sleepy child
+/// (`adaptive-indirect`; the hold follows the child's poll interval).
+pub const MAX_HOLD_SECS: u8 = 64;
+
 const MAX_FRAME_SIZE: usize = 128;
 
 /// A buffered frame waiting for a sleeping child to poll.

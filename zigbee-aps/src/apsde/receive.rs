@@ -198,6 +198,7 @@ impl<M: MacDriver> ApsLayer<M> {
                     {
                         self.receive_fragment(
                             &header,
+                            &nwk_payload[..consumed],
                             nwk_src,
                             aps_replay_duplicate,
                             aps_key_origin,
@@ -227,8 +228,9 @@ impl<M: MacDriver> ApsLayer<M> {
                     } else {
                         after_header
                     };
-                    let cluster = header.cluster_id.unwrap_or(0);
-                    if self.is_aps_duplicate(nwk_src.0, header.aps_counter, cluster, content) {
+                    let fingerprint = crate::frame_fingerprint(&nwk_payload[..consumed], content);
+                    let Some(slot) = self.admit_frame(nwk_src.0, header.aps_counter, fingerprint)
+                    else {
                         log::info!(
                             "APS duplicate rejected: src=0x{:04X} counter={}",
                             nwk_src.0,
@@ -241,14 +243,11 @@ impl<M: MacDriver> ApsLayer<M> {
                         // retrying until its own APS retry budget runs out.
                         self.queue_data_ack(&header, nwk_src, aps_key_origin);
                         return None;
-                    }
+                    };
                     // Undone by `abort_data_persistence` if the upper layer
                     // cannot durably accept this frame, so its retry is
                     // delivered rather than ACKed and dropped.
-                    self.pending_rx_rollback = Some(crate::ApsRxRollback::Duplicate {
-                        src_addr: nwk_src.0,
-                        aps_counter: header.aps_counter,
-                    });
+                    self.pending_rx_rollback = Some(crate::ApsRxRollback::Duplicate { slot });
                 }
             }
             ApsFrameType::Ack => {
@@ -533,6 +532,7 @@ impl<M: MacDriver> ApsLayer<M> {
     fn receive_fragment(
         &mut self,
         header: &ApsHeader,
+        header_bytes: &[u8],
         nwk_src: ShortAddress,
         replay_duplicate: bool,
         aps_security: Option<crate::security::ApsKeyOrigin>,
@@ -565,7 +565,30 @@ impl<M: MacDriver> ApsLayer<M> {
         } else {
             ext.block_number
         };
-        if self.find_duplicate(src, counter, 0, true).is_some() {
+        let payload: &[u8] = if block_in_decrypted_buf {
+            &decrypted_buf.data[..decrypted_buf.len]
+        } else {
+            after_header
+        };
+        let first = ext.fragmentation == crate::frames::FRAG_FIRST;
+        let fingerprint = if first {
+            crate::frame_fingerprint(header_bytes, payload)
+        } else {
+            0
+        };
+        let completed = self.find_duplicate(src, counter, crate::DuplicateKind::Fragmented, None);
+        let repeated = completed.is_some_and(|slot| {
+            let entry = &mut self.dup_table[slot];
+            if first && entry.fingerprint != fingerprint {
+                // The first block of another message: the sender uses its
+                // counters again. The blocks that follow belong to this one.
+                entry.kind = crate::DuplicateKind::Free;
+                return false;
+            }
+            entry.accepted_at_us = self.nwk.mac().monotonic_micros();
+            true
+        });
+        if repeated {
             // The transaction was already delivered: the originator missed
             // the acknowledgement of this block's window, so repeat it
             // (R22 §2.2.4.1.3).
@@ -585,36 +608,31 @@ impl<M: MacDriver> ApsLayer<M> {
 
         let src_ieee = self.nwk.find_ieee_by_short(nwk_src).and_then(nonzero_ieee);
         let now = self.nwk.mac().monotonic_micros();
-        let outcome = {
-            let payload: &[u8] = if block_in_decrypted_buf {
-                &decrypted_buf.data[..decrypted_buf.len]
-            } else {
-                after_header
-            };
-            self.fragment_rx.insert_block(
-                now,
-                window_size,
-                src,
-                src_ieee,
-                counter,
-                ext.fragmentation,
-                ext.block_number,
-                payload,
-            )
-        };
+        let outcome = self.fragment_rx.insert_block(
+            now,
+            window_size,
+            src,
+            src_ieee,
+            counter,
+            ext.fragmentation,
+            ext.block_number,
+            fingerprint,
+            payload,
+        );
         if block_in_decrypted_buf {
             // The block now lives in the reassembly session.
             decrypted_buf.clear();
         }
-        let rollback = crate::ApsRxRollback::FragmentBlock {
+        let rollback = |slot| crate::ApsRxRollback::FragmentBlock {
             src_addr: src,
             aps_counter: counter,
             block,
+            slot,
         };
         match outcome {
             crate::fragment::FragmentOutcome::Pending { ack, stored } => {
                 if stored {
-                    self.pending_rx_rollback = Some(rollback);
+                    self.pending_rx_rollback = Some(rollback(None));
                 }
                 if ack.is_some() {
                     self.queue_data_ack_inner(header, nwk_src, aps_security, ack);
@@ -629,8 +647,10 @@ impl<M: MacDriver> ApsLayer<M> {
                     &mut decrypted_buf.data,
                 )?;
                 decrypted_buf.len = len;
-                self.record_duplicate(src, counter, 0, true);
-                self.pending_rx_rollback = Some(rollback);
+                let fingerprint = self.fragment_rx.delivered_fingerprint();
+                let kind = crate::DuplicateKind::Fragmented;
+                let slot = self.record_duplicate(src, counter, kind, fingerprint);
+                self.pending_rx_rollback = Some(rollback(Some(slot)));
                 self.queue_data_ack_inner(header, nwk_src, aps_security, Some(ack));
                 log::debug!(
                     "[APS] reassembled {} octets from 0x{:04X} counter={}",

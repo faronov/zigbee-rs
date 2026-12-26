@@ -514,7 +514,7 @@ fn cancelled_ack_handle_cannot_clear_a_reused_counter_transaction() {
     aps.cancel_all_ack_tracking();
     assert_eq!(aps.ack_status(stale), None);
 
-    aps.aps_counter = stale.aps_counter();
+    aps.aps_counter = Some(stale.aps_counter());
     let counter = send_secured_unicast(&mut aps);
     let current = aps.ack_handle(CHILD_SHORT.0, counter).unwrap();
     assert_eq!(current.destination(), stale.destination());
@@ -572,7 +572,7 @@ fn replayed_secured_ack_cannot_confirm_reused_counter_after_wrap() {
 
     // Advance the one-octet APS sequence through a complete wrap, then
     // reuse the same (destination, APS counter) correlation tuple.
-    aps.aps_counter = aps_counter.wrapping_add(1);
+    aps.aps_counter = Some(aps_counter.wrapping_add(1));
     for _ in 0..u8::MAX {
         let _ = aps.next_aps_counter();
     }

@@ -229,3 +229,17 @@ impl Iterator for ChannelMaskIter {
 /// Transmit power in dBm
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TxPower(pub i8);
+
+/// CRC-32 (IEEE 802.3, reflected), without a table. Start with `u32::MAX`, feed
+/// the data in any number of pieces, invert the result.
+#[inline(never)]
+pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    crc
+}

@@ -2,25 +2,35 @@
 //!
 //! One fragmented transaction is in flight at a time. Its blocks share one
 //! APS counter; the first carries the total block count, later ones their
-//! block number. Blocks are sent a transmission window
-//! (`apsMaxWindowSize` blocks) at a time, separated by `apsInterframeDelay`.
-//! The receiver acknowledges a window with an ACK whose bitfield names the
-//! blocks it holds:
+//! block number. The receiver acknowledges the blocks of its window
+//! (`apsMaxWindowSize`), a constant of the profile that no frame carries. The
+//! transaction is in one of two states:
 //!
-//! - an ACK that acknowledges at least one new block resets the retry
-//!   counter; once the window is complete it advances by `apsMaxWindowSize`
-//!   and the next window is sent, otherwise the lowest unacknowledged block
-//!   is resent;
-//! - when `apscAckWaitDuration` expires the lowest unacknowledged block is
-//!   resent and the retry counter incremented; at `apscMaxFrameRetries` the
-//!   transaction fails with `NO_ACK`;
-//! - when every block is acknowledged the transaction succeeds.
+//! - **Normal**, window 1: one block is out. Its acknowledgement resets the
+//!   retry counter and sends the next one. Without it the block is repeated
+//!   every `apscAckWaitDuration`, at most `apscMaxFrameRetries` times.
+//! - **Legacy**, for a receiver with a larger window (this stack up to NCP
+//!   0.1.14 had 8): it says nothing to block 0 but waits for the rest of its
+//!   window. So when all repeats of block 0 have stayed unanswered, the whole
+//!   window is sent, and what is not acknowledged of it once per
+//!   `apscAckWaitDuration`, again at most `apscMaxFrameRetries` times. This
+//!   counter is never reset, and there is no way back.
 //!
-//! The window is a constant of the profile and no frame carries it. With
-//! `apsMaxWindowSize` 1 (the default) a peer with a larger window says
-//! nothing to block 0: it waits for the rest of its window. So when the first
-//! block stays unanswered, the blocks after it are sent once: such a peer then
-//! acknowledges its window, a peer with window 1 the blocks it takes.
+//! An acknowledgement counts for the blocks it names, never for those before
+//! them. It is read by its own fragmentation sub-field, which repeats that of
+//! the block it answers (R22 §2.2.5.2.3): only an answer to a *later* block
+//! with block number 0 comes from a window larger than 1, and only then the
+//! bitfield is more than the filling behind a window of 1.
+//!
+//! What an acknowledgement does not tell is a window of 2 to 7: the bits behind
+//! it are filled with ones as well (R22 §2.2.8.4.5.2). With such a receiver a
+//! block behind its window that is lost after such an acknowledgement stays
+//! unnoticed.
+//!
+//! The transaction ends when every block is acknowledged, or with `NO_ACK`. It
+//! takes at most `blocks * (1 + apscMaxFrameRetries) * apscAckWaitDuration`,
+//! that is 6 s per block: 24 s for the 4 blocks of the longest message, 36 s
+//! for the 6 blocks of one with APS security.
 //!
 //! The final result is reported by [`ApsLayer::take_fragmented_tx_confirm`].
 //! An APS-secured transaction secures every block independently with a fresh
@@ -30,9 +40,7 @@ use zigbee_mac::MacDriver;
 use zigbee_types::{IeeeAddress, ShortAddress};
 
 use crate::apsde::{ApsdeDataConfirm, ApsdeDataRequest};
-use crate::fragment::{
-    APS_MAX_FRAGMENT_BLOCKS, APS_MAX_FRAGMENTED_ASDU, APS_MAX_WINDOW_SIZE, clamp_window_size,
-};
+use crate::fragment::{APS_MAX_FRAGMENT_BLOCKS, APS_MAX_FRAGMENTED_ASDU};
 use crate::frames::{
     ApsDeliveryMode, ApsExtendedHeader, ApsFrameControl, ApsFrameType, ApsHeader, FRAG_FIRST,
     FRAG_SUBSEQUENT,
@@ -72,35 +80,20 @@ pub(crate) struct FragmentTxSession {
     len: u16,
     block_size: u8,
     total: u8,
-    window_size: u8,
-    window_start: u8,
     /// Bit *n* = block *n* acknowledged.
     acked: u16,
     /// Bit *n* = block *n* must be (re)sent.
     due: u16,
     retries: u8,
     max_retries: u8,
-    /// Block 0 stayed unanswered and the blocks after it are out: an
-    /// acknowledgement of window 0 speaks for all of them.
-    probing: bool,
-    /// The blocks after block 0 have been out at least once.
-    probed: bool,
+    /// See the module documentation.
+    legacy: bool,
     /// Waiting for an acknowledgement since `waiting_since_us`.
     waiting: bool,
     waiting_since_us: u32,
 }
 
 impl FragmentTxSession {
-    fn window_end(&self) -> u8 {
-        self.window_start
-            .saturating_add(self.window_size)
-            .min(self.total)
-    }
-
-    fn window_mask(&self) -> u16 {
-        (self.window_start..self.window_end()).fold(0u16, |mask, block| mask | (1u16 << block))
-    }
-
     fn all_mask(&self) -> u16 {
         if self.total >= 16 {
             u16::MAX
@@ -109,8 +102,16 @@ impl FragmentTxSession {
         }
     }
 
-    fn lowest_unacked_in_window(&self) -> Option<u8> {
-        (self.window_start..self.window_end()).find(|block| self.acked & (1u16 << block) == 0)
+    /// The blocks to send now: the lowest one without an acknowledgement, in
+    /// the legacy state all of its window without one.
+    fn unanswered(&self) -> u16 {
+        let lowest = self.acked.trailing_ones();
+        let window = if self.legacy {
+            0xFF << (lowest & !7)
+        } else {
+            1 << lowest
+        };
+        window as u16 & self.all_mask() & !self.acked
     }
 
     fn block(&self, block: u8) -> &[u8] {
@@ -148,56 +149,46 @@ impl FragmentTxSession {
         }
     }
 
-    /// Apply a windowed acknowledgement. Returns whether any block was newly
-    /// acknowledged.
-    fn apply_ack(&mut self, window_start: u8, bitfield: u8) -> bool {
-        let mut newly = 0u16;
-        // A larger window: it names more than block 0 of the blocks that are
-        // out, or the peer repeats window 0 for block 1.
-        let wider = self.window_size == 1
-            && window_start == 0
-            && match self.window_start {
-                0 => self.probing && bitfield & !1 & self.all_mask() as u8 != 0,
-                1 => self.probed,
-                _ => false,
-            };
-        if wider {
-            self.window_size = APS_MAX_WINDOW_SIZE;
-            self.window_start = 0;
-        } else if self.probing && (self.window_start..self.total).contains(&window_start) {
-            // Window 1: this peer had the blocks before this one.
-            newly = (1u16 << window_start) - 1;
-            self.window_start = window_start;
-        }
-        if window_start != self.window_start {
-            return false;
-        }
-        for bit in 0..self.window_size {
-            let block = self.window_start.saturating_add(bit);
-            if block >= self.total {
-                break;
-            }
-            if bitfield & (1 << bit) != 0 && self.acked & (1u16 << block) == 0 {
-                newly |= 1u16 << block;
-            }
-        }
+    /// Apply an acknowledgement; see the module documentation.
+    fn apply_ack(&mut self, fragmentation: u8, block_number: u8, bitfield: u8) {
+        let whole_window = self.legacy && fragmentation == FRAG_SUBSEQUENT && block_number == 0;
+        let named = if whole_window {
+            u16::from(bitfield)
+        } else {
+            u16::from(bitfield & 1)
+                .checked_shl(block_number.into())
+                .unwrap_or(0)
+        };
+        let before = self.unanswered();
+        let newly = named & before;
         if newly == 0 {
-            return false;
+            return;
         }
         self.acked |= newly;
-        self.due &= !self.acked;
-        self.retries = 0;
-        self.waiting = false;
-        let window = self.window_mask();
-        if self.acked & window == window && self.window_end() < self.total {
-            // Window complete: advance and send the whole next window.
-            self.window_start = self.window_end();
-            self.due |= self.window_mask() & !self.acked;
-        } else if wider {
-            self.due |= window & !self.acked;
-        } else if let Some(block) = self.lowest_unacked_in_window() {
-            self.due |= 1u16 << block;
+        self.due &= !newly;
+        if !self.legacy {
+            self.retries = 0;
+            self.waiting = false;
         }
+        // Without an answer for the rest of a window its blocks are still
+        // under way; the timer, which runs on, sends them again.
+        if whole_window || newly == before {
+            self.due |= self.unanswered();
+        }
+    }
+
+    /// `apscAckWaitDuration` has passed. Returns whether to go on.
+    fn next_attempt(&mut self) -> bool {
+        self.waiting = false;
+        if self.retries < self.max_retries {
+            self.retries += 1;
+        } else if !self.legacy && self.acked == 0 {
+            self.legacy = true;
+            self.retries = 0;
+        } else {
+            return false;
+        }
+        self.due = self.unanswered();
         true
     }
 
@@ -208,14 +199,14 @@ impl FragmentTxSession {
 
 impl<M: MacDriver> ApsLayer<M> {
     /// Start a fragmented APSDE-DATA transaction (R22 §2.2.8.4.5.1) and send
-    /// its first transmission window.
+    /// its first block.
     ///
     /// Fragmentation is defined for acknowledged unicast only; anything else
     /// — and an ASDU beyond [`APS_MAX_FRAGMENTED_ASDU`] — is refused with
     /// `ASDU_TOO_LONG`. While a transaction is in flight a second one is
     /// refused with `INSUFFICIENT_SPACE`.
     ///
-    /// `Ok` means the transaction was accepted and its first window handed to
+    /// `Ok` means the transaction was accepted and its first block handed to
     /// the NWK layer; the delivery result is reported later by
     /// [`Self::take_fragmented_tx_confirm`].
     pub(crate) async fn start_fragmented_tx(
@@ -260,7 +251,7 @@ impl<M: MacDriver> ApsLayer<M> {
         let aps_counter = self.next_aps_counter();
         let mut payload = [0u8; APS_MAX_FRAGMENTED_ASDU];
         payload[..req.payload.len()].copy_from_slice(req.payload);
-        let mut session = FragmentTxSession {
+        self.fragment_tx = Some(FragmentTxSession {
             dst: nwk_dst,
             confirm: ApsdeDataConfirm {
                 status: ApsStatus::Success,
@@ -281,19 +272,14 @@ impl<M: MacDriver> ApsLayer<M> {
             len: req.payload.len() as u16,
             block_size: block_size as u8,
             total: total as u8,
-            window_size: clamp_window_size(self.aib.aps_max_window_size),
-            window_start: 0,
             acked: 0,
-            due: 0,
+            due: 1,
             retries: 0,
-            probing: false,
-            probed: false,
+            legacy: false,
             max_retries: self.aib.aps_max_frame_retries,
             waiting: false,
             waiting_since_us: self.nwk.mac().monotonic_micros(),
-        };
-        session.due = session.window_mask();
-        self.fragment_tx = Some(session);
+        });
         self.fragment_tx_confirm = None;
 
         // The first block must reach the NWK layer, otherwise the request
@@ -310,7 +296,6 @@ impl<M: MacDriver> ApsLayer<M> {
             self.drop_fragment_tx();
             return Err(crate::apsde::nwk_status_to_aps(error));
         }
-        self.send_due_fragments().await;
         Ok(ApsdeDataConfirm {
             status: ApsStatus::Success,
             dst_addr_mode: req.dst_addr_mode,
@@ -342,8 +327,8 @@ impl<M: MacDriver> ApsLayer<M> {
         self.drop_fragment_tx();
     }
 
-    /// Build the lowest due block and mark it sent. Starts the
-    /// acknowledgement timer once no block of the window is left to send.
+    /// Build the lowest due block and mark it sent. Starts the acknowledgement
+    /// timer, unless it runs, once no block is left to send.
     pub(crate) fn next_due_fragment(
         &mut self,
     ) -> Option<(ShortAddress, bool, u8, heapless::Vec<u8, 128>)> {
@@ -390,7 +375,7 @@ impl<M: MacDriver> ApsLayer<M> {
         let now = self.nwk.mac().monotonic_micros();
         let session = self.fragment_tx.as_mut()?;
         session.due &= !(1u16 << block);
-        if session.due == 0 {
+        if session.due == 0 && !session.waiting {
             session.waiting = true;
             session.waiting_since_us = now;
         }
@@ -450,23 +435,13 @@ impl<M: MacDriver> ApsLayer<M> {
         {
             return;
         }
-        if session.retries >= session.max_retries {
+        if !session.next_attempt() {
             log::warn!(
                 "[APS frag] no acknowledgement for counter={} after {} retries",
                 session.confirm.aps_counter,
                 session.retries
             );
             self.finish_fragment_tx(ApsStatus::NoAck);
-            return;
-        }
-        session.retries += 1;
-        session.waiting = false;
-        session.probing = session.window_size == 1 && session.acked == 0 && !session.probing;
-        if session.probing {
-            session.probed = true;
-            session.due = session.all_mask() & 0xFE;
-        } else if let Some(block) = session.lowest_unacked_in_window() {
-            session.due |= 1u16 << block;
         }
     }
 
@@ -495,7 +470,8 @@ impl<M: MacDriver> ApsLayer<M> {
         let Some(bitfield) = ext.ack_bitfield else {
             return true;
         };
-        if session.apply_ack(ext.block_number, bitfield) && session.complete() {
+        session.apply_ack(ext.fragmentation, ext.block_number, bitfield);
+        if session.complete() {
             self.finish_fragment_tx(ApsStatus::Success);
         }
         true
@@ -677,12 +653,11 @@ mod tests {
         core::array::from_fn(|index| index as u8)
     }
 
-    /// R22 §2.2.8.4.5.1 with window size 2 and 4 blocks: the window is sent,
-    /// an ACK advances it, and the final ACK confirms SUCCESS.
+    /// The blocks as they go on air: one at a time, each after the
+    /// acknowledgement of the one before, the last one confirms SUCCESS.
     #[test]
-    fn windows_advance_on_acknowledgement_and_complete_with_success() {
+    fn blocks_follow_their_acknowledgements_and_complete_with_success() {
         let mut aps = node();
-        aps.aib_mut().aps_max_window_size = 2;
         let data = payload();
         let confirm = block_on(aps.apsde_data_request(&request(
             &data,
@@ -692,39 +667,24 @@ mod tests {
         )))
         .unwrap();
         let counter = confirm.aps_counter;
-        let frames = sent_aps_frames(&aps);
-        assert_eq!(frames.len(), 2, "first window only");
-        // Block 0: FC data|AR|ext, ..., counter, ext FC first, total 4.
-        assert_eq!(frames[0][0], 0xC0);
-        assert_eq!(&frames[0][8..10], &[0x01, 4]);
-        assert_eq!(&frames[0][10..], &data[..64]);
-        assert_eq!(&frames[1][8..10], &[0x02, 1]);
-        assert_eq!(&frames[1][10..], &data[64..128]);
-        assert!(aps.has_pending_ack());
-        // Fragment windows are driven by the CPU, not by a parent poll.
-        assert!(!aps.awaits_unicast_ack_only());
-
-        // A partial ACK (block 1 missing) resends block 1 only.
-        receive(&mut aps, &ack_frame(counter, 0, 0b1111_1101));
-        block_on(aps.service_fragment_tx());
-        let frames = sent_aps_frames(&aps);
-        assert_eq!(frames.len(), 3);
-        assert_eq!(&frames[2][8..10], &[0x02, 1]);
-
-        // Window [0,1] complete → window [2,3] is sent.
-        receive(&mut aps, &ack_frame(counter, 0, 0xFF));
-        block_on(aps.service_fragment_tx());
-        let frames = sent_aps_frames(&aps);
-        assert_eq!(frames.len(), 5);
-        assert_eq!(&frames[3][8..10], &[0x02, 2]);
-        assert_eq!(&frames[4][8..10], &[0x02, 3]);
-        assert_eq!(&frames[4][10..], &data[192..]);
-        assert!(aps.take_fragmented_tx_confirm().is_none());
-
-        // An ACK for the wrong window is ignored.
-        receive(&mut aps, &ack_frame(counter, 0, 0xFF));
-        assert!(aps.fragmented_tx_active());
-        receive(&mut aps, &ack_frame(counter, 2, 0xFF));
+        for block in 0..4u8 {
+            assert!(aps.has_pending_ack());
+            // Fragments are driven by the CPU, not by a parent poll.
+            assert!(!aps.awaits_unicast_ack_only());
+            assert!(aps.take_fragmented_tx_confirm().is_none());
+            let frames = sent_aps_frames(&aps);
+            assert_eq!(frames.len(), usize::from(block) + 1);
+            let frame = frames.last().unwrap();
+            // Frame control data|AR|ext, ..., counter, extended header: first
+            // with the total, or subsequent with the number.
+            assert_eq!(frame[0], 0xC0);
+            let ext = if block == 0 { [0x01, 4] } else { [0x02, block] };
+            assert_eq!(&frame[8..10], &ext);
+            let start = usize::from(block) * 64;
+            assert_eq!(&frame[10..], &data[start..(start + 64).min(200)]);
+            receive(&mut aps, &ack_frame(counter, block, 0xFF));
+            block_on(aps.service_fragment_tx());
+        }
         let done = aps
             .take_fragmented_tx_confirm()
             .expect("transaction finished");
@@ -735,12 +695,12 @@ mod tests {
         assert!(!aps.awaits_unicast_ack_only());
     }
 
-    /// Without acknowledgements the lowest unacknowledged block is resent
-    /// every `apscAckWaitDuration` until `apscMaxFrameRetries`, then NO_ACK.
+    /// Without any acknowledgement: block 0 with all its repeats, then the
+    /// whole message as often, for a receiver with a larger window. Then
+    /// NO_ACK, 12 s after the start.
     #[test]
     fn missing_acknowledgements_retry_then_fail_with_no_ack() {
         let mut aps = node();
-        aps.aib_mut().aps_max_window_size = 8;
         let data = payload();
         block_on(aps.apsde_data_request(&request(
             &data,
@@ -749,35 +709,15 @@ mod tests {
             options(false, true),
         )))
         .unwrap();
-        assert_eq!(
-            sent_aps_frames(&aps).len(),
-            4,
-            "window 8 covers all 4 blocks"
-        );
-
-        let retries = aps.aib().aps_max_frame_retries;
-        for attempt in 0..retries {
+        for blocks in [1, 1, 1, 4, 4, 4, 4] {
             advance(&mut aps, APS_ACK_WAIT_DURATION_US - 1);
-            block_on(aps.service_fragment_tx());
-            assert_eq!(sent_aps_frames(&aps).len(), 4 + usize::from(attempt));
+            assert!(aps.age_ack_table().is_empty());
             advance(&mut aps, 1);
             // The runtime maintenance path (age_ack_table) emits the retry.
             let retransmissions = aps.age_ack_table();
-            assert_eq!(retransmissions.len(), 1);
+            assert_eq!(retransmissions.len(), blocks);
             assert_eq!(retransmissions[0].dst_addr, PEER);
-            assert_eq!(
-                &retransmissions[0].frame[8..10],
-                &[0x01, 4],
-                "block 0 again"
-            );
-            block_on(aps.nwk_mut().nlde_data_request(
-                PEER,
-                10,
-                &retransmissions[0].frame,
-                true,
-                true,
-            ))
-            .unwrap();
+            assert_eq!(&retransmissions[0].frame[8..10], &[0x01, 4], "block 0");
         }
         advance(&mut aps, APS_ACK_WAIT_DURATION_US);
         assert!(aps.age_ack_table().is_empty());
@@ -787,191 +727,354 @@ mod tests {
         assert_eq!(done.status, ApsStatus::NoAck);
     }
 
-    /// The receiving side of [`exchange`].
-    enum Peer {
+    // ── Sender and receiver, every frame and acknowledgement at risk ──
+
+    /// Largest number of blocks in the model: more than a window of 8.
+    const MODEL_BLOCK_SIZE: u8 = 28;
+
+    /// What happens to the frames on air, one after the other. [`Self::next`]
+    /// goes through every combination with at most `faults` faults.
+    struct Fates {
+        fates: std::vec::Vec<u8>,
+        used: usize,
+        /// The first ones are the same in every run.
+        fixed: usize,
+        faults: usize,
+    }
+
+    impl Fates {
+        /// How many microseconds later the copies of the next frame arrive:
+        /// at once, never, after the next acknowledgement timeout, or both.
+        fn arrivals(&mut self) -> &'static [u32] {
+            const LATE: u32 = APS_ACK_WAIT_DURATION_US + 20_000;
+            if self.used == self.fates.len() {
+                self.fates.push(0);
+            }
+            self.used += 1;
+            [&[0][..], &[], &[LATE], &[0, LATE]][usize::from(self.fates[self.used - 1])]
+        }
+
+        fn next(&mut self) -> bool {
+            self.fates.truncate(self.used);
+            self.used = 0;
+            while self.fates.len() > self.fixed
+                && let Some(fate) = self.fates.pop()
+            {
+                let free = &self.fates[self.fixed..];
+                let before = free.iter().filter(|fate| **fate != 0).count();
+                if fate < 3 && before < self.faults {
+                    self.fates.push(fate + 1);
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    enum Receiver {
         /// This stack.
         Current(std::boxed::Box<ApsLayer<MockMac>>),
-        /// This stack before its window became 1: window 8, silent to a
-        /// repeated block as long as later ones are missing.
-        Former {
-            rx: std::boxed::Box<crate::fragment::FragmentReassembly>,
-            delivered: bool,
-        },
+        /// This stack up to NCP 0.1.14.
+        Former(Former),
     }
 
-    impl Peer {
-        fn current(window: u8) -> Self {
-            let mut aps = node();
-            aps.aib_mut().aps_max_window_size = window;
-            Self::Current(std::boxed::Box::new(aps))
-        }
+    /// Window 8: silent to a block as long as later ones of its window are
+    /// missing. A completed message is remembered for 3 s.
+    #[derive(Default)]
+    struct Former {
+        total: u8,
+        received: u16,
+        start: u8,
+        progress_us: u32,
+        completed: Option<(u8, u32)>,
+    }
 
-        fn former() -> Self {
-            Self::Former {
-                rx: std::boxed::Box::new(crate::fragment::FragmentReassembly::new()),
-                delivered: false,
+    impl Former {
+        fn receive(&mut self, now: u32, ext: &ApsExtendedHeader) -> (bool, Option<(u8, u8)>) {
+            let (block, total) = if ext.fragmentation == FRAG_FIRST {
+                (0, ext.block_number)
+            } else {
+                (ext.block_number, 0)
+            };
+            if let Some((start, at)) = self.completed
+                && now.wrapping_sub(at) < 3_000_000
+            {
+                return (false, Some((start, 0xFF)));
             }
-        }
-
-        /// Offer one frame: whether it delivered the message, and the
-        /// (block number, bitfield) of the acknowledgement.
-        fn receive(&mut self, frame: &[u8], expected: &[u8]) -> (bool, Option<(u8, u8)>) {
-            use crate::fragment::FragmentOutcome::*;
-            let (header, header_len) = ApsHeader::parse(frame).unwrap();
-            let ext = header.extended_header.unwrap();
-            match self {
-                Self::Current(aps) => {
-                    aps.pending_aps_ack = None;
-                    let mut buf = ApsFrameBuffer::new();
-                    let delivered = aps
-                        .process_incoming_aps_frame(
-                            frame,
-                            PEER,
-                            LOCAL,
-                            200,
-                            IncomingNwkSecurity::new(true, Some(PEER_IEEE)),
-                            &mut buf,
-                        )
-                        .map(|indication| assert_eq!(indication.payload, expected))
-                        .is_some();
-                    aps.complete_data_persistence();
-                    let ack = aps.pending_aps_ack.take().and_then(|ack| ack.fragment);
-                    (delivered, ack.map(|ack| (ack.window_start, ack.bitfield)))
-                }
-                Self::Former {
-                    delivered: true, ..
-                } => (false, Some((0, 0xFF))),
-                Self::Former { rx, delivered } => {
-                    let block = if ext.fragmentation == FRAG_FIRST {
-                        0
-                    } else {
-                        ext.block_number
-                    };
-                    match rx.insert_block(
-                        0,
-                        8,
-                        LOCAL.0,
-                        None,
-                        header.aps_counter,
-                        ext.fragmentation,
-                        ext.block_number,
-                        &frame[header_len..],
-                    ) {
-                        Complete { ack } => {
-                            *delivered = true;
-                            (true, Some((ack.window_start, ack.bitfield)))
-                        }
-                        Pending { ack, .. } => (
-                            false,
-                            ack.filter(|ack| !ack.bitfield >> (block + 1) == 0)
-                                .map(|ack| (ack.window_start, ack.bitfield)),
-                        ),
-                        Rejected => panic!("block {block} rejected"),
-                    }
-                }
+            if self.received == 0 || now.wrapping_sub(self.progress_us) >= 6_000_000 {
+                *self = Self {
+                    progress_us: now,
+                    ..Self::default()
+                };
             }
+            self.total = self.total.max(total);
+            let has = |received: u16, block: u8| received & (1 << block) != 0;
+            let end = |start: u8, total: u8| (start + 8).min(if total == 0 { 16 } else { total });
+            if block < self.start {
+                return (false, None);
+            }
+            if block >= self.start + 8 {
+                if self.total == 0
+                    || !(self.start..self.start + 8).all(|block| has(self.received, block))
+                {
+                    return (false, None);
+                }
+                self.start += 8;
+            }
+            if !has(self.received, block) {
+                self.received |= 1 << block;
+                self.progress_us = now;
+            }
+            let bitfield = (0..8).fold(0, |bits, bit| {
+                let block = self.start + bit;
+                let set = (self.total != 0 && block >= self.total) || has(self.received, block);
+                bits | u8::from(set) << bit
+            });
+            let complete =
+                self.total != 0 && (0..self.total).all(|block| has(self.received, block));
+            let answers =
+                (block + 1..end(self.start, self.total)).all(|later| has(self.received, later));
+            let start = self.start;
+            if complete {
+                *self = Self {
+                    completed: Some((start, now)),
+                    ..Self::default()
+                };
+            }
+            (complete, (complete || answers).then_some((start, bitfield)))
         }
     }
 
-    /// Send 200 octets with `window` to `peer`; bit *n* of `lost`: the *n*-th
-    /// frame on air (blocks and acknowledgements together) does not arrive.
-    /// Returns the confirmed status, the deliveries, the frames on air and
-    /// the time.
-    fn exchange(window: u8, mut peer: Peer, lost: u32) -> (ApsStatus, usize, u32, u32) {
-        let mut aps = node();
-        aps.aib_mut().aps_max_window_size = window;
-        let data = payload();
-        let start = aps.nwk().mac().monotonic_micros();
-        let counter = block_on(aps.apsde_data_request(&request(
-            &data,
+    impl Receiver {
+        /// Offer one block: whether it delivered the message, and the block
+        /// number and bitfield of the acknowledgement.
+        fn receive(&mut self, frame: &[u8], now: u32, message: &[u8]) -> (bool, Option<(u8, u8)>) {
+            let aps = match self {
+                Self::Former(former) => {
+                    let (header, _) = ApsHeader::parse(frame).unwrap();
+                    return former.receive(now, &header.extended_header.unwrap());
+                }
+                Self::Current(aps) => aps,
+            };
+            aps.age_dup_table();
+            aps.pending_aps_ack = None;
+            let mut buf = ApsFrameBuffer::new();
+            let delivered = aps
+                .process_incoming_aps_frame(
+                    frame,
+                    PEER,
+                    LOCAL,
+                    200,
+                    IncomingNwkSecurity::new(true, Some(PEER_IEEE)),
+                    &mut buf,
+                )
+                .map(|indication| assert_eq!(indication.payload, message))
+                .is_some();
+            aps.complete_data_persistence();
+            let ack = aps.pending_aps_ack.take().and_then(|ack| ack.fragment);
+            (delivered, ack.map(|ack| (ack.window_start, ack.bitfield)))
+        }
+    }
+
+    struct Outcome {
+        status: ApsStatus,
+        deliveries: usize,
+        /// Of the sender's transaction.
+        time_us: u32,
+        blocks_on_air: usize,
+    }
+
+    /// One message of `blocks` blocks. The receiver gets the late copies that
+    /// are still under way at the end as well.
+    fn exchange(
+        tx: &mut ApsLayer<MockMac>,
+        rx: &mut Receiver,
+        blocks: u8,
+        fates: &mut Fates,
+    ) -> Outcome {
+        const ON_AIR_US: u32 = 5_000;
+        let mut message = [0u8; APS_MAX_FRAGMENTED_ASDU];
+        let length = usize::from(blocks) * usize::from(MODEL_BLOCK_SIZE);
+        for (index, octet) in message.iter_mut().enumerate() {
+            *octet = index as u8;
+        }
+        let message = &message[..length];
+        // Nothing of the last run counts any more.
+        advance(tx, 20_000_000);
+        if let Receiver::Current(aps) = rx {
+            advance(aps, 20_000_000);
+        }
+        tx.nwk_mut().mac_mut().clear_tx_history();
+        block_on(tx.apsde_data_request(&request(
+            &[0; 200],
             ApsAddress::Short(PEER),
             ApsAddressMode::Short,
             options(false, true),
         )))
-        .unwrap()
-        .aps_counter;
-        let (mut seen, mut on_air, mut deliveries) = (0, 0, 0);
-        let mut arrives = || {
-            on_air += 1;
-            lost & 1u32.checked_shl(on_air - 1).unwrap_or(0) == 0
-        };
-        let status = loop {
-            let frames = sent_aps_frames(&aps);
-            if frames.len() == seen {
-                advance(&mut aps, APS_ACK_WAIT_DURATION_US);
-                block_on(aps.service_fragment_tx());
-            }
-            let mut acks = std::vec::Vec::new();
-            for frame in &frames[seen..] {
-                if !arrives() {
-                    continue;
+        .unwrap();
+        let session = tx.fragment_tx.as_mut().unwrap();
+        session.payload[..length].copy_from_slice(message);
+        session.len = length as u16;
+        session.block_size = MODEL_BLOCK_SIZE;
+        session.total = blocks;
+        session.due = 1;
+        session.waiting = false;
+        let counter = session.confirm.aps_counter;
+
+        enum Frame {
+            Block(heapless::Vec<u8, 128>),
+            Ack(ApsExtendedHeader),
+        }
+        let start = tx.nwk().mac().monotonic_micros();
+        let mut now = 0;
+        let mut air: std::vec::Vec<(u32, Frame)> = std::vec::Vec::new();
+        let (mut deliveries, mut blocks_on_air) = (0, 0);
+        let mut end = None;
+        loop {
+            let mut sent_at = now;
+            while let Some((_, _, _, frame)) = tx.next_due_fragment() {
+                blocks_on_air += 1;
+                for late in fates.arrivals() {
+                    air.push((sent_at + ON_AIR_US + late, Frame::Block(frame.clone())));
                 }
-                let (delivered, ack) = peer.receive(frame, &data);
-                deliveries += usize::from(delivered);
-                acks.extend(ack.filter(|_| arrives()));
+                sent_at += 10_000;
             }
-            seen = frames.len();
-            for (block, bitfield) in acks {
-                receive(&mut aps, &ack_frame(counter, block, bitfield));
-                block_on(aps.service_fragment_tx());
+            if let Some(confirm) = tx.take_fragmented_tx_confirm() {
+                if confirm.status == ApsStatus::Success {
+                    assert_ne!(deliveries, 0, "{:?}: success, not assembled", fates.fates);
+                }
+                end = Some((confirm.status, now));
             }
-            if let Some(confirm) = aps.take_fragmented_tx_confirm() {
-                break confirm.status;
+            let first = (0..air.len()).min_by_key(|index| air[*index].0);
+            let timeout = tx
+                .fragment_tx
+                .as_ref()
+                .filter(|session| session.waiting)
+                .map(|session| {
+                    session.waiting_since_us.wrapping_sub(start) + APS_ACK_WAIT_DURATION_US
+                });
+            let event = first.map(|index| air[index].0);
+            let next = match (event, timeout) {
+                (Some(event), Some(timeout)) => event.min(timeout),
+                (Some(event), None) => event,
+                (None, Some(timeout)) => timeout,
+                (None, None) => break,
+            };
+            advance(tx, next - now);
+            if let Receiver::Current(aps) = rx {
+                advance(aps, next - now);
             }
+            now = next;
+            assert!(now < 100_000_000, "{:?}: no end", fates.fates);
+            if event != Some(next) {
+                tx.poll_fragment_tx_timeout();
+                continue;
+            }
+            match air.remove(first.unwrap()).1 {
+                Frame::Block(frame) => {
+                    let (delivered, ack) = rx.receive(&frame, start.wrapping_add(now), message);
+                    deliveries += usize::from(delivered);
+                    let Some((block_number, bitfield)) = ack else {
+                        continue;
+                    };
+                    let (header, _) = ApsHeader::parse(&frame).unwrap();
+                    for late in fates.arrivals() {
+                        let ack = ApsExtendedHeader {
+                            fragmentation: header.extended_header.unwrap().fragmentation,
+                            block_number,
+                            ack_bitfield: Some(bitfield),
+                        };
+                        air.push((now + ON_AIR_US + late, Frame::Ack(ack)));
+                    }
+                }
+                Frame::Ack(ack) => {
+                    tx.handle_fragment_ack(PEER, counter, &ack, false);
+                }
+            }
+        }
+        let (status, time_us) = end.unwrap();
+        Outcome {
+            status,
+            deliveries,
+            time_us,
+            blocks_on_air,
+        }
+    }
+
+    fn model_node() -> ApsLayer<MockMac> {
+        let mut aps = node();
+        aps.nwk_mut().nib_mut().outgoing_frame_counter_limit = u32::MAX;
+        aps
+    }
+
+    /// Every way to lose, delay past a timeout or repeat up to `faults` of the
+    /// frames of one message, blocks and acknowledgements alike, after the
+    /// `fixed` fates of the first ones. Always: the sender claims success only
+    /// for a message that has arrived ([`exchange`]), and it ends within
+    /// `1 + apscMaxFrameRetries` waits per block. With `arrives`: it arrives,
+    /// and exactly once.
+    fn check_all(mut rx: Receiver, blocks: u8, fixed: &[u8], faults: usize, arrives: bool) {
+        let mut tx = model_node();
+        let mut fates = Fates {
+            fates: fixed.to_vec(),
+            used: 0,
+            fixed: fixed.len(),
+            faults,
         };
-        let time = aps.nwk().mac().monotonic_micros() - start;
-        (status, deliveries, on_air, time)
-    }
-
-    /// Window 1 on both sides: one acknowledgement per block, no waiting.
-    /// Any one lost frame is made up for, and after any two the sender does
-    /// not claim a delivery that did not happen.
-    #[test]
-    fn a_message_reaches_a_peer_with_window_one() {
-        let (status, deliveries, on_air, time) = exchange(1, Peer::current(1), 0);
-        assert_eq!((status, deliveries, on_air), (ApsStatus::Success, 1, 8));
-        assert!(time < APS_ACK_WAIT_DURATION_US);
-        for first in 0..12 {
-            let (status, deliveries, ..) = exchange(1, Peer::current(1), 1 << first);
-            assert_eq!((status, deliveries), (ApsStatus::Success, 1), "{first}");
-            for second in first + 1..16 {
-                let lost = 1 << first | 1 << second;
-                let (status, deliveries, ..) = exchange(1, Peer::current(1), lost);
-                assert_eq!(status == ApsStatus::Success, deliveries == 1, "{lost:b}");
+        let longest = u32::from(blocks) * 4 * APS_ACK_WAIT_DURATION_US;
+        loop {
+            let outcome = exchange(&mut tx, &mut rx, blocks, &mut fates);
+            let used = &fates.fates[..fates.used];
+            assert!(outcome.time_us <= longest, "{blocks}: {used:?}");
+            if arrives {
+                let result = (outcome.status, outcome.deliveries);
+                assert_eq!(result, (ApsStatus::Success, 1), "{blocks}: {used:?}");
+            }
+            if !fates.next() {
+                break;
             }
         }
     }
 
-    /// Window 8 on both sides, any one frame lost. Without the last block the
-    /// receiver has nothing to acknowledge; its answer to the repeated first
-    /// block names the missing one.
     #[test]
-    fn a_window_of_eight_recovers_from_any_lost_frame() {
-        for first in 0..6 {
-            let (status, deliveries, ..) = exchange(8, Peer::current(8), 1 << first);
-            assert_eq!((status, deliveries), (ApsStatus::Success, 1), "{first}");
+    fn a_message_survives_every_combination_of_faults() {
+        for (blocks, faults) in [(2, 3), (3, 3), (8, 2), (9, 2)] {
+            let rx = || Receiver::Current(std::boxed::Box::new(model_node()));
+            check_all(rx(), blocks, &[], faults, true);
+            // All repeats of block 0, or all their acknowledgements, are lost
+            // before: the receiver is taken for one with a larger window. It
+            // does not acknowledge a block again once it has the next one, so
+            // more than 8 blocks may fail; no message has more than 6.
+            check_all(rx(), blocks, &[1; 4], 2, blocks <= 8);
+            check_all(rx(), blocks, &[0, 1, 0, 1, 0, 1, 0, 1], 2, blocks <= 8);
         }
+        let mut fates = Fates {
+            fates: std::vec::Vec::new(),
+            used: 0,
+            fixed: 0,
+            faults: 0,
+        };
+        let mut rx = Receiver::Current(std::boxed::Box::new(model_node()));
+        let outcome = exchange(&mut model_node(), &mut rx, 9, &mut fates);
+        assert_eq!((outcome.blocks_on_air, fates.used), (9, 18));
+        assert!(outcome.time_us < APS_ACK_WAIT_DURATION_US);
     }
 
-    /// A peer with window 8 (this stack's earlier versions) is silent to a
-    /// single block; it gets the message after one acknowledgement wait.
+    /// The former version forgets a message after 3 s, so with three faults it
+    /// may take a repeat for a new one, or not answer it any more.
     #[test]
-    fn a_message_reaches_a_peer_with_window_eight() {
-        let (status, deliveries, _, time) = exchange(1, Peer::former(), 0);
-        assert_eq!((status, deliveries), (ApsStatus::Success, 1));
-        assert!(time < 2 * APS_ACK_WAIT_DURATION_US);
-        for first in 0..8 {
-            let (status, deliveries, ..) = exchange(1, Peer::former(), 1 << first);
-            assert_eq!((status, deliveries), (ApsStatus::Success, 1), "{first}");
+    fn a_message_to_the_former_version_survives_every_combination_of_faults() {
+        for (blocks, faults, arrives) in [
+            (2, 2, true),
+            (2, 3, false),
+            (3, 2, true),
+            (3, 3, false),
+            (8, 2, true),
+            (9, 2, true),
+        ] {
+            let rx = Receiver::Former(Former::default());
+            check_all(rx, blocks, &[], faults, arrives);
         }
-    }
-
-    /// The other way round: a sender with window 8 to this stack.
-    #[test]
-    fn a_message_with_window_eight_is_taken() {
-        let (status, deliveries, _, time) = exchange(8, Peer::current(1), 0);
-        assert_eq!((status, deliveries), (ApsStatus::Success, 1));
-        assert!(time < APS_ACK_WAIT_DURATION_US);
     }
 
     /// Fragmentation is only for acknowledged unicast (R22 §2.2.8.4.5).
@@ -1031,7 +1134,6 @@ mod tests {
     #[test]
     fn secured_blocks_use_fresh_counters_and_need_a_secured_ack() {
         let mut aps = node();
-        aps.aib_mut().aps_max_window_size = 8;
         let key = [0x77; 16];
         aps.aib_mut().aps_trust_center_address = PEER_IEEE;
         aps.nwk_mut().update_neighbor_address(PEER, PEER_IEEE);
@@ -1054,8 +1156,13 @@ mod tests {
             options(true, true),
         )))
         .unwrap();
+        // Block 0 four times, then all five blocks.
+        for _ in 0..4 {
+            advance(&mut aps, APS_ACK_WAIT_DURATION_US);
+            block_on(aps.service_fragment_tx());
+        }
         let frames = sent_aps_frames(&aps);
-        assert_eq!(frames.len(), 5, "200 octets in 48-octet secured blocks");
+        assert_eq!(frames.len(), 9, "200 octets in 48-octet secured blocks");
         let mut counters = std::vec::Vec::new();
         for frame in &frames {
             let (header, header_len) = ApsHeader::parse(frame).unwrap();
@@ -1064,7 +1171,7 @@ mod tests {
             counters.push(sec.frame_counter);
         }
         counters.dedup();
-        assert_eq!(counters.len(), 5, "no frame counter is reused");
+        assert_eq!(counters.len(), 9, "no frame counter is reused");
 
         receive(&mut aps, &ack_frame(confirm.aps_counter, 0, 0xFF));
         assert!(aps.fragmented_tx_active(), "unsecured ACK is ignored");
