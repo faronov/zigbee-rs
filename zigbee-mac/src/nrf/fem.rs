@@ -49,6 +49,8 @@ use crate::nrf_fem::{
 use crate::{EndDevice, MacError, PhyError, PlatformServices, RadioPhy, SoftMacCore};
 use zigbee_crypto::ForwardAesProvider;
 
+/// GPIOTE task that raises the PA (0 = no FEM attached).
+static PA_ON_TASK: AtomicU32 = AtomicU32::new(0);
 /// GPIOTE task that drops the PA (0 = no FEM attached).
 static PA_OFF_TASK: AtomicU32 = AtomicU32::new(0);
 /// GPIOTE task that drops the LNA (0 = none).
@@ -89,6 +91,18 @@ pub(super) fn apply_fem_trims() {
 /// FEM until its next start.
 pub(super) fn lines_off() {
     for task in [&PA_OFF_TASK, &LNA_OFF_TASK] {
+        let address = task.load(Ordering::Relaxed);
+        if address != 0 {
+            write(address, 1);
+        }
+    }
+}
+
+/// Switch from LNA to PA now (software), for a transmission without CCA: PPI
+/// does it at CCAIDLE. Call it at the TXEN instant; PHYEND drops the PA. A
+/// no-op without an attached FEM.
+pub(super) fn pa_on() {
+    for task in [&LNA_OFF_TASK, &PA_ON_TASK] {
         let address = task.load(Ordering::Relaxed);
         if address != 0 {
             write(address, 1);
@@ -285,6 +299,7 @@ impl<'d> NrfFem<'d> {
             write(link.tep_register(), link.tep);
             write(link.fork_register(), link.fork);
         }
+        PA_ON_TASK.store(plan.pa.on, Ordering::Relaxed);
         PA_OFF_TASK.store(plan.pa.off, Ordering::Relaxed);
         LNA_OFF_TASK.store(plan.lna.map_or(0, |lna| lna.off), Ordering::Relaxed);
         PPI_MASK.store(plan.channel_mask, Ordering::Relaxed);
@@ -357,6 +372,7 @@ impl Drop for NrfFem<'_> {
         for config in &self.plan.gpiote {
             write(config.register, 0);
         }
+        PA_ON_TASK.store(0, Ordering::Relaxed);
         PA_OFF_TASK.store(0, Ordering::Relaxed);
         LNA_OFF_TASK.store(0, Ordering::Relaxed);
         PPI_MASK.store(0, Ordering::Relaxed);

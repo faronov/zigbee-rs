@@ -135,8 +135,10 @@ Status, admits children and keeps their indirect frames.
 ### MAC and ACK path
 
 The sensor and the nRF52840 `nrf52840-ed` images keep `NrfSoftMac`
-(`SoftMacCore<NrfRadioPhy>`), which sends Imm-Acks from task context. That is
-fine for a sleepy device, which receives almost nothing unsolicited.
+(`SoftMacCore<NrfRadioPhy>`), which sends Imm-Acks from task context, without
+CCA. That is fine for a sleepy device, which receives almost nothing
+unsolicited. On an nRF52840 DK the ACK starts 205 to 211 µs after the frame
+(more than 150 ACKs, measured by sniffer; the nominal turnaround is 192 µs).
 
 The router and the nRF52833 always-on End Device enable the `zigbee-mac`
 feature `nrf-isr-phy` and use `NrfIsrRadioPhy`:
