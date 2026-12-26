@@ -1160,3 +1160,148 @@ fn a_verify_key_during_a_removal_is_refused() {
         before
     );
 }
+
+fn request_key<S: TrustCenterDeviceStore>(
+    runtime: &mut TrustCenterRuntime<S>,
+    device: &mut ZigbeeDevice<MockMac>,
+) {
+    block_on(runtime.handle_indication(
+        device,
+        ApsmeSecurityIndication::RequestKey(ApsmeRequestKeyIndication {
+            source_address: CHILD_A,
+            key_type: ApsRequestKeyType::TrustCenterLink,
+            partner_address: None,
+        }),
+    ))
+    .unwrap();
+}
+
+fn prove<S: TrustCenterDeviceStore>(
+    runtime: &mut TrustCenterRuntime<S>,
+    device: &mut ZigbeeDevice<MockMac>,
+    key: &[u8; 16],
+) {
+    let proof = verify_key(CHILD_A, key);
+    block_on(runtime.handle_indication(device, ApsmeSecurityIndication::VerifyKey(proof))).unwrap();
+}
+
+fn record<S: TrustCenterDeviceStore>(
+    runtime: &TrustCenterRuntime<S>,
+) -> PersistentTrustCenterDevice {
+    *runtime.live_state().unwrap().device(&CHILD_A).unwrap()
+}
+
+/// `CHILD_A` has its replacement key, asks for it once more, and that
+/// transmission fails: it is still to be sent again. The device proves the key
+/// it has; that is refused and changes nothing. Returns the key.
+fn prove_before_the_resend<S: TrustCenterDeviceStore>(
+    runtime: &mut TrustCenterRuntime<S>,
+    device: &mut ZigbeeDevice<MockMac>,
+) -> [u8; 16] {
+    let short = add_child(device, CHILD_A);
+    block_on(runtime.initialize(device)).unwrap();
+    join(runtime, device, CHILD_A, short);
+    request_key(runtime, device);
+    let first = record(runtime).pending_link_key.unwrap();
+    assert!(first.transported);
+    device.mac_mut().set_tx_failures(1);
+    request_key(runtime, device);
+    let again = record(runtime).pending_link_key.unwrap();
+    assert_eq!((again.key, again.transported), (first.key, false));
+    device.mac_mut().set_tx_failures(0);
+    device.mac_mut().clear_tx_history();
+
+    let before = (*runtime.table().device(&CHILD_A).unwrap(), record(runtime));
+    prove(runtime, device, &first.key);
+    assert_eq!(
+        (*runtime.table().device(&CHILD_A).unwrap(), record(runtime)),
+        before
+    );
+    assert!(runtime.table().has_pending_link_key_for(&CHILD_A));
+    assert!(device.mac().tx_history().is_empty());
+    first.key
+}
+
+fn assert_exchange_completed<S: TrustCenterDeviceStore>(
+    runtime: &mut TrustCenterRuntime<S>,
+    device: &mut ZigbeeDevice<MockMac>,
+    key: [u8; 16],
+) {
+    let stored = record(runtime);
+    assert_eq!(stored.device.link_key, key);
+    assert_eq!(
+        stored.device.key_attributes,
+        TrustCenterKeyAttributes::Verified
+    );
+    assert_eq!(stored.pending_link_key, None);
+    assert_eq!(stored.confirm_key_pending, Some(0));
+    assert_eq!(*runtime.table().device(&CHILD_A).unwrap(), stored.device);
+    assert_eq!(live_tc_key(device, &CHILD_A), Some(key));
+    device.mac_mut().clear_tx_history();
+    block_on(runtime.poll(device)).unwrap();
+    assert_eq!(device.mac().tx_history().len(), 1, "Confirm-Key");
+    complete_pending_submission(runtime, device);
+    assert_eq!(record(runtime).confirm_key_pending, None);
+}
+
+/// The device repeats its proof, as it does without a Confirm-Key: after the
+/// resend it counts.
+#[test]
+fn a_proof_before_the_resend_is_refused_and_counts_after_it() {
+    let mut device = coordinator();
+    let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+    let key = prove_before_the_resend(&mut runtime, &mut device);
+    run_seconds(&mut runtime, &mut device, 1);
+    assert!(record(&runtime).pending_link_key.unwrap().transported);
+    prove(&mut runtime, &mut device, &key);
+    assert_exchange_completed(&mut runtime, &mut device, key);
+}
+
+/// The device never answers the resend. Asking again it still finishes, in the
+/// running exchange and, where the exchange is optional, after its end.
+#[test]
+fn a_device_that_ignores_the_resend_finishes_when_it_asks_again() {
+    for after_the_end in [false, true] {
+        let mut device = coordinator();
+        lenient(&mut device);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        let key = prove_before_the_resend(&mut runtime, &mut device);
+        run_seconds(
+            &mut runtime,
+            &mut device,
+            if after_the_end { 20 } else { 5 },
+        );
+        let stored = record(&runtime);
+        if after_the_end {
+            // It ran out cleanly: a member on its admission key.
+            assert_eq!(stored.pending_link_key, None);
+            assert_eq!(stored.device.link_key, DEFAULT_TC_LINK_KEY);
+            assert!(!runtime.table().has_pending_link_key_for(&CHILD_A));
+            prove(&mut runtime, &mut device, &key);
+            assert_eq!(record(&runtime), stored, "the old key proves nothing");
+        }
+        request_key(&mut runtime, &mut device);
+        let sent = record(&runtime).pending_link_key.unwrap();
+        assert!(sent.transported);
+        assert_eq!(sent.key == key, !after_the_end);
+        prove(&mut runtime, &mut device, &sent.key);
+        assert_exchange_completed(&mut runtime, &mut device, sent.key);
+    }
+}
+
+/// Where the exchange is required, it ends as any other that is not finished:
+/// the device is removed, and no step fails.
+#[test]
+fn a_device_that_ignores_the_resend_is_removed_when_the_exchange_is_required() {
+    let mut device = coordinator();
+    let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+    prove_before_the_resend(&mut runtime, &mut device);
+    run_seconds(&mut runtime, &mut device, 40);
+    assert!(runtime.table().device(&CHILD_A).is_none());
+    let state = runtime.live_state().unwrap();
+    assert!(
+        state
+            .device(&CHILD_A)
+            .is_none_or(|stored| stored.removal_pending && stored.pending_link_key.is_none())
+    );
+}

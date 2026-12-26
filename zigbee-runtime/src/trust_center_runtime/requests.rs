@@ -353,10 +353,12 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         device: &mut ZigbeeDevice<M>,
         indication: ApsmeVerifyKeyIndication,
     ) -> Result<(), TrustCenterRuntimeError> {
-        // The key a device has to prove is in its own record only.
+        // The key a device has to prove is in its own record only. While it is
+        // still to be sent (again), the record could not take the proof.
         let replacement = live_ref(&self.state, self.live)
             .and_then(|state| state.device(&indication.source_address))
             .and_then(|stored| stored.pending_link_key.as_ref())
+            .filter(|pending| pending.transported)
             .map(|pending| &pending.key);
         let action = match self
             .table
