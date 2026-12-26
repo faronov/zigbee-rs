@@ -738,9 +738,26 @@ impl<'a> EspRadioPhy<'a> {
         if before == self.config {
             return;
         }
+        self.finish_timed_reply();
         self.driver.set_config(self.config);
         self.apply_config_bounded();
         self.rearm_receive();
+    }
+
+    /// A Green Power reply that is counting down goes out on the channel tuned
+    /// at its instant: let it go out before a scan or a new configuration.
+    /// Bounded; the driver gives up a reply whose interrupt does not come.
+    fn finish_timed_reply(&mut self) {
+        #[cfg(feature = "timed-tx")]
+        {
+            let started = esp_hal::time::Instant::now();
+            let longest = u64::from(TIMED_TX_MAX_AHEAD_US) + TX_DONE_TIMEOUT_US;
+            while self.driver.triggered_tx_active()
+                && started.elapsed() < esp_hal::time::Duration::from_micros(longest)
+            {
+                spin_micros(ACK_POLL_SPIN_US);
+            }
+        }
     }
 
     /// Write the PIB to the registers, waiting (bounded) for a frame on air.
@@ -1458,6 +1475,7 @@ fn read_efuse_ieee() -> IeeeAddress {
 async fn energy_detect(phy: &mut EspRadioPhy<'_>, duration_us: u32) -> Result<u8, PhyError> {
     // 16 µs symbols; 8 symbols (128 µs) is the IEEE 802.15.4 ED minimum.
     let symbols = (duration_us / 16).max(8);
+    phy.finish_timed_reply();
     phy.driver
         .start_energy_detect(symbols)
         .map_err(|_| PhyError::ChannelBusy)?;

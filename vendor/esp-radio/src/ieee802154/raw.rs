@@ -180,6 +180,8 @@ struct Triggered {
     /// The triggered frame is on air: its TX_DONE is not reported to the
     /// thread, which may be waiting for a TX_DONE of its own.
     on_air: bool,
+    /// When it was started (`esp_hal` microseconds).
+    fired_us: u64,
 }
 
 #[cfg(feature = "ieee802154-triggered-tx")]
@@ -189,6 +191,7 @@ static TRIGGERED: NonReentrantMutex<Triggered> = NonReentrantMutex::new(Triggere
     delay_us: 0,
     outcome: None,
     on_air: false,
+    fired_us: 0,
 });
 
 /// Length-prefixed frame of the armed transmission; the TX DMA reads it.
@@ -333,6 +336,7 @@ fn triggered_fire() {
                 state.state = Ieee802154State::Transmit;
                 #[cfg(not(feature = "ieee802154-extcoex"))] { t.outcome = Some(TriggeredOutcome::Sent { fired_after_us }); } #[cfg(feature = "ieee802154-extcoex")] coex_break::triggered_on_air(fired_after_us);
                 t.on_air = true;
+                t.fired_us = now;
                 t.phase = TriggeredPhase::Idle;
             }
         });
@@ -347,6 +351,68 @@ fn triggered_fire() {
 fn triggered_tx_done() -> bool {
     TRIGGERED.with(|t| { #[cfg(feature = "ieee802154-extcoex")] coex_break::triggered_ended(t, true); core::mem::replace(&mut t.on_air, false) })
 }
+
+/// The triggered frame is counting down or on air.
+#[cfg(feature = "ieee802154-triggered-tx")]
+pub(crate) fn triggered_active() -> bool {
+    recover_triggered();
+    TRIGGERED.with(|t| t.on_air || matches!(t.phase, TriggeredPhase::Waiting { .. }))
+}
+
+/// Give up a countdown or a transmission whose interrupt did not come (local
+/// patch `ieee802154-triggered-watchdog`). Nothing else would: every other
+/// transmission is refused as busy meanwhile. Takes `STATE` itself.
+#[cfg(feature = "ieee802154-triggered-tx")]
+fn recover_triggered() {
+    use super::stall::{Stalled, stalled};
+    TRIGGERED.with(|t| {
+        let target_us = match t.phase {
+            TriggeredPhase::Waiting { target_us, .. } => Some(target_us),
+            _ => None,
+        };
+        let fired_us = t.on_air.then_some(t.fired_us);
+        let Some(stall) = stalled(target_us, fired_us, rx_timestamp_us()) else {
+            return;
+        };
+        if events() != 0 {
+            // The interrupt is only held back, by a flash erase.
+            return;
+        }
+        match stall {
+            Stalled::Countdown => {
+                set_cmd(Command::Timer0Stop);
+                disable_events(Event::Timer0Overflow as u16);
+                t.phase = TriggeredPhase::Idle;
+                t.outcome = Some(TriggeredOutcome::Busy {
+                    fired_after_us: t.delay_us,
+                });
+            }
+            Stalled::OnAir => {
+                #[cfg(feature = "ieee802154-extcoex")]
+                coex_break::triggered_ended(t, false);
+                #[cfg(not(feature = "ieee802154-extcoex"))]
+                if let Some(TriggeredOutcome::Sent { fired_after_us }) = t.outcome {
+                    t.outcome = Some(TriggeredOutcome::Busy { fired_after_us });
+                }
+                t.on_air = false;
+                STATE.with(|state| {
+                    if state.state == Ieee802154State::Transmit {
+                        set_cmd(Command::Stop);
+                        clear_events(Event::TxDone | Event::TxAbort | Event::TxSfdDone);
+                        abort_tx();
+                        next_operation_inner(state);
+                    }
+                });
+            }
+        }
+        #[cfg(feature = "ieee802154-tx-ack-watchdog")]
+        tx_ack_watchdog::count();
+    });
+}
+
+#[cfg(not(feature = "ieee802154-triggered-tx"))]
+#[inline(always)]
+fn recover_triggered() {}
 
 pub(crate) fn esp_ieee802154_enable<'d>(
     radio: &mut IEEE802154<'d>,
@@ -508,6 +574,7 @@ fn transmit_inner(
     preempt_rx: bool,
 ) -> Result<(), super::Error> {
     use super::suspend::Boundary;
+    recover_triggered();
     STATE.with(|state| {
         #[cfg(feature = "ieee802154-tx-ack-watchdog")] tx_ack_watchdog::recover(state); match state.state {
             Ieee802154State::Sleep => return Err(super::Error::Sleeping),
@@ -593,7 +660,10 @@ pub(crate) fn apply_pib() -> Result<(), super::Error> {
         match state.state {
             Ieee802154State::Sleep => return Ok(()),
             Ieee802154State::Transmit | Ieee802154State::TxAck => return Err(super::Error::Busy),
-            _ if events() != 0 || receive_in_progress() => return Err(super::Error::Busy),
+            // A triggered frame goes out with the configuration of its trigger.
+            _ if events() != 0 || receive_in_progress() || triggered_waiting() => {
+                return Err(super::Error::Busy);
+            }
             _ => {}
         }
         if state.state == Ieee802154State::Receive {
@@ -624,6 +694,7 @@ fn rx_queue_blocks_tx(state: &IeeeState) -> bool {
 }
 
 pub(crate) fn can_transmit() -> Result<(), super::Error> {
+    recover_triggered();
     STATE.with(|state| { #[cfg(feature = "ieee802154-tx-ack-watchdog")] tx_ack_watchdog::recover(state); match state.state {
         Ieee802154State::Sleep => Err(super::Error::Sleeping),
         Ieee802154State::Transmit | Ieee802154State::TxAck => Err(super::Error::Busy),
@@ -890,6 +961,7 @@ pub(crate) fn ensure_receive_enabled() {
     // pending or a frame is on the air. A pending RX_DONE means the hardware
     // is in its automatic-ACK turnaround; RxStart then aborts the ACK, and
     // an inbound frame would be cut off.
+    recover_triggered();
     STATE.with(|state| {
         #[cfg(feature = "ieee802154-tx-ack-watchdog")] tx_ack_watchdog::recover(state); if state.state == Ieee802154State::Receive && events() == 0 && !receive_in_progress() {
             set_cmd(Command::RxStart);
@@ -902,8 +974,7 @@ pub(crate) fn ensure_receive_enabled() {
 /// Leave `TxAck` as ESP-IDF 5.5.1 `isr_handle_rx_abort` does; otherwise the
 /// state stays `TxAck`, every transmission is refused as busy and the
 /// receiver is never restarted.
-fn tx_ack_aborted() {
-    let reason = rx_abort_reason();
+fn tx_ack_aborted(reason: u8) {
     if reason == RxAbortReason::TxAckTimeout as u8
         || reason == RxAbortReason::TxAckStop as u8
         || reason == RxAbortReason::TxAckCoexBreak as u8
@@ -952,10 +1023,9 @@ fn zb_mac_handler() {
         next_operation();
     }
 
-    // Before RxDone: an aborted ACK belongs to the previous frame.
-    if events & Event::RxAbort != 0 {
+    let rx_abort = (events & Event::RxAbort != 0).then(rx_abort_reason);
+    if rx_abort.is_some() {
         trace!("RxAbort");
-        tx_ack_aborted();
         abort_rx();
     }
 
@@ -1028,6 +1098,12 @@ fn zb_mac_handler() {
         next_operation();
     }
 
+    // After RxDone, as in ESP-IDF v5.5.1 (`isr_handle_tx_ack_phase_rx_abort`):
+    // the ACK may be the one RxDone has just begun to wait for.
+    if let Some(reason) = rx_abort {
+        tx_ack_aborted(reason);
+    }
+
     if events & Event::TxAbort != 0 {
         trace!("TxAbort"); #[cfg(feature = "ieee802154-extcoex")] let reason = IEEE802154::regs().tx_status().read().tx_abort_status().bits();
         abort_tx(); #[cfg(feature = "ieee802154-extcoex")] coex_break::tx_aborted(reason);
@@ -1074,7 +1150,9 @@ pub(crate) mod energy_detect {
             Ieee802154State::Transmit | Ieee802154State::TxAck => {
                 Err(crate::ieee802154::Error::Busy)
             }
-            _ if events() != 0 || receive_in_progress() => Err(crate::ieee802154::Error::Busy),
+            _ if events() != 0 || receive_in_progress() || triggered_waiting() => {
+                Err(crate::ieee802154::Error::Busy)
+            }
             _ => {
                 stop_current_operation();
                 ieee802154_pib_update();
@@ -1327,19 +1405,25 @@ mod tx_ack_watchdog {
             && !super::receive_in_progress()
             && now_us().wrapping_sub(SINCE_US.load(Ordering::Relaxed)) > LIMIT_US
         {
-            RECOVERED.fetch_add(1, Ordering::Relaxed);
+            count();
             super::next_operation_inner(state);
         }
     }
 
-    /// Stalled `TxAck` states left since boot.
+    /// A stall was left.
+    pub(super) fn count() {
+        RECOVERED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Stalls left since boot.
     pub(crate) fn recovered() -> u32 {
         RECOVERED.load(Ordering::Relaxed)
     }
 }
 
-/// `TxAck` stalls the watchdog left (local patch
-/// `ieee802154-tx-ack-watchdog`).
+/// Stalls of an automatic ACK or a triggered transmission that were left
+/// (local patches `ieee802154-tx-ack-watchdog`,
+/// `ieee802154-triggered-watchdog`).
 #[cfg(feature = "ieee802154-tx-ack-watchdog")]
 pub(crate) fn tx_ack_recoveries() -> u32 {
     tx_ack_watchdog::recovered()

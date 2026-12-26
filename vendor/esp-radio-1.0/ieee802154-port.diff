@@ -17,7 +17,7 @@
  use esp_sync::NonReentrantMutex;
  use ieee802154::mac::{self, FooterMode, FrameSerDesContext};
  
-@@ -214,7 +219,7 @@
+@@ -216,7 +221,7 @@
      /// Restore the PHY and receiver after retained sleep, including rejected sleep.
      pub fn resume(&mut self) {
          if self.phy_init_guard.is_none() {
@@ -26,7 +26,7 @@
              raw::resume();
          }
      }
-@@ -614,3 +619,15 @@
+@@ -625,3 +630,15 @@
          raw::coex_break::take_tx_denied()
      }
  }
@@ -71,7 +71,7 @@
  };
  
  use super::{
-@@ -352,13 +354,13 @@
+@@ -418,13 +420,13 @@
      radio: &mut IEEE802154<'d>,
  ) -> (PhyClockGuard<'d>, PhyInitGuard<'d>) {
      init_radio_clocks();
@@ -89,7 +89,7 @@
      STATE.with(|state| {
          state.state = Ieee802154State::Idle;
          state.rx_queue.keep_first(0);
-@@ -373,8 +375,10 @@
+@@ -439,8 +441,10 @@
      unsafe { bt_bb_v2_init_cmplx(PHY_ENABLE_VERSION_PRINT) };
  }
  
@@ -102,7 +102,7 @@
      unsafe {
          unsafe extern "C" {
              static mut coex_pti_tab_ptr: u32;
-@@ -420,17 +424,8 @@
+@@ -486,17 +490,8 @@
      // memset(s_rx_frame, 0, sizeof(s_rx_frame));
      // s_ieee802154_state = IEEE802154_STATE_IDLE;
  
@@ -122,7 +122,7 @@
  }
  
  #[cfg(not(feature = "ieee802154-extcoex"))] fn ieee802154_set_txrx_pti(txrx_scene: Ieee802154TxRxScene) {
-@@ -1145,7 +1140,8 @@
+@@ -1223,7 +1218,8 @@
  pub(crate) mod extcoex {
      use core::sync::atomic::{AtomicU32, Ordering};
  

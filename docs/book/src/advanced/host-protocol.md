@@ -2042,7 +2042,7 @@ other kinds above stay reserved until a cheap source exists.
 | `0x0205` | `mac_tx_deferred` | Starts that waited for a reception or automatic ACK to end (not failures) | ESP32 |
 | `0x0206` | `mac_data_requests` | Child Data Requests acknowledged by the radio | ESP32 |
 | `0x0207` | `frame_pending_acks` | Of those, ACKs with Frame Pending set | ESP32, nRF52840 (every Imm-Ack with Frame Pending) |
-| `0x0208` | `mac_ack_stall_recoveries` | Stalled automatic ACKs the radio driver recovered | ESP32 |
+| `0x0208` | `mac_ack_stall_recoveries` | Stalls the radio driver left by itself: an automatic ACK or a timed Green Power reply that never ended | ESP32 |
 | `0x0209` | `mac_rx_dropped` | Received frames dropped because the radio driver's receive queue was full | ESP32 |
 | `0x0220` | `coex_denied` | Transmissions the PTA arbiter refused (no grant); failed as a busy channel (11.5) | ESP32-H2 with PTA |
 | `0x0221` | `coex_ack_rx_denied` | ACK receptions the arbiter broke off | ESP32-H2 with PTA |
