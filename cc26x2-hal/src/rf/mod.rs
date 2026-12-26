@@ -419,6 +419,9 @@ pub struct Radio {
     stats: RadioStats,
     tx_pending: bool,
     keep_crc_errors: bool,
+    /// The last [`Radio::set_tx_power`] failed: `power` may not be what the
+    /// RF core transmits with.
+    tx_power_unknown: bool,
     rf_switch: RfSwitch,
     /// The board's +20 dBm PA settings. Only P7 parts have a choice; on the
     /// CC13x2/CC26x2 (rev E) the chip default is a constant
@@ -484,6 +487,7 @@ impl RadioToken {
             stats: RadioStats::default(),
             tx_pending: false,
             keep_crc_errors: false,
+            tx_power_unknown: false,
             rf_switch,
             #[cfg(not(feature = "family-x2"))]
             high_pa,
@@ -794,14 +798,36 @@ impl Radio {
     /// driver never switches between the two (one setting per image).
     pub fn set_tx_power(&mut self, dbm: i8) -> Result<TxPower, RadioError> {
         let new = settings::select(dbm, self.high_pa_tables());
-        if new == self.power {
+        if new == self.power && !self.tx_power_unknown {
             return Ok(new);
         }
+        let old = self.power;
+        #[cfg(not(feature = "family-x2"))]
+        let old_setup_high = self.setup_high;
         self.power = new;
-        if settings::PA_10DBM_SETTING && new.pa.is_high() && new.pa != self.setup_high() {
+        let result = self.program_tx_power(new);
+        // A failed change leaves the old value in force for a later setup,
+        // and the next request, whatever its value, programs the RF core.
+        self.tx_power_unknown = result.is_err();
+        if result.is_err() {
+            self.power = old;
+            #[cfg(not(feature = "family-x2"))]
+            {
+                self.setup_high = old_setup_high;
+            }
+        }
+        result.map(|()| new)
+    }
+
+    /// Program `new` (already in `self.power`) and the RF switch.
+    fn program_tx_power(&mut self, new: TxPower) -> Result<(), RadioError> {
+        if settings::PA_10DBM_SETTING
+            && new.pa.is_high()
+            && (new.pa != self.setup_high() || self.tx_power_unknown)
+        {
             self.resetup()?;
             self.rf_switch.apply(new.pa);
-            return Ok(new);
+            return Ok(());
         }
         self.prepare_setup();
         let m = self.m();
@@ -819,7 +845,7 @@ impl Radio {
             submit(word)?;
         }
         self.rf_switch.apply(new.pa);
-        Ok(new)
+        Ok(())
     }
 
     /// Run `CMD_RADIO_SETUP` again for the current TX power (analog
