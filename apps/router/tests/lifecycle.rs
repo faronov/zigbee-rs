@@ -1662,6 +1662,41 @@ fn binding_ack_transport_failure_retains_ack_and_prepared_response() {
     assert!(!app.node().device().binding_persistence_pending());
 }
 
+/// A receiver that does not start once is started again by the next step; it
+/// used to reset the router. One that never starts still ends in an error.
+#[test]
+fn single_receive_failures_do_not_end_a_step() {
+    let mut p = profile();
+    let mut device = parent_device(&mut p);
+    let mut security = security_store(false);
+    let mut app = ParentRouterApp::new(
+        ZigbeeNode::new(&mut device, &mut security, &mut p),
+        PersistentChildren::new(CountingChildStore::default()),
+        &POLICY,
+        RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+    // The mock reports an error for a window that should deliver a frame
+    // (delay 0) and has none.
+    for _ in 0..3 {
+        for delay in [0, 0, 0, 0, 0, 0, 0, u32::MAX] {
+            let mac = app.node_mut().device_mut().mac_mut();
+            mac.set_rx_delay_us(delay);
+            block_on(app.step()).unwrap();
+        }
+    }
+    app.node_mut().device_mut().mac_mut().set_rx_delay_us(0);
+    for _ in 0..7 {
+        block_on(app.step()).unwrap();
+    }
+    assert!(matches!(
+        block_on(app.step()),
+        Err(RouterAppError::Mac(zigbee_mac::MacError::Other))
+    ));
+}
+
 /// A Bind_req the binding store cannot take (the Green Power endpoint, a
 /// destination that is no device) is refused. Accepted, it failed to persist
 /// and reset the router, again for every repetition.
