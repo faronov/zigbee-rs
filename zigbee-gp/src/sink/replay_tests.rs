@@ -1114,3 +1114,38 @@ fn a_report_right_after_the_pairing_counts() {
         );
     }
 }
+
+/// A battery-less switch module in the field lists 17 commands; the length
+/// of the list is an octet (GP 1.1.2 A.4.2.1.1.7). What follows the list is
+/// read as before, and the switch is paired.
+#[test]
+fn a_gpd_that_lists_many_commands_is_paired() {
+    let commands: [u8; 17] = [
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x22, 0x60, 0x62, 0x63, 0x64, 0x65, 0x66,
+        0x67, 0x68,
+    ];
+    let mut payload = l3(KEY, 200);
+    payload[1] |= 0x04; // application information present
+    // GPD commands, clusters (one server cluster).
+    payload.extend_from_slice(&[0x0C, 17]).unwrap();
+    payload.extend_from_slice(&commands).unwrap();
+    payload.extend_from_slice(&[0x01, 0x06, 0x00]).unwrap();
+
+    let info = CommissioningPayload::decode(&payload)
+        .unwrap()
+        .app_info
+        .unwrap();
+    assert_eq!(info.gpd_commands.unwrap(), commands[..16]);
+    assert_eq!(info.clusters.unwrap().0, [0x0006]);
+
+    let mut s = sink();
+    assert_eq!(
+        commission_via(&mut s, PROXY, 1, false, &payload, 10),
+        SinkOutcome::Commissioned
+    );
+    let e = &s.entries()[0];
+    assert_eq!((e.key, e.frame_counter), (Some(KEY), 200));
+
+    // A list cut off by the end of the frame is malformed.
+    assert!(CommissioningPayload::decode(&payload[..payload.len() - 4]).is_err());
+}
