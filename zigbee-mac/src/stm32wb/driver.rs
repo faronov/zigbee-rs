@@ -20,6 +20,10 @@ pub const RX_QUEUE_DEPTH: usize = 4;
 pub const COMMAND_QUEUE_DEPTH: usize = 6;
 /// Children for which the NWK layer holds undelivered indirect frames.
 pub const MAX_PENDING_CHILDREN: usize = 16;
+/// Children remembered as reported by the coprocessor: a full child table
+/// (`nwkMaxChildren` of a router). With fewer places the polls of the others
+/// would push a silent child out while the NWK layer still keeps it.
+pub const MAX_REPORTED_CHILDREN: usize = 20;
 /// Indirect MSDUs handed to the coprocessor and not yet confirmed. A
 /// transport must be able to hold this many indirect MSDUs plus one direct
 /// MSDU at the same time.
@@ -54,6 +58,8 @@ pub struct Stm32wbMacStats {
     pub indirect_delivered: u32,
     pub indirect_expired: u32,
     pub indirect_failed: u32,
+    /// MLME-POLL.indications: polls of children the coprocessor reported.
+    pub polls_reported: u32,
     pub rx_dropped: u32,
     pub commands_dropped: u32,
     pub stray_confirms: u32,
@@ -97,6 +103,11 @@ pub struct Stm32wbMac<T: WbMacTransport> {
     rx: Deque<McpsDataIndication, RX_QUEUE_DEPTH>,
     commands: Deque<MacCommandEvent, COMMAND_QUEUE_DEPTH>,
     pending_children: Vec<ShortAddress, MAX_PENDING_CHILDREN>,
+    /// Children whose own polls the coprocessor has reported since the reset.
+    /// Only for them is a hand-off no sign of life: a coprocessor that did not
+    /// report polls would otherwise cost living children their place. The one
+    /// whose last poll is the oldest comes first.
+    reported_children: Vec<ShortAddress, MAX_REPORTED_CHILDREN>,
     /// Handles of indirect MSDUs owned by the coprocessor.
     in_flight: Vec<u8, MAX_INDIRECT_IN_FLIGHT>,
     associations: Vec<PendingAssociation, MAX_PENDING_ASSOCIATIONS>,
@@ -120,6 +131,7 @@ impl<T: WbMacTransport> Stm32wbMac<T> {
             rx: Deque::new(),
             commands: Deque::new(),
             pending_children: Vec::new(),
+            reported_children: Vec::new(),
             in_flight: Vec::new(),
             associations: Vec::new(),
             beacon: None,
@@ -224,6 +236,12 @@ impl<T: WbMacTransport> Stm32wbMac<T> {
                     // The NWK layer services this child now and re-arms the
                     // pending flag if frames remain.
                     self.pending_children.retain(|pending| *pending != child);
+                    self.stats.polls_reported = self.stats.polls_reported.wrapping_add(1);
+                    self.reported_children.retain(|known| *known != child);
+                    if self.reported_children.is_full() {
+                        self.reported_children.remove(0);
+                    }
+                    let _ = self.reported_children.push(child);
                 }
                 let indication = MlmeDataRequestIndication {
                     source_address: requester,
@@ -386,6 +404,11 @@ impl<T: WbMacTransport> Stm32wbMac<T> {
         }
         let child = self.pending_children.remove(0);
         let pan_id = self.pib.pan_id();
+        if self.reported_children.contains(&child) {
+            return Some(MacCommandEvent::IndirectHandoff(MacAddress::Short(
+                pan_id, child,
+            )));
+        }
         Some(MacCommandEvent::DataRequest(MlmeDataRequestIndication {
             source_address: MacAddress::Short(pan_id, child),
             destination_address: MacAddress::Short(pan_id, self.pib.short_address()),
@@ -730,6 +753,7 @@ impl<T: WbMacTransport> crate::MacDriver for Stm32wbMac<T> {
         self.rx.clear();
         self.commands.clear();
         self.pending_children.clear();
+        self.reported_children.clear();
         // The coprocessor drops its transactions; their confirms may still
         // arrive and are counted as stray.
         self.in_flight.clear();

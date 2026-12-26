@@ -347,6 +347,11 @@ HAL's `FlashWindow` bound.
 | PAN-coordinator start | not offered | — |
 | CCA threshold | not exposed (only `phyCCAMode`); CSMA backoff PIBs left at the ST defaults | — |
 
+A child whose polls CPU2 reports (MLME-POLL.indication) is kept alive by them,
+not by the frames sent to it: before, every frame for a child that had left
+kept it in the table. For a child without such a report since the start,
+nothing changes. The router logs the number of reports (`[WB] polls`).
+
 The module documentation of `zigbee-mac::stm32wb` lists the semantic
 deviations. Three of them matter most:
 

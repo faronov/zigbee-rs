@@ -13,7 +13,7 @@ use std::vec::Vec as StdVec;
 use zigbee_types::{ChannelMask, MacAddress, PanId, ShortAddress};
 
 use super::sap::{BeaconNotify, DataIndication, Event, Request, WbMacTransport, pib_id, status};
-use super::{MAX_INDIRECT_IN_FLIGHT, MAX_PENDING_CHILDREN, Stm32wbMac};
+use super::{MAX_INDIRECT_IN_FLIGHT, MAX_PENDING_CHILDREN, MAX_REPORTED_CHILDREN, Stm32wbMac};
 use crate::pib::{PibAttribute, PibPayload, PibValue};
 use crate::primitives::*;
 use crate::{MacDriver, MacError, ParentMacDriver, PlatformServices};
@@ -612,6 +612,56 @@ fn pending_child_produces_a_virtual_data_request_and_hand_off() {
     });
     let _ = block_on(mac.mac_command_event_timeout(0));
     assert_eq!(mac.stats().indirect_delivered, 1);
+}
+
+/// After the coprocessor has reported a poll of the child, a hand-off is no
+/// longer passed off as one. A child it never reported keeps the old way.
+#[test]
+fn a_handoff_is_a_poll_only_until_the_coprocessor_reports_one() {
+    let mut mac = started_mac();
+    let [reported, silent] =
+        [0x2222, 0x3333].map(|child| MacAddress::Short(PAN, ShortAddress(child)));
+    mac.set_indirect_data_pending(reported, true).unwrap();
+    assert_eq!(take_data_request(&mut mac), Some(reported));
+
+    mac.transport_mut().events.push_back(Event::PollIndication {
+        requester: reported,
+    });
+    assert_eq!(take_data_request(&mut mac), Some(reported));
+    assert_eq!(mac.stats().polls_reported, 1);
+
+    mac.set_indirect_data_pending(reported, true).unwrap();
+    assert_eq!(
+        block_on(mac.mac_command_event_timeout(0)),
+        Ok(MacCommandEvent::IndirectHandoff(reported))
+    );
+    mac.set_indirect_data_pending(silent, true).unwrap();
+    assert_eq!(take_data_request(&mut mac), Some(silent));
+}
+
+/// Children come and go for longer than there are places: the newest is still
+/// known, and one that goes on polling never loses its place.
+#[test]
+fn departed_children_do_not_use_up_the_places_of_reported_ones() {
+    let mut mac = started_mac();
+    let child = |index| MacAddress::Short(PAN, ShortAddress(0x2000 + index as u16));
+    let living = child(0);
+    let newest = child(3 * MAX_REPORTED_CHILDREN);
+    for index in 1..=3 * MAX_REPORTED_CHILDREN {
+        for requester in [living, child(index)] {
+            mac.transport_mut()
+                .events
+                .push_back(Event::PollIndication { requester });
+            assert_eq!(take_data_request(&mut mac), Some(requester));
+        }
+    }
+    for known in [living, newest] {
+        mac.set_indirect_data_pending(known, true).unwrap();
+        assert_eq!(
+            block_on(mac.mac_command_event_timeout(0)),
+            Ok(MacCommandEvent::IndirectHandoff(known))
+        );
+    }
 }
 
 #[test]
