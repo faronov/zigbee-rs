@@ -33,10 +33,11 @@
 //! `Event::AckRxDone` with a `trace!()` and never queues the frame, so
 //! `auto_ack_rx = true` would hide the acknowledgement (and its frame-pending
 //! bit) completely and add an `RxAckTimeout` stall to every unacknowledged
-//! transmission. With `auto_ack_rx = false` the incoming ACK is instead
-//! delivered like any other frame through the normal `RxDone` path — verified
-//! on an ESP32-C6 devkit — so [`RadioPhy::try_transmit_acknowledged`] can
-//! confirm deliveries itself.
+//! transmission. With `auto_ack_rx = false` the incoming ACK instead arrives
+//! like any other frame through the normal `RxDone` path — verified on an
+//! ESP32-C6 devkit. The patched driver keeps the one a transmission waits for
+//! apart from the receive queue (`Ieee802154::take_ack`), so
+//! [`RadioPhy::try_transmit_acknowledged`] can confirm deliveries itself.
 //!
 //! # Why [`AckWaitTx`], not [`crate::FullTx`]
 //!
@@ -52,11 +53,10 @@
 //! # Delivery status policy
 //!
 //! A frame that requested an acknowledgement is only reported as delivered
-//! when its matching ACK (same sequence number) has been seen. Every other
-//! outcome — no ACK in the window, or an ACK that could not be looked for
-//! because the parking queue is full — returns `Ok(None)`, which the software
-//! MAC retries per `macMaxFrameRetries` and finally reports as
-//! `MacError::NoAck`. Reporting an unverified unicast as delivered would hide
+//! when its matching ACK (same sequence number) was received after the
+//! transmission began; a full receive queue does not hide it. No ACK in the
+//! window returns `Ok(None)`, which the software MAC retries per
+//! `macMaxFrameRetries` and finally reports as `MacError::NoAck`. Reporting an unverified unicast as delivered would hide
 //! parent loss and suppress NWK route repair, which is far worse than a rare
 //! spurious NoAck that NWK/APS recover from. Receivers discard MAC
 //! retransmissions by DSN, so a retry of a frame that was in fact received is
@@ -86,7 +86,7 @@ use crate::ack_pending::{AckPendingError, AckPendingTable, PollAckLog, data_requ
 use crate::esp_entropy::Entropy;
 use crate::esp_phy_track::{Decision, PhyTrackStats, Tracker};
 use crate::pib::{MacPib, PibAttribute, PibValue};
-use crate::rx_drain::{RxTake, take_next};
+use crate::rx_drain::{RxTake, late_beacon, take_next};
 use crate::{
     AckResult, AckWaitTx, EndDevice, MAX_PHY_FRAME_LEN, MacError, PhyAddressFilter,
     PhyCapabilities, PhyError, PhyRxFrame, PlatformServices, RadioPhy, SoftMacCore,
@@ -209,12 +209,18 @@ fn ack_pending_hook(frame: &[u8]) -> bool {
 /// poll from a retransmission acknowledged the other way), so the poll is
 /// dropped like one the radio queue dropped: the child polls again, and an
 /// unmarked poll is never served as if its ACK had said FP = 1.
+///
+/// `unknown`: the ACK did not carry the hook's decision (it had left before
+/// the interrupt ran, or was cut off); the poll is dropped the same way.
 #[cfg(feature = "esp-parent")]
-fn mark_poll_ack(frame: &mut PhyRxFrame) -> bool {
+fn mark_poll_ack(frame: &mut PhyRxFrame, unknown: bool) -> bool {
     let data = frame.as_slice();
     let Some(source) = data_request_source(data) else {
         return true;
     };
+    if unknown {
+        return false;
+    }
     let sequence = data[2];
     match POLL_ACKS.with(|log| log.take(&source, sequence)) {
         Some(frame_pending) => {
@@ -262,6 +268,8 @@ pub struct EspParentStats {
     /// interrupt work to finish (esp-radio `Busy`) before it was started.
     /// Not failures: no CSMA-CA backoff or retry is spent on them.
     pub tx_deferred: u32,
+    /// Received frames dropped because the driver's receive queue was full.
+    pub rx_dropped: u32,
 }
 
 /// Snapshot of the parent PHY counters (Frame Pending and TX health).
@@ -275,21 +283,14 @@ pub fn parent_stats() -> EspParentStats {
         tx_no_ack: PARENT_TX_NO_ACK.load(Ordering::Relaxed),
         tx_errors: PARENT_TX_ERRORS.load(Ordering::Relaxed),
         tx_deferred: PARENT_TX_DEFERRED.load(Ordering::Relaxed),
+        rx_dropped: esp_radio::ieee802154::rx_dropped(),
     }
 }
 
 /// Minimum esp-radio receive queue depth enforced by [`apply_radio_policy`].
-const RADIO_RX_QUEUE_DEPTH: usize = 20;
-
-/// How many frames may be held while looking for an ACK.
-///
-/// Parking only moves a frame from the esp-radio queue into this one; it does
-/// not make it any staler. The depth covers a completely full radio queue, so
-/// the ACK can be found behind a backlog. Only if the stack has fallen
-/// further behind than that does the PHY stop inspecting the radio queue
-/// (instead of dropping anything) and report the transmission as
-/// unacknowledged.
-const PARKED_RX_DEPTH: usize = RADIO_RX_QUEUE_DEPTH;
+/// The driver allocates it once; it is the only place where frames wait,
+/// also those received while a transmission waits for its ACK.
+const RADIO_RX_QUEUE_DEPTH: usize = 32;
 
 /// Safety bound for the TX-done interrupt (~500 µs typical).
 const TX_DONE_TIMEOUT_US: u64 = 10_000;
@@ -299,7 +300,7 @@ const TX_DONE_TIMEOUT_US: u64 = 10_000;
 /// quickly.
 const ACK_WINDOW_US: u64 = 1_000;
 
-/// Busy-wait between radio-queue polls inside the ACK window.
+/// Busy-wait between looks at the driver inside the ACK window.
 const ACK_POLL_SPIN_US: u64 = 50;
 
 /// Longest time esp-radio may keep refusing a transmission or a
@@ -417,56 +418,6 @@ async fn rx_signal_or(at: Instant) {
     embassy_futures::select::select(signalled, Timer::at(at)).await;
 }
 
-/// FIFO of frames pulled out of the radio queue while sniffing for an ACK.
-///
-/// Frames are written straight into the tail slot, so parking never copies a
-/// frame through the stack.
-struct ParkedRx {
-    frames: [PhyRxFrame; PARKED_RX_DEPTH],
-    head: u8,
-    len: u8,
-}
-
-impl ParkedRx {
-    const fn new() -> Self {
-        Self {
-            frames: [PhyRxFrame::EMPTY; PARKED_RX_DEPTH],
-            head: 0,
-            len: 0,
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn is_full(&self) -> bool {
-        usize::from(self.len) == PARKED_RX_DEPTH
-    }
-
-    /// The next free slot; [`Self::commit`] appends it.
-    fn tail(&mut self) -> &mut PhyRxFrame {
-        let index = (usize::from(self.head) + usize::from(self.len)) % PARKED_RX_DEPTH;
-        &mut self.frames[index]
-    }
-
-    fn commit(&mut self) {
-        self.len += 1;
-    }
-
-    /// Move the oldest parked frame into `frame`.
-    fn pop_into(&mut self, frame: &mut PhyRxFrame) -> bool {
-        if self.is_empty() {
-            return false;
-        }
-        let head = usize::from(self.head);
-        *frame = self.frames[head];
-        self.head = ((head + 1) % PARKED_RX_DEPTH) as u8;
-        self.len -= 1;
-        true
-    }
-}
-
 /// ESP32-C6/H2 IEEE 802.15.4 radio exposed through the portable PHY contract.
 pub struct EspRadioPhy<'a> {
     driver: Ieee802154<'a>,
@@ -477,10 +428,10 @@ pub struct EspRadioPhy<'a> {
     /// `macRxOnWhenIdle`: a receiver that must stay on vetoes sleep.
     rx_on_when_idle: bool,
     aes_engine: Option<EspAesEngine<'a>>,
-    /// Frames received inside an ACK window that were not the ACK. They are
-    /// ordinary frames for the stack and are delivered first by
-    /// [`RadioPhy::receive`].
-    parked: ParkedRx,
+    /// How many frames at the head of the driver's queue were received by the
+    /// end of the last ACK window: a sleepy end device keeps those when it
+    /// drops what it heard while idle, and does not sleep on them.
+    window_rx: usize,
     /// Data-poll Frame Pending window; see
     /// [`Self::with_poll_response_wait_us`].
     poll_response_wait_us: u32,
@@ -630,7 +581,7 @@ impl<'a> EspRadioPhy<'a> {
             rx_armed: false,
             rx_on_when_idle: false,
             aes_engine: None,
-            parked: ParkedRx::new(),
+            window_rx: 0,
             poll_response_wait_us: <Self as RadioPhy>::POLL_RESPONSE_WAIT_US,
             #[cfg(feature = "timed-tx")]
             gp_reply_src: 0,
@@ -811,36 +762,51 @@ impl<'a> EspRadioPhy<'a> {
     ///
     /// The ESP32 802.15.4 hardware interprets PHR as total OTA length
     /// INCLUDING FCS, so two padding bytes are added for the FCS the
-    /// hardware appends.
+    /// hardware appends. With `ack` the driver looks for the frame's Imm-Ack
+    /// ([`Self::transmit_acknowledged`]).
     #[inline(never)]
-    fn transmit(&mut self, frame: &[u8], discard_received: bool) -> Result<(), PhyError> {
+    fn transmit(&mut self, frame: &[u8], ack: bool) -> Result<(), PhyError> {
         #[cfg(feature = "esp-parent")]
         {
             PARENT_RAW_TX.fetch_add(1, Ordering::Relaxed);
-            let result = self.transmit_raw_frame(frame, discard_received);
+            let result = self.transmit_raw_frame(frame, ack);
             if result.is_err() {
                 PARENT_TX_ERRORS.fetch_add(1, Ordering::Relaxed);
             }
             result
         }
         #[cfg(not(feature = "esp-parent"))]
-        self.transmit_raw_frame(frame, discard_received)
+        self.transmit_raw_frame(frame, ack)
     }
 
     /// [`Self::transmit`] without the parent counters.
     #[inline(always)]
-    fn transmit_raw_frame(&mut self, frame: &[u8], discard_received: bool) -> Result<(), PhyError> {
+    fn transmit_raw_frame(&mut self, frame: &[u8], ack: bool) -> Result<(), PhyError> {
         if frame.len() > MAX_PHY_FRAME_LEN {
             return Err(PhyError::FrameTooLong);
         }
         let mut padded = [0u8; MAX_PHY_FRAME_LEN + 2];
         padded[..frame.len()].copy_from_slice(frame);
 
+        // Idle-RX discard. esp-radio keeps its receiver on between
+        // operations (`rx_when_idle`), so a sleepy end device hears every
+        // broadcast between two polls while its stack is not receiving, and
+        // the queue fills: no room is left for the answer to the poll. A
+        // receiver that was really off while idle would never have heard
+        // those frames, so esp-radio drops them inside the critical section
+        // it already takes for the transmission. Frames of an earlier ACK
+        // window and frames received after this point are kept; always-on
+        // devices (`macRxOnWhenIdle`) keep every frame.
+        let keep_received = if ack && !self.rx_on_when_idle {
+            self.window_rx
+        } else {
+            usize::MAX
+        };
         arm_tx(&mut self.driver);
         let started = esp_hal::time::Instant::now();
-        while let Err(error) = self
-            .driver
-            .transmit_raw_discarding(&padded[..frame.len() + 2], discard_received)
+        while let Err(error) =
+            self.driver
+                .transmit_raw_keeping(&padded[..frame.len() + 2], keep_received, ack)
         {
             if !(error == esp_radio::ieee802154::Error::Busy && self.defer_busy(started)) {
                 return Err(map_radio_error(error));
@@ -973,58 +939,38 @@ impl<'a> EspRadioPhy<'a> {
 
     /// One raw transmission, then the software ACK window (synchronous).
     ///
-    /// Frames that arrive in the window and are *not* the ACK are parked
-    /// instead of being thrown away. If there is no room left to park, the
-    /// ACK is not looked for: frames then stay in the esp-radio queue where
-    /// they are safe, and the transmission is reported unacknowledged.
+    /// The driver keeps the matching ACK apart from the receive queue, so
+    /// neither a backlog nor a full queue hides it, and an ACK received
+    /// before this transmission does not confirm it. Other frames that arrive
+    /// in the window stay queued for [`RadioPhy::receive`].
     #[inline(never)]
     fn transmit_acknowledged(&mut self, frame: &[u8]) -> Result<Option<AckResult>, PhyError> {
         // A frame without a sequence number cannot request an ACK.
-        let Some(&sequence) = frame.get(2) else {
+        if frame.len() < 3 {
             return Err(PhyError::Unsupported);
-        };
+        }
         #[cfg(feature = "esp-parent")]
         PARENT_ACKED_TX.fetch_add(1, Ordering::Relaxed);
-        // Idle-RX discard. esp-radio keeps its receiver on between
-        // operations (`rx_when_idle`), so a sleepy end device hears every
-        // broadcast between two polls while its stack is not receiving, and
-        // the 20-frame queue fills. The ACK window would then park that
-        // backlog instead of finding the ACK (or the full queue drops the
-        // ACK), and every poll would be reported unacknowledged (hardware
-        // session `2026-11-01T111317Z-esp32c6-sed-ls-v3-join`). A receiver
-        // that was really off while idle would never have heard those
-        // frames, so esp-radio drops them inside the critical section it
-        // already takes for the transmission. Parked frames and frames
-        // received after this point are kept; always-on devices
-        // (`macRxOnWhenIdle`) keep every frame.
-        self.transmit(frame, !self.rx_on_when_idle)?;
+        self.transmit(frame, true)?;
 
         let deadline =
             esp_hal::time::Instant::now() + esp_hal::time::Duration::from_micros(ACK_WINDOW_US);
-        while !self.parked.is_full() && esp_hal::time::Instant::now() < deadline {
-            let slot = self.parked.tail();
-            match take_from_radio(&mut self.driver, slot, self.rssi_compensation_db) {
-                RxTake::Frame => {}
-                // More may be queued behind it: look again at once.
-                RxTake::Discarded => continue,
-                RxTake::Empty => {
-                    spin_micros(ACK_POLL_SPIN_US);
-                    continue;
-                }
+        let ack = loop {
+            // Read before the ACK: one that came in time counts, however
+            // late this task runs.
+            let over = esp_hal::time::Instant::now() >= deadline;
+            let ack = self.driver.take_ack();
+            if ack.is_some() || over {
+                break ack;
             }
-            match crate::frames::ack_info(slot.as_slice()) {
-                Some((ack_sequence, frame_pending)) if ack_sequence == sequence => {
-                    return Ok(Some(AckResult { frame_pending }));
-                }
-                // Someone else's ACK: nothing to deliver.
-                Some(_) => {}
-                None => self.parked.commit(),
-            }
-        }
-
+            spin_micros(ACK_POLL_SPIN_US);
+        };
+        self.window_rx = self.driver.received_queued();
         #[cfg(feature = "esp-parent")]
-        PARENT_TX_NO_ACK.fetch_add(1, Ordering::Relaxed);
-        Ok(None)
+        if ack.is_none() {
+            PARENT_TX_NO_ACK.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(ack.map(|frame_pending| AckResult { frame_pending }))
     }
 
     /// Ensure the receiver is armed.
@@ -1069,6 +1015,7 @@ fn take_from_radio(
     driver: &mut Ieee802154<'_>,
     frame: &mut PhyRxFrame,
     rssi_compensation_db: i8,
+    channel: u8,
 ) -> RxTake {
     let Some(raw) = driver.raw_received() else {
         return RxTake::Empty;
@@ -1077,7 +1024,7 @@ fn take_from_radio(
     // The radio overwrites the FCS with RSSI (at len-1) and LQI (at len),
     // and only queues frames whose FCS checked out.
     let phr = usize::from(raw.data[0] & 0x7F);
-    if phr < 3 || phr >= raw.data.len() {
+    if phr < 3 || phr >= raw.data.len() || late_beacon(&raw.data[1..], raw.channel, channel) {
         return RxTake::Discarded;
     }
     // The raw RSSI byte needs the chip's compensation (10 dB on most
@@ -1097,7 +1044,7 @@ fn take_from_radio(
         frame.rx_end_us = rx_end_us(raw.timestamp_us);
     }
     #[cfg(feature = "esp-parent")]
-    if !mark_poll_ack(frame) {
+    if !mark_poll_ack(frame, raw.ack_pending_unknown) {
         return RxTake::Discarded;
     }
     RxTake::Frame
@@ -1232,9 +1179,6 @@ impl RadioPhy for EspRadioPhy<'_> {
     }
 
     async fn receive(&mut self, timeout_us: u32, frame: &mut PhyRxFrame) -> Result<bool, PhyError> {
-        if self.parked.pop_into(frame) {
-            return Ok(true);
-        }
         self.start_receive();
         let deadline = Instant::now() + embassy_time::Duration::from_micros(timeout_us.into());
         loop {
@@ -1244,8 +1188,13 @@ impl RadioPhy for EspRadioPhy<'_> {
             // Past discarded records: the frames behind one are taken now,
             // not after the next wake-up.
             let compensation = self.rssi_compensation_db;
+            let channel = self.config.channel;
             let driver = &mut self.driver;
-            if take_next(|| take_from_radio(driver, frame, compensation)) {
+            let window_rx = &mut self.window_rx;
+            if take_next(|| {
+                *window_rx = window_rx.saturating_sub(1);
+                take_from_radio(driver, frame, compensation, channel)
+            }) {
                 return Ok(true);
             }
             let now = Instant::now();
@@ -1344,16 +1293,17 @@ impl RadioPhy for EspRadioPhy<'_> {
     /// Quiesce the radio for retained light sleep.
     ///
     /// Only an idle sleepy end device may stop its receiver: `macRxOnWhenIdle`,
-    /// promiscuous mode (scan), parked frames, a racing receive, an active
-    /// TX/ACK or a pending radio interrupt veto sleep. Frames queued while
-    /// the device was idle are discarded first (see `transmit_acknowledged`).
+    /// promiscuous mode (scan), frames of the last ACK window, a racing
+    /// receive, an active TX/ACK or a pending radio interrupt veto sleep.
+    /// Frames queued while the device was idle are discarded first (see
+    /// `transmit_raw_frame`).
     fn sleep(&mut self) -> Result<(), PhyError> {
         let result = if self.rx_on_when_idle || self.config.promiscuous {
             Err(SuspendError::Busy)
-        } else if !self.parked.is_empty() {
+        } else if self.window_rx != 0 {
             Err(SuspendError::PendingReceive)
         } else {
-            // Idle-RX discard (see `transmit_acknowledged`): frames queued
+            // Idle-RX discard (see `transmit_raw_frame`): frames queued
             // while idle would otherwise veto sleep indefinitely.
             self.driver.try_suspend_discarding_received()
         };

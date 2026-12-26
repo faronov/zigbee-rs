@@ -15,8 +15,8 @@ pub(crate) enum RxTake {
 }
 
 /// Records taken past discarded ones in one call: more than any ESP
-/// radio queue holds (esp-radio: 20).
-pub(crate) const MAX_DISCARDED: usize = 32;
+/// radio queue holds (esp-radio: 32).
+pub(crate) const MAX_DISCARDED: usize = 40;
 
 /// Take records with `take` until one is a frame (`true`) or the queue is
 /// empty (`false`), skipping discarded records (at most [`MAX_DISCARDED`]
@@ -30,6 +30,15 @@ pub(crate) fn take_next(mut take: impl FnMut() -> RxTake) -> bool {
         }
     }
     false
+}
+
+/// Whether `frame` is a beacon heard on another channel than the one the
+/// radio is tuned to: it completed after a scan left that channel (or was
+/// queued before the scan). The MAC attributes a beacon to the channel it is
+/// scanning, so this one is dropped instead of advertising its network on the
+/// wrong channel. Other frames are for this device wherever they were heard.
+pub(crate) fn late_beacon(frame: &[u8], heard_on: u8, tuned_to: u8) -> bool {
+    heard_on != tuned_to && frame.first().is_some_and(|fcf| fcf & 0x07 == 0)
 }
 
 #[cfg(test)]
@@ -64,6 +73,15 @@ mod tests {
         let records = [RxTake::Discarded, RxTake::Empty];
         assert!(!take_next(queue(&records, &taken)));
         assert_eq!(taken.get(), 2);
+    }
+
+    #[test]
+    fn a_beacon_of_the_channel_the_scan_left_is_not_the_next_channels() {
+        // Beacon (FCF 0x8000) and data frame (0x8861).
+        let (beacon, data) = ([0x00, 0x80, 9], [0x61, 0x88, 9]);
+        assert!(late_beacon(&beacon, 11, 12));
+        assert!(!late_beacon(&beacon, 12, 12));
+        assert!(!late_beacon(&data, 11, 12), "ours from before the scan");
     }
 
     #[test]

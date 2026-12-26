@@ -157,7 +157,7 @@ const STEERING_CHANNELS: zigbee_types::ChannelMask = match option_env!("ZIGBEE_L
 
 /// Bring up the radio and the shared software MAC.
 ///
-/// Separate from [`build_device`] so the PHY (and its parked-RX ring) is not
+/// Separate from [`build_device`] so the PHY (and its radio driver) is not
 /// a live temporary while the device is assembled.
 #[inline(never)]
 fn build_mac(

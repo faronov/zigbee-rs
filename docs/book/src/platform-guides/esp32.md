@@ -153,8 +153,10 @@ poll it marks it `acked_without_frame_pending` if its ACK carried FP = 0,
 and the NWK then holds back a frame queued after that ACK for the next
 poll. A poll whose decision the log no longer holds, or cannot tell from a
 retransmission of it acknowledged the other way, is dropped like a poll the
-receive queue dropped (the child polls again), so every delivered poll's
-decision is exact (`PollAckReport::Exact`, reported to a ZRHP host in
+receive queue dropped (the child polls again); so is a poll whose ACK had
+already begun when the interrupt ran (a flash erase masks it), because that
+ACK did not carry the hook's decision. Every delivered poll's decision is
+therefore exact (`PollAckReport::Exact`, reported to a ZRHP host in
 `EVT_CHILD_POLL`). The decision travels with the poll: the earlier per-child record
 (16 entries, never evicted) stopped working once more sleepy children had
 polled without data than it held.
@@ -171,13 +173,22 @@ its polls stopped being able to send any Beacon or Association Request.
 
 A sleepy end device drops the frames its radio queued while it was idle.
 esp-radio keeps the receiver on between operations, so between two polls the
-SED's 20-frame queue filled with broadcasts it was not receiving. The ACK
-window of the next poll then met that backlog instead of the ACK, and every
-poll was reported unacknowledged. `EspRadioPhy` therefore clears the queue,
+SED's receive queue filled with broadcasts it was not receiving, and no room
+was left for the answer to the next poll. `EspRadioPhy` therefore clears the
+queue,
 inside the critical section that esp-radio already takes, before each
 acknowledged transmission and before suspend, but only while
 `macRxOnWhenIdle` is false. Routers and always-on end devices keep every
 frame.
+
+The driver allocates its receive queue (32 frames) once and never exceeds it;
+what a full queue drops is counted (`EspParentStats::rx_dropped`, NCP counter
+`mac_rx_dropped`). The Imm-Ack a transmission waits for has a place of its
+own in the driver, so neither a backlog nor a full queue hides it, and an ACK
+received before the transmission does not confirm it. A beacon that completes
+after a scan has moved on to the next channel is dropped, not attributed to
+that channel.
+
 All images
 convert RSSI to the IEEE 0–255 LQI scale (`zigbee_mac::lqi`) for neighbour
 and link-cost decisions. The radio's raw LQI byte (about 7–11) maps every

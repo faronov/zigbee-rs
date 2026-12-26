@@ -179,7 +179,7 @@ mod hardware {
                 return Ok(false);
             }
             // The radio vetoes unless this is an idle sleepy end device
-            // (`macRxOnWhenIdle` off, not scanning, nothing parked).
+            // (`macRxOnWhenIdle` off, not scanning, no frame of the last ACK window left).
             match self.mac.sleep() {
                 Ok(()) => Ok(true),
                 Err(_) => {

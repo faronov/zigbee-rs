@@ -323,7 +323,7 @@ impl UartDmaStream {
         }
         // Only a stopped DMA (every descriptor full, or a descriptor error)
         // needs a restart; the bytes it could not take are lost.
-        let stopped = take_rx_stopped(self.dma_channel);
+        let stopped = rx_stopped(self.dma_channel);
         if restart || stopped {
             if !restart {
                 self.counters.rx_overflow = self.counters.rx_overflow.saturating_add(1);
@@ -398,20 +398,16 @@ fn uart_tx_idle(port: UartPort) -> bool {
     }
 }
 
-/// Read and clear the GDMA receive-stop flags of `channel`
-/// (`in_dscr_empty`, `in_dscr_err`). The successful-EOF flag, set by every
-/// UART idle EOF, is cleared too so it never accumulates meaning.
-fn take_rx_stopped(channel: usize) -> bool {
+/// Whether the GDMA receive channel stopped (`in_dscr_empty`,
+/// `in_dscr_err`). Read only: the DMA can stop at any instant, and clearing
+/// the flags here would lose a stop that came after the read — the stream
+/// would stay deaf. The restart clears them with the channel at rest
+/// (esp-hal `do_prepare`); the successful-EOF flag belongs to its interrupt
+/// ([`rx_eof`]).
+fn rx_stopped(channel: usize) -> bool {
     let regs = esp_hal::peripherals::DMA::regs();
-    let int = regs.in_int_ch(channel);
-    let raw = int.raw().read();
-    let stopped = raw.in_dscr_empty().bit_is_set() || raw.in_dscr_err().bit_is_set();
-    int.clr().write(|w| {
-        w.in_dscr_empty().clear_bit_by_one();
-        w.in_dscr_err().clear_bit_by_one();
-        w.in_suc_eof().clear_bit_by_one()
-    });
-    stopped
+    let raw = regs.in_int_ch(channel).raw().read();
+    raw.in_dscr_empty().bit_is_set() || raw.in_dscr_err().bit_is_set()
 }
 
 struct LineFaults {
@@ -421,6 +417,8 @@ struct LineFaults {
 
 /// Read and clear the UART's raw error flags (framing, parity, glitch, RX
 /// FIFO overflow) directly: the receive half is inside the DMA transfer.
+/// Only the flags read as set are cleared: one that rises in between is
+/// seen by the next call.
 fn take_line_faults(port: UartPort) -> LineFaults {
     macro_rules! poll {
         ($uart:ident) => {{
@@ -434,10 +432,10 @@ fn take_line_faults(port: UartPort) -> LineFaults {
             };
             if faults.line_error || faults.overflow {
                 regs.int_clr().write(|w| {
-                    w.frm_err().clear_bit_by_one();
-                    w.parity_err().clear_bit_by_one();
-                    w.glitch_det().clear_bit_by_one();
-                    w.rxfifo_ovf().clear_bit_by_one()
+                    w.frm_err().bit(raw.frm_err().bit());
+                    w.parity_err().bit(raw.parity_err().bit());
+                    w.glitch_det().bit(raw.glitch_det().bit());
+                    w.rxfifo_ovf().bit(raw.rxfifo_ovf().bit())
                 });
             }
             faults

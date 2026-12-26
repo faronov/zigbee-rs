@@ -41,6 +41,7 @@ mod frame;
 mod hal;
 mod pib;
 mod raw;
+mod rx_queue;
 mod suspend;
 pub use suspend::SuspendError;
 
@@ -311,17 +312,20 @@ impl<'a> Ieee802154<'a> {
 
     /// Transmit a raw frame
     pub fn transmit_raw(&mut self, frame: &[u8]) -> Result<(), Error> {
-        self.transmit_raw_discarding(frame, false)
+        self.transmit_raw_keeping(frame, usize::MAX, false)
     }
 
-    /// [`Self::transmit_raw`] that first drops every queued received frame
-    /// when `discard_received` is set (local patch: a sleepy end device
-    /// discards what it heard while it was not receiving).
+    /// [`Self::transmit_raw`] that first drops the received frames behind
+    /// the first `keep_received` (local patch: a sleepy end device discards
+    /// what it heard while it was not receiving). With `await_ack` the
+    /// frame's Imm-Ack goes to [`Self::take_ack`], not into the receive
+    /// queue.
     #[inline(always)]
-    pub fn transmit_raw_discarding(
+    pub fn transmit_raw_keeping(
         &mut self,
         frame: &[u8],
-        discard_received: bool,
+        keep_received: usize,
+        await_ack: bool,
     ) -> Result<(), Error> {
         raw::can_transmit()?;
         if frame.len() > self.transmit_buffer.len() - 1 {
@@ -330,7 +334,28 @@ impl<'a> Ieee802154<'a> {
         self.transmit_buffer[1..][..frame.len()].copy_from_slice(frame);
         self.transmit_buffer[0] = frame.len() as u8;
 
-        raw::transmit_discarding(self.transmit_buffer.as_ptr(), false, discard_received)
+        let ack_sequence = if await_ack { frame.get(2).copied() } else { None };
+        raw::transmit_keeping(
+            self.transmit_buffer.as_ptr(),
+            false,
+            keep_received,
+            ack_sequence,
+        )
+    }
+
+    /// The Frame Pending bit of the Imm-Ack that answered the last
+    /// [`Self::transmit_raw_keeping`] with `await_ack`, once (local patch).
+    /// Only an ACK received after that transmission began counts, and a full
+    /// receive queue does not lose it. Restarts a receiver that a hardware
+    /// abort left off, as [`Self::raw_received`] does.
+    pub fn take_ack(&mut self) -> Option<bool> {
+        raw::ensure_receive_enabled();
+        raw::take_ack()
+    }
+
+    /// Received frames waiting in the queue (local patch).
+    pub fn received_queued(&self) -> usize {
+        raw::queued()
     }
 
     /// Transmit a raw frame now, abandoning a frame that is being received
@@ -553,6 +578,12 @@ pub use self::raw::extcoex::{CoexPriority, CoexPti, coex_pti, set_coex_pti};
 /// 3 TX ACK, 4 sleep.
 pub fn debug_state() -> (u8, u16, u8, u8) {
     raw::debug_state()
+}
+
+/// Received frames the full receive queue dropped since boot (local patch
+/// `ieee802154-rx-bound`; wraps).
+pub fn rx_dropped() -> u32 {
+    raw::rx_dropped()
 }
 
 /// `TxAck` stalls left by the watchdog since boot (local patch
