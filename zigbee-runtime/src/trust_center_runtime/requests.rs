@@ -353,7 +353,15 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         device: &mut ZigbeeDevice<M>,
         indication: ApsmeVerifyKeyIndication,
     ) -> Result<(), TrustCenterRuntimeError> {
-        let action = match self.table.handle_verify_key(device.mac_mut(), indication) {
+        // The key a device has to prove is in its own record only.
+        let replacement = live_ref(&self.state, self.live)
+            .and_then(|state| state.device(&indication.source_address))
+            .and_then(|stored| stored.pending_link_key.as_ref())
+            .map(|pending| &pending.key);
+        let action = match self
+            .table
+            .handle_verify_key(device.mac_mut(), replacement, indication)
+        {
             Ok(action) => action,
             Err(error) => {
                 log::warn!(

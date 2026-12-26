@@ -313,8 +313,9 @@ pub struct TrustCenterTable {
     /// Committed admission/current keys. A generated replacement stays out of
     /// this table until Verify-Key proves that the joining device received it.
     devices: [Option<TrustCenterDevice>; MAX_TRUST_CENTER_DEVICES],
-    /// Replacement keys awaiting Verify-Key, indexed with `devices`.
-    pending_link_keys: [AesKey; MAX_TRUST_CENTER_DEVICES],
+    /// Devices that were sent a replacement key and still have to prove it
+    /// with Verify-Key, one bit per slot of `devices`. The keys themselves are
+    /// with the caller ([`Self::handle_verify_key`]).
     pending_link_key_mask: [u32; PENDING_MASK_WORDS],
     /// Install-code admission keys (RAM only, never persisted): separate
     /// from the committed keys in `devices` until an association uses one.
@@ -333,7 +334,6 @@ impl TrustCenterTable {
     pub fn new() -> Self {
         Self {
             devices: core::array::from_fn(|_| None),
-            pending_link_keys: [[0u8; 16]; MAX_TRUST_CENTER_DEVICES],
             pending_link_key_mask: [0; PENDING_MASK_WORDS],
             install_keys: [InstallKeyEntry::EMPTY; MAX_INSTALL_KEYS],
             network_key_deliveries: [NetworkKeyDelivery::FREE; MAX_NETWORK_KEY_DELIVERIES],
@@ -341,7 +341,7 @@ impl TrustCenterTable {
     }
 
     /// [`Self::new`] directly into caller-provided storage, slot by slot:
-    /// no whole-table temporary (about 17 KiB with `ncp-capacity`) on the
+    /// no whole-table temporary (about 10 KiB with `ncp-capacity`) on the
     /// stack.
     ///
     /// # Safety
@@ -351,7 +351,6 @@ impl TrustCenterTable {
         let _exhaustive = |table: &Self| {
             let Self {
                 devices: _,
-                pending_link_keys: _,
                 pending_link_key_mask: _,
                 install_keys: _,
                 network_key_deliveries: _,
@@ -363,8 +362,7 @@ impl TrustCenterTable {
             for index in 0..MAX_TRUST_CENTER_DEVICES {
                 devices.add(index).write(None);
             }
-            // All-zero byte arrays are valid values.
-            core::ptr::addr_of_mut!((*slot).pending_link_keys).write_bytes(0, 1);
+            // No bit set.
             core::ptr::addr_of_mut!((*slot).pending_link_key_mask).write_bytes(0, 1);
             core::ptr::addr_of_mut!((*slot).network_key_deliveries)
                 .write([NetworkKeyDelivery::FREE; MAX_NETWORK_KEY_DELIVERIES]);
@@ -420,7 +418,6 @@ impl TrustCenterTable {
     /// Drop every device, pending replacement and admission key.
     pub fn clear(&mut self) {
         self.devices.fill(None);
-        self.pending_link_keys.fill([0u8; 16]);
         self.pending_link_key_mask = [0; PENDING_MASK_WORDS];
         self.network_key_deliveries.fill(NetworkKeyDelivery::FREE);
         self.clear_install_keys();
@@ -864,16 +861,17 @@ impl TrustCenterTable {
         }
     }
 
-    pub fn install_generated_trust_center_link_key(
+    /// `address` was sent a replacement key: it has `join_timeout_secs` to
+    /// prove it with Verify-Key ([`Self::handle_verify_key`]).
+    pub fn await_replacement_key(
         &mut self,
         address: IeeeAddress,
-        key: AesKey,
         join_timeout_secs: u8,
     ) -> Result<(), TrustCenterError> {
         let index = self
             .device_index(&address)
             .ok_or(TrustCenterError::DeviceNotFound)?;
-        self.set_pending_link_key(index, key);
+        self.pending_link_key_mask[index / 32] |= 1u32 << (index % 32);
         let device = self.devices[index]
             .as_mut()
             .ok_or(TrustCenterError::DeviceNotFound)?;
@@ -883,9 +881,15 @@ impl TrustCenterTable {
 
     /// Check a Verify-Key hash with the platform AES provider `aes`
     /// (normally the MAC) and commit a pending replacement key on success.
+    ///
+    /// `replacement` is the key last sent to `indication.source_address`, from
+    /// the caller's record of that device. It counts only while the table waits
+    /// for it ([`Self::await_replacement_key`]); without it such a request is
+    /// refused and changes nothing.
     pub fn handle_verify_key<P: ForwardAesProvider>(
         &mut self,
         aes: &mut P,
+        replacement: Option<&AesKey>,
         indication: ApsmeVerifyKeyIndication,
     ) -> Result<TrustCenterAction, TrustCenterError> {
         let index = self
@@ -893,26 +897,23 @@ impl TrustCenterTable {
             .ok_or(TrustCenterError::DeviceNotFound)?;
         // A Verify-Key comes NWK-secured: the device holds the network key.
         self.clear_network_key_deadline(index);
-        let (key, commits_replacement) = if let Some(pending) = self.pending_link_key(index) {
-            (pending, true)
+        let commits_replacement = self.has_pending_link_key(index);
+        let device = self.devices[index]
+            .as_mut()
+            .ok_or(TrustCenterError::DeviceNotFound)?;
+        let key = if commits_replacement {
+            replacement.ok_or(TrustCenterError::RequestNotPermitted)?
+        } else if device.has_verified_replacement_key() {
+            &device.link_key
         } else {
-            let device = self.devices[index]
-                .as_ref()
-                .ok_or(TrustCenterError::DeviceNotFound)?;
-            if !device.has_verified_replacement_key() {
-                return Err(TrustCenterError::RequestNotPermitted);
-            }
-            (device.link_key, false)
+            return Err(TrustCenterError::RequestNotPermitted);
         };
         // An AES engine failure answers the device with a failed
         // confirmation and commits nothing (never a software fall-back).
-        let success = derive_verify_key_hash_with(aes, &key)
+        let success = derive_verify_key_hash_with(aes, key)
             .is_some_and(|expected| constant_time_eq(&expected, &indication.hash));
         if success && commits_replacement {
-            let device = self.devices[index]
-                .as_mut()
-                .ok_or(TrustCenterError::DeviceNotFound)?;
-            device.link_key = key;
+            device.link_key = *key;
             device.key_origin = TrustCenterKeyOrigin::GeneratedUnique;
             device.key_attributes = TrustCenterKeyAttributes::Verified;
             device.join_timeout_remaining_secs = 0;
@@ -974,7 +975,6 @@ impl TrustCenterTable {
                     // committed, verified key and the admission stay valid.
                     // Without a required exchange the same holds for the
                     // admission key of any device.
-                    self.pending_link_keys[index] = [0u8; 16];
                     clear_pending_bit(&mut self.pending_link_key_mask, index);
                     continue;
                 }
@@ -984,7 +984,6 @@ impl TrustCenterTable {
                     device_short_address: device.short_address,
                 };
                 device.active = false;
-                self.pending_link_keys[index] = [0u8; 16];
                 clear_pending_bit(&mut self.pending_link_key_mask, index);
                 return action;
             }
@@ -1148,22 +1147,11 @@ impl TrustCenterTable {
                 .is_some_and(|device| device.key_origin == TrustCenterKeyOrigin::InstallCode)
     }
 
-    fn pending_link_key(&self, index: usize) -> Option<AesKey> {
-        self.has_pending_link_key(index)
-            .then_some(self.pending_link_keys[index])
-    }
-
     fn has_pending_link_key(&self, index: usize) -> bool {
         pending_bit(&self.pending_link_key_mask, index)
     }
 
-    fn set_pending_link_key(&mut self, index: usize, key: AesKey) {
-        self.pending_link_keys[index] = key;
-        self.pending_link_key_mask[index / 32] |= 1u32 << (index % 32);
-    }
-
     fn clear_pending_link_key(&mut self, index: usize) {
-        self.pending_link_keys[index] = [0u8; 16];
         clear_pending_bit(&mut self.pending_link_key_mask, index);
     }
 
@@ -1376,7 +1364,6 @@ mod tests {
         let fresh = TrustCenterTable::new();
         assert_eq!(table.devices().count(), 0);
         assert!(table.devices.iter().all(Option::is_none));
-        assert_eq!(table.pending_link_keys, fresh.pending_link_keys);
         assert_eq!(table.pending_link_key_mask, fresh.pending_link_key_mask);
         let address = [0x21; 8];
         assert!(!table.has_pending_link_key_for(&address));
@@ -1430,12 +1417,11 @@ mod tests {
         );
 
         let unique = [0xA5; 16];
-        table
-            .install_generated_trust_center_link_key(DEVICE, unique, 15)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 15).unwrap();
         let bad = table
             .handle_verify_key(
                 &mut SoftwareAesProvider::new(),
+                Some(&unique),
                 ApsmeVerifyKeyIndication {
                     source_address: DEVICE,
                     key_type: 0x04,
@@ -1467,6 +1453,7 @@ mod tests {
         let good = table
             .handle_verify_key(
                 &mut SoftwareAesProvider::new(),
+                Some(&unique),
                 ApsmeVerifyKeyIndication {
                     source_address: DEVICE,
                     key_type: 0x04,
@@ -1682,6 +1669,7 @@ mod tests {
         assert_eq!(
             table.handle_verify_key(
                 &mut SoftwareAesProvider::new(),
+                None,
                 ApsmeVerifyKeyIndication {
                     source_address: DEVICE,
                     key_type: 0x04,
@@ -1714,9 +1702,7 @@ mod tests {
         ));
 
         let replacement = [0xA6; 16];
-        table
-            .install_generated_trust_center_link_key(DEVICE, replacement, 15)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 15).unwrap();
         let pending = table.device(&DEVICE).unwrap();
         assert_eq!(pending.link_key, INSTALL_CODE_KEY);
         assert_eq!(pending.key_origin, TrustCenterKeyOrigin::InstallCode);
@@ -1729,6 +1715,7 @@ mod tests {
             table
                 .handle_verify_key(
                     &mut SoftwareAesProvider::new(),
+                    Some(&replacement),
                     ApsmeVerifyKeyIndication {
                         source_address: DEVICE,
                         key_type: 0x04,
@@ -1775,6 +1762,7 @@ mod tests {
         assert_eq!(
             table.handle_verify_key(
                 &mut SoftwareAesProvider::new(),
+                None,
                 ApsmeVerifyKeyIndication {
                     source_address: DEVICE,
                     key_type: 0x04,
@@ -1924,6 +1912,7 @@ mod tests {
             table
                 .handle_verify_key(
                     &mut SoftwareAesProvider::new(),
+                    None,
                     ApsmeVerifyKeyIndication {
                         source_address: DEVICE,
                         key_type: 0x04,
@@ -2029,9 +2018,7 @@ mod tests {
                 update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin),
             )
             .unwrap();
-        table
-            .install_generated_trust_center_link_key(DEVICE, [0xA7; 16], 2)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 2).unwrap();
 
         assert_eq!(table.tick(policy(), 1), TrustCenterAction::None);
         assert!(matches!(
@@ -2329,9 +2316,7 @@ mod tests {
                 update(ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin),
             )
             .unwrap();
-        table
-            .install_generated_trust_center_link_key(DEVICE, [0xA7; 16], 2)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 2).unwrap();
         assert!(!table.device(&DEVICE).unwrap().has_completed_admission());
         assert_eq!(table.tick(lenient(), 1), TrustCenterAction::None);
         assert_eq!(table.tick(lenient(), 1), TrustCenterAction::None);
@@ -2345,6 +2330,7 @@ mod tests {
         assert_eq!(
             table.handle_verify_key(
                 &mut SoftwareAesProvider::new(),
+                Some(&[0xA7; 16]),
                 ApsmeVerifyKeyIndication {
                     source_address: DEVICE,
                     key_type: 0x04,
@@ -2356,13 +2342,12 @@ mod tests {
 
         // A new exchange completes as usual.
         let unique = [0xB8; 16];
-        table
-            .install_generated_trust_center_link_key(DEVICE, unique, 15)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 15).unwrap();
         assert_eq!(
             table
                 .handle_verify_key(
                     &mut SoftwareAesProvider::new(),
+                    Some(&unique),
                     ApsmeVerifyKeyIndication {
                         source_address: DEVICE,
                         key_type: 0x04,
@@ -2478,6 +2463,7 @@ mod tests {
             assert_eq!(
                 table.handle_verify_key(
                     &mut SoftwareAesProvider,
+                    None,
                     ApsmeVerifyKeyIndication {
                         source_address: DEVICE,
                         key_type: 0x04,
@@ -2531,13 +2517,12 @@ mod tests {
     }
 
     fn verify_replacement(table: &mut TrustCenterTable, key: AesKey) {
-        table
-            .install_generated_trust_center_link_key(DEVICE, key, 15)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 15).unwrap();
         assert_eq!(
             table
                 .handle_verify_key(
                     &mut SoftwareAesProvider::new(),
+                    Some(&key),
                     ApsmeVerifyKeyIndication {
                         source_address: DEVICE,
                         key_type: 0x04,
@@ -2558,9 +2543,7 @@ mod tests {
         let mut policy = policy();
         policy.allow_rejoins = true;
         join_with_default_key(&mut table, policy);
-        table
-            .install_generated_trust_center_link_key(DEVICE, [0xA5; 16], 15)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 15).unwrap();
         assert_eq!(table.tick(policy, 5), TrustCenterAction::None);
 
         assert_eq!(
@@ -2673,9 +2656,7 @@ mod tests {
             ),
             Ok(TrustCenterAction::GenerateTrustCenterLinkKey { .. })
         ));
-        table
-            .install_generated_trust_center_link_key(DEVICE, [0xB6; 16], 15)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 15).unwrap();
         assert!(table.has_pending_link_key_for(&DEVICE));
 
         assert_eq!(table.tick(policy(), 15), TrustCenterAction::None);
@@ -2721,12 +2702,11 @@ mod tests {
             )
             .unwrap();
         let unique = [0x5C; 16];
-        table
-            .install_generated_trust_center_link_key(DEVICE, unique, 15)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 15).unwrap();
         table
             .handle_verify_key(
                 &mut SoftwareAesProvider::new(),
+                Some(&unique),
                 ApsmeVerifyKeyIndication {
                     source_address: DEVICE,
                     key_type: 0x04,
@@ -2854,9 +2834,7 @@ mod ncp_capacity_tests {
         );
         // Slots past the first mask word keep independent pending bits.
         for index in [31, 32, 200, 255] {
-            table
-                .install_generated_trust_center_link_key(ieee(index), [0xA7; 16], 2)
-                .unwrap();
+            table.await_replacement_key(ieee(index), 2).unwrap();
         }
         for index in 0..MAX_TRUST_CENTER_DEVICES {
             assert_eq!(
@@ -2914,9 +2892,7 @@ mod ncp_capacity_compact_tests {
             Err(TrustCenterError::DeviceTableFull)
         );
         for index in [31, 32, 100, 127] {
-            table
-                .install_generated_trust_center_link_key(ieee(index), [0xA7; 16], 2)
-                .unwrap();
+            table.await_replacement_key(ieee(index), 2).unwrap();
         }
         for index in 0..MAX_TRUST_CENTER_DEVICES {
             assert_eq!(
@@ -2942,7 +2918,7 @@ mod verify_key_provider_tests {
 
     const DEVICE: IeeeAddress = [0x42; 8];
 
-    fn table_with_pending_key(pending: AesKey) -> TrustCenterTable {
+    fn table_with_pending_key() -> TrustCenterTable {
         let mut table = TrustCenterTable::new();
         table
             .restore_device(TrustCenterDevice {
@@ -2956,9 +2932,7 @@ mod verify_key_provider_tests {
                 active: true,
             })
             .unwrap();
-        table
-            .install_generated_trust_center_link_key(DEVICE, pending, 5)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 5).unwrap();
         table
     }
 
@@ -2991,9 +2965,13 @@ mod verify_key_provider_tests {
     fn the_provider_path_commits_the_verified_key() {
         let pending = [0xA5; 16];
         let hash = derive_verify_key_hash(&pending);
-        let mut b = table_with_pending_key(pending);
+        let mut b = table_with_pending_key();
         let provider = b
-            .handle_verify_key(&mut SoftwareAesProvider::new(), indication(hash))
+            .handle_verify_key(
+                &mut SoftwareAesProvider::new(),
+                Some(&pending),
+                indication(hash),
+            )
             .unwrap();
         assert_eq!(
             provider,
@@ -3009,10 +2987,11 @@ mod verify_key_provider_tests {
     #[test]
     fn an_aes_failure_rejects_and_commits_nothing() {
         let pending = [0xA5; 16];
-        let mut table = table_with_pending_key(pending);
+        let mut table = table_with_pending_key();
         let action = table
             .handle_verify_key(
                 &mut FailingAes,
+                Some(&pending),
                 indication(derive_verify_key_hash(&pending)),
             )
             .unwrap();
@@ -3112,6 +3091,7 @@ mod install_key_tests {
         match table
             .handle_verify_key(
                 &mut SoftwareAesProvider::new(),
+                Some(&REPLACEMENT),
                 ApsmeVerifyKeyIndication {
                     source_address: DEVICE,
                     key_type: 0x04,
@@ -3131,9 +3111,7 @@ mod install_key_tests {
         let mut table = TrustCenterTable::new();
         table.set_install_key(DEVICE, INSTALL_KEY, 600).unwrap();
         associate(&mut table, policy(), DEVICE);
-        table
-            .install_generated_trust_center_link_key(DEVICE, REPLACEMENT, 15)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 15).unwrap();
         table
     }
 
@@ -3237,9 +3215,7 @@ mod install_key_tests {
         let mut table = TrustCenterTable::new();
         table.set_install_key(DEVICE, INSTALL_KEY, 10).unwrap();
         associate(&mut table, policy(), DEVICE);
-        table
-            .install_generated_trust_center_link_key(DEVICE, REPLACEMENT, 15)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 15).unwrap();
         // An unused entry of another device counts down as well.
         table.set_install_key(OTHER, [0x5B; 16], 12).unwrap();
 
@@ -3424,15 +3400,11 @@ mod install_key_tests {
     fn an_install_key_replaces_an_older_unique_key() {
         let mut table = TrustCenterTable::new();
         associate(&mut table, policy(), DEVICE);
-        table
-            .install_generated_trust_center_link_key(DEVICE, REPLACEMENT, 15)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 15).unwrap();
         assert_eq!(verify(&mut table, &REPLACEMENT), 0x00);
         // A voluntary re-key is pending when the device is reset and
         // joins again with its install code.
-        table
-            .install_generated_trust_center_link_key(DEVICE, [0xB6; 16], 15)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 15).unwrap();
         table.set_install_key(DEVICE, INSTALL_KEY, 60).unwrap();
         assert_eq!(
             associate(&mut table, policy(), DEVICE),
@@ -3648,9 +3620,7 @@ mod install_key_tests {
     fn rejoins_ignore_the_admission_table() {
         let mut table = TrustCenterTable::new();
         associate(&mut table, policy(), DEVICE);
-        table
-            .install_generated_trust_center_link_key(DEVICE, REPLACEMENT, 15)
-            .unwrap();
+        table.await_replacement_key(DEVICE, 15).unwrap();
         assert_eq!(verify(&mut table, &REPLACEMENT), 0x00);
         table.set_install_key(DEVICE, INSTALL_KEY, 60).unwrap();
 

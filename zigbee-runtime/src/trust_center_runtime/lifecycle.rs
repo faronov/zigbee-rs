@@ -42,10 +42,9 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         let join_timeout = device.bdb().attributes().trust_center_node_join_timeout;
         for stored in state.devices() {
             self.table.restore_device(stored.device)?;
-            if let Some(pending) = stored.pending_link_key {
-                self.table.install_generated_trust_center_link_key(
+            if stored.pending_link_key.is_some() {
+                self.table.await_replacement_key(
                     stored.device.ieee_address,
-                    pending.key,
                     stored.device.join_timeout_remaining_secs.max(1),
                 )?;
             }

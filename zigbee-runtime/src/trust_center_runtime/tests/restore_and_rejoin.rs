@@ -550,10 +550,7 @@ fn a_known_device_is_not_touched_by_a_restored_key() {
         ApsKeyType::TrustCenterLinkKey,
         101,
     );
-    runtime
-        .table
-        .install_generated_trust_center_link_key(CHILD_A, [0x77; 16], 10)
-        .unwrap();
+    runtime.table.await_replacement_key(CHILD_A, 10).unwrap();
     let before = *runtime.table().device(&CHILD_A).unwrap();
     let stores = runtime.store.stores;
 
