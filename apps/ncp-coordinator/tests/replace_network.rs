@@ -325,7 +325,7 @@ impl Network {
             .chain([self.routed])
             .map(|id| RestoredKey {
                 ieee: ieee(id),
-                key: [id; 16],
+                key: Some([id; 16]),
                 origin: 2,
                 attrs: 2,
                 nwk: None,
@@ -613,7 +613,8 @@ fn a_network_is_formed_after_a_failed_wipe() {
             assert!(!disarm());
             assert_eq!(port.state(), NetworkState::None);
             pollster::block_on(port.form(ncp_coordinator_app::port::FormParams {
-                channel_mask: 1 << 15,
+                // Not the product's own channel, which the wipe goes back to.
+                channel_mask: 1 << 20,
                 pan_id: 0xFFFF,
                 ext_pan_id: [0; 8],
                 network_key: [0; 16],
@@ -626,6 +627,7 @@ fn a_network_is_formed_after_a_failed_wipe() {
             let formed = contents(&mut port);
             assert!(formed.children.is_empty() && formed.keys.is_empty());
             assert!(formed.groups.is_empty() && formed.green_power == 0);
+            assert_eq!(port.info().channel_mask, 1 << 20);
         });
     });
 }
@@ -678,6 +680,46 @@ fn an_image_without_counters_left_changes_nothing() {
     });
 }
 
+/// A key counts as stored or as refused by what it is, not by the origin the
+/// host gives it: the global key is one whatever that says, and any other key
+/// of an unknown origin is none.
+#[test]
+fn an_unknown_origin_is_not_a_device_without_a_key() {
+    on_large_stack(|| {
+        let mut nv = old_network();
+        let key = |id, key, origin| RestoredKey {
+            ieee: ieee(id),
+            key,
+            origin,
+            attrs: 2,
+            nwk: None,
+            child: false,
+            rx_floor: 0,
+        };
+        let global = Some(*b"ZigBeeAlliance09");
+        let keys = [
+            key(0x41, global, 5),
+            key(0x42, Some([0x42; 16]), 5),
+            key(0x43, None, 5),
+        ];
+        boot!(nv, |port| {
+            pollster::block_on(port.clear_for_network(&A.image())).unwrap();
+            let trust_center = TrustCenterImage {
+                hashed_root: None,
+                keys: &keys,
+            };
+            let installed =
+                pollster::block_on(port.install_network(&A.image(), &[], &trust_center)).unwrap();
+            assert_eq!((installed.stored, installed.refused), (1, 1));
+            let known: Vec<_> = (0..)
+                .map_while(|index| port.device(index))
+                .map(|device| (device.ieee, device.link.map(|link| Some(link.key))))
+                .collect();
+            assert_eq!(known, [(ieee(0x41), Some(global)), (ieee(0x43), None)]);
+        });
+    });
+}
+
 /// A key the radio cannot derive from the EmberZNet root fails the restore:
 /// the device would have a key nobody knows.
 #[test]
@@ -686,8 +728,8 @@ fn a_key_that_cannot_be_derived_fails_the_restore() {
         let mut nv = old_network();
         let keyless = [RestoredKey {
             ieee: ieee(0x41),
-            key: [0; 16],
-            origin: ncp_coordinator_app::port::RESTORED_KEY_UNKNOWN,
+            key: None,
+            origin: 0,
             attrs: 0,
             nwk: None,
             child: false,

@@ -4418,6 +4418,18 @@ where
         Ok(())
     }
 
+    /// Store the APS tables now instead of in the maintenance of a later
+    /// step, before a host is told that they changed.
+    pub fn store_aps_tables(&mut self) -> Result<(), RouterAppError> {
+        let core = &mut self.coordinator.core;
+        if core.aps_tables.persist_if_dirty(&mut core.node)? {
+            core.parts
+                .diagnostics
+                .record(DiagnosticEvent::ApsTablesSaved);
+        }
+        Ok(())
+    }
+
     /// Allow [`Self::initialize`] again after a completed wipe
     /// ([`Self::end_network`]) without a reboot,
     /// so a network co-processor can form or install the next network in

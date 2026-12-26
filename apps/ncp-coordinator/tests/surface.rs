@@ -472,6 +472,20 @@ fn device(profile: &Profile) -> ZigbeeDevice<MockMac, Router> {
         .build_coordinator()
 }
 
+type App<'a, S, C, T, A> = TrustCenterCoordinatorApp<
+    'a,
+    MockMac,
+    S,
+    Profile,
+    C,
+    T,
+    NoStatus,
+    NoSupervisor,
+    NoDiagnostics,
+    router_app::NoObserver,
+    A,
+>;
+
 fn identity() -> NcpIdentity {
     NcpIdentity {
         fw_version: "test",
@@ -533,14 +547,30 @@ macro_rules! setup {
     };
     ($ncp:ident, $host:ident, $port:ident, $platform:ident, $pipe:ident, $log:ident, $now:ident,
      $exchange:ident, $trust_center:expr) => {
+        setup!(
+            $ncp,
+            $host,
+            $port,
+            $platform,
+            $pipe,
+            $log,
+            $now,
+            $exchange,
+            $trust_center,
+            router_app::NoApsTables
+        );
+    };
+    ($ncp:ident, $host:ident, $port:ident, $platform:ident, $pipe:ident, $log:ident, $now:ident,
+     $exchange:ident, $trust_center:expr, $aps_tables:expr) => {
         let mut security = RamSecurityStateStore::new();
         let mut gp_store = zigbee_runtime::gp_store::RamGpProxyStore::new();
         let mut profile = profile();
         let mut device = device(&profile);
         let node = ZigbeeNode::new(&mut device, &mut security, &mut profile);
-        let mut app = TrustCenterCoordinatorApp::new(
+        let mut app = App::new_observed_with_aps_tables(
             node,
             PersistentChildren::new(RamChildTableStore::new()),
+            $aps_tables,
             $trust_center,
             &POLICY,
             RouterParts::new(NoStatus, NoSupervisor, NoDiagnostics),
@@ -816,6 +846,110 @@ fn a_restore_whose_keys_are_not_stored_fails() {
             status == Status::Success
         );
     }
+}
+
+/// Whether `tables` have the group 0x0777.
+fn has_group(tables: &zigbee_runtime::aps_table_store::PersistentApsTables) -> bool {
+    format!("{tables:?}").contains(&format!("group_address: {}", 0x0777))
+}
+
+/// An APS table journal the test can look into, and that can fail.
+struct SharedApsTables<'f> {
+    tables: &'f core::cell::RefCell<zigbee_runtime::aps_table_store::RamApsTableStore>,
+    fault: &'f core::cell::Cell<Fault>,
+}
+
+impl zigbee_runtime::aps_table_store::ApsTableStore for SharedApsTables<'_> {
+    fn load(
+        &mut self,
+    ) -> Result<
+        Option<zigbee_runtime::aps_table_store::PersistentApsTables>,
+        zigbee_runtime::aps_table_store::ApsTableStoreError,
+    > {
+        self.tables.borrow_mut().load()
+    }
+
+    fn store(
+        &mut self,
+        tables: &zigbee_runtime::aps_table_store::PersistentApsTables,
+    ) -> Result<(), zigbee_runtime::aps_table_store::ApsTableStoreError> {
+        // The clearing of the old network's tables is not what fails here.
+        if self.fault.get() == Fault::Write && has_group(tables) {
+            self.fault.set(Fault::None);
+            return Err(zigbee_runtime::aps_table_store::ApsTableStoreError::Hardware);
+        }
+        self.tables.borrow_mut().store(tables)
+    }
+}
+
+/// The groups of a restore are in NV when it is answered. When they cannot be
+/// stored the answer says so; the network runs, and the groups are stored
+/// with the next step.
+#[test]
+fn restored_groups_are_stored_before_the_answer() {
+    use zigbee_runtime::aps_table_store::ApsTableStore as _;
+    let tables = core::cell::RefCell::new(zigbee_runtime::aps_table_store::RamApsTableStore::new());
+    let fault = core::cell::Cell::new(Fault::None);
+    setup!(
+        ncp,
+        host,
+        port,
+        platform,
+        pipe,
+        log,
+        now,
+        exchange,
+        RamTrustCenterDeviceStore::new(),
+        router_app::PersistentApsTables::new(SharedApsTables {
+            tables: &tables,
+            fault: &fault,
+        })
+    );
+    let form = host.request(&form_request(0x5EA7, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let stream = export_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+    );
+    let backup = with_records(&stream, &[group_tlv(0x0777, &[1])]);
+    let stored = || {
+        let tables = tables.borrow_mut().load().unwrap();
+        tables.is_some_and(|tables| has_group(&tables))
+    };
+    for (fault_now, status) in [
+        (Fault::None, Status::Success),
+        (Fault::Write, Status::StorageError),
+    ] {
+        let begin = host.request(&BkpRestoreBegin {
+            flags: 0,
+            nwk_margin: 0,
+            aps_margin: 0,
+            expected_records: 0,
+        });
+        exchange!();
+        let txn = host.response(begin).body::<BkpRestoreBeginRsp>().txn;
+        let mut payload = txn.to_le_bytes().to_vec();
+        payload.extend_from_slice(&backup);
+        let put = host.request_raw(ids::BKP_RESTORE_PUT, &payload);
+        exchange!();
+        assert_eq!(host.response(put).status(), 0);
+        fault.set(fault_now);
+        let commit = host.request(&BkpRestoreCommit { txn });
+        exchange!();
+        assert_eq!(host.response(commit).status(), status.to_u8());
+        assert_eq!(stored(), status == Status::Success);
+        assert_eq!(port.state(), ncp_coordinator_app::port::NetworkState::Up);
+        // The host hears of the new network in both cases.
+        assert!(host.event(ids::EVT_TBL_EPOCH_CHANGED).is_some());
+    }
+    pollster::block_on(port.step()).unwrap();
+    assert!(stored());
 }
 
 fn form_request(pan_id: u16, channel_mask: u32) -> NwkForm {

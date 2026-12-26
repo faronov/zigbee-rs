@@ -151,6 +151,8 @@ pub trait TcApp {
         &mut self,
         table: &zigbee_runtime::child_store::PersistentChildTable,
     ) -> Result<(), OpError>;
+    /// Store the APS tables now.
+    fn store_aps_tables(&mut self) -> Result<(), OpError>;
     /// Erase one unit of a journal's spare sector ahead of its rollover
     /// (`journal-pre-erase`). Returns whether it erased.
     fn pre_erase_step(&mut self) -> bool {
@@ -219,6 +221,10 @@ where
 
     async fn step(&mut self) -> Result<StepEvents, RouterAppError> {
         TrustCenterCoordinatorApp::step(self).await
+    }
+
+    fn store_aps_tables(&mut self) -> Result<(), OpError> {
+        TrustCenterCoordinatorApp::store_aps_tables(self).map_err(|_| OpError::Storage)
     }
 
     async fn end_network(
@@ -441,7 +447,12 @@ where
 /// malformed. `global` is its default global link key, `own` its address.
 fn link_key_restore(key: &RestoredKey, global: &[u8; 16], own: [u8; 8]) -> Option<LinkKeyRestore> {
     use zigbee_bdb::trust_center::{TrustCenterKeyAttributes, TrustCenterKeyOrigin};
-    let (origin, attributes) = if key.key == *global {
+    let (origin, attributes) = if key.key.is_none() {
+        (
+            TrustCenterKeyOrigin::Unknown,
+            TrustCenterKeyAttributes::Verified,
+        )
+    } else if key.key == Some(*global) {
         // The default global key (origin 0 in an export of this NCP, or
         // relabelled "imported" by a host): a legacy device admitted
         // without a link-key exchange. It stays one, provisional, so it
@@ -456,7 +467,6 @@ fn link_key_restore(key: &RestoredKey, global: &[u8; 16], own: [u8; 8]) -> Optio
             2 => TrustCenterKeyOrigin::GeneratedUnique,
             3 => TrustCenterKeyOrigin::ApplicationProvisioned,
             4 => TrustCenterKeyOrigin::EzspHashed,
-            crate::port::RESTORED_KEY_UNKNOWN => TrustCenterKeyOrigin::Unknown,
             // Origin 0 names the global key; any other key is malformed.
             _ => return None,
         };
@@ -472,11 +482,7 @@ fn link_key_restore(key: &RestoredKey, global: &[u8; 16], own: [u8; 8]) -> Optio
         address: key.ieee,
         // An unknown key is not the caller's: the runtime draws a private
         // one (no APS standing, see `TrustCenterKeyOrigin::Unknown`).
-        key: if origin == TrustCenterKeyOrigin::Unknown {
-            [0; 16]
-        } else {
-            key.key
-        },
+        key: key.key.unwrap_or_default(),
         origin,
         attributes,
         // The parent of a non-child is not in the backup: its location
@@ -1429,15 +1435,16 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         if !params.ncp_chosen_identity() {
             return self.form_with_identity(&params).await;
         }
-        if params.channel_mask != 0 {
-            let attributes = self.app.device_mut().bdb_mut().attributes_mut();
-            attributes.primary_channel_set = zigbee_types::ChannelMask(params.channel_mask);
-        }
         // A wipe in this session (`NWK_LEAVE_RESET`) consumed the one
         // initialization. One that failed is finished first.
         if !self.app.rearm_initialize() {
             self.end_network(false, false).await?;
             self.app.rearm_initialize();
+        }
+        // After that wipe, which resets the channels too.
+        if params.channel_mask != 0 {
+            let attributes = self.app.device_mut().bdb_mut().attributes_mut();
+            attributes.primary_channel_set = zigbee_types::ChannelMask(params.channel_mask);
         }
         let started = self.app.initialize().await;
         self.stored = stored_network(&mut self.app);
@@ -1886,6 +1893,10 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
             }
             _ => Err(EndpointError::InvalidParameter),
         }
+    }
+
+    fn store_groups(&mut self) -> Result<(), OpError> {
+        self.app.store_aps_tables()
     }
 
     fn group(&self, index: usize) -> Option<crate::port::GroupView> {
@@ -2483,6 +2494,10 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
         (**self).derive_ezsp_key(ieee)
     }
 
+    fn store_aps_tables(&mut self) -> Result<(), OpError> {
+        (**self).store_aps_tables()
+    }
+
     fn aps_counter_bound(&mut self) -> Result<u32, OpError> {
         (**self).aps_counter_bound()
     }
@@ -2565,9 +2580,7 @@ impl<A: TcApp> TcPort<A> {
                 .map(|child| child.capability & 0x02 != 0);
             Some(new)
         };
-        let keyed = |index: usize| {
-            keys[index].origin != crate::port::RESTORED_KEY_UNKNOWN || hashed_root.is_some()
-        };
+        let keyed = |index: usize| keys[index].key.is_some() || hashed_root.is_some();
         let mut stored = 0;
         self.app.install_tc_database(
             InstalledNetwork {

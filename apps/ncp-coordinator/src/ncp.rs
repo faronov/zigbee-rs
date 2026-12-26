@@ -1854,7 +1854,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 } else {
                     op_status(port.restore_link_key(&crate::port::RestoredKey {
                         ieee: request.ieee.0,
-                        key: request.key,
+                        key: Some(request.key),
                         origin: 3,
                         attrs: request.attrs,
                         nwk: None,

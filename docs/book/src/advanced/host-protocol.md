@@ -3230,7 +3230,10 @@ Rules:
    capability bit 24. `COMMIT` installs the staged groups once the restored
    network runs, replacing the coordinator's group table (the previous one
    went with the previous network), and they are persisted with the APS
-   tables like `NWK_GROUP_MEMBERSHIP`. `BKP_RESTORE_COMMIT` has no group
+   tables before the answer. When only that fails, `COMMIT` answers
+   `STORAGE_ERROR` with the network up (`NWK_GET_INFO`) and
+   `EVT_TBL_EPOCH_CHANGED`: the network is restored, and the NCP goes on trying
+   to store its groups. `BKP_RESTORE_COMMIT` has no group
    count: a host checks the result with `TBL_READ` of table `0x0D`.
 9. **Restored children age like joined ones.** A `DEVICE` with a child
    block is installed as an authenticated child of the NCP at its short
