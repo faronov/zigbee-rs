@@ -720,11 +720,10 @@ impl PersistentSecurityState {
             return Err(SecurityStoreError::Corrupt);
         }
         if self.staged_network_key_present {
-            if !self.commissioned
-                || self.staged_key_sequence == self.key_sequence
-                || (self.secondary_network_key_is_previous
-                    && self.staged_key_sequence != self.key_sequence.wrapping_sub(1))
-            {
+            // The two need not be neighbours: a Trust Center may skip a
+            // sequence (a rotation it gave up), and NWK activates any newer
+            // one.
+            if !self.commissioned || self.staged_key_sequence == self.key_sequence {
                 return Err(SecurityStoreError::Corrupt);
             }
         } else if self.staged_key_sequence != 0
