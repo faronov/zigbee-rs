@@ -379,6 +379,20 @@ impl NeighborTable {
             .find(|e| e.active && e.network_address == addr)
     }
 
+    /// Table slot of `addr`, which it keeps while it is a neighbor.
+    #[cfg(feature = "router")]
+    pub(crate) fn slot_of(&self, addr: ShortAddress) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.active && e.network_address == addr)
+    }
+
+    /// Every active neighbor with its table slot.
+    #[cfg(feature = "router")]
+    pub(crate) fn slots(&self) -> impl Iterator<Item = (usize, &NeighborEntry)> {
+        self.entries.iter().enumerate().filter(|(_, e)| e.active)
+    }
+
     /// Find neighbor by IEEE address.
     pub fn find_by_ieee(&self, addr: &IeeeAddress) -> Option<&NeighborEntry> {
         self.entries[..self.count]

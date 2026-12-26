@@ -279,7 +279,7 @@ An originated Route Request follows R22:
 | Radius | 30 |
 | Command options | `0x20` when the destination IEEE address is known, else `0x00` (§3.4.1.3.1) |
 | Path cost | 0 (§3.6.3.5.1) |
-| Transmissions | 1 + `nwkcInitialRREQRetries` (3), `nwkcRREQRetryInterval` (254 ms) apart, the same frame and MAC handle (§3.6.3.5.1) |
+| Transmissions | 1 + `nwkcInitialRREQRetries` (3), `nwkcRREQRetryInterval` (254 ms) apart, the same request and MAC handle, each with its own frame counter (§3.6.3.5.1) |
 
 The first copy is sent by the caller, so a MAC failure is reported to it;
 the repeats run from the broadcast schedule below. A relayed Route Request
@@ -367,29 +367,31 @@ is asked to rejoin at its next poll.
 ### Broadcast relay schedule (router builds, R22 §3.6.5, §3.6.3.5.2)
 
 A router never waits out relay jitter or retry intervals inline. Relaying a
-broadcast or forwarding a Route Request builds and secures the frame at
-once (its frame counter is consumed then) and stores it in a bounded
-`BroadcastTxTable` (4 entries) with a deadline. `process_pending_routing`
-calls `service_broadcast_tx`, which transmits each entry when it is due. The
+broadcast or forwarding a Route Request stores the header and the plaintext in
+a bounded `BroadcastTxTable` (4 entries) with a deadline.
+`process_pending_routing` calls `service_broadcast_tx`, which secures each
+entry when it is due and transmits it. Every copy gets the frame counter of its
+own moment: one drawn earlier would be behind the frames sent in the meantime,
+and each neighbour that heard one of these refuses the copy as a replay
+(§4.3.1.2). The
 receive path returns straight away, so the platform loop keeps draining the
 radio during the up to ~770 ms an RREQ relay used to block.
 
 | Entry | First transmission | Repeats |
 |---|---|---|
-| Relayed broadcast | after `R[0, nwkcMaxBroadcastJitter)` (64 ms) | up to `nwkMaxBroadcastRetries` while a router neighbour has not been heard relaying it (passive ack), one `nwkPassiveAckTimeout` apart; none for radius 1 |
+| Relayed broadcast | after `R[0, nwkcMaxBroadcastJitter)` (64 ms) | up to `nwkMaxBroadcastRetries` while a router neighbour has not been heard relaying it (passive ack), one once eight have been heard, one `nwkPassiveAckTimeout` apart; none for radius 1 |
 | Own broadcast | sent by the caller | as for a relayed broadcast |
-| Originated Route Request | sent by the caller | `nwkcInitialRREQRetries` (3), `nwkcRREQRetryInterval` (254 ms) apart, same frame and MAC handle |
-| Route Request forward | after `2*R[2,128]` ms | `nwkcRREQRetries` (2), `nwkcRREQRetryInterval` (254 ms) apart, same frame and MAC handle |
+| Originated Route Request | sent by the caller | `nwkcInitialRREQRetries` (3), `nwkcRREQRetryInterval` (254 ms) apart, same request and MAC handle |
+| Route Request forward | after `2*R[2,128]` ms | `nwkcRREQRetries` (2), `nwkcRREQRetryInterval` (254 ms) apart, same request and MAC handle |
 
 Deadlines are met to within one router loop slice (about 20 ms on TLSR8258)
 plus the processing time of the frame in hand. When the table is full, a new
 relay evicts an entry that is already on air (ordinary retries before Route
 Request retries). An entry still waiting for its first transmission is never
 displaced. If all four are in that state, the new broadcast relay is dropped
-with a warning before any frame counter is used; the warning gives how many
-of the four are Route Request forwards. A Route Request forward
-instead stays in its own 4-entry queue until a slot frees. Leave and reset
-clear the schedule; any consumed counters are simply skipped.
+with a warning, which gives how many of the four are Route Request forwards. A
+Route Request forward instead stays in its own 4-entry queue until a slot frees.
+Leave and reset clear the schedule.
 
 Three rules keep a dense mesh from filling the schedule with one discovery
 flood:
@@ -405,7 +407,8 @@ flood:
   queue, so they would otherwise be lost.
 * **Early passive-ack completion.** An ordinary broadcast that has been on
   air is released as soon as every router neighbour has been heard relaying
-  it, rather than at the end of its passive-acknowledgement window. Route
+  it, rather than at the end of its passive-acknowledgement window. A
+  neighbour whose Link Status frames stopped is not waited for. Route
   Request forwards keep their fixed retries.
 
 0xFFFD/0xFFFC broadcasts are never delivered to sleepy children, and the
@@ -419,7 +422,11 @@ Status restores it. If a routing-table entry offers a different next hop,
 the same secured frame is sent once more along it, without a new frame
 counter. A Network Status / relay failure is reported only after that.
 Penalising the link also means the next frame to that destination starts
-route discovery. Children are never penalised: their liveness is handled by
+route discovery. A frame that did not get on air because the channel was busy
+says nothing about the link and costs neither the link nor the route.
+A failed many-to-one route holds back frames to its concentrator until the
+concentrator's next Route Request, unless the concentrator is a confirmed
+direct neighbour. Children are never penalised: their liveness is handled by
 child aging and keepalive.
 
 ### Tree Routing

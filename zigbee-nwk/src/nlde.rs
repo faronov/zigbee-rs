@@ -206,6 +206,13 @@ pub struct NldeDataConfirm {
 /// Bounds every heap-free frame buffer on the transmit and relay paths.
 pub(crate) const MAX_NWK_FRAME: usize = 128;
 
+/// Whether the MAC could not even send because the channel stayed busy. That
+/// is no evidence against the next hop: its routes stay.
+#[cfg(feature = "router")]
+fn channel_busy<T>(result: &Result<T, zigbee_mac::MacError>) -> bool {
+    matches!(result, Err(zigbee_mac::MacError::ChannelAccessFailure))
+}
+
 /// Largest NWK frame a MAC data frame carries: `aMaxPhyPacketSize` (127)
 /// less a 9-byte header with short addresses and PAN ID compression and the
 /// 2-byte FCS.

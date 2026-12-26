@@ -831,3 +831,28 @@ fn broadcast_leave_requests_and_coordinator_leave_requests_are_ignored() {
     assert_eq!(outcome, None);
     assert!(coordinator.is_joined());
 }
+
+/// A reply whose route found no room sets no cost to beat: when there is
+/// room again, the next reply is taken although it is worse.
+#[test]
+#[cfg(feature = "router")]
+fn a_route_reply_without_room_does_not_shut_out_the_next_one() {
+    let mut origin = node(DeviceType::Router, OUR_ADDR);
+    neighbour_with_cost(&mut origin, PEER, 1);
+    neighbour_with_cost(&mut origin, NEXT_HOP, 1);
+    let id = block_on(origin.discover_route(FAR)).expect("the discovery starts");
+    for index in 0..crate::routing::MAX_ROUTES as u16 {
+        let _ = origin
+            .routing
+            .update_route(ShortAddress(0x1000 + index), PEER, 1);
+    }
+    let deliver = |nwk: &mut NwkLayer<MockMac>, from: ShortAddress, cost: u8| {
+        let bytes = rrep_on_air(from, OUR_ADDR, &reply(id, OUR_ADDR, FAR, cost));
+        let _ = block_on(nwk.process_incoming_nwk_frame_from(&bytes, 255, Some(from)));
+    };
+    deliver(&mut origin, PEER, 3);
+    assert_eq!(origin.routing.next_hop(FAR), None, "the table is full");
+    origin.routing.remove(ShortAddress(0x1000));
+    deliver(&mut origin, NEXT_HOP, 4);
+    assert_eq!(origin.routing.next_hop(FAR), Some(NEXT_HOP));
+}

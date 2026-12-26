@@ -43,7 +43,7 @@ impl<M: MacDriver> NwkLayer<M> {
             .routing
             .get_entry(header.dst_addr)
             .is_some_and(|route| route.many_to_one);
-        if self.routing.has_failed_many_to_one(header.dst_addr) && !is_many_to_one_status {
+        if self.awaits_many_to_one(header.dst_addr) && !is_many_to_one_status {
             return Err(NwkStatus::RouteError);
         }
 
@@ -86,7 +86,8 @@ impl<M: MacDriver> NwkLayer<M> {
         // and carries the child's short and IEEE identities in the NWK header.
         // A high-RAM concentrator keeps the path: one record per child until
         // the next MTORR (`NeighborEntry::route_recorded`); a low-RAM one
-        // gets a record before every frame.
+        // gets a record before every frame, and so do several, because the
+        // child's mark does not say which of them has its path.
         if route_is_many_to_one
             && header.frame_control.frame_type == NwkFrameType::Data as u8
             && previous_hop == header.src_addr
@@ -94,7 +95,8 @@ impl<M: MacDriver> NwkLayer<M> {
             let every_frame = self
                 .routing
                 .get_entry(header.dst_addr)
-                .is_none_or(|route| route.route_record_every_frame);
+                .is_none_or(|route| route.route_record_every_frame)
+                || self.routing.has_several_concentrators();
             let child_ieee = self
                 .neighbors
                 .find_by_short(header.src_addr)
@@ -191,7 +193,9 @@ impl<M: MacDriver> NwkLayer<M> {
         }
 
         if mac_result.is_err() {
-            self.handle_relay_failure(header, failed_hop, false);
+            if !channel_busy(&mac_result) {
+                self.handle_relay_failure(header, failed_hop, false);
+            }
             return Err(NwkStatus::RouteError);
         }
 
@@ -397,7 +401,9 @@ impl<M: MacDriver> NwkLayer<M> {
             .await;
 
         if mac_result.is_err() {
-            self.handle_relay_failure(header, next_hop, true);
+            if !channel_busy(&mac_result) {
+                self.handle_relay_failure(header, next_hop, true);
+            }
             return Err(NwkStatus::RouteError);
         }
 
@@ -500,7 +506,9 @@ impl<M: MacDriver> NwkLayer<M> {
         if mac_result.is_err() {
             // R22 requires Route Record relay failures to be discarded
             // silently: no Network Status is generated for this command.
-            self.routing.remove(header.dst_addr);
+            if !channel_busy(&mac_result) {
+                self.routing.remove(header.dst_addr);
+            }
             return Err(NwkStatus::RouteError);
         }
 

@@ -15,10 +15,9 @@ impl<M: MacDriver> NwkLayer<M> {
     /// do not collide, and is then tracked for passive acknowledgement —
     /// `previous_hop`, which transmitted it to us, already holds it.
     ///
-    /// The frame is built (and its frame counter consumed) now, but only
-    /// scheduled: [`Self::service_broadcast_tx`] puts it on air once the
-    /// jitter has elapsed, so the receive path never waits it out and keeps
-    /// draining the radio in the meantime.
+    /// The frame is only scheduled: [`Self::service_broadcast_tx`] secures it
+    /// and puts it on air once the jitter has elapsed, so the receive path
+    /// never waits it out and keeps draining the radio in the meantime.
     #[cfg(feature = "router")]
     pub(super) fn relay_broadcast(
         &mut self,
@@ -32,7 +31,7 @@ impl<M: MacDriver> NwkLayer<M> {
         }
         if !self.broadcast_tx.can_schedule() {
             // Every entry is a broadcast still waiting for its own first
-            // transmission; building this one would only burn a counter.
+            // transmission.
             log::warn!(
                 "[NWK] Broadcast schedule full ({} RREQ) — not relaying frame from 0x{:04X}",
                 self.broadcast_tx.unsent_route_requests(),
@@ -43,8 +42,6 @@ impl<M: MacDriver> NwkLayer<M> {
 
         let mut relay_header = header.clone();
         relay_header.radius = new_radius;
-        let mut relay_buf = [0u8; MAX_NWK_FRAME];
-        let total = self.build_nwk_frame(&relay_header, payload, &mut relay_buf)?;
 
         log::debug!(
             "[NWK] Relaying broadcast from 0x{:04X} (radius {} → {})",
@@ -65,8 +62,10 @@ impl<M: MacDriver> NwkLayer<M> {
         } else {
             0
         };
-        let mut heard = heapless::Vec::new();
-        let _ = heard.push(previous_hop);
+        let mut heard = crate::routing::HeardNeighbors::default();
+        if let Some(slot) = self.neighbors.slot_of(previous_hop) {
+            heard.insert(slot);
+        }
         self.schedule_broadcast(
             crate::routing::PendingBroadcast {
                 src: header.src_addr,
@@ -79,20 +78,26 @@ impl<M: MacDriver> NwkLayer<M> {
                 handle: 0,
                 heard,
             },
-            &relay_buf[..total],
+            &relay_header,
+            payload,
         )
     }
 
-    /// Hold `frame` in the broadcast transmission schedule; see
-    /// [`crate::routing::BroadcastTxTable::schedule`].
+    /// Hold a broadcast in the transmission schedule; see
+    /// [`crate::routing::BroadcastTxTable::schedule`]. `header` and `payload`
+    /// are the frame as [`Self::build_nwk_frame`] takes it.
     #[cfg(feature = "router")]
     #[inline(never)]
     pub(crate) fn schedule_broadcast(
         &mut self,
         mut pending: crate::routing::PendingBroadcast,
-        frame: &[u8],
+        header: &NwkHeader,
+        payload: &[u8],
     ) -> Result<(), NwkStatus> {
-        if pending.frame.extend_from_slice(frame).is_err() {
+        let _ = pending.frame.resize_default(MAX_NWK_FRAME);
+        let header_len = header.serialize(&mut pending.frame);
+        pending.frame.truncate(header_len);
+        if pending.frame.extend_from_slice(payload).is_err() {
             return Err(NwkStatus::FrameTooLong);
         }
         if self.broadcast_tx.schedule(pending) {
@@ -110,8 +115,11 @@ impl<M: MacDriver> NwkLayer<M> {
     /// acknowledgement can ever be heard for it and it is sent once.
     #[cfg(feature = "router")]
     #[inline(never)]
-    pub(super) fn track_broadcast(&mut self, src: ShortAddress, seq: u8, frame: &[u8], radius: u8) {
-        if radius > 1 && self.nib.max_broadcast_retries > 0 && !self.all_router_neighbors_heard(&[])
+    pub(super) fn track_broadcast(&mut self, header: &NwkHeader, payload: &[u8]) {
+        let heard = crate::routing::HeardNeighbors::default();
+        if header.radius > 1
+            && self.nib.max_broadcast_retries > 0
+            && !self.all_router_neighbors_heard(&heard)
         {
             let deadline_us = self
                 .mac
@@ -119,33 +127,32 @@ impl<M: MacDriver> NwkLayer<M> {
                 .wrapping_add(u32::from(self.nib.passive_ack_timeout) * 1_000);
             let _ = self.schedule_broadcast(
                 crate::routing::PendingBroadcast {
-                    src,
-                    seq,
+                    src: header.src_addr,
+                    seq: header.seq_number,
                     frame: heapless::Vec::new(),
                     retries_left: self.nib.max_broadcast_retries,
                     deadline_us,
                     sent: true,
                     rreq: false,
                     handle: 0,
-                    heard: heapless::Vec::new(),
+                    heard,
                 },
-                frame,
+                header,
+                payload,
             );
         }
     }
 
-    /// Whether every rx-on-when-idle router neighbour is in `heard`.
+    /// Whether every rx-on-when-idle router neighbour is in `heard`. One that
+    /// stopped sending Link Status is gone and not waited for.
     #[cfg(feature = "router")]
-    fn all_router_neighbors_heard(&self, heard: &[ShortAddress]) -> bool {
-        heard.len() == crate::routing::MAX_PASSIVE_ACK_NEIGHBORS
-            || self.neighbors.iter().all(|n| {
-                !matches!(
-                    n.device_type,
-                    crate::neighbor::NeighborDeviceType::Router
-                        | crate::neighbor::NeighborDeviceType::Coordinator
-                ) || n.relationship == crate::neighbor::Relationship::PreviousChild
-                    || heard.contains(&n.network_address)
-            })
+    fn all_router_neighbors_heard(&self, heard: &crate::routing::HeardNeighbors) -> bool {
+        self.neighbors.slots().all(|(slot, n)| {
+            !n.is_router()
+                || n.relationship == crate::neighbor::Relationship::PreviousChild
+                || n.link_status_age > crate::neighbor::ROUTER_AGE_LIMIT
+                || heard.contains(slot)
+        })
     }
 
     /// Record `by` relaying the broadcast (`src`, `seq`) as its passive
@@ -159,12 +166,17 @@ impl<M: MacDriver> NwkLayer<M> {
     /// `nwkcRREQRetries` copies.
     #[cfg(feature = "router")]
     pub(super) fn note_broadcast_relay(&mut self, src: ShortAddress, seq: u8, by: ShortAddress) {
-        self.broadcast_tx.note_relay(src, seq, by);
-        if let Some(index) = self
-            .broadcast_tx
-            .entries
-            .iter()
-            .position(|e| e.src == src && e.seq == seq && e.sent && !e.rreq)
+        let Some(slot) = self.neighbors.slot_of(by) else {
+            return;
+        };
+        let entries = &mut self.broadcast_tx.entries;
+        let Some(index) = entries.iter().position(|e| e.src == src && e.seq == seq) else {
+            return;
+        };
+        let entry = &mut entries[index];
+        entry.heard.insert(slot);
+        if entry.sent
+            && !entry.rreq
             && self.all_router_neighbors_heard(&self.broadcast_tx.entries[index].heard)
         {
             self.broadcast_tx.entries.swap_remove(index);
@@ -176,9 +188,12 @@ impl<M: MacDriver> NwkLayer<M> {
     /// * A relay whose jitter has elapsed is transmitted for the first time.
     /// * An ordinary broadcast whose passive-acknowledgement window closed
     ///   before every router neighbour was heard relaying it is retransmitted,
-    ///   at most `nwkMaxBroadcastRetries` times.
+    ///   at most `nwkMaxBroadcastRetries` times, or once when
+    ///   [`crate::routing::DENSE_PASSIVE_ACKS`] have been heard.
     /// * A forwarded Route Request is repeated `nwkcRREQRetries` times at
-    ///   `nwkcRREQRetryInterval`, with the same frame and MAC handle.
+    ///   `nwkcRREQRetryInterval`, with the same MAC handle.
+    ///
+    /// Each copy is secured here, with the next frame counter.
     ///
     /// Called from [`NwkLayer::process_pending_routing`]; a transmission
     /// therefore happens at the first maintenance pass after its deadline,
@@ -202,6 +217,9 @@ impl<M: MacDriver> NwkLayer<M> {
                     continue;
                 }
                 let entry = &mut self.broadcast_tx.entries[index];
+                if !entry.rreq && entry.heard.count() >= crate::routing::DENSE_PASSIVE_ACKS {
+                    entry.retries_left = 1;
+                }
                 entry.retries_left -= 1;
                 log::debug!(
                     "[NWK] Retransmitting broadcast src=0x{:04X} seq={} ({} left)",
@@ -217,23 +235,16 @@ impl<M: MacDriver> NwkLayer<M> {
                 entry.handle = self.nib.next_seq();
             }
             entry.sent = true;
-            let frame = entry.frame.clone();
             let handle = entry.handle;
-            if let Err(e) = self
-                .mac
-                .mcps_data(McpsDataRequest {
-                    src_addr_mode: AddressMode::Short,
-                    dst_address: MacAddress::Short(self.nib.pan_id, ShortAddress::BROADCAST),
-                    payload: &frame,
-                    msdu_handle: handle,
-                    tx_options: TxOptions {
-                        ack_tx: false, // No ACK for broadcast
-                        ..Default::default()
-                    },
-                })
-                .await
-            {
-                log::warn!("[NWK] Scheduled broadcast transmission failed: {:?}", e);
+            let mut frame = [0u8; MAX_NWK_FRAME];
+            match self.secure_scheduled(index, &mut frame) {
+                Ok(len) => {
+                    let request = self.hop_request(ShortAddress::BROADCAST, &frame[..len], handle);
+                    if let Err(e) = self.mac.mcps_data(request).await {
+                        log::warn!("[NWK] Scheduled broadcast transmission failed: {:?}", e);
+                    }
+                }
+                Err(e) => log::warn!("[NWK] Scheduled broadcast not secured: {:?}", e),
             }
             let entry = &self.broadcast_tx.entries[index];
             if entry.retries_left == 0
@@ -251,5 +262,18 @@ impl<M: MacDriver> NwkLayer<M> {
             self.broadcast_tx.entries[index].deadline_us = deadline;
             index += 1;
         }
+    }
+
+    /// Build the next copy of a scheduled broadcast as it goes on air.
+    #[cfg(feature = "router")]
+    #[inline(never)]
+    fn secure_scheduled(
+        &mut self,
+        index: usize,
+        frame: &mut [u8; MAX_NWK_FRAME],
+    ) -> Result<usize, NwkStatus> {
+        let plain = self.broadcast_tx.entries[index].frame.clone();
+        let (header, header_len) = NwkHeader::parse(&plain).ok_or(NwkStatus::InvalidRequest)?;
+        self.build_nwk_frame(&header, &plain[header_len..], frame)
     }
 }

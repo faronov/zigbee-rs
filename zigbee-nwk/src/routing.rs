@@ -1223,6 +1223,16 @@ impl RoutingTable {
             .any(|route| !route.active && route.destination == destination && route.many_to_one)
     }
 
+    /// Whether more than one concentrator has a many-to-one route here.
+    #[cfg(feature = "router")]
+    pub(crate) fn has_several_concentrators(&self) -> bool {
+        self.routes
+            .iter()
+            .filter(|route| route.active && route.many_to_one)
+            .nth(1)
+            .is_some()
+    }
+
     /// Add or update a route to a many-to-one concentrator.
     ///
     /// Every accepted many-to-one Route Request arms the Route Record
@@ -1514,9 +1524,33 @@ impl Default for BtrTable {
 /// Route Request retries.
 #[cfg(feature = "router")]
 pub const MAX_PENDING_BROADCASTS: usize = 4;
-/// Router neighbours remembered per broadcast as having relayed it.
+/// With this many router neighbours heard relaying a broadcast it is around
+/// already: the ones still missing get one more copy instead of
+/// `nwkMaxBroadcastRetries`, or every broadcast would go out four times from
+/// every router of a dense mesh, where some relay is always missed.
 #[cfg(feature = "router")]
-pub const MAX_PASSIVE_ACK_NEIGHBORS: usize = 8;
+pub const DENSE_PASSIVE_ACKS: u32 = 8;
+
+/// Slots of the neighbor table, one bit each: the neighbours heard relaying a
+/// broadcast.
+#[cfg(feature = "router")]
+#[derive(Default)]
+pub(crate) struct HeardNeighbors([u32; crate::neighbor::MAX_NEIGHBORS.div_ceil(32)]);
+
+#[cfg(feature = "router")]
+impl HeardNeighbors {
+    pub fn insert(&mut self, slot: usize) {
+        self.0[slot / 32] |= 1 << (slot % 32);
+    }
+
+    pub fn contains(&self, slot: usize) -> bool {
+        self.0[slot / 32] & 1 << (slot % 32) != 0
+    }
+
+    pub fn count(&self) -> u32 {
+        self.0.iter().map(|word| word.count_ones()).sum()
+    }
+}
 
 /// A broadcast this router transmits on a deadline instead of waiting for it
 /// in line.
@@ -1534,9 +1568,11 @@ pub const MAX_PASSIVE_ACK_NEIGHBORS: usize = 8;
 pub(crate) struct PendingBroadcast {
     pub src: ShortAddress,
     pub seq: u8,
-    /// The exact NWK frame put on air. A retransmission repeats it verbatim:
-    /// it is the same broadcast transaction, not a new one, so neighbours
-    /// that already received it drop the copy as a duplicate/replay.
+    /// NWK header and plaintext payload. Every copy is secured when it goes on
+    /// air: a frame counter drawn earlier would be behind those of the frames
+    /// sent in the meantime, and every neighbour that heard one of these would
+    /// refuse the copy as a replay (R22 §4.3.1.2). Neighbours that have the
+    /// broadcast know a copy by its source and sequence number.
     pub frame: heapless::Vec<u8, { crate::nlde::MAX_NWK_FRAME }>,
     /// Transmissions still owed after the next one goes on air.
     pub retries_left: u8,
@@ -1549,7 +1585,7 @@ pub(crate) struct PendingBroadcast {
     /// MAC handle reused for every copy of a Route Request.
     pub handle: u8,
     /// Neighbours heard (re)transmitting this broadcast.
-    pub heard: heapless::Vec<ShortAddress, MAX_PASSIVE_ACK_NEIGHBORS>,
+    pub heard: HeardNeighbors,
 }
 
 /// Broadcasts waiting for their next transmission deadline.
@@ -1614,18 +1650,6 @@ impl BroadcastTxTable {
             }
         }
         self.entries.push(pending).is_ok()
-    }
-
-    /// Note that `by` was heard transmitting broadcast (`src`, `seq`).
-    pub fn note_relay(&mut self, src: ShortAddress, seq: u8, by: ShortAddress) {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.src == src && e.seq == seq)
-            && !entry.heard.contains(&by)
-        {
-            let _ = entry.heard.push(by);
-        }
     }
 
     pub fn clear(&mut self) {

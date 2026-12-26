@@ -2526,8 +2526,9 @@ fn the_first_unicast_to_a_device_behind_a_router_goes_through_its_parent() {
 
 /// A destination without a route is still found by route discovery: the
 /// NCP floods one Route Request to 0xFFFC (R22 §3.4.1.2) and repeats it
-/// `nwkcInitialRREQRetries` times (§3.6.3.5.1), as the same frame. (Before,
-/// it went once, to 0xFFFF.) The request itself fails at once with
+/// `nwkcInitialRREQRetries` times (§3.6.3.5.1): the same request, each time
+/// with a frame counter of its own, or neighbours that heard a frame in between
+/// would refuse the repeat (§4.3.1.2). The request itself fails at once with
 /// ROUTE_DISCOVERY_FAILED; the host retries.
 #[test]
 fn a_unicast_without_a_route_floods_repeated_route_requests_to_0xfffc() {
@@ -2561,35 +2562,39 @@ fn a_unicast_without_a_route_floods_repeated_route_requests_to_0xfffc() {
         .tx_history()
         .iter()
         .filter_map(|record| {
-            let (header, _) = NwkHeader::parse(record.payload.as_slice())?;
+            let bytes = record.payload.as_slice();
+            let (header, length) = NwkHeader::parse(bytes)?;
+            let (security, _) = NwkSecurityHeader::parse(&bytes[length..])?;
             (header.frame_control.frame_type == NwkFrameType::Command as u8 && header.radius > 1)
-                .then(|| {
-                    (
-                        record.dst,
-                        header.dst_addr,
-                        record.payload.as_slice().to_vec(),
-                    )
-                })
+                .then_some((
+                    record.dst,
+                    header.dst_addr,
+                    header.seq_number,
+                    security.frame_counter,
+                ))
         })
         .collect();
     // A concentrator image also announces itself at its first step: one
     // many-to-one Route Request, a frame of its own.
-    let discovery = &rreqs[0].2;
+    let discovery = rreqs[0].2;
+    let counters: Vec<_> = rreqs
+        .iter()
+        .filter(|(_, _, seq, _)| *seq == discovery)
+        .map(|(_, _, _, counter)| *counter)
+        .collect();
     assert_eq!(
-        rreqs
-            .iter()
-            .filter(|(_, _, payload)| payload == discovery)
-            .count(),
+        counters.len(),
         4,
-        "nwkcInitialRREQRetries + 1 transmissions of the same frame"
+        "nwkcInitialRREQRetries + 1 transmissions of the same request"
     );
+    assert!(counters.is_sorted_by(|a, b| a < b), "{counters:?}");
     let concentrator = port.concentrator().expect("setting").mode != 0;
     assert_eq!(
         rreqs.len(),
         4 + usize::from(concentrator),
         "and the startup MTORR of a concentrator"
     );
-    for (mac_dst, nwk_dst, _) in &rreqs {
+    for (mac_dst, nwk_dst, _, _) in &rreqs {
         assert_eq!(
             *mac_dst,
             MacAddress::Short(pan(&port), ShortAddress::BROADCAST)

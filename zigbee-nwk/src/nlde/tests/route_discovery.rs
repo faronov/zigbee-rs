@@ -1857,3 +1857,32 @@ fn a_secured_route_request_forward_authenticates_at_the_next_router() {
         "the downstream route points at the relay, not at the concentrator"
     );
 }
+
+/// Two high-RAM concentrators: both learn the child's path. The mark of the
+/// child does not tell them apart, so a record goes before every frame.
+#[test]
+#[cfg(feature = "router")]
+fn every_concentrator_gets_the_route_record_of_a_child() {
+    const SECOND: ShortAddress = ShortAddress(0x0C0C);
+    let (mut parent, child) =
+        parent_with_end_device_child(crate::routing::ConcentratorType::HighRam);
+    parent
+        .routing
+        .update_route_many_to_one(
+            SECOND,
+            NEXT_HOP,
+            2,
+            crate::routing::ConcentratorType::HighRam,
+        )
+        .unwrap();
+    assert_eq!(relay_child_frame(&mut parent, child, 1), 1);
+    parent.mac.clear_tx_history();
+    let mut header = frame(NwkFrameType::Data, child, SECOND);
+    header.seq_number = 2;
+    let mut bytes = [0u8; 128];
+    let len = encode(&header, &[2], &mut bytes);
+    let _ = block_on(parent.process_incoming_nwk_frame_from(&bytes[..len], 255, Some(child)));
+    let (record, command) = tx_frame(&parent.mac.tx_history()[0]);
+    assert_eq!(command, NwkCommandId::RouteRecord as u8);
+    assert_eq!((record.src_addr, record.dst_addr), (child, SECOND));
+}

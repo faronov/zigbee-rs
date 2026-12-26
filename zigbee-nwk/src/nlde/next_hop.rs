@@ -208,6 +208,19 @@ impl<M: MacDriver> NwkLayer<M> {
             }
     }
 
+    /// Whether a frame to `destination` has to wait for the next many-to-one
+    /// Route Request of that concentrator: its route failed, and this layer
+    /// does not discover one (R22 §3.6.3.7.1). A neighbour whose link works in
+    /// both directions needs no route (§3.6.3.3).
+    #[cfg(feature = "router")]
+    pub(super) fn awaits_many_to_one(&self, destination: ShortAddress) -> bool {
+        self.routing.has_failed_many_to_one(destination)
+            && !self
+                .neighbors
+                .find_by_short(destination)
+                .is_some_and(crate::neighbor::NeighborEntry::is_confirmed_direct_hop)
+    }
+
     /// Record a unicast the MAC could not deliver to `failed_hop` after
     /// exhausting its own retries, and return another next hop for
     /// `destination`, if the routing table has one.

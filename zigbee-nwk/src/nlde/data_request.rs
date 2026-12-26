@@ -178,7 +178,7 @@ impl<M: MacDriver> NwkLayer<M> {
             return Err(NwkStatus::InvalidRequest);
         }
         #[cfg(feature = "router")]
-        if self.routing.has_failed_many_to_one(dst_addr) {
+        if self.awaits_many_to_one(dst_addr) {
             log::warn!(
                 "[NWK] Failed many-to-one route to 0x{:04X} awaits a new MTOR discovery",
                 dst_addr.0,
@@ -263,6 +263,10 @@ impl<M: MacDriver> NwkLayer<M> {
                     // The record went nowhere: the many-to-one route failed
                     // at its first hop (R22 §3.6.3.7.1), as a data frame
                     // would have.
+                    if status == NwkStatus::FrameNotBuffered {
+                        // Not sent, the channel was busy: the route stands.
+                        return Err(NwkStatus::RouteError);
+                    }
                     let failed_hop = self.routing.next_hop(dst_addr);
                     self.routing.remove(dst_addr);
                     if status == NwkStatus::RouteError
@@ -400,7 +404,7 @@ impl<M: MacDriver> NwkLayer<M> {
                     seq
                 );
             }
-            self.track_broadcast(header.src_addr, seq, &nwk_buf[..total_len], header.radius);
+            self.track_broadcast(&header, payload);
         }
 
         #[cfg(feature = "router")]
@@ -410,7 +414,7 @@ impl<M: MacDriver> NwkLayer<M> {
         if let Err(ref e) = mac_result {
             log::warn!("[NWK TX] MAC send failed: {:?}", e);
             #[cfg(feature = "router")]
-            {
+            if !channel_busy(&mac_result) {
                 if has_source_route {
                     // The first relay of the recorded path is gone: forget the
                     // path (the next frame falls back to the routing table or
