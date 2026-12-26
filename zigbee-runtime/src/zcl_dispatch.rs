@@ -774,58 +774,21 @@ impl<'a, 'c, const N: usize> LocalZclCtx<'a, 'c, N> {
             && cmd_id == 0x08
             && zcl_frame.header.direction() == ClusterDirection::ClientToServer
         {
-            use zigbee_zcl::foundation::reporting::{
-                ReadReportingConfigRequest, ReadReportingConfigResponse,
-                ReadReportingConfigResponseRecord,
-            };
-            if let Some(req) = ReadReportingConfigRequest::parse(zcl_frame.payload.as_slice()) {
-                let mut response = ReadReportingConfigResponse {
-                    records: heapless::Vec::new(),
-                };
-                for rec in &req.records {
-                    if let Some(cfg) = self.reporting.get_config(
-                        dst_ep,
-                        cluster_id,
-                        rec.direction,
-                        rec.attribute_id,
-                    ) {
-                        if rec.direction == zigbee_zcl::foundation::reporting::ReportDirection::Send
-                        {
-                            let _ = response.records.push(ReadReportingConfigResponseRecord {
-                                status: ZclStatus::Success,
-                                direction: rec.direction,
-                                attribute_id: rec.attribute_id,
-                                config: Some(cfg.clone()),
-                                timeout: None,
-                            });
-                        } else {
-                            // Receive direction: return timeout only
-                            let _ = response.records.push(ReadReportingConfigResponseRecord {
-                                status: ZclStatus::Success,
-                                direction: rec.direction,
-                                attribute_id: rec.attribute_id,
-                                config: None,
-                                timeout: Some(cfg.max_interval),
-                            });
-                        }
-                    } else {
-                        let _ = response.records.push(ReadReportingConfigResponseRecord {
-                            status: ZclStatus::UnsupportedAttribute,
-                            direction: rec.direction,
-                            attribute_id: rec.attribute_id,
-                            config: None,
-                            timeout: None,
-                        });
-                    }
-                }
-                queue_read_reporting_response(
+            let reporting = &*self.reporting;
+            if let Some(payload_len) = crate::zcl_wire::read_reporting_response(
+                zcl_frame.payload.as_slice(),
+                |direction, id| reporting.get_config(dst_ep, cluster_id, direction, id),
+                &mut self.zcl_scratch[..GLOBAL_RESPONSE_PAYLOAD_CAP],
+            ) {
+                queue_global_response_inner(
                     self.pending_responses,
-                    ShortAddress(src_addr),
+                    src_addr,
                     src_endpoint,
                     dst_ep,
                     cluster_id,
                     zcl_frame.header.seq_number,
-                    &response,
+                    0x09, // Read Reporting Configuration Response
+                    &self.zcl_scratch[..payload_len],
                 );
             }
             return Some(command_received_event(
@@ -1783,37 +1746,6 @@ pub(crate) fn queue_default_response<const N: usize>(
     );
 }
 
-/// Queue a Read Reporting Configuration Response (0x09).
-pub(crate) fn queue_read_reporting_response<const N: usize>(
-    pending_responses: &mut heapless::Vec<PendingZclResponse, N>,
-    dst_addr: ShortAddress,
-    dst_endpoint: u8,
-    src_endpoint: u8,
-    cluster_id: u16,
-    seq: u8,
-    response: &zigbee_zcl::foundation::reporting::ReadReportingConfigResponse,
-) {
-    let mut frame =
-        ZclFrame::new_global(seq, CommandId(0x09), ClusterDirection::ServerToClient, true);
-    let mut payload_buf = [0u8; GLOBAL_RESPONSE_PAYLOAD_CAP];
-    // Whole records only, sized to the queued-frame budget: the response is
-    // never truncated mid-record and never dropped for size (regression:
-    // `read_reporting_max_response_keeps_whole_records`).
-    let (payload_len, _records) =
-        crate::zcl_wire::serialize_read_reporting_response(response, &mut payload_buf);
-    for &b in &payload_buf[..payload_len] {
-        let _ = frame.payload.push(b);
-    }
-    queue_frame(
-        pending_responses,
-        dst_addr,
-        dst_endpoint,
-        src_endpoint,
-        cluster_id,
-        &frame,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::{GroupTableAction, LocalZclCtx};
@@ -2201,68 +2133,135 @@ mod tests {
         assert_eq!(fx.pending[0].zcl_data.as_slice(), &buf[..len]);
     }
 
-    /// Regression lock for the Read Reporting Configuration response overflow
-    /// policy: a maximum-size response always produces a response frame that
-    /// fits `PENDING_ZCL_DATA_CAP`, carrying the longest prefix of *whole*
-    /// records. A record is never truncated mid-way.
+    /// One Basic read of an ordinary interview (nine attributes, 85 bytes of
+    /// answer) is answered with the whole records one frame carries on a
+    /// leaf, which cannot fragment.
     #[test]
-    fn read_reporting_max_response_keeps_whole_records() {
-        use zigbee_zcl::data_types::{ZclDataType, ZclValue};
-        use zigbee_zcl::foundation::reporting::{
-            ReadReportingConfigResponse, ReadReportingConfigResponseRecord, ReportDirection,
-            ReportingConfig,
-        };
+    fn a_long_read_is_answered_with_what_one_frame_carries() {
+        let mut fx = Fixture::new(&[ClusterId::BASIC]);
+        fx.basic = BasicCluster::new(
+            "zigbee-rs",
+            "ESP32-H2-Thermometer",
+            "20260101",
+            "1",
+            PowerSource::Battery,
+        );
+        let ids = [0u16, 1, 2, 3, 4, 5, 6, 7, 0x10];
+        let payload: heapless::Vec<u8, 18> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        let request = global_request(0x00, true, &payload);
+        fx.dispatch(&mut [], ClusterId::BASIC.0, &request);
 
-        // Build the largest response permitted by the active reporting
-        // capacity. Every record is a Send record carrying a config with an
-        // 8-byte reportable change.
-        let mut response = ReadReportingConfigResponse {
-            records: heapless::Vec::new(),
+        assert_eq!(fx.pending.len(), 1);
+        let frame = fx.pending[0].zcl_data.as_slice();
+        let answered = if cfg!(feature = "router") {
+            assert_eq!(frame.len(), 85, "sent as APS fragments");
+            9
+        } else {
+            assert_eq!(frame.len(), 80, "the empty last string is left out");
+            8
         };
-        for n in 0..response.records.capacity() {
-            response
-                .records
-                .push(ReadReportingConfigResponseRecord {
-                    status: ZclStatus::Success,
-                    direction: ReportDirection::Send,
-                    attribute_id: zigbee_zcl::AttributeId(n as u16),
-                    config: Some(ReportingConfig {
-                        direction: ReportDirection::Send,
-                        attribute_id: zigbee_zcl::AttributeId(n as u16),
-                        data_type: ZclDataType::U64,
-                        min_interval: 0x1111,
-                        max_interval: 0x2222,
-                        reportable_change: Some(ZclValue::U64(0x0102_0304_0506_0708)),
-                    }),
-                    timeout: None,
-                })
+        let response = ZclFrame::parse(frame).unwrap();
+        assert_eq!(response.header.command_id.0, 0x01);
+        let mut rest = response.payload.as_slice();
+        for id in &ids[..answered] {
+            assert_eq!(rest[..3], [*id as u8, 0, 0], "{id:#06x}");
+            let string = rest[3] == 0x42;
+            rest = &rest[if string { 5 + rest[4] as usize } else { 5 }..];
+        }
+        assert!(rest.is_empty());
+    }
+
+    /// A Read Reporting Configuration may name more attributes than the device
+    /// can hold configurations for: every record is answered.
+    #[test]
+    fn read_reporting_answers_more_records_than_configurations_fit() {
+        use zigbee_zcl::data_types::ZclDataType;
+        use zigbee_zcl::foundation::reporting::MAX_REPORT_CONFIGS;
+
+        const COUNT: usize = MAX_REPORT_CONFIGS + 1;
+        let mut fx = Fixture::new(&[ClusterId::TEMPERATURE]);
+        let config = |direction, attribute_id: u16| ReportingConfig {
+            direction,
+            attribute_id: zigbee_zcl::AttributeId(attribute_id),
+            data_type: ZclDataType::I16,
+            min_interval: 0x1111,
+            max_interval: 0x2222,
+            reportable_change: Some(ZclValue::I16(0x0302)),
+        };
+        for config in [
+            config(ReportDirection::Send, 0),
+            config(ReportDirection::Receive, 1),
+        ] {
+            fx.reporting
+                .configure_for_cluster(EP, ClusterId::TEMPERATURE.0, config)
                 .unwrap();
         }
+        let mut payload: heapless::Vec<u8, 61> = heapless::Vec::new();
+        for id in 0..COUNT as u8 {
+            payload
+                .extend_from_slice(&[u8::from(id == 1), id, 0])
+                .unwrap();
+        }
+        let request = global_request(0x08, true, &payload);
+        fx.dispatch(&mut [], ClusterId::TEMPERATURE.0, &request);
 
-        let mut pending: heapless::Vec<PendingZclResponse, 4> = heapless::Vec::new();
-        super::queue_read_reporting_response(
-            &mut pending,
-            zigbee_types::ShortAddress(SRC_ADDR),
-            SRC_EP,
-            EP,
-            ClusterId::TEMPERATURE.0,
-            SEQ,
-            &response,
+        assert_eq!(fx.pending.len(), 1);
+        let response = ZclFrame::parse(fx.pending[0].zcl_data.as_slice()).unwrap();
+        assert_eq!(response.header.command_id.0, 0x09);
+        let (configured, rest) = response.payload.split_at(17);
+        assert_eq!(
+            configured,
+            [
+                0, 0, 0, 0, 0x29, 0x11, 0x11, 0x22, 0x22, 0x02, 0x03, // send
+                0, 1, 1, 0, 0x22, 0x22, // receive: the timeout
+            ]
         );
+        let unsupported = ZclStatus::UnsupportedAttribute as u8;
+        let fits = (super::GLOBAL_RESPONSE_PAYLOAD_CAP - 17) / 4;
+        assert_eq!(rest.len(), 4 * (COUNT - 2).min(fits));
+        for (index, record) in rest.chunks(4).enumerate() {
+            assert_eq!(record, [unsupported, 0, index as u8 + 2, 0]);
+        }
+    }
 
-        // Each Send record here is 1+1+2+1+2+2+8 = 17 bytes.
+    /// The Read Reporting Configuration response keeps the longest prefix of
+    /// whole records that fits the frame.
+    #[test]
+    fn read_reporting_response_keeps_whole_records() {
+        use zigbee_zcl::data_types::ZclDataType;
+
+        // Each record is 1+1+2+1+2+2+8 = 17 bytes.
         const RECORD: usize = 17;
-        let fits = (super::GLOBAL_RESPONSE_PAYLOAD_CAP / RECORD).min(response.records.len());
-        assert_eq!(pending.len(), 1);
-        assert!(pending[0].zcl_data.len() <= crate::PENDING_ZCL_DATA_CAP);
-        let resp = ZclFrame::parse(pending[0].zcl_data.as_slice()).unwrap();
-        assert_eq!(resp.header.command_id.0, 0x09);
-        assert_eq!(resp.payload.len(), fits * RECORD);
-        for (n, rec) in resp.payload.chunks(RECORD).enumerate() {
-            assert_eq!(rec[0], ZclStatus::Success as u8);
-            assert_eq!(u16::from_le_bytes([rec[2], rec[3]]), n as u16);
-            assert_eq!(rec[4], ZclDataType::U64 as u8);
-            assert_eq!(&rec[9..], &0x0102_0304_0506_0708u64.to_le_bytes());
+        let wide = ReportingConfig {
+            direction: ReportDirection::Send,
+            attribute_id: zigbee_zcl::AttributeId(7),
+            data_type: ZclDataType::U64,
+            min_interval: 0x1111,
+            max_interval: 0x2222,
+            reportable_change: Some(ZclValue::U64(0x0102_0304_0506_0708)),
+        };
+        let request = [0, 7, 0].repeat(6);
+        for cap in 0..=6 * RECORD {
+            let mut buf = [0xEEu8; 6 * RECORD];
+            let len = crate::zcl_wire::read_reporting_response(
+                &request,
+                |_, _| Some(&wide),
+                &mut buf[..cap],
+            )
+            .unwrap();
+            assert_eq!(len, cap / RECORD * RECORD, "cap {cap}");
+            for record in buf[..len].chunks(RECORD) {
+                assert_eq!(record[..5], [0, 0, 7, 0, 0x27]);
+                assert_eq!(record[9..], 0x0102_0304_0506_0708u64.to_le_bytes());
+            }
+        }
+        // Malformed: empty, a cut record, an unknown direction.
+        for request in [&[][..], &[0, 7], &[0, 7, 0, 1], &[0, 7, 0, 2, 7, 0]] {
+            let mut buf = [0u8; 64];
+            assert_eq!(
+                crate::zcl_wire::read_reporting_response(request, |_, _| Some(&wide), &mut buf),
+                None
+            );
         }
     }
 

@@ -23,9 +23,7 @@
 use zigbee_zcl::ZclStatus;
 use zigbee_zcl::data_types::{self, ZclDataType, ZclValue};
 use zigbee_zcl::foundation::read_attributes::ReadAttributesResponse;
-use zigbee_zcl::foundation::reporting::{
-    AttributeReport, ReadReportingConfigResponse, ReportDirection, ReportingConfig,
-};
+use zigbee_zcl::foundation::reporting::{AttributeReport, ReportDirection, ReportingConfig};
 
 /// Exact ZCL wire length of `value` (as written by [`ZclValue::serialize`]).
 #[inline]
@@ -82,57 +80,57 @@ pub(crate) fn serialize_read_attributes_response(
     (pos, written)
 }
 
-/// Serialize a Read Reporting Configuration Response, keeping only whole
-/// records that fit. Returns `(bytes_written, records_written)`.
-pub(crate) fn serialize_read_reporting_response(
-    response: &ReadReportingConfigResponse,
+/// Write the Read Reporting Configuration Response payload for the records of
+/// `request`, keeping only whole records that fit.
+///
+/// The records go straight from the request to `buf`: their number is limited
+/// by the frame, not by how many configurations this device can hold. Returns
+/// the payload length, `None` for a malformed request.
+pub(crate) fn read_reporting_response<'c>(
+    request: &[u8],
+    config: impl Fn(ReportDirection, zigbee_zcl::AttributeId) -> Option<&'c ReportingConfig>,
     buf: &mut [u8],
-) -> (usize, usize) {
-    let mut pos = 0usize;
-    let mut written = 0usize;
-    for rec in &response.records {
-        let success = rec.status == ZclStatus::Success;
-        let send_config = match (success, rec.direction) {
-            (true, ReportDirection::Send) => rec.config.as_ref(),
-            _ => None,
-        };
-        let timeout = match (success, rec.direction) {
-            (true, ReportDirection::Receive) => rec.timeout,
-            _ => None,
-        };
-        let needed =
-            4 + send_config.map_or(0, |cfg| {
-                5 + cfg.reportable_change.as_ref().map_or(0, zcl_value_wire_len)
-            }) + timeout.map_or(0, |_| 2);
-        if pos + needed > buf.len() {
-            break;
-        }
-        let id = rec.attribute_id.0.to_le_bytes();
-        buf[pos] = rec.status as u8;
-        buf[pos + 1] = rec.direction as u8;
-        buf[pos + 2] = id[0];
-        buf[pos + 3] = id[1];
-        let mut next = pos + 4;
-        if let Some(cfg) = send_config {
-            buf[next] = cfg.data_type as u8;
-            buf[next + 1..next + 3].copy_from_slice(&cfg.min_interval.to_le_bytes());
-            buf[next + 3..next + 5].copy_from_slice(&cfg.max_interval.to_le_bytes());
-            next += 5;
-            if let Some(change) = cfg.reportable_change.as_ref() {
-                next = match put_value(buf, next, change) {
-                    Some(end) => end,
-                    None => break,
-                };
-            }
-        }
-        if let Some(timeout) = timeout {
-            buf[next..next + 2].copy_from_slice(&timeout.to_le_bytes());
-            next += 2;
-        }
-        pos = next;
-        written += 1;
+) -> Option<usize> {
+    let records = request.chunks_exact(3);
+    if request.is_empty()
+        || !records.remainder().is_empty()
+        || records.clone().any(|record| record[0] > 1)
+    {
+        return None;
     }
-    (pos, written)
+    let mut pos = 0usize;
+    for record in records {
+        let direction = match record[0] {
+            0 => ReportDirection::Send,
+            _ => ReportDirection::Receive,
+        };
+        let id = zigbee_zcl::AttributeId(u16::from_le_bytes([record[1], record[2]]));
+        let Some((status, body)) = buf.get_mut(pos..).and_then(<[u8]>::split_first_mut) else {
+            break;
+        };
+        // After its status a record is the Configure Reporting record.
+        let written = match config(direction, id) {
+            Some(config) if config.is_encodable() => {
+                *status = ZclStatus::Success as u8;
+                config.encode_record(body)
+            }
+            other => {
+                *status = match other {
+                    Some(_) => ZclStatus::Failure,
+                    None => ZclStatus::UnsupportedAttribute,
+                } as u8;
+                body.get_mut(..3).map(|body| {
+                    body.copy_from_slice(record);
+                    3
+                })
+            }
+        };
+        let Some(written) = written else {
+            break;
+        };
+        pos += 1 + written;
+    }
+    Some(pos)
 }
 
 /// Parse one Configure Reporting attribute record starting at `*cursor`.
