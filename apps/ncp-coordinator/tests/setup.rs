@@ -9,11 +9,13 @@
 //! twice. The test hooks opt into status indication and record what the
 //! loop reports.
 
+use std::cell::Cell;
 use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 
+use ncp_coordinator_app::platform::{FwBegin, FwImage, PlatformError};
 use ncp_coordinator_app::serve::{NcpClock, NcpHooks, NcpLoop};
 use ncp_coordinator_app::setup::{
     self, AppOf, ComposeError, CoordinatorConfig, CoordinatorMac, CoordinatorParts,
@@ -38,9 +40,14 @@ use zigbee_runtime::security_store::{
 };
 use zigbee_runtime::trust_center_store::RamTrustCenterDeviceStore;
 use zigbee_zrhp::codec::{Bytes8, Rest};
+use zigbee_zrhp::msg::backup::{BkpRestoreAbort, BkpRestoreBegin, BkpRestoreBeginRsp};
+use zigbee_zrhp::msg::firmware::FwBegin as FwBeginReq;
 use zigbee_zrhp::msg::ids;
 use zigbee_zrhp::msg::network::{EvtNetworkState, NwkForm, NwkPermitJoin};
-use zigbee_zrhp::msg::system::{EvtNcpReady, SysEcho, SysNegotiateReq, SysReset};
+use zigbee_zrhp::msg::system::{
+    EvtFatal, EvtNcpReady, EvtStackFailing, SysEcho, SysNegotiateReq, SysReset,
+};
+use zigbee_zrhp::types::Endpoint;
 
 mod support;
 use support::{Host, Pipe};
@@ -70,14 +77,22 @@ const CONFIG: CoordinatorConfig = CoordinatorConfig {
     policy: &POLICY,
 };
 
-/// Simulated time: the test hooks advance it.
-static NOW_US: AtomicU64 = AtomicU64::new(1_000);
+thread_local! {
+    /// Simulated time, advanced by the test hooks. Each test has its own: they
+    /// run in parallel, on a thread each.
+    static NOW_US: Cell<u64> = const { Cell::new(1_000) };
+}
+
+fn advance(us: u64) -> u64 {
+    NOW_US.set(NOW_US.get() + us);
+    NOW_US.get()
+}
 
 struct SimClock;
 
 impl NcpClock for SimClock {
     fn now_us() -> u64 {
-        NOW_US.load(Ordering::Relaxed)
+        NOW_US.get()
     }
 }
 
@@ -360,6 +375,21 @@ impl NcpPlatform for TestPlatform {
     fn radio_frames(&self) -> Option<u32> {
         self.frames
     }
+
+    fn fw_supported(&self) -> bool {
+        true
+    }
+
+    fn fw_begin(&mut self, _image: &FwImage) -> Result<FwBegin, PlatformError> {
+        Ok(FwBegin {
+            max_chunk: 512,
+            slot: 1,
+        })
+    }
+
+    fn fw_abort(&mut self) -> Result<(), PlatformError> {
+        Ok(())
+    }
 }
 
 type Loop<'r, A> = NcpLoop<'r, 8, Pipe, A, TestPlatform, SimClock>;
@@ -395,7 +425,7 @@ impl<'r, A: TcApp> NcpHooks<Loop<'r, A>> for TestHooks {
     type Stop = PlatformRequest;
 
     fn poll(&mut self, ncp: &mut Loop<'r, A>) -> ControlFlow<PlatformRequest> {
-        let now = NOW_US.fetch_add(1_000, Ordering::Relaxed) + 1_000;
+        let now = advance(1_000);
         self.host.pump(now, ncp.host);
         ControlFlow::Continue(())
     }
@@ -418,7 +448,7 @@ impl<'r, A: TcApp> NcpHooks<Loop<'r, A>> for TestHooks {
     async fn idle(&mut self, max_us: u64) {
         assert!((100..=1_000).contains(&max_us));
         self.idles += 1;
-        NOW_US.fetch_add(max_us, Ordering::Relaxed);
+        advance(max_us);
     }
 
     const STATUS: bool = true;
@@ -524,6 +554,107 @@ fn composed_ncp_serves_a_host_session_formation_and_reset() {
         passes(&mut lp, &mut hooks, 1).await;
         assert_eq!(hooks.requests.len(), 2, "still due");
     });
+}
+
+/// The mock fails a window that should deliver a frame and has none.
+fn break_radio<A: TcApp<Mac = MockMac>>(lp: &mut Loop<'_, A>, broken: bool) {
+    let mac = lp.port.app_mut().device_mut().mac_mut();
+    mac.set_rx_delay_us(if broken { 0 } else { u32::MAX });
+}
+
+/// A radio that stays broken: every step fails, but the NCP answers. The host
+/// is told, then the NCP asks for the reboot of a `SYS_RESET`; a host session
+/// alone does not end that, and a failure that ends does.
+#[test]
+fn a_stack_that_keeps_failing_is_reported_and_restarted() {
+    let mut parts = RamParts::new(IEEE);
+    let (port, ncp) = compose(storage(), &mut parts).unwrap();
+    let log = LogRing::<8>::new();
+    let mut pipe = Pipe::default();
+    let mut platform = TestPlatform::default();
+    let mut lp: Loop<'_, _> = NcpLoop::new(ncp, &mut pipe, port, &mut platform, &log);
+    let mut hooks = TestHooks::new(false);
+    pollster::block_on(async {
+        bring_up(&mut lp, &mut hooks).await;
+        form(&mut lp, &mut hooks).await;
+        break_radio(&mut lp, true);
+        passes(&mut lp, &mut hooks, 9_000).await;
+        break_radio(&mut lp, false);
+        passes(&mut lp, &mut hooks, 12_000).await;
+        assert!(hooks.host.event(ids::EVT_STACK_FAILING).is_none());
+
+        break_radio(&mut lp, true);
+        passes(&mut lp, &mut hooks, 11_000).await;
+        let failing: EvtStackFailing = hooks
+            .host
+            .event(ids::EVT_STACK_FAILING)
+            .expect("EVT_STACK_FAILING")
+            .event();
+        assert!((10_000..11_000).contains(&failing.since_ms));
+        assert_eq!(failing.restart_ms, 60_000 - failing.since_ms);
+        assert!(hooks.host.event(ids::EVT_FATAL).is_none());
+
+        passes(&mut lp, &mut hooks, 49_200).await;
+        let fatal = hooks.host.event(ids::EVT_FATAL).expect("EVT_FATAL");
+        assert_eq!(fatal.event::<EvtFatal<'_>>().kind, 2);
+        assert!(hooks.requests.is_empty(), "the event goes first");
+        passes(&mut lp, &mut hooks, 1_000).await;
+        assert_eq!(hooks.requests[0], PlatformRequest::Reset { mode: 0 });
+        assert!(hooks.host.event(ids::EVT_STACK_FAILING).is_none(), "once");
+    });
+}
+
+/// The transfer may be the repair, and it takes longer than a minute: the
+/// restart waits for its end, the warning does not.
+#[test]
+fn a_failing_stack_does_not_cut_off_a_firmware_transfer_or_a_restore() {
+    for restore in [false, true] {
+        let mut parts = RamParts::new(IEEE);
+        let (port, ncp) = compose(storage(), &mut parts).unwrap();
+        let log = LogRing::<8>::new();
+        let mut pipe = Pipe::default();
+        let mut platform = TestPlatform::default();
+        let mut lp: Loop<'_, _> = NcpLoop::new(ncp, &mut pipe, port, &mut platform, &log);
+        let mut hooks = TestHooks::new(false);
+        pollster::block_on(async {
+            bring_up(&mut lp, &mut hooks).await;
+            form(&mut lp, &mut hooks).await;
+            break_radio(&mut lp, true);
+            let begin = if restore {
+                hooks.host.request(&BkpRestoreBegin {
+                    flags: 0,
+                    nwk_margin: 0,
+                    aps_margin: 0,
+                    expected_records: 0,
+                })
+            } else {
+                hooks.host.request(&FwBeginReq {
+                    image_size: 1_000_000,
+                    format: 1,
+                    sha256: [0; 32],
+                    version: 2,
+                    flags: 0,
+                })
+            };
+            passes(&mut lp, &mut hooks, 65_000).await;
+            let begin = hooks.host.response(begin);
+            assert_eq!(begin.status(), 0);
+            assert!(hooks.host.event(ids::EVT_STACK_FAILING).is_some());
+            assert!(hooks.host.event(ids::EVT_FATAL).is_none());
+            assert!(hooks.requests.is_empty());
+
+            let end = if restore {
+                let txn = begin.body::<BkpRestoreBeginRsp>().txn;
+                hooks.host.request(&BkpRestoreAbort { txn })
+            } else {
+                hooks.host.request_empty(ids::FW_ABORT, Endpoint::Bulk)
+            };
+            passes(&mut lp, &mut hooks, 600).await;
+            assert_eq!(hooks.host.response(end).status(), 0);
+            assert!(hooks.host.event(ids::EVT_FATAL).is_some());
+            assert_eq!(hooks.requests[0], PlatformRequest::Reset { mode: 0 });
+        });
+    }
 }
 
 /// Status indication: the loop reports each status change once (the

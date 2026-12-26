@@ -1337,6 +1337,22 @@ fields after it are shown as "→ …". Events list their full payload.
 | `0x0081` | `EVT_INDICATIONS_DROPPED` | `u8 endpoint, u8 reason (1 host absent, 2 no credit, 3 queue full), u32 count, u32 first_ms, u32 last_ms` | event | N |
 | `0x0082` | `EVT_FATAL` | `u8 kind, u32 code, u8 len, text[]` (sent just before a deliberate reset) | event | N |
 | `0x0083` | `EVT_PROTOCOL_ERROR` | `u8 endpoint, u16 msg_id, u8 reason` | event | N |
+| `0x0084` | `EVT_STACK_FAILING` | `u32 since_ms, u32 failures, u32 restart_ms` | event | N |
+
+**A stack that keeps failing.** When the steps of a running stack have failed
+for 10 s, the NCP sends `EVT_STACK_FAILING` once: for how long, how often, and
+in how many ms it restarts. A step that succeeds ends the failure only if it
+did the work that failed. After 60 s it sends `EVT_FATAL` with kind 2 (`code`:
+the failed steps) and reboots half a second later, at most once in 60 s and
+only with a host session, because after a boot the network waits for
+`NWK_INIT`. The network and all stores stay; the host resumes as after any
+other reboot. While a firmware transfer (from `FW_BEGIN` to `FW_ACTIVATE` or
+`FW_ABORT`) or a restore (to its commit or abort) is open, the NCP does not
+restart, because the transfer may be the repair; `restart_ms` is then the
+earliest time. A transfer without a request for 10 minutes counts as
+abandoned. A trial image is not confirmed by this restart: one without
+`FW_CONFIRM` is rolled back by it, as by any reset (7.9). `EVT_FATAL` kind 1 is the partition layout that does not fit
+(11.5). A host that does not know `EVT_STACK_FAILING` ignores it.
 
 Config IDs (v1):
 

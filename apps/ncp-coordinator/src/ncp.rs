@@ -58,6 +58,7 @@ use crate::port::{
     HostEndpoint, MAX_ASDU, NetworkState, Op, OpError,
 };
 use crate::route_record::RouteRecordLimiter;
+use crate::stack_health::{Failing, RESTART_AFTER_MS, goes_on};
 use crate::transport::{HostTransport, UartChangeError};
 use zigbee_zrhp::msg::tables::EvtTblEpochChanged;
 
@@ -101,6 +102,12 @@ pub const TX_STALL_DISCARD_US: u64 = 50_000;
 pub const UART_REVERT_US: u64 = 3_000_000;
 /// Delay between a `SYS_RESET` response and the reset itself.
 pub const RESET_DELAY_US: u64 = 50_000;
+
+/// Time for `EVT_FATAL` to reach the host before the restart.
+const FATAL_RESET_DELAY_US: u64 = 500_000;
+
+/// `EVT_FATAL.kind`: the stack kept failing, the NCP restarts.
+pub const FATAL_STACK_FAILING: u8 = 2;
 /// `nwkNetworkBroadcastDeliveryTime` (R22 Table 3-58 with the PRO
 /// defaults): the NCP tunes to a new channel this long after its
 /// `Mgmt_NWK_Update_req` broadcast, as every receiving router does.
@@ -401,6 +408,10 @@ pub struct Ncp<const LOG_N: usize> {
     route_records: RouteRecordLimiter,
     /// A `FW_FINISH`/`FW_ACTIVATE` the platform carries out in steps.
     fw_wait: Option<crate::firmware::FwWait>,
+    /// When the host last went on with its open firmware transfer.
+    fw_transfer_us: Option<u64>,
+    /// The same for a restore (only while one is open).
+    restore_us: u64,
     /// The host sent a message since [`Self::take_host_activity`].
     host_activity: bool,
 }
@@ -456,6 +467,8 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             child_polls: PollLimiter::new(),
             route_records: RouteRecordLimiter::new(),
             fw_wait: None,
+            fw_transfer_us: None,
+            restore_us: 0,
             host_activity: false,
         }
     }
@@ -487,6 +500,40 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
 
     pub fn key_export_locked(&self) -> bool {
         self.key_export_locked
+    }
+
+    /// The stack keeps failing: `EVT_STACK_FAILING`.
+    pub(crate) fn note_stack_failing(&mut self, failing: Failing) {
+        let event = zigbee_zrhp::msg::system::EvtStackFailing {
+            since_ms: failing.since_ms,
+            failures: failing.failures,
+            restart_ms: RESTART_AFTER_MS.saturating_sub(failing.since_ms),
+        };
+        push_event(&mut self.queues, &mut self.event_seq, &event);
+    }
+
+    /// The host is transferring a firmware image, or a restore, that a
+    /// restart would throw away.
+    pub(crate) fn transfer_open(&self, now_us: u64) -> bool {
+        self.fw_wait.is_some()
+            || self.fw_transfer_us.is_some_and(|at| goes_on(at, now_us))
+            || (self.backup.restore_in_progress() && goes_on(self.restore_us, now_us))
+    }
+
+    /// The stack did not recover: `EVT_FATAL`, then the same reboot as
+    /// `SYS_RESET` mode 0, which changes no store. A reset already under way
+    /// goes first.
+    pub(crate) fn restart_failed_stack(&mut self, failing: Failing, now_us: u64) {
+        if self.pending_reset.is_some() {
+            return;
+        }
+        let fatal = zigbee_zrhp::msg::system::EvtFatal {
+            kind: FATAL_STACK_FAILING,
+            code: failing.failures,
+            text: Bytes8(b"the stack keeps failing"),
+        };
+        push_event(&mut self.queues, &mut self.event_seq, &fatal);
+        self.pending_reset = Some((0, now_us + FATAL_RESET_DELAY_US));
     }
 
     /// Earliest time `service` must run again (link timers, deferred work).
@@ -938,6 +985,8 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                                 key_export_locked: &mut self.key_export_locked,
                                 pending_reset: &mut self.pending_reset,
                                 fw_wait: &mut self.fw_wait,
+                                fw_transfer_us: &mut self.fw_transfer_us,
+                                restore_us: &mut self.restore_us,
                                 uart_switch: &mut self.uart_switch,
                                 pending_diag: &mut self.pending_diag,
                                 counters: &mut self.counters,
@@ -2032,6 +2081,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 port,
                 state.pending_reset,
                 state.fw_wait,
+                state.fw_transfer_us,
                 now_us,
             ),
             _ if crate::tables::is_tables_request(id) => crate::tables::dispatch_tables(
@@ -2050,6 +2100,9 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     state.backup,
                     port,
                 );
+                if state.backup.restore_in_progress() {
+                    *state.restore_us = now_us;
+                }
                 if let Some(txn) = commit
                     && state
                         .ops
@@ -3055,6 +3108,8 @@ struct DispatchState<'s> {
     key_export_locked: &'s mut bool,
     pending_reset: &'s mut Option<(u8, u64)>,
     fw_wait: &'s mut Option<crate::firmware::FwWait>,
+    fw_transfer_us: &'s mut Option<u64>,
+    restore_us: &'s mut u64,
     uart_switch: &'s mut Option<UartSwitch>,
     counters: &'s mut QueueCounters,
     identity: &'s NcpIdentity,
@@ -3263,6 +3318,8 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 child_polls: _,
                 route_records: _,
                 fw_wait: _,
+                fw_transfer_us: _,
+                restore_us: _,
                 host_activity: _,
             } = ncp;
         };
@@ -3318,6 +3375,8 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             addr_of_mut!((*slot).child_polls).write(PollLimiter::new());
             addr_of_mut!((*slot).route_records).write(RouteRecordLimiter::new());
             addr_of_mut!((*slot).fw_wait).write(None);
+            addr_of_mut!((*slot).fw_transfer_us).write(None);
+            addr_of_mut!((*slot).restore_us).write(0);
             addr_of_mut!((*slot).host_activity).write(false);
             let ncp = &mut *slot;
             ncp.link.open(now_us, reason);

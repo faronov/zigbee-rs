@@ -193,6 +193,11 @@ pub trait TcApp {
         false
     }
 
+    /// The last `step` received a frame, also when it failed afterwards.
+    fn last_step_received(&self) -> bool {
+        false
+    }
+
     /// Bound the following receive windows (see
     /// `TrustCenterCoordinatorApp::limit_next_wait`).
     fn limit_next_wait(&mut self, _limit_us: Option<u32>) {}
@@ -261,6 +266,10 @@ where
 
     fn last_step_idle(&self) -> bool {
         TrustCenterCoordinatorApp::last_step_idle(self)
+    }
+
+    fn last_step_received(&self) -> bool {
+        TrustCenterCoordinatorApp::last_step_received(self)
     }
 
     fn limit_next_wait(&mut self, limit_us: Option<u32>) {
@@ -751,6 +760,14 @@ impl<A: TcApp> TcPort<A> {
             self.service_pre_erase();
         }
         Ok(())
+    }
+
+    /// What the last [`Self::step`] did, for [`crate::stack_health`].
+    pub fn last_step(&self) -> crate::stack_health::Step {
+        crate::stack_health::Step {
+            idle: self.app.last_step_idle(),
+            received: self.app.last_step_received(),
+        }
     }
 
     /// The host changed the stack outside a step: the next step runs the
@@ -2500,6 +2517,10 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
 
     fn last_step_idle(&self) -> bool {
         (**self).last_step_idle()
+    }
+
+    fn last_step_received(&self) -> bool {
+        (**self).last_step_received()
     }
 
     fn limit_next_wait(&mut self, limit_us: Option<u32>) {

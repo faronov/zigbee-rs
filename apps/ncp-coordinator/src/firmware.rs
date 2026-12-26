@@ -143,6 +143,7 @@ fn refuse_waiting(queues: &mut EndpointQueues<QUEUE_BYTES>, wait: &mut Option<Fw
 /// the trial image through `pending_reset` (mode 0 after `delay_ms`); a
 /// `FW_FINISH`/`FW_ACTIVATE` the product carries out in steps leaves its
 /// answer to [`poll_fw`] (`wait`; a retried request takes it over).
+/// `transfer_us`: when the host last went on with the open transaction.
 #[allow(clippy::too_many_arguments)]
 // Own frame: its buffers stay out of the root future's poll frame.
 #[inline(never)]
@@ -154,6 +155,7 @@ pub(crate) fn dispatch_fw<P: NcpPlatform, C: CoordinatorPort>(
     port: &C,
     pending_reset: &mut Option<(u8, u64)>,
     wait: &mut Option<FwWait>,
+    transfer_us: &mut Option<u64>,
     now_us: u64,
 ) {
     let id = message.header.msg_id;
@@ -193,6 +195,7 @@ pub(crate) fn dispatch_fw<P: NcpPlatform, C: CoordinatorPort>(
                     // A new transaction: a verification or activation that
                     // was under way ended with it; its request is refused.
                     refuse_waiting(queues, wait);
+                    *transfer_us = Some(now_us);
                     let response = FwBeginRsp {
                         // A FW_WRITE (u32 offset + data) must fit one frame.
                         max_chunk: begin.max_chunk.min(MAX_WRITE_DATA),
@@ -207,6 +210,7 @@ pub(crate) fn dispatch_fw<P: NcpPlatform, C: CoordinatorPort>(
             let request = decode!(FwWrite);
             match platform.fw_write(request.offset, request.data.0) {
                 Ok(next_offset) => {
+                    *transfer_us = Some(now_us);
                     let _ =
                         queues.response(tid, Status::Success, Some(&FwWriteRsp { next_offset }));
                 }
@@ -262,6 +266,7 @@ pub(crate) fn dispatch_fw<P: NcpPlatform, C: CoordinatorPort>(
                 // A verification or activation under way stops: its
                 // request is answered as refused.
                 refuse_waiting(queues, wait);
+                *transfer_us = None;
                 status(queues, Status::Success)
             }
             Err(error) => status(queues, status_of(error)),

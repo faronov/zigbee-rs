@@ -539,6 +539,7 @@ FIRMWARE `0x08xx` → 4 `BULK`; LOG `0x09xx` → 5 `LOG`; эксперимент
 | `0x0081` | `EVT_INDICATIONS_DROPPED` | Сброшенные индикации |
 | `0x0082` | `EVT_FATAL` | Перед намеренным сбросом |
 | `0x0083` | `EVT_PROTOCOL_ERROR` | Ошибка протокола |
+| `0x0084` | `EVT_STACK_FAILING` | Шаги стека не проходят 10 с; через 60 с — `EVT_FATAL` (тип 2) и перезапуск, сеть сохраняется |
 
 Параметры `0x0001`–`0x000D` (очереди, таймауты, `log_level`, PTA,
 `child_poll_interval_ms`, `tc_require_key_exchange`, `concentrator`) — в
