@@ -4532,7 +4532,7 @@ pub use keys::{MAX_OOB_KEYS, derive_shared_key};
 mod descriptions;
 mod temp_master;
 #[cfg(feature = "app-description")]
-pub use descriptions::{APP_DESCRIPTION_TIMEOUT_MS, ApplicationDescriptionReports, MAX_REPORTS};
+pub use descriptions::{APP_DESCRIPTION_TIMEOUT_MS, ApplicationDescriptionReports};
 use temp_master::{Candidate, TempMaster};
 #[cfg(feature = "pairing-search")]
 mod pairing_search;

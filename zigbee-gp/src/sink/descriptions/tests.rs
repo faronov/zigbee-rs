@@ -329,38 +329,42 @@ fn rejects_inconsistent_descriptions() {
     assert!(s.entries().is_empty());
 }
 
-/// A GPD that describes more reports than the sink can keep track of is
-/// paired once the sink has those it can.
+/// A GPD may describe up to 255 reports. It is paired with the last of them,
+/// not before: that frame may be the one that asks for the reply.
 #[test]
-fn more_reports_than_the_sink_records_do_not_stop_the_pairing() {
-    let mut s = sink();
-    direct(
-        &mut s,
-        SecurityLevel::None,
-        1,
-        cmd::COMMISSIONING,
-        &commissioning(),
-    );
-    events(&mut s);
-    let mut describe = |id: u8| {
-        let mut report = TEMPERATURE;
-        report[0] = id;
-        let outcome = direct(
+fn a_gpd_with_many_reports_is_paired_with_the_last_one() {
+    for total in [33u8, 255] {
+        let mut s = sink();
+        direct(
             &mut s,
             SecurityLevel::None,
-            u32::from(id) + 2,
-            cmd::APPLICATION_DESCRIPTION,
-            &adcf(MAX_REPORTS + 1, &[&report]),
+            1,
+            cmd::COMMISSIONING,
+            &commissioning(),
         );
-        assert_eq!(events(&mut s)[0], reports(MAX_REPORTS + 1, 1, &[&report]));
-        outcome
-    };
-    assert_eq!(describe(MAX_REPORTS), SinkOutcome::CommissioningStep);
-    for id in 0..MAX_REPORTS - 1 {
-        assert_eq!(describe(id), SinkOutcome::CommissioningStep, "{id}");
+        events(&mut s);
+        for id in 0..total {
+            let mut report = TEMPERATURE;
+            report[0] = id;
+            for repeated in [false, true] {
+                let outcome = direct(
+                    &mut s,
+                    SecurityLevel::None,
+                    (u32::from(id) + 1) * 2 + u32::from(repeated),
+                    cmd::APPLICATION_DESCRIPTION,
+                    &adcf(total, &[&report]),
+                );
+                if id == total - 1 {
+                    assert_eq!(outcome, SinkOutcome::Commissioned);
+                    break;
+                }
+                assert_eq!(outcome, SinkOutcome::CommissioningStep, "{id}");
+                let new = [reports(total, 1, &[&report])];
+                assert_eq!(events(&mut s), if repeated { &new[..0] } else { &new[..] });
+            }
+        }
+        assert_eq!(s.entries().len(), 1);
     }
-    assert_eq!(describe(MAX_REPORTS - 1), SinkOutcome::Commissioned);
-    assert_eq!(s.entries().len(), 1);
 }
 
 #[test]
