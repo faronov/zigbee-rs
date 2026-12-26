@@ -8,7 +8,7 @@ use crate::codec::{Reader, Writer};
 use crate::types::{KeyType, SecurityLevel};
 use crate::{Error, Result};
 
-/// Maximum number of GPD command IDs carried in a Commissioning command.
+/// GPD command IDs kept of a Commissioning command (the list may be longer).
 pub const MAX_COMMISSIONING_COMMANDS: usize = 16;
 /// Maximum number of server or client clusters (4-bit count).
 pub const MAX_COMMISSIONING_CLUSTERS: usize = 15;
@@ -45,7 +45,7 @@ pub struct ApplicationInfo {
     pub manufacturer_id: Option<u16>,
     /// Model ID.
     pub model_id: Option<u16>,
-    /// Supported GPD command IDs.
+    /// Supported GPD command IDs: the first [`MAX_COMMISSIONING_COMMANDS`].
     pub gpd_commands: Option<heapless::Vec<u8, MAX_COMMISSIONING_COMMANDS>>,
     /// Server and client cluster lists.
     pub clusters: Option<(
@@ -201,8 +201,9 @@ impl CommissioningPayload {
             }
             if ai & 0x04 != 0 {
                 let n = r.u8()? as usize;
-                let cmds = heapless::Vec::from_slice(r.bytes(n)?).map_err(|_| Error::BufferFull)?;
-                info.gpd_commands = Some(cmds);
+                let list = r.bytes(n)?;
+                info.gpd_commands =
+                    heapless::Vec::from_slice(&list[..n.min(MAX_COMMISSIONING_COMMANDS)]).ok();
             }
             if ai & 0x08 != 0 {
                 let counts = r.u8()?;

@@ -326,18 +326,41 @@ fn rejects_inconsistent_descriptions() {
         ),
         SinkOutcome::Dropped(SinkDrop::Invalid)
     );
-    // More than MAX_REPORTS.
-    assert_eq!(
-        direct(
+    assert!(s.entries().is_empty());
+}
+
+/// A GPD that describes more reports than the sink can keep track of is
+/// paired once the sink has those it can.
+#[test]
+fn more_reports_than_the_sink_records_do_not_stop_the_pairing() {
+    let mut s = sink();
+    direct(
+        &mut s,
+        SecurityLevel::None,
+        1,
+        cmd::COMMISSIONING,
+        &commissioning(),
+    );
+    events(&mut s);
+    let mut describe = |id: u8| {
+        let mut report = TEMPERATURE;
+        report[0] = id;
+        let outcome = direct(
             &mut s,
             SecurityLevel::None,
-            6,
+            u32::from(id) + 2,
             cmd::APPLICATION_DESCRIPTION,
-            &adcf(33, &[&TEMPERATURE])
-        ),
-        SinkOutcome::Dropped(SinkDrop::Unsupported)
-    );
-    assert!(s.entries().is_empty());
+            &adcf(MAX_REPORTS + 1, &[&report]),
+        );
+        assert_eq!(events(&mut s)[0], reports(MAX_REPORTS + 1, 1, &[&report]));
+        outcome
+    };
+    assert_eq!(describe(MAX_REPORTS), SinkOutcome::CommissioningStep);
+    for id in 0..MAX_REPORTS - 1 {
+        assert_eq!(describe(id), SinkOutcome::CommissioningStep, "{id}");
+    }
+    assert_eq!(describe(MAX_REPORTS - 1), SinkOutcome::Commissioned);
+    assert_eq!(s.entries().len(), 1);
 }
 
 #[test]

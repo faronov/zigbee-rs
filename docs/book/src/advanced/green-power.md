@@ -1256,7 +1256,8 @@ and `saveReportDescriptor`):
 - Application Description commands are accepted directly or in GP
   Commissioning Notifications (not in GP Notifications), authenticated
   with the pending entry's key when protected. Report IDs must be below the
-  total (at most `MAX_REPORTS` 32), the total must not change. Each frame
+  total, the total must not change. The sink records the first `MAX_REPORTS`
+  (32) reports; a GPD that describes more is paired once it has these. Each frame
   with reports not seen before becomes one
   `SinkEvent::ApplicationDescription` (GPD, total, the new descriptors as
   received); repetitions add nothing.
