@@ -28,6 +28,11 @@ All foundation types live in `zigbee_zcl::foundation`.
 | `0x13` | Discover Commands Generated | Client → Server | `0x14` |
 | `0x15` | Discover Attributes Extended | Client → Server | `0x16` |
 
+The runtime answers `0x00` and `0x08` with whole records only. What does not
+fit is left out, and the client asks for the rest. An end device cannot send
+APS fragments, so its answer is one frame (80 bytes with the ZCL header); a
+`router` build answers with up to 128 bytes.
+
 These are defined as a Rust enum:
 
 ```rust

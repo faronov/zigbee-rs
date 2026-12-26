@@ -1,5 +1,5 @@
 [English](foundation.md) | **Русский**
-<!-- source: foundation.md sha256:835bccfc5015 -->
+<!-- source: foundation.md sha256:d6f8bcabc45d -->
 
 # Базовые команды ZCL (Foundation)
 
@@ -28,6 +28,11 @@ Foundation-команды — это **глобальный набор кома�
 | `0x11` | Discover Commands Received | Client → Server | `0x12` |
 | `0x13` | Discover Commands Generated | Client → Server | `0x14` |
 | `0x15` | Discover Attributes Extended | Client → Server | `0x16` |
+
+Среда выполнения отвечает на `0x00` и `0x08` только целыми записями. То, что не
+помещается, пропускается, и клиент запрашивает остаток. Оконечное устройство не
+умеет отправлять фрагменты APS, поэтому его ответ — один кадр (80 байт вместе с
+заголовком ZCL); сборка с `router` отвечает объёмом до 128 байт.
 
 В Rust они описаны перечислением:
 

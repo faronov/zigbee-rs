@@ -240,7 +240,14 @@ mod runtime_scratch_tests {
 /// Shared with `zcl_dispatch` so its compile-time proof that a cluster-specific
 /// response can never overflow this buffer (and therefore never hits
 /// `queue_frame`'s drop branch) stays tied to the real capacity.
-pub(crate) const PENDING_ZCL_DATA_CAP: usize = 128;
+///
+/// Router builds send a longer response as APS fragments. A leaf has no
+/// fragmentation: what does not fit one frame could be queued but never sent.
+pub(crate) const PENDING_ZCL_DATA_CAP: usize = if cfg!(feature = "router") {
+    128
+} else {
+    zigbee_aps::apsde::APS_MAX_PAYLOAD
+};
 
 /// A queued ZCL response to be sent in the next tick().
 ///
@@ -251,9 +258,6 @@ pub(crate) struct PendingZclResponse {
     pub(crate) dst_endpoint: u8,
     pub(crate) src_endpoint: u8,
     pub(crate) cluster_id: u16,
-    #[cfg(feature = "router")]
-    pub(crate) zcl_data: heapless::Vec<u8, PENDING_ZCL_DATA_CAP>,
-    #[cfg(not(feature = "router"))]
     pub(crate) zcl_data: heapless::Vec<u8, PENDING_ZCL_DATA_CAP>,
 }
 

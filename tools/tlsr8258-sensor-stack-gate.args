@@ -53,7 +53,7 @@ steering-rejoin=(start_or_resume_steering|secure_rejoin|rejoin_with|start_fresh_
 --allow-unresolved
 ^<&mut dyn core::ops::function::FnMut<\.\.> as core::ops::function::FnOnce<\.\.>>::call_once::\{shim:vtable#0\}$
 --allow-unresolved
-^<core::option::Option<\.\.>>::or_else::<<\.\.>::dispatch_inner::\{closure#7\}>$
+^<core::option::Option<\.\.>>::or_else::<<\.\.>::dispatch_inner::\{closure#\d+\}>$
 --allow-unresolved
 ^<zigbee_aps::ApsLayer<\.\.>>::process_incoming_aps_frame_with_data_persistence$
 --allow-unresolved

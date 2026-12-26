@@ -247,6 +247,14 @@ impl ReportingConfig {
         }
     }
 
+    /// Whether [`encode_record`](Self::encode_record) can represent this
+    /// configuration: an analog Send record needs its reportable change.
+    pub fn is_encodable(&self) -> bool {
+        self.direction == ReportDirection::Receive
+            || self.reportable_change.is_some()
+            || !data_types::is_analog_type(self.data_type)
+    }
+
     /// Serialize this configuration as one Configure Reporting attribute
     /// record (the exact inverse of [`parse_record`](Self::parse_record)).
     ///
