@@ -285,7 +285,8 @@ pub fn log_summary<P: ApplicationProfile>(app: &App<P>) {
         stats.stray_confirms,
     );
     log::info!(
-        "[WB] indirect {}/{} exp {} fail {} | beacon {} sync-loss {} other {}",
+        "[WB] polls {} indirect {}/{} exp {} fail {} | beacon {} sync-loss {} other {}",
+        stats.polls_reported,
         stats.indirect_delivered,
         stats.indirect_handed_off,
         stats.indirect_expired,

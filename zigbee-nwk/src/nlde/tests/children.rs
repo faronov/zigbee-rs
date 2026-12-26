@@ -634,6 +634,7 @@ fn a_poll_acked_without_frame_pending_leaves_the_frame_for_the_next_poll() {
         destination: None,
         acked_without_frame_pending: true,
         ack_frame_pending: Some(false),
+        handoff: false,
     };
     assert_eq!(
         block_on(parent.service_child_data_request(stale_poll)).unwrap(),
@@ -1669,6 +1670,45 @@ fn a_keepalive_removes_a_child_from_a_not_yet_sent_parent_annce_message() {
     assert!(second.is_empty());
 }
 
+/// A MAC that holds indirect frames itself asks for the next one without
+/// having heard the child: the frame goes out as for a poll, but the child is
+/// not kept alive by what is sent to it. A real poll does what it always did.
+#[test]
+#[cfg(feature = "router")]
+fn only_a_poll_keeps_a_child_alive_not_a_handoff() {
+    let source = MacAddress::Short(PAN, ORIGIN);
+    for (poll, heard) in [
+        (crate::ChildPoll::from(source), true),
+        (crate::ChildPoll::handoff(source), false),
+    ] {
+        let mut parent = parent_with_sleepy_child();
+        let full = parent
+            .neighbor_table()
+            .find_by_short(ORIGIN)
+            .unwrap()
+            .keepalive_remaining_secs;
+        maintain(&mut parent, 60);
+        assert_eq!(parent.mark_parent_annce_pending(), 1);
+        #[cfg(feature = "host-passthrough")]
+        while parent.take_host_poll().is_some() {}
+        block_on(parent.nlde_data_request(ORIGIN, 1, &[1, 2], false, false)).unwrap();
+        parent.mac.clear_tx_history();
+
+        assert!(matches!(
+            block_on(parent.service_child_data_request(poll)).unwrap(),
+            crate::ChildPollOutcome::Delivered { child: ORIGIN, .. }
+        ));
+
+        assert_eq!(parent.mac.tx_history().len(), 1);
+        assert!(parent.mac.tx_history()[0].indirect);
+        let child = parent.neighbor_table().find_by_short(ORIGIN).unwrap();
+        assert_eq!(child.keepalive_remaining_secs == full, heard);
+        assert_eq!(!parent.has_parent_annce_pending(), heard);
+        #[cfg(feature = "host-passthrough")]
+        assert_eq!(parent.take_host_poll().is_some(), heard);
+    }
+}
+
 #[test]
 #[cfg(feature = "router")]
 fn an_orphan_is_realigned_only_when_it_is_an_authenticated_child() {
@@ -1844,6 +1884,7 @@ fn child_polls_are_recorded_for_the_host() {
         destination: None,
         acked_without_frame_pending,
         ack_frame_pending,
+        handoff: false,
     };
     // The exact value is passed on as is, also for a mark the MAC does
     // not vouch for (FP = 0 mark, value unknown).
@@ -1893,6 +1934,7 @@ fn polled(parent: &mut NwkLayer<MockMac>, source: MacAddress) -> crate::ChildPol
         destination: Some(MacAddress::Short(PAN, parent.nib.network_address)),
         acked_without_frame_pending: !pending,
         ack_frame_pending: Some(pending),
+        handoff: false,
     }))
     .unwrap()
 }

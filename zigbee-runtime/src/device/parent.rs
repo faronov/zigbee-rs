@@ -1625,13 +1625,22 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 .await
                 .map_err(|_| MacError::SecurityError)
             }
-            MacCommandEvent::DataRequest(indication) => {
+            request @ (MacCommandEvent::DataRequest(_) | MacCommandEvent::IndirectHandoff(_)) => {
+                let poll = match &request {
+                    MacCommandEvent::DataRequest(indication) => {
+                        zigbee_nwk::ChildPoll::from(indication)
+                    }
+                    MacCommandEvent::IndirectHandoff(child) => {
+                        zigbee_nwk::ChildPoll::handoff(*child)
+                    }
+                    _ => return Ok(()),
+                };
                 let outcome = self
                     .bdb
                     .zdo_mut()
                     .aps_mut()
                     .nwk_mut()
-                    .service_child_data_request(&indication)
+                    .service_child_data_request(poll)
                     .await?;
                 if let zigbee_nwk::ChildPollOutcome::Delivered { child, kind, .. } = outcome {
                     match kind {

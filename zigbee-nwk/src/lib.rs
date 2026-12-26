@@ -122,7 +122,7 @@ pub struct ParentAnnceOutcome {
 }
 
 /// One physical MAC Data Request from a possible child, as the MAC reported
-/// it ([`zigbee_mac::MlmeDataRequestIndication`]).
+/// it ([`zigbee_mac::MlmeDataRequestIndication`]), or a [`Self::handoff`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChildPoll {
     pub source: MacAddress,
@@ -136,6 +136,20 @@ pub struct ChildPoll {
     /// Frame Pending of the ACK to this poll where the MAC knows it exactly
     /// ([`zigbee_mac::MlmeDataRequestIndication::ack_frame_pending`]).
     pub ack_frame_pending: Option<bool>,
+    /// Nothing was heard from the device ([`Self::handoff`]).
+    pub handoff: bool,
+}
+
+impl ChildPoll {
+    /// The MAC holds indirect frames itself and takes the next one for
+    /// `child` ([`zigbee_mac::MacCommandEvent::IndirectHandoff`]). The frame is
+    /// passed on as for a poll, but the child is not taken for alive.
+    pub fn handoff(child: MacAddress) -> Self {
+        Self {
+            handoff: true,
+            ..Self::from(child)
+        }
+    }
 }
 
 /// A poll whose ACK did not say "no data" (or whose MAC does not report it).
@@ -146,6 +160,7 @@ impl From<MacAddress> for ChildPoll {
             destination: None,
             acked_without_frame_pending: false,
             ack_frame_pending: None,
+            handoff: false,
         }
     }
 }
@@ -157,6 +172,7 @@ impl From<&zigbee_mac::MlmeDataRequestIndication> for ChildPoll {
             destination: Some(indication.destination_address),
             acked_without_frame_pending: indication.acked_without_frame_pending,
             ack_frame_pending: indication.ack_frame_pending,
+            handoff: false,
         }
     }
 }
@@ -2522,15 +2538,19 @@ impl<M: MacDriver> NwkLayer<M> {
             };
             (IndirectFrameKind::Leave, len)
         } else {
-            // R22 MAC Data Poll keepalive: a poll from a directly-attached
-            // authenticated end-device child refreshes its End Device Timeout
-            // deadline, whether or not any indirect data is waiting. Advertised
-            // to the child through `PARENT_INFO_MAC_DATA_POLL_KEEPALIVE`.
-            self.refresh_child_keepalive_by_short(child);
-            #[cfg(feature = "adaptive-indirect")]
-            self.poll_estimates
-                .note_poll(child, self.mac.monotonic_micros());
-            crate::host_events::host_event!(self.host_note_poll(&source, poll.ack_frame_pending));
+            if !poll.handoff {
+                // R22 MAC Data Poll keepalive: a poll from a directly-attached
+                // authenticated end-device child refreshes its End Device Timeout
+                // deadline, whether or not any indirect data is waiting. Advertised
+                // to the child through `PARENT_INFO_MAC_DATA_POLL_KEEPALIVE`.
+                self.refresh_child_keepalive_by_short(child);
+                #[cfg(feature = "adaptive-indirect")]
+                self.poll_estimates
+                    .note_poll(child, self.mac.monotonic_micros());
+                crate::host_events::host_event!(
+                    self.host_note_poll(&source, poll.ack_frame_pending)
+                );
+            }
             // The ACK to this poll said "no data" (the frame was queued after
             // the hardware acknowledged it), so the child has turned its
             // receiver off: a frame sent now is acknowledged by its radio and

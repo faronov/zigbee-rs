@@ -196,6 +196,32 @@ fn child_poll_sends_one_frame_and_tracks_remaining_pending_data() {
     );
 }
 
+/// The runtime passes both kinds of request on: the frame goes out either way,
+/// only the poll is a sign of life.
+#[test]
+fn a_poll_and_a_handoff_both_send_the_frame_but_only_the_poll_is_a_keepalive() {
+    const CHILD: ShortAddress = ShortAddress(0x2233);
+    for heard in [true, false] {
+        let mut device = router();
+        authenticated_sleepy_child(&mut device, CHILD);
+        let nwk = device.bdb_mut().zdo_mut().aps_mut().nwk_mut();
+        block_on(nwk.nlde_data_request(CHILD, 1, &[1, 2], false, false)).unwrap();
+        assert_eq!(nwk.mark_parent_annce_pending(), 1);
+        device.mac_mut().clear_tx_history();
+        let source = MacAddress::Short(PAN, CHILD);
+        device.mac_mut().enqueue_command_event(if heard {
+            data_request(source)
+        } else {
+            MacCommandEvent::IndirectHandoff(source)
+        });
+        block_on(device.service_parent_commands());
+
+        assert_eq!(device.mac().tx_history().len(), 1);
+        let nwk = device.bdb_mut().zdo_mut().aps_mut().nwk_mut();
+        assert_eq!(!nwk.has_parent_annce_pending(), heard);
+    }
+}
+
 #[test]
 fn unknown_and_extended_polls_do_not_dequeue_nwk_indirect_data() {
     let mut device = router();

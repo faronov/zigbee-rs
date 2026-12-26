@@ -36,8 +36,11 @@
 //!   `macTransactionPersistenceTime` and sets Frame Pending in the poll ACK.
 //!   Consequently `mcps_indirect_data` completes on hand-off, not on
 //!   over-the-air delivery: a Leave or Child-Update is considered delivered
-//!   when queued, and the child keepalive is refreshed once per handed-off
-//!   frame. Delivery outcomes are counted in [`Stm32wbMacStats`].
+//!   when queued. Once CPU2 has reported a poll of a child itself
+//!   (MLME-POLL.indication), the hand-off is
+//!   [`MacCommandEvent::IndirectHandoff`] and only such polls refresh the
+//!   child's keepalive; until then every handed-off frame does. Delivery
+//!   outcomes are counted in [`Stm32wbMacStats`].
 //!   At most [`MAX_INDIRECT_IN_FLIGHT`] frames are outstanding.
 //! - **No per-request beacon pending-address lists** (Zigbee non-beacon
 //!   networks do not use them) and no PAN-coordinator start.
@@ -58,7 +61,8 @@ pub mod sap;
 
 pub use driver::{
     BEACON_REFRESH_US, COMMAND_QUEUE_DEPTH, MAX_INDIRECT_IN_FLIGHT, MAX_PENDING_ASSOCIATIONS,
-    MAX_PENDING_CHILDREN, RX_QUEUE_DEPTH, Stm32wbMac, Stm32wbMacStats, map_status,
+    MAX_PENDING_CHILDREN, MAX_REPORTED_CHILDREN, RX_QUEUE_DEPTH, Stm32wbMac, Stm32wbMacStats,
+    map_status,
 };
 pub use sap::{WbMacTransport, status};
 

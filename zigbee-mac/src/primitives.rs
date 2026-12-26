@@ -312,6 +312,10 @@ pub enum MacCommandEvent {
     AssociationRequest(MlmeAssociateIndication),
     AssociationResponseDelivery(MlmeAssociateResponseDelivery),
     DataRequest(MlmeDataRequestIndication),
+    /// The MAC can take over the next indirect frame for this child (short
+    /// address). Only from a MAC that holds indirect frames itself (STM32WB):
+    /// nothing was heard from the child, so this is no sign of life.
+    IndirectHandoff(MacAddress),
     OrphanNotification(MlmeOrphanIndication),
 }
 
