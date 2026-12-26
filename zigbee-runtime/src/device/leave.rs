@@ -64,6 +64,10 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         self.binding_persistence.response = None;
         self.deferred_mgmt_leave = None;
         self.trust_center_removal_pending = false;
+        #[cfg(feature = "router")]
+        {
+            self.pending_security_indication = None;
+        }
         // Responses were addressed on the network being left.
         self.pending_responses.clear();
         self.bdb.attributes_mut().node_is_on_a_network = false;
@@ -71,8 +75,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         self.bdb.restore_channel_sets();
         self.bdb.zdo_mut().nwk_mut().set_joined(false);
         let aps = self.bdb.zdo_mut().aps_mut();
-        aps.abort_data_persistence();
-        aps.discard_pending_aps_ack();
+        aps.abort_all_persistence();
         aps.binding_table_mut().clear();
         aps.group_table_mut().clear();
         aps.security_mut().clear_keys();

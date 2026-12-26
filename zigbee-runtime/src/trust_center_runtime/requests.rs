@@ -533,9 +533,11 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             if pending.initiator_address != initiator_address
                 || pending.responder_address != responder_address
             {
-                return Err(TrustCenterRuntimeError::Policy(
-                    TrustCenterError::RequestNotPermitted,
-                ));
+                // R22 4.4.5.2.3: a request that is not granted is dropped.
+                log::warn!(
+                    "[TC] Rejected Request-Key from {:02X?}: another pair is served",
+                    initiator_address
+                );
             }
             return Ok(());
         }

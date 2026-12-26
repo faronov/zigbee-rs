@@ -918,6 +918,23 @@ impl<M: MacDriver> ApsLayer<M> {
         self.pending_application_key_persistence = false;
     }
 
+    /// Drop every received frame's unfinished durable commit, with its
+    /// acknowledgement. For leaving a network: none of them can be finished
+    /// any more, and each would keep later frames out.
+    pub fn abort_all_persistence(&mut self) {
+        self.abort_data_persistence();
+        self.abort_network_key_persistence();
+        self.pending_application_key_persistence = false;
+        self.pending_application_key_replay = None;
+        #[cfg(feature = "router")]
+        {
+            self.pending_security_indication = None;
+            self.pending_security_indication_persistence = false;
+            self.pending_security_indication_replay = None;
+        }
+        self.discard_pending_aps_ack();
+    }
+
     pub const fn pending_data_replay(&self) -> Option<security::ApsReplayCounter> {
         self.pending_data_replay
     }

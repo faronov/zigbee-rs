@@ -1071,7 +1071,6 @@ where
     /// fixed static slot).
     pending_factory_reset: Option<ResetLeave>,
     after_reset: AfterReset,
-    pending_security_indication_commit: bool,
     pending_child_lifecycle_replay_commit: bool,
     initialized: bool,
     /// A joined network is not usable until every auxiliary restore and replay
@@ -1147,7 +1146,6 @@ where
             last_identifying: None,
             pending_factory_reset: None,
             after_reset: AfterReset::Recommission,
-            pending_security_indication_commit: false,
             pending_child_lifecycle_replay_commit: false,
             initialized: false,
             network_activation_pending: false,
@@ -1701,7 +1699,6 @@ where
         self.node.reset_remote_reporting();
         self.run_again_deadline_us = None;
         self.last_identifying = None;
-        self.pending_security_indication_commit = false;
         self.pending_child_lifecycle_replay_commit = false;
         self.network_activation_pending = false;
         Ok(())
@@ -1888,7 +1885,6 @@ where
             && self.run_again_deadline_us.is_none()
             && self.pending_factory_reset.is_none()
             && !self.network_activation_pending
-            && !self.pending_security_indication_commit
             && !self.pending_child_lifecycle_replay_commit
             && !self.node.device().has_timed_work();
         #[cfg(feature = "green-power")]
@@ -2218,9 +2214,10 @@ where
     async fn complete_pending_receive_durability<const DEFER_SECURITY: bool>(
         &mut self,
     ) -> Result<(), RouterAppError> {
-        if self.pending_security_indication_commit && !DEFER_SECURITY {
+        // From the APS layer's own state, not from what the last step got to:
+        // until this is complete, APS drops every frame.
+        if !DEFER_SECURITY {
             self.node.complete_security_indication_persistence().await?;
-            self.pending_security_indication_commit = false;
         }
         if self.pending_child_lifecycle_replay_commit {
             self.node.complete_child_nwk_lifecycle_persistence().await?;
@@ -2326,9 +2323,6 @@ where
                             matches!(&event, StackEvent::ApsSecurityIndication(_));
                         let control = await_out_of_line!(self.handle_stack_event(&event))?;
                         events.incoming = Some(event);
-                        if security_indication && !DEFER_SECURITY {
-                            self.pending_security_indication_commit = true;
-                        }
                         if self.pending_factory_reset.is_none() {
                             self.persist_children_if_dirty()?;
                             await_out_of_line!(self.persist_aps_tables_if_dirty())?;
@@ -2337,7 +2331,6 @@ where
                             await_out_of_line!(
                                 self.node.complete_security_indication_persistence()
                             )?;
-                            self.pending_security_indication_commit = false;
                         }
                         if matches!(control, EventControl::Stop) {
                             self.parts.supervisor.heartbeat();
@@ -2401,13 +2394,6 @@ where
         let result = await_out_of_line!(K::tick(&mut self.node, elapsed_secs))?;
         let control =
             await_out_of_line!(self.handle_tick_result(elapsed_secs, result, &mut events))?;
-        if matches!(
-            events.tick.as_ref(),
-            Some(StackEvent::ApsSecurityIndication(_))
-        ) && !DEFER_SECURITY
-        {
-            self.pending_security_indication_commit = true;
-        }
         if self.pending_factory_reset.is_none() {
             self.persist_children_if_dirty()?;
             await_out_of_line!(self.persist_aps_tables_if_dirty())?;
@@ -2418,7 +2404,6 @@ where
         ) && !DEFER_SECURITY
         {
             await_out_of_line!(self.node.complete_security_indication_persistence())?;
-            self.pending_security_indication_commit = false;
         }
         if matches!(control, EventControl::Continue) {
             self.refresh_online_status();
@@ -3558,7 +3543,7 @@ where
         !self.coordinator.factory_reset_pending()
             && self.trust_center.is_initialized()
             && !self.trust_center.has_timed_work()
-            && !self.coordinator.core.pending_security_indication_commit
+            && !device.security_indication_persistence_pending()
             && self.pending_local_child_departure_completion.is_none()
             && self
                 .trust_center
@@ -3610,7 +3595,6 @@ where
                 )?;
             }
             if let StackEvent::ApsSecurityIndication(indication) = event {
-                self.coordinator.core.pending_security_indication_commit = true;
                 let local_child_departure = match indication {
                     zigbee_aps::apsme::ApsmeSecurityIndication::UpdateDevice(indication)
                         if indication.status
@@ -3630,22 +3614,12 @@ where
                     }
                     _ => None,
                 };
-                if let Err(error) = self
-                    .trust_center
+                // An error here leaves the APS barrier to the next step.
+                self.trust_center
                     .handle_indication(self.coordinator.node_mut().device_mut(), *indication)
-                    .await
-                {
-                    self.coordinator.core.pending_security_indication_commit = false;
-                    return Err(error.into());
-                }
-                if let Err(error) = self.service_trust_center_replay_retirements() {
-                    self.coordinator.core.pending_security_indication_commit = false;
-                    return Err(error);
-                }
-                if let Err(error) = self.stage_pending_trust_center_child_removal() {
-                    self.coordinator.core.pending_security_indication_commit = false;
-                    return Err(error);
-                }
+                    .await?;
+                self.service_trust_center_replay_retirements()?;
+                self.stage_pending_trust_center_child_removal()?;
                 self.pending_local_child_departure_completion = local_child_departure;
                 self.complete_pending_security_indication_durability()
                     .await?;
@@ -3654,16 +3628,25 @@ where
         Ok(())
     }
 
+    /// Release the APS layer after a security command: its replay floor
+    /// first, then its acknowledgement. Decided by the APS layer's own state,
+    /// so it also ends the barrier of a command whose step failed, wherever
+    /// that was: until then APS drops every frame. Such a command is lost
+    /// (its floor is committed and it is not processed again).
     async fn complete_pending_security_indication_durability(
         &mut self,
     ) -> Result<(), RouterAppError> {
-        if self.coordinator.core.pending_security_indication_commit {
+        if self
+            .coordinator
+            .node()
+            .device()
+            .security_indication_persistence_pending()
+        {
             self.service_trust_center_replay_retirements()?;
             self.coordinator
                 .node_mut()
                 .complete_security_indication_persistence()
                 .await?;
-            self.coordinator.core.pending_security_indication_commit = false;
         }
         if let Some(child_address) = self.pending_local_child_departure_completion {
             let core = &mut self.coordinator.core;
