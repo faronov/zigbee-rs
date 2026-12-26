@@ -29,9 +29,12 @@
 //! therefore used as follows ([`FramePendingTable`], host-tested):
 //!
 //! - short sources get an explicit entry with the requested bit;
-//! - a full table stores nothing, so the source keeps the miss default
-//!   FP=1 (correct for `pending == true`, a spurious FP=1 for
-//!   `pending == false`); [`Bl702ParentRadioPhy::stats`] counts it;
+//! - in a full table a source without data takes the entry of another source
+//!   without data, in turn: children leave without a word to the PHY, and
+//!   their entries would fill the table for good. A child that loses its entry
+//!   gets it back with its next poll (one spurious FP=1). An entry with data is
+//!   never taken, and a source with data needs none: the miss default is FP=1.
+//!   [`Bl702ParentRadioPhy::stats`] counts what was not stored;
 //! - extended sources (association and rejoin polls) are never stored and
 //!   always see the miss default FP=1, which is exactly what an
 //!   association transaction needs.
@@ -129,10 +132,11 @@ pub enum FptUpdate {
     Unchanged,
     /// Existing `slot` changes its pending bit.
     Updated { slot: usize },
-    /// New entry in `slot`: write the address, the bit, then mark it valid.
+    /// New entry in `slot`, which another source may have held: invalidate
+    /// it, write the address and the bit, then mark it valid.
     Inserted { slot: usize },
-    /// No free slot: nothing stored, the source keeps the hardware's miss
-    /// default (Frame Pending set).
+    /// No slot to be had: nothing stored, the source keeps the hardware's
+    /// miss default (Frame Pending set).
     Full,
 }
 
@@ -143,6 +147,8 @@ pub struct FramePendingTable<const N: usize> {
     keys: [u16; N],
     valid: u32,
     pending: u32,
+    /// Slot to look at first for an entry to reuse.
+    next: u8,
 }
 
 impl<const N: usize> Default for FramePendingTable<N> {
@@ -157,6 +163,7 @@ impl<const N: usize> FramePendingTable<N> {
             keys: [0; N],
             valid: 0,
             pending: 0,
+            next: 0,
         }
     }
 
@@ -173,13 +180,28 @@ impl<const N: usize> FramePendingTable<N> {
             self.set_pending_bit(slot, pending);
             return FptUpdate::Updated { slot };
         }
-        let Some(slot) = (0..N).find(|&slot| self.valid & (1 << slot) == 0) else {
+        let free = (0..N).find(|&slot| self.valid & (1 << slot) == 0);
+        let Some(slot) = free.or_else(|| self.reusable(pending)) else {
             return FptUpdate::Full;
         };
         self.keys[slot] = key;
         self.set_pending_bit(slot, pending);
         self.valid |= 1 << slot;
         FptUpdate::Inserted { slot }
+    }
+
+    /// The next entry in turn without data, for a source without data. Always
+    /// taking the same one would let two children displace each other for ever.
+    fn reusable(&mut self, pending: bool) -> Option<usize> {
+        if pending {
+            return None;
+        }
+        let first = usize::from(self.next);
+        let slot = (first..N)
+            .chain(0..first)
+            .find(|&slot| self.pending & (1 << slot) == 0)?;
+        self.next = ((slot + 1) % N) as u8;
+        Some(slot)
     }
 
     fn set_pending_bit(&mut self, slot: usize, pending: bool) {
@@ -628,6 +650,7 @@ impl RadioPhy for Bl702ParentRadioPhy {
                 FptUpdate::Unchanged | FptUpdate::Full => {}
                 FptUpdate::Updated { slot } => write_fpt_bit(M154_FPT_PENDING, slot, pending),
                 FptUpdate::Inserted { slot } => {
+                    write_fpt_bit(M154_FPT_VALID, slot, false);
                     write_fpt_slot(slot, short.0);
                     write_fpt_bit(M154_FPT_LONG, slot, false);
                     write_fpt_bit(M154_FPT_PENDING, slot, pending);
@@ -775,17 +798,46 @@ mod tests {
     #[test]
     fn a_full_table_never_hides_pending_data() {
         let mut table = FramePendingTable::<2>::new();
-        table.update(1, false);
+        table.update(1, true);
         table.update(2, false);
         // Unseen source with queued data: nothing stored, miss → FP=1.
         assert_eq!(table.update(3, true), FptUpdate::Full);
         assert!(table.ack_frame_pending(3));
-        // Unseen source without data: spurious FP=1, never a lost frame.
-        assert_eq!(table.update(4, false), FptUpdate::Full);
-        assert!(table.ack_frame_pending(4));
-        // Stored sources still update in place.
-        assert_eq!(table.update(2, true), FptUpdate::Updated { slot: 1 });
-        assert!(table.ack_frame_pending(2));
+        assert!(!table.ack_frame_pending(2));
+        // Unseen source without data: takes the only entry without data.
+        assert_eq!(table.update(4, false), FptUpdate::Inserted { slot: 1 });
+        assert!(!table.ack_frame_pending(4));
+        assert!(table.ack_frame_pending(1));
+        // Every entry holds data: spurious FP=1, never a lost frame.
+        assert_eq!(table.update(4, true), FptUpdate::Updated { slot: 1 });
+        assert_eq!(table.update(5, false), FptUpdate::Full);
+        assert!(table.ack_frame_pending(5));
+        assert!(table.ack_frame_pending(1) && table.ack_frame_pending(4));
+    }
+
+    #[test]
+    fn departed_children_do_not_fill_the_table_for_good() {
+        let mut table = FramePendingTable::<FPT_ENTRIES>::new();
+        // Far more children than entries came and went.
+        for child in 0x1000..0x1100 {
+            table.update(child, true);
+            table.update(child, false);
+        }
+        // 20 children live here (nwkMaxChildren). One without an entry gets it
+        // back when its poll finds nothing to fetch.
+        let children = 0x2000..0x2014u16;
+        for _ in 0..3 {
+            for child in children.clone() {
+                if table.ack_frame_pending(child) {
+                    table.update(child, false);
+                }
+            }
+        }
+        assert!(
+            children
+                .clone()
+                .all(|child| !table.ack_frame_pending(child))
+        );
     }
 
     #[test]
