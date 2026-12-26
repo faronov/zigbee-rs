@@ -125,6 +125,10 @@ mod radio_suspend_tests;
 #[path = "../../../vendor/esp-radio/src/ieee802154/fcf.rs"]
 mod radio_fcf_tests;
 
+#[cfg(test)]
+#[path = "../../../vendor/esp-radio/src/ieee802154/rx_queue.rs"]
+mod radio_rx_queue_tests;
+
 #[cfg(any(
     feature = "esp32c6",
     feature = "esp32h2",

@@ -264,7 +264,7 @@ impl<F: OtaFlash, S: SettingsStore> Platform<F, S> {
 
     /// The radio backend's MAC counters (`DIAG_GET_COUNTERS` MAC group).
     pub fn attach_mac_counters(&mut self, read: fn() -> MacCounters) {
-        self.mac_counters = Some((read, [0; 8]));
+        self.mac_counters = Some((read, MacCounters::default()));
     }
 
     /// Why the identity item could not be read at boot, if it could not.

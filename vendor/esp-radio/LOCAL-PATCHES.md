@@ -69,8 +69,8 @@ without it the crate compiles to the same code as before.
 - With the feature, `rx_queue_blocks_tx` is `false` and only a real TX/ACK,
   a pending event or an in-progress receive defers the transmission. The
   next receive drains the queue.
-- Receive-queue overflow behaviour is unchanged: the RX_DONE interrupt still
-  drops a frame when the queue is full ("Receive queue full").
+- A full queue still drops the received frame ("Receive queue full"); see
+  "Bounded receive queue" below.
 
 Reference: ESP-IDF **v5.5.1**, `esp_ieee802154_dev.c`
 (`ieee802154_transmit`) has no receive-buffer-full refusal; frames are
@@ -78,10 +78,10 @@ handed to the upper layer through `esp_ieee802154_receive_done`.
 
 ## Drop received frames when an idle receiver would have been off
 
-Additive API, no cargo feature: `Ieee802154::transmit_raw_discarding(frame,
-discard_received)` and `Ieee802154::try_suspend_discarding_received()`.
-`transmit_raw` and `try_suspend` call them with `false` and keep the
-upstream behaviour.
+Additive API, no cargo feature: `Ieee802154::transmit_raw_keeping(frame,
+keep_received, await_ack)` drops the received frames behind the first
+`keep_received`, and `Ieee802154::try_suspend_discarding_received()` drops
+all. `transmit_raw` and `try_suspend` keep every frame (upstream behaviour).
 
 - esp-radio keeps the receiver on between operations (`rx_when_idle`), so a
   sleepy end device hears every broadcast between two polls while its stack
@@ -92,12 +92,12 @@ upstream behaviour.
   device left and rejoined in a loop. The queued frames also vetoed
   `try_suspend` indefinitely (ESP32-C6, hwlab session
   `2026-11-01T111317Z-esp32c6-sed-ls-v3-join`).
-- With `true`, the queue is cleared inside the `STATE` critical section
-  that the transmission or suspend already takes, after the busy checks. A
-  refused transmission keeps the queue. Frames received after that point
-  are kept.
-- `zigbee-mac` passes `true` only while `macRxOnWhenIdle` is false (sleepy
-  end device). Routers and always-on end devices keep every frame.
+- The frames are dropped inside the `STATE` critical section that the
+  transmission or suspend already takes, after the busy checks. A refused
+  transmission keeps the queue. Frames received after that point are kept.
+- `zigbee-mac` drops frames only while `macRxOnWhenIdle` is false (sleepy
+  end device), and keeps those received by the end of the last ACK window.
+  Routers and always-on end devices keep every frame.
 
 Reference: ESP-IDF **v5.5.1** `esp_ieee802154_dev.c` hands each frame to
 the upper layer from the RX_DONE interrupt and has no driver queue; the
@@ -415,3 +415,49 @@ Cargo feature, enabled for every ESP image by `zigbee-mac`'s ESP backend
 queued frames)`, appended at the end of `raw.rs`/`mod.rs` (unused code is
 not linked). The NCP reports a radio that stays out of "receive, nothing
 pending" for 200 ms (`examples/esp32-ncp` `RadioWatch`).
+
+## Bounded receive queue (`ieee802154-rx-bound`)
+
+Unconditional fix, no cargo feature. `src/ieee802154/rx_queue.rs`, host-tested
+through `products/esp32-zigbee-devkit` (source-linked, as `suspend.rs`).
+
+- **Cause:** upstream compares `len <= size` in RX_DONE, so the queue holds
+  one frame more than configured. The push of a reception that completed
+  during STOP (`finish_stop`, a local patch) had no check at all. The
+  `VecDeque` was never reserved: it grew (and was copied) inside the
+  interrupt, with 16 -> 32 entries for a 20-frame queue.
+- **Patch:** both places use one checked push. `set_config` allocates the
+  whole queue once; without the memory the limit is what fits. A frame that
+  finds the queue full is dropped and counted (`ieee802154::rx_dropped()`). A
+  reception that raced STOP still refuses the transmission or the sleep, also
+  when its frame was dropped.
+
+## The awaited Imm-Ack has its own place (`ieee802154-ack-slot`)
+
+Additive API, no cargo feature: `transmit_raw_keeping(.., await_ack: true)`
+and `Ieee802154::take_ack()`.
+
+- **Why:** with `auto_ack_rx` off (see `zigbee-mac`), the ACK arrives as an
+  ordinary frame. In the receive queue it had two defects: a full queue (or a
+  full parking place in the MAC) lost it or left it unexamined, and an ACK
+  queued before the transmission, with the same 8-bit sequence number,
+  confirmed a frame nobody had received.
+- **Patch:** the sequence number is armed inside the transmission's `STATE`
+  section, after the receiver was stopped. From then on RX_DONE hands the
+  matching ACK to the slot, before the queue; other exchanges' ACKs heard
+  while it waits are dropped. The next transmission forgets what was heard
+  before it. Callers that do not ask for an ACK (the radio labs) still get
+  every ACK from the queue.
+
+## A Frame Pending decision that came too late (`ieee802154-ack-pending`)
+
+- **Cause:** a flash erase masks the radio interrupt. When it runs, the
+  hardware may already have sent the ACK with the previous Frame Pending bit;
+  the hook's decision was then recorded for an ACK that did not carry it.
+- **Patch:** `RawReceived::ack_pending_unknown` is set when `TxSfdDone` or
+  `AckTxDone` is pending after the bit was written (ESP-IDF raises TX_SFD_DONE
+  for automatic ACKs too: `esp_ieee802154_dev.c`, "ZB-81"), and for a frame
+  that completed during STOP. `zigbee-mac` drops such a poll: the child polls
+  again.
+- **Limit:** a bit written during the ACK's preamble (160 us) is not detected.
+  When exactly the hardware takes the bit is not documented.

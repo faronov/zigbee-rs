@@ -1,5 +1,3 @@
-use alloc::collections::VecDeque as Queue;
-
 use esp_hal::{handler, interrupt::Priority, peripherals::IEEE802154};
 // esp-radio 0.18 port: PHY guards come from `esp_phy`, the modem clock gate
 // and the radio clock initialisation from this crate's `radio_clocks`, the
@@ -21,6 +19,7 @@ use super::{
     },
     hal::*,
     pib::*,
+    rx_queue::{AckSlot, RxQueue},
 };
 
 const PHY_ENABLE_VERSION_PRINT: u8 = 1;
@@ -29,14 +28,14 @@ static mut RX_BUFFER: [u8; FRAME_SIZE] = [0u8; FRAME_SIZE];
 
 struct IeeeState {
     state: Ieee802154State,
-    rx_queue: Queue<RawReceived>,
-    rx_queue_size: usize,
+    rx_queue: RxQueue<RawReceived>,
+    ack: AckSlot,
 }
 
 static STATE: NonReentrantMutex<IeeeState> = NonReentrantMutex::new(IeeeState {
     state: Ieee802154State::Idle,
-    rx_queue: Queue::new(),
-    rx_queue_size: 10,
+    rx_queue: RxQueue::new(10),
+    ack: AckSlot::Idle,
 });
 
 /// Decides the Frame Pending bit of the hardware auto-ACK for one received
@@ -61,8 +60,11 @@ pub(crate) fn set_ack_pending_fn(hook: Option<AckPendingFn>) {
 /// `PendingMode::Enable`: before the hardware ACK leaves, program its Frame
 /// Pending bit from the hook. Every auto-acknowledged frame rewrites the
 /// bit, so a stale `true` never leaks into a later ACK.
+///
+/// `true`: the bit came too late, the ACK was already on the air (interrupts
+/// masked by a flash erase). `events` is what the interrupt found.
 #[cfg(feature = "ieee802154-ack-pending")]
-fn config_ack_pending_bit() {
+fn config_ack_pending_bit(events: u16) -> bool {
     // SAFETY: RX_BUFFER is only written by the RX DMA, which is between
     // frames while RX_DONE is handled; this is the same read the queue push
     // below performs.
@@ -72,10 +74,12 @@ fn config_ack_pending_bit() {
         &buffer[1..][..len]
     };
     if !will_auto_send_ack(frame) {
-        return;
+        return false;
     }
     let pending = ACK_PENDING_FN.with(|slot| slot.is_some_and(|hook| hook(frame)));
     set_ack_frame_pending(pending);
+    // Its start-of-frame delimiter comes before the bit.
+    (events | self::events()) & (Event::TxSfdDone | Event::AckTxDone) != 0
 }
 
 unsafe extern "C" {
@@ -119,6 +123,11 @@ pub struct RawReceived {
     /// latency.
     #[cfg(feature = "ieee802154-rx-timestamp")]
     pub timestamp_us: u64,
+    /// The Frame Pending bit of this frame's automatic ACK is not the one
+    /// the hook decided: the ACK had left before the hook ran, or the hook
+    /// did not run (`ieee802154-ack-pending`).
+    #[cfg(feature = "ieee802154-ack-pending")]
+    pub ack_pending_unknown: bool,
 }
 
 #[cfg(feature = "ieee802154-rx-timestamp")]
@@ -354,7 +363,8 @@ pub(crate) fn esp_ieee802154_enable<'d>(
     ieee802154_mac_init(radio);
     STATE.with(|state| {
         state.state = Ieee802154State::Idle;
-        state.rx_queue.clear();
+        state.rx_queue.keep_first(0);
+        state.ack = AckSlot::Idle;
     });
 
     info!("date={:x}", mac_date());
@@ -449,23 +459,25 @@ pub fn tx_init(frame: *const u8) {
 
 pub(crate) fn set_queue_size(rx_queue_size: usize) {
     STATE.with(|state| {
-        state.rx_queue_size = rx_queue_size;
+        state.rx_queue.set_limit(rx_queue_size);
     });
 }
 
 pub fn ieee802154_transmit(frame: *const u8, cca: bool) -> Result<(), super::Error> {
-    transmit_discarding(frame, cca, false)
+    transmit_keeping(frame, cca, usize::MAX, None)
 }
 
-/// [`ieee802154_transmit`] that first drops every queued received frame when
-/// `discard_queued` is set (local patch, see LOCAL-PATCHES.md).
+/// [`ieee802154_transmit`] that first drops the received frames behind the
+/// first `keep_queued`, and with `ack_sequence` waits for that Imm-Ack
+/// ([`take_ack`]) (local patches, see LOCAL-PATCHES.md).
 #[inline(always)]
-pub(crate) fn transmit_discarding(
+pub(crate) fn transmit_keeping(
     frame: *const u8,
     cca: bool,
-    discard_queued: bool,
+    keep_queued: usize,
+    ack_sequence: Option<u8>,
 ) -> Result<(), super::Error> {
-    transmit_inner(frame, cca, discard_queued, false)
+    transmit_inner(frame, cca, keep_queued, ack_sequence, false)
 }
 
 /// Transmit at once, abandoning a frame being received (local patch,
@@ -474,18 +486,19 @@ pub(crate) fn transmit_discarding(
 /// `ieee802154_transmit` does (`stop_current_operation`). An application
 /// TX, a hardware ACK and unprocessed interrupt work still refuse with
 /// `Busy`; a reception that completes during the STOP is preserved (and
-/// refuses with `Busy`) as in [`transmit_discarding`].
+/// refuses with `Busy`) as in [`transmit_keeping`].
 #[cfg(feature = "ieee802154-rx-timestamp")]
 #[inline(always)]
 pub(crate) fn transmit_preempting_rx(frame: *const u8) -> Result<(), super::Error> {
-    transmit_inner(frame, false, false, true)
+    transmit_inner(frame, false, usize::MAX, None, true)
 }
 
 #[inline(always)]
 fn transmit_inner(
     frame: *const u8,
     cca: bool,
-    discard_queued: bool,
+    keep_queued: usize,
+    ack_sequence: Option<u8>,
     preempt_rx: bool,
 ) -> Result<(), super::Error> {
     use super::suspend::Boundary;
@@ -502,15 +515,15 @@ fn transmit_inner(
             }
             _ => {}
         }
-        if discard_queued {
-            state.rx_queue.clear();
-        }
+        state.rx_queue.keep_first(keep_queued);
         let mut boundary = SleepBoundary(state);
         boundary.stop();
         if boundary.finish_stop() {
             boundary.resume_receive();
             return Err(super::Error::Busy);
         }
+        // The receiver is off: an ACK heard from here on follows this frame.
+        state.ack.begin(ack_sequence);
         tx_init(frame);
 
         #[cfg(not(feature = "ieee802154-extcoex"))] ieee802154_set_txrx_pti(Ieee802154TxRxScene::Tx); #[cfg(feature = "ieee802154-extcoex")] ieee802154_set_txrx_pti(if preempt_rx { Ieee802154TxRxScene::TxAt } else { Ieee802154TxRxScene::Tx });
@@ -601,7 +614,7 @@ fn receive_in_progress() -> bool {
 /// local `ieee802154-tx-when-rx-full` patch removes the check.
 #[inline(always)]
 fn rx_queue_blocks_tx(state: &IeeeState) -> bool {
-    !cfg!(feature = "ieee802154-tx-when-rx-full") && state.rx_queue.len() >= state.rx_queue_size
+    !cfg!(feature = "ieee802154-tx-when-rx-full") && state.rx_queue.is_full()
 }
 
 pub(crate) fn can_transmit() -> Result<(), super::Error> {
@@ -626,7 +639,7 @@ impl super::suspend::Boundary for SleepBoundary<'_> {
     }
 
     fn queued(&self) -> bool {
-        !self.0.rx_queue.is_empty()
+        self.0.rx_queue.len() != 0
     }
 
     fn events_pending(&self) -> bool {
@@ -643,11 +656,14 @@ impl super::suspend::Boundary for SleepBoundary<'_> {
         let received = stopped_events & Event::RxDone != 0;
         if received {
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-            self.0.rx_queue.push_back(RawReceived {
+            // STOP cut its automatic ACK off, if it asked for one.
+            let _ = self.0.rx_queue.push(RawReceived {
                 data: unsafe { RX_BUFFER },
                 channel: freq_to_channel(freq()),
                 #[cfg(feature = "ieee802154-rx-timestamp")]
                 timestamp_us: rx_timestamp_us(),
+                #[cfg(feature = "ieee802154-ack-pending")]
+                ack_pending_unknown: true,
             });
             warn!("Radio quiesce veto: RX completed during STOP; automatic ACK may need retry");
         }
@@ -675,7 +691,7 @@ pub(crate) fn try_suspend(discard_queued: bool) -> Result<(), super::SuspendErro
     }
     STATE.with(|state| {
         if discard_queued {
-            state.rx_queue.clear();
+            state.rx_queue.keep_first(0);
         }
         super::suspend::try_suspend(&mut SleepBoundary(state))
     })
@@ -715,12 +731,28 @@ pub(crate) fn shutdown() {
         disable_events(Event::mask());
         clear_events(events());
         state.state = Ieee802154State::Sleep;
-        state.rx_queue.clear();
+        state.rx_queue.keep_first(0);
     });
 }
 
 pub fn ieee802154_poll() -> Option<RawReceived> {
-    STATE.with(|state| state.rx_queue.pop_front())
+    STATE.with(|state| state.rx_queue.pop())
+}
+
+/// The Frame Pending bit of the Imm-Ack the last transmission waited for,
+/// once ([`transmit_keeping`]).
+pub(crate) fn take_ack() -> Option<bool> {
+    STATE.with(|state| state.ack.take())
+}
+
+/// Received frames queued now.
+pub(crate) fn queued() -> usize {
+    STATE.with(|state| state.rx_queue.len())
+}
+
+/// Received frames a full queue dropped since boot.
+pub(crate) fn rx_dropped() -> u32 {
+    STATE.with(|state| state.rx_queue.dropped())
 }
 
 fn rx_init() {
@@ -932,7 +964,7 @@ fn zb_mac_handler() {
         let timestamp_us = rx_timestamp_us();
         // First, before the queue push: the ACK leaves 192 µs after RX_DONE.
         #[cfg(feature = "ieee802154-ack-pending")]
-        config_ack_pending_bit();
+        let ack_pending_unknown = config_ack_pending_bit(events);
         unsafe {
             trace!(
                 "Received raw {:?}",
@@ -940,24 +972,24 @@ fn zb_mac_handler() {
             );
             let mut state_for_notify = Ieee802154State::Idle;
             STATE.with(|state| {
-                if state.rx_queue.len() <= state.rx_queue_size {
-                    let item = RawReceived {
-                        data: RX_BUFFER,
-                        channel: freq_to_channel(freq()),
-                        #[cfg(feature = "ieee802154-rx-timestamp")]
-                        timestamp_us,
-                    };
-                    state.rx_queue.push_back(item);
-                } else {
-                    warn!("Receive queue full");
-                }
-
                 let frm = if RX_BUFFER[0] >= FRAME_SIZE as u8 {
                     warn!("RX_BUFFER[0] {} is larger than frame size", RX_BUFFER[0]);
                     &RX_BUFFER[1..][..FRAME_SIZE - 1]
                 } else {
                     &RX_BUFFER[1..][..RX_BUFFER[0] as usize]
                 };
+                if !state.ack.offer(frm)
+                    && !state.rx_queue.push(RawReceived {
+                        data: RX_BUFFER,
+                        channel: freq_to_channel(freq()),
+                        #[cfg(feature = "ieee802154-rx-timestamp")]
+                        timestamp_us,
+                        #[cfg(feature = "ieee802154-ack-pending")]
+                        ack_pending_unknown,
+                    })
+                {
+                    warn!("Receive queue full");
+                }
                 if will_auto_send_ack(frm) {
                     state.state = Ieee802154State::TxAck; #[cfg(feature = "ieee802154-extcoex")] extcoex::tx_stage(); #[cfg(feature = "ieee802154-tx-ack-watchdog")] tx_ack_watchdog::armed();
                 } else if should_send_enhanced_ack(frm) {
