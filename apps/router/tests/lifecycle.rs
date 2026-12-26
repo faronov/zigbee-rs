@@ -3424,6 +3424,142 @@ fn remove_device_cancels_a_sleepy_child_reassignment_response() {
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildEvent {
+    /// Another router reports a conflict on the child's address.
+    Conflict,
+    /// The Trust Center has the child removed.
+    Removal,
+    /// The child leaves the network.
+    Departure,
+}
+
+/// Whichever of an address conflict, a removal and a departure crosses
+/// another one of the same child, also over a restart: no step fails, and
+/// the snapshot stays valid with at most one transaction of the child, and
+/// what stays pending is not written again.
+///
+/// The child sleeps and nothing can be sent, so the first event is always
+/// still pending when the second one comes.
+#[test]
+fn crossing_child_transactions_never_fail_a_step() {
+    use ChildEvent::{Conflict, Departure, Removal};
+    const CHILD_IEEE: [u8; 8] = [0x66; 8];
+    const CHILD_SHORT: u16 = 0x5666;
+
+    for (first, second, expected) in [
+        (Conflict, Conflict, Conflict),
+        (Conflict, Removal, Removal),
+        (Conflict, Departure, Departure),
+        (Removal, Conflict, Removal),
+        (Removal, Removal, Removal),
+        (Removal, Departure, Departure),
+        (Departure, Conflict, Departure),
+        (Departure, Removal, Departure),
+        (Departure, Departure, Departure),
+    ] {
+        for restart in [false, true] {
+            let case = format!("{first:?} then {second:?}, restart {restart}");
+            let mut table = PersistentChildTable::new(EXTENDED_PAN_ID);
+            table
+                .push(persistent_child(CHILD_IEEE, CHILD_SHORT, false))
+                .unwrap();
+            let child_store = FaultChildStore::with_table(table);
+            let mut security = security_store(false);
+            let mut replacement = None;
+            let boots: &[&[ChildEvent]] = if restart {
+                &[&[first], &[second]]
+            } else {
+                &[&[first, second]]
+            };
+            let mut counter = 40;
+            for events in boots {
+                let mut test_profile = profile();
+                let mut device = parent_device(&mut test_profile);
+                let node = ZigbeeNode::new(&mut device, &mut security, &mut test_profile);
+                let mut app = ParentRouterApp::new(
+                    node,
+                    PersistentChildren::new(child_store.clone()),
+                    &POLICY,
+                    RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+                )
+                .unwrap()
+                .with_test_gp_store();
+                block_on(app.initialize()).unwrap();
+                for event in *events {
+                    counter += 1;
+                    let (source, payload) = match event {
+                        Conflict => (0, child_conflict_frame(CHILD_SHORT, counter)),
+                        Removal => (
+                            0,
+                            remove_device_frame(CHILD_IEEE, counter as u8, counter, counter),
+                        ),
+                        Departure => (
+                            CHILD_SHORT,
+                            child_leave_frame_to(
+                                CHILD_SHORT,
+                                CHILD_IEEE,
+                                ShortAddress(SHORT_ADDRESS),
+                                counter,
+                            ),
+                        ),
+                    };
+                    let mac = app.node_mut().device_mut().mac_mut();
+                    mac.set_tx_failures(u32::MAX);
+                    mac.set_rx_delay_us(0);
+                    mac.enqueue_rx(McpsDataIndication {
+                        src_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(source)),
+                        dst_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(SHORT_ADDRESS)),
+                        lqi: 220,
+                        payload,
+                        security_use: false,
+                    });
+                    block_on(app.step()).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                    app.node_mut()
+                        .device_mut()
+                        .mac_mut()
+                        .set_rx_delay_us(u32::MAX);
+                    for _ in 0..3 {
+                        block_on(app.step()).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                    }
+                    let writes = child_store.store_attempts();
+                    for _ in 0..50 {
+                        block_on(app.step()).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                    }
+                    assert_eq!(child_store.store_attempts(), writes, "{case}: writes on");
+                    let table = child_store.table().unwrap();
+                    assert_eq!(table.validate(), Ok(()), "{case}");
+                    let chosen = table
+                        .pending_reassignment()
+                        .map(|child| child.reassignment_address);
+                    if replacement.is_some() && chosen.is_some() {
+                        assert_eq!(
+                            chosen, replacement,
+                            "{case}: the child gets one new address"
+                        );
+                    }
+                    replacement = chosen;
+                }
+            }
+            let table = child_store.table().unwrap();
+            assert_eq!(table.len(), 1, "{case}");
+            assert_eq!(
+                (
+                    table.pending_reassignment().is_some(),
+                    table.pending_removal().is_some(),
+                    table.pending_departure().is_some(),
+                ),
+                (
+                    expected == Conflict,
+                    expected == Removal,
+                    expected == Departure,
+                ),
+                "{case}"
+            );
+        }
+    }
+}
+
 // A ParentRouterApp has no Trust Center runtime to install the global APS
 // reservation: with `global-aps-counter` its APS-secured sends are refused.
 #[cfg(not(feature = "global-aps-counter"))]
