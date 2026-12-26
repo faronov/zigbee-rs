@@ -52,15 +52,13 @@ async fn main(spawner: Spawner) {
     if let Err(error) = app.initialize().await {
         roles::fatal(app.parts_mut(), ARCHETYPE, error);
     }
-    let mut step_errors = roles::StepErrors::new();
     loop {
         if trigger.poll(app.awaiting_commissioning_request()) {
             app.request_commissioning();
         }
         // Bounded by the product's 20 ms receive slice.
-        match app.step().await {
-            Ok(_) => step_errors.ok(),
-            Err(error) => step_errors.handle(app.parts_mut(), ARCHETYPE, error).await,
+        if let Err(error) = app.step().await {
+            roles::fatal(app.parts_mut(), ARCHETYPE, error);
         }
     }
 }

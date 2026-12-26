@@ -1,7 +1,6 @@
 //! Bounded completion of a ZDO binding mutation owned by an external APS store.
 
 use zigbee_mac::MacDriver;
-use zigbee_zdo::ZdoError;
 use zigbee_zdo::handler::PreparedBindingResponse;
 
 use crate::ZigbeeDevice;
@@ -12,9 +11,11 @@ use crate::security_store::{PersistentReplayCounter, SecurityStateStore, Securit
 pub enum BindingPersistenceError {
     SnapshotRequired,
     Security(SecurityStoreError),
-    Acknowledgement(zigbee_aps::ApsStatus),
-    Response(ZdoError),
 }
+
+/// Attempts to deliver the APS ACK, and again the response, once both are
+/// allowed on the air. Every attempt already has the MAC retransmissions in it.
+const DELIVERY_ATTEMPTS: u8 = 3;
 
 impl From<SecurityStoreError> for BindingPersistenceError {
     fn from(error: SecurityStoreError) -> Self {
@@ -58,8 +59,14 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
     /// receive may overwrite this single transaction before completion.
     ///
     /// Replay floors precede the ACK, which precedes the ZDO response. The
-    /// prepared response and any unsent ACK remain owned across errors or
-    /// cancellation; retry never reapplies the binding mutation.
+    /// prepared response and any unsent ACK remain owned across storage errors
+    /// or cancellation; retry never reapplies the binding mutation.
+    ///
+    /// Delivery is best effort and ends here: a requester that cannot be
+    /// reached runs into its own ZDP timeout (R22 2.4.3.2) and asks again; a
+    /// Bind is then a success again, an Unbind finds no entry. The response is
+    /// tried also when the ACK never went out, because only the response may
+    /// start a route discovery to the requester.
     pub async fn complete_binding_persistence<S: SecurityStateStore>(
         &mut self,
         store: &mut S,
@@ -67,6 +74,7 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         let Some(response) = self.binding_persistence.response else {
             return Ok(());
         };
+        let (source, aps_counter) = response.request();
         if self.aps_tables_dirty() {
             return Err(BindingPersistenceError::SnapshotRequired);
         }
@@ -84,17 +92,27 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
             .nwk_mut()
             .complete_lifecycle_persistence()
             .await;
-        self.bdb
-            .zdo_mut()
-            .aps_mut()
-            .send_pending_aps_ack()
-            .await
-            .map_err(BindingPersistenceError::Acknowledgement)?;
-        self.bdb
-            .zdo_mut()
-            .send_prepared_binding_response(&response)
-            .await
-            .map_err(BindingPersistenceError::Response)?;
+        for _ in 0..DELIVERY_ATTEMPTS {
+            let aps = self.bdb.zdo_mut().aps_mut();
+            if !aps.owes_aps_ack(source, aps_counter) || aps.send_pending_aps_ack().await.is_ok() {
+                break;
+            }
+        }
+        let aps = self.bdb.zdo_mut().aps_mut();
+        if aps.owes_aps_ack(source, aps_counter) {
+            aps.discard_pending_aps_ack();
+        }
+        let mut delivered = false;
+        for _ in 0..DELIVERY_ATTEMPTS {
+            let zdo = self.bdb.zdo_mut();
+            delivered = zdo.send_prepared_binding_response(&response).await.is_ok();
+            if delivered {
+                break;
+            }
+        }
+        if !delivered {
+            log::warn!("[Runtime] Bind/Unbind response not delivered");
+        }
         self.binding_persistence.response = None;
         Ok(())
     }
@@ -110,7 +128,7 @@ mod tests {
         let response = size_of::<PreparedBindingResponse>();
         let runtime = size_of::<BindingPersistence>();
         let aps = size_of::<Option<zigbee_aps::security::ApsReplayCounter>>();
-        assert_eq!(response, 6);
+        assert_eq!(response, 8);
         assert!(runtime <= 12);
         assert!(aps <= 32);
         std::println!("binding metadata: response={response}, runtime={runtime}, APS replay={aps}");

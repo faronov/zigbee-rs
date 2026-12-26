@@ -1609,10 +1609,10 @@ fn secured_bind_and_unbind_retry_each_durable_boundary_without_reapplying() {
     }
 }
 
+/// A Bind_rsp (or the APS ACK before it) that cannot be sent used to fail
+/// every step: routers reset, an NCP handled no received frame.
 #[test]
-fn binding_ack_transport_failure_retains_ack_and_prepared_response() {
-    use zigbee_runtime::binding_persistence::BindingPersistenceError;
-
+fn an_undeliverable_binding_response_is_given_up_and_the_next_request_served() {
     let mut p = profile();
     let mut device = parent_device(&mut p);
     let mut security = security_store(false);
@@ -1631,13 +1631,8 @@ fn binding_ack_transport_failure_retains_ack_and_prepared_response() {
     mac.set_rx_delay_us(0);
     mac.set_tx_failures(100);
     mac.enqueue_rx(binding_request_indication(true, 100));
-    assert!(matches!(
-        block_on(app.step()),
-        Err(RouterAppError::Binding(
-            BindingPersistenceError::Acknowledgement(zigbee_aps::ApsStatus::NoAck)
-        ))
-    ));
-    assert!(app.node().device().binding_persistence_pending());
+    block_on(app.step()).unwrap();
+    assert!(!app.node().device().binding_persistence_pending());
     assert!(
         app.aps_tables_mut()
             .store_mut()
@@ -1645,21 +1640,84 @@ fn binding_ack_transport_failure_retains_ack_and_prepared_response() {
             .unwrap()
             .unwrap()
             .bindings()
-            .is_empty()
+            .is_empty(),
+        "the binding itself is durable"
     );
+    assert_eq!(outbound_aps_ack_count(app.node().device().mac()), 0);
     assert!(binding_responses(app.node().device().mac(), true).is_empty());
-    app.node_mut().device_mut().mac_mut().set_tx_failures(0);
-    app.node_mut()
-        .device_mut()
-        .mac_mut()
-        .set_rx_delay_us(u32::MAX);
+
+    // Given up for good: with the air clear again, nothing old is sent.
+    let mac = app.node_mut().device_mut().mac_mut();
+    mac.set_tx_failures(0);
+    mac.set_rx_delay_us(u32::MAX);
+    block_on(app.step()).unwrap();
+    assert_eq!(outbound_aps_ack_count(app.node().device().mac()), 0);
+    assert!(binding_responses(app.node().device().mac(), true).is_empty());
+
+    // The next request is received and answered; one lost ACK is repeated.
+    let mac = app.node_mut().device_mut().mac_mut();
+    mac.set_rx_delay_us(0);
+    mac.set_tx_failures(1);
+    mac.enqueue_rx(binding_request_indication(false, 101));
     block_on(app.step()).unwrap();
     assert_eq!(outbound_aps_ack_count(app.node().device().mac()), 1);
+    assert_eq!(
+        binding_responses(app.node().device().mac(), false),
+        vec![vec![9, 0]]
+    );
+}
+
+/// The ACK and the response each have their own attempts, and the ACK slot is
+/// only the binding's when it holds the ACK of its request.
+#[test]
+fn a_lost_binding_ack_leaves_the_response_its_attempts() {
+    let mut p = profile();
+    let mut device = parent_device(&mut p);
+    let mut security = security_store(false);
+    let mut app = ParentRouterApp::new_with_aps_tables(
+        ZigbeeNode::new(&mut device, &mut security, &mut p),
+        PersistentChildren::new(CountingChildStore::default()),
+        PersistentApsTables::new(binding_store(true)),
+        &POLICY,
+        RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+    let mac = app.node_mut().device_mut().mac_mut();
+    mac.clear_tx_history();
+    mac.set_rx_delay_us(0);
+    // Every attempt at the ACK, and all but the last one at the response.
+    mac.set_tx_failures(3 + 2);
+    mac.enqueue_rx(binding_request_indication(true, 100));
+    block_on(app.step()).unwrap();
+    assert_eq!(outbound_aps_ack_count(app.node().device().mac()), 0);
     assert_eq!(
         binding_responses(app.node().device().mac(), true),
         vec![vec![9, 0]]
     );
-    assert!(!app.node().device().binding_persistence_pending());
+
+    // A repetition of that request is acknowledged again: that ACK gets lost
+    // and stays queued. The next request asks for none, so the binding leaves
+    // the old one alone, and all attempts are the response's.
+    let mac = app.node_mut().device_mut().mac_mut();
+    mac.set_tx_failures(100);
+    mac.enqueue_rx(binding_request_indication(true, 100 + 256));
+    block_on(app.step()).unwrap();
+    let mut bind = vec![9];
+    bind.extend_from_slice(&LOCAL_IEEE);
+    bind.extend_from_slice(&[1, 0x06, 0x00, 3]);
+    bind.extend_from_slice(&COORDINATOR_IEEE);
+    bind.push(1);
+    let mac = app.node_mut().device_mut().mac_mut();
+    mac.set_tx_failures(2);
+    mac.enqueue_rx(coordinator_request(0, 0, 0x0021, 101 + 256, &bind));
+    block_on(app.step()).unwrap();
+    assert_eq!(outbound_aps_ack_count(app.node().device().mac()), 0);
+    assert_eq!(
+        binding_responses(app.node().device().mac(), false),
+        vec![vec![9, 0]]
+    );
 }
 
 /// A Bind_req the binding store cannot take (the Green Power endpoint, a

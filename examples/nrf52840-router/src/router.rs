@@ -63,7 +63,6 @@ async fn main(spawner: Spawner) {
     }
 
     let mut next_summary = Instant::now() + SUMMARY_PERIOD;
-    let mut step_errors = roles::StepErrors::new();
     loop {
         if trigger.poll(app.awaiting_commissioning_request()) {
             app.request_commissioning();
@@ -71,9 +70,8 @@ async fn main(spawner: Spawner) {
         // Bounded by the product's 20 ms receive slice (or an earlier
         // runtime deadline); the receiver stays on between slices and the
         // RADIO interrupt keeps acknowledging and buffering frames.
-        match app.step().await {
-            Ok(_) => step_errors.ok(),
-            Err(error) => step_errors.handle(app.parts_mut(), ARCHETYPE, error).await,
+        if let Err(error) = app.step().await {
+            roles::fatal(app.parts_mut(), ARCHETYPE, error);
         }
         if Instant::now() >= next_summary {
             next_summary += SUMMARY_PERIOD;

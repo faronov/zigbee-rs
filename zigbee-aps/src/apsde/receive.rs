@@ -684,6 +684,15 @@ impl<M: MacDriver> ApsLayer<M> {
         Ok(())
     }
 
+    /// Whether the queued acknowledgement is the one of the data frame
+    /// `aps_counter` from `source`. One that could not be sent stays queued,
+    /// so it may be an older frame's.
+    pub fn owes_aps_ack(&self, source: ShortAddress, aps_counter: u8) -> bool {
+        self.pending_aps_ack.as_ref().is_some_and(|ack| {
+            !ack.command && ack.dst_addr == source && ack.aps_counter == aps_counter
+        })
+    }
+
     /// Drop a queued incoming APS acknowledgement after durable processing failed.
     pub fn discard_pending_aps_ack(&mut self) {
         self.pending_aps_ack = None;

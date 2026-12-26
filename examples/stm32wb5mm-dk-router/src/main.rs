@@ -129,7 +129,6 @@ async fn main(spawner: Spawner) {
         feature = "mic"
     ))]
     let mut next_share = Instant::now();
-    let mut step_errors = wb_platform::StepErrors::new();
     loop {
         let now_ms = Instant::now().as_millis();
         let inputs = [
@@ -157,9 +156,8 @@ async fn main(spawner: Spawner) {
 
         // Bounded by the product's 20 ms receive slice (or an earlier
         // runtime deadline).
-        match app.step().await {
-            Ok(_) => step_errors.ok(),
-            Err(error) => step_errors.handle(app.parts_mut(), ARCHETYPE, error).await,
+        if let Err(error) = app.step().await {
+            wb_platform::fatal(app.parts_mut(), ARCHETYPE, error);
         }
         router::reset_if_mailbox_faulted(app).await;
         if Instant::now() >= next_summary {
