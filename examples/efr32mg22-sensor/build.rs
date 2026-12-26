@@ -55,6 +55,9 @@ fn main() {
             script.push('\n');
         }
         fs::write(&output, script).expect("write loader-slot linker map");
+        // The slot is small: fold identical functions (about 1.7 KB on the
+        // sensor). Same instructions, no feature or message removed.
+        println!("cargo:rustc-link-arg-bins=--icf=all");
     } else {
         fs::write(&output, &direct).expect("copy the product link map");
     }

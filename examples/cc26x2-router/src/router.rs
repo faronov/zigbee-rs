@@ -82,10 +82,10 @@ async fn main(_spawner: Spawner) {
     let _ = unsafe { core::ptr::read_volatile(&product::ccfg::CCFG[0]) };
     let started = platform::start(product::ROUTER_MODEL);
     if ACK_PROBE {
-        log::warn!("[CC26X2] TEST-ONLY unicast ACK probe enabled");
+        log::warn!("TEST-ONLY unicast ACK probe enabled");
     }
     if CHANNELS.0 != ChannelMask::ALL_2_4GHZ.0 {
-        log::warn!("[CC26X2] TEST-ONLY channel mask 0x{:08X}", CHANNELS.0);
+        log::warn!("TEST-ONLY channel mask 0x{:08X}", CHANNELS.0);
     }
     let app = compose(started);
     if let Err(error) = app.initialize().await {
@@ -137,17 +137,17 @@ async fn ack_probe(app: &mut App, slot: &mut Option<usize>) {
     if let Some(previous) = slot.take() {
         let answered = zdo.take_response(previous).is_some();
         zdo.cancel_pending(previous);
-        log::info!("[CC26X2] TEST-ONLY ack probe answered: {answered}");
+        log::info!("TEST-ONLY ack probe answered: {answered}");
     }
     if !zdo.nwk().is_joined() {
         return;
     }
     match zdo.start_ieee_addr_req(ShortAddress(0x0000)).await {
         Ok((pending, tsn)) => {
-            log::info!("[CC26X2] TEST-ONLY ack probe IEEE_addr_req tsn {tsn} to 0x0000");
+            log::info!("TEST-ONLY ack probe IEEE_addr_req tsn {tsn} to 0x0000");
             *slot = Some(pending);
         }
-        Err(status) => log::warn!("[CC26X2] TEST-ONLY ack probe failed: {status:?}"),
+        Err(status) => log::warn!("TEST-ONLY ack probe failed: {status:?}"),
     }
 }
 
@@ -163,32 +163,32 @@ fn compose(started: platform::Started) -> &'static mut App {
         flash,
     } = started;
     let radio = radio.init(product::TX_POWER_DBM).unwrap_or_else(|error| {
-        log::error!("[CC26X2] RF core init failed: {error:?}");
+        log::error!("RF core init failed: {error:?}");
         halt()
     });
     let trng = cc26x2_hal::trng::Trng::new(trng).unwrap_or_else(|error| {
-        log::error!("[CC26X2] TRNG start failed: {error:?}");
+        log::error!("TRNG start failed: {error:?}");
         halt()
     });
     let mut phy = Cc26x2RadioPhy::new(radio, trng, identity.eui64).unwrap_or_else(|error| {
-        log::error!("[CC26X2] PHY init failed: {error:?}");
+        log::error!("PHY init failed: {error:?}");
         halt()
     });
     // NWK/APS AES-128 on the CRYPTO engine (no software AES in the image).
     if let Err(error) = phy.install_aes_engine(crypto) {
-        log::error!("[CC26X2] AES engine rejected: {error:?}");
+        log::error!("AES engine rejected: {error:?}");
         halt()
     }
     let mac: Mac = phy.into_parent_mac().unwrap_or_else(|error| {
-        log::error!("[CC26X2] MAC init failed: {error:?}");
+        log::error!("MAC init failed: {error:?}");
         halt()
     });
     let ieee = mac.pib().extended_address();
     if ieee == [0; 8] || ieee == [0xFF; 8] {
-        log::error!("[CC26X2] no valid factory EUI-64");
+        log::error!("no valid factory EUI-64");
         halt()
     }
-    log::info!("[CC26X2] EUI-64 {:02X?}", ieee);
+    log::info!("EUI-64 {:02X?}", ieee);
 
     static SECURITY: StaticCell<product::storage::SecurityStore> = StaticCell::new();
     static PROFILE: StaticCell<RouterProfile> = StaticCell::new();
@@ -217,15 +217,15 @@ fn compose(started: platform::Started) -> &'static mut App {
     let (flash, gp_store) = product::router::gp_proxy_table_store(flash);
     let (security_store, migration) =
         product::storage::security_store(flash).unwrap_or_else(|error| {
-            log::error!("[CC26X2] security journal open failed: {error:?}");
+            log::error!("security journal open failed: {error:?}");
             halt()
         });
     match migration {
         product::storage::MigrationDisposition::ExistingJournal => {
-            log::info!("[CC26X2] valid security journal preserved")
+            log::info!("valid security journal preserved")
         }
         product::storage::MigrationDisposition::FreshReset => {
-            log::warn!("[CC26X2] foreign/blank persistence erased; fresh join required")
+            log::warn!("foreign/blank persistence erased; fresh join required")
         }
     }
     let security_store = SECURITY.init(security_store);
@@ -249,7 +249,7 @@ fn compose(started: platform::Started) -> &'static mut App {
         RouterParts::new(LogStatus::default(), ResetSupervisor, LogDiagnostics),
     )
     .unwrap_or_else(|error| {
-        log::error!("[CC26X2] invalid composition: {error:?}");
+        log::error!("invalid composition: {error:?}");
         halt()
     });
     #[cfg(feature = "green-power")]
@@ -264,10 +264,10 @@ fn compose(started: platform::Started) -> &'static mut App {
 
 fn guard_outcome<E: core::fmt::Debug>(what: &str, result: Result<bool, E>) {
     match result {
-        Ok(true) => log::warn!("[CC26X2] cleared network state: {what} changed"),
+        Ok(true) => log::warn!("cleared network state: {what} changed"),
         Ok(false) => {}
         Err(error) => {
-            log::error!("[CC26X2] {what} guard failed: {error:?}");
+            log::error!("{what} guard failed: {error:?}");
             halt()
         }
     }
@@ -282,7 +282,7 @@ fn log_summary(app: &App) {
     let radio = phy.radio_stats();
     let (last_error, rx_status) = phy.last_error();
     log::info!(
-        "[CC26X2] neighbours {} children {} routes {} | rx {} restarts {} ar-unicast {} auto-acks {} buf-full {} nok {} | tx {} no-ack {} busy {} err {} | rx 0x{:04X} last-err {:?}",
+        "neighbours {} children {} routes {} | rx {} restarts {} ar-unicast {} auto-acks {} buf-full {} nok {} | tx {} no-ack {} busy {} err {} | rx 0x{:04X} last-err {:?}",
         neighbors.len(),
         neighbors.children().count(),
         nwk.routing_table().len(),
@@ -301,7 +301,7 @@ fn log_summary(app: &App) {
     );
     let security = nwk.rx_security_stats();
     log::info!(
-        "[CC26X2] nwk-sec secured {} ok {} replay {} mic-fail {}",
+        "nwk-sec secured {} ok {} replay {} mic-fail {}",
         security.secured_frames,
         security.decrypt_successes,
         security.replay_rejections,
@@ -309,7 +309,7 @@ fn log_summary(app: &App) {
     );
     for child in neighbors.children() {
         log::info!(
-            "[CC26X2]  child 0x{:04X} rx_on={} lqi={}",
+            " child 0x{:04X} rx_on={} lqi={}",
             child.network_address.0,
             child.rx_on_when_idle,
             child.lqi
@@ -327,7 +327,7 @@ impl StatusSink for LogStatus {
     fn set(&mut self, status: RouterStatus) {
         if self.last != Some(status) {
             self.last = Some(status);
-            log::info!("[CC26X2] status {status:?}");
+            log::info!("status {status:?}");
         }
     }
 }
@@ -338,13 +338,13 @@ impl Diagnostics for LogDiagnostics {
     fn record(&mut self, event: DiagnosticEvent) {
         match event {
             DiagnosticEvent::CommissioningAttempt { attempt, .. } => {
-                log::info!("[CC26X2] commissioning attempt {attempt}")
+                log::info!("commissioning attempt {attempt}")
             }
             DiagnosticEvent::StartFailed { error } => {
-                log::warn!("[CC26X2] commissioning/resume failed: {error:?}")
+                log::warn!("commissioning/resume failed: {error:?}")
             }
             DiagnosticEvent::RetryScheduled { attempt, delay_ms } => {
-                log::info!("[CC26X2] retry {attempt} in {delay_ms} ms")
+                log::info!("retry {attempt} in {delay_ms} ms")
             }
             DiagnosticEvent::NetworkReady {
                 short_address,
@@ -352,59 +352,59 @@ impl Diagnostics for LogDiagnostics {
                 pan_id,
                 ..
             } => log::info!(
-                "[CC26X2] router online: addr=0x{short_address:04X} ch={channel} pan=0x{pan_id:04X}"
+                "router online: addr=0x{short_address:04X} ch={channel} pan=0x{pan_id:04X}"
             ),
             DiagnosticEvent::ChildrenRestored { count } => {
-                log::info!("[CC26X2] {count} children restored")
+                log::info!("{count} children restored")
             }
             DiagnosticEvent::ChildTableDiscarded { error } => {
-                log::warn!("[CC26X2] child table discarded: {error:?}")
+                log::warn!("child table discarded: {error:?}")
             }
-            DiagnosticEvent::ChildTableSaved => log::info!("[CC26X2] child table saved"),
-            DiagnosticEvent::ChildTableCleared => log::info!("[CC26X2] child table cleared"),
+            DiagnosticEvent::ChildTableSaved => log::info!("child table saved"),
+            DiagnosticEvent::ChildTableCleared => log::info!("child table cleared"),
             DiagnosticEvent::ChildRemovalCompleted {
                 short_address,
                 delivered,
                 ..
-            } => log::info!("[CC26X2] child 0x{short_address:04X} removed (delivered={delivered})"),
+            } => log::info!("child 0x{short_address:04X} removed (delivered={delivered})"),
             DiagnosticEvent::ApsTablesRestored { count } => {
-                log::info!("[CC26X2] {count} APS table entries restored")
+                log::info!("{count} APS table entries restored")
             }
             DiagnosticEvent::ApsTablesDiscarded { error } => {
-                log::warn!("[CC26X2] APS tables discarded: {error:?}")
+                log::warn!("APS tables discarded: {error:?}")
             }
             DiagnosticEvent::StackEvent(StackEventSummary::PermitJoinChanged { open }) => {
-                log::info!("[CC26X2] permit join {open}")
+                log::info!("permit join {open}")
             }
             DiagnosticEvent::StackEvent(StackEventSummary::DeviceAnnounced {
                 address,
                 short_address,
                 ..
-            }) => log::info!("[CC26X2] device announce 0x{short_address:04X} {address:02X?}"),
-            DiagnosticEvent::StackEvent(StackEventSummary::Left) => log::info!("[CC26X2] left"),
+            }) => log::info!("device announce 0x{short_address:04X} {address:02X?}"),
+            DiagnosticEvent::StackEvent(StackEventSummary::Left) => log::info!("left"),
             DiagnosticEvent::StackEvent(StackEventSummary::LeaveRequested) => {
-                log::info!("[CC26X2] leave requested; durable reset to factory-new")
+                log::info!("leave requested; durable reset to factory-new")
             }
             DiagnosticEvent::AwaitingCommissioningRequest => log::info!(
-                "[CC26X2] factory-new after Leave; recommissioning in {} s",
+                "factory-new after Leave; recommissioning in {} s",
                 product::policy::RECOMMISSION_AFTER_LEAVE_MS / 1000
             ),
             DiagnosticEvent::StackEvent(StackEventSummary::RejoinRequested) => {
-                log::info!("[CC26X2] secure rejoin requested")
+                log::info!("secure rejoin requested")
             }
             DiagnosticEvent::SecureRejoinSucceeded { short_address } => {
-                log::info!("[CC26X2] secure rejoin ok: addr=0x{short_address:04X}")
+                log::info!("secure rejoin ok: addr=0x{short_address:04X}")
             }
             DiagnosticEvent::SecureRejoinFailed {
                 error, failures, ..
             } => {
-                log::warn!("[CC26X2] secure rejoin failed ({failures}): {error:?}")
+                log::warn!("secure rejoin failed ({failures}): {error:?}")
             }
             DiagnosticEvent::SecureRejoinLimitReached { failures } => {
-                log::warn!("[CC26X2] secure rejoin limit reached at {failures}")
+                log::warn!("secure rejoin limit reached at {failures}")
             }
-            DiagnosticEvent::FactoryReset => log::info!("[CC26X2] security journal reset"),
-            DiagnosticEvent::Fatal(error) => log::error!("[CC26X2] fatal: {error:?}"),
+            DiagnosticEvent::FactoryReset => log::info!("security journal reset"),
+            DiagnosticEvent::Fatal(error) => log::error!("fatal: {error:?}"),
             _ => {}
         }
     }
