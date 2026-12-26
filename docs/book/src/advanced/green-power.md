@@ -325,8 +325,9 @@ zigbee-mac  (+mac_seq in indication, cfg; optional timed-TX PHY capability)
 
    | State | Action |
    |---|---|
-   | Commissioning mode, any GPD | Commissioning Notification after the tunnelling delay. Unicast to the commissioning sink if that was requested, otherwise broadcast 0xFFFD. If security fails, set `security_failed` and append the MIC |
-   | Operational, entry found | Check security level and key type against the entry, check the frame counter is above the stored one, decrypt (level 3). Then send a GP Notification for each sink group (alias source = the alias assigned to the group, otherwise the derived one; alias NWK seq and APS counter = MAC seq − 9, GP 1.1.2 A.3.6.3.3.2), and lightweight/full unicast to each listed sink |
+   | Commissioning mode, any GPD: a commissioning command (0xE0–0xEF), a manufacturer's command (0xB0–0xBF), auto-commissioning, or security that fails | Commissioning Notification after the tunnelling delay. Unicast to the commissioning sink if that was requested, otherwise broadcast 0xFFFD. If security fails, set `security_failed` and append the MIC |
+   | Operational, entry found | Check security level and key type against the entry, check the frame counter is above the stored one (levels 2 and 3; an unprotected frame only has to pass the duplicate filter, A.3.6.1.3), decrypt (level 3). Then send a GP Notification for each sink group (alias source = the alias assigned to the group, otherwise the derived one; alias NWK seq and APS counter = MAC seq − 9, GP 1.1.2 A.3.6.3.3.2), and lightweight/full unicast to each listed sink |
+   | Operational, entry found, correctly protected Commissioning (0xE0) or Decommissioning (0xE1) | GP Notification as above, but without a reply (`rxAfterTx` 0, A.3.5.2.3), so the sinks hear that the GPD starts anew or leaves. Other commissioning commands are dropped |
    | Operational, no entry | Drop |
 
 3. Handle GPEP commands:
@@ -462,7 +463,8 @@ accepted frame, frequent ones (sensors) stay batched.
   to `stored + N − 1` (saturating) and keeps `stored` as the persisted
   value. Replays of anything seen before the reboot are dropped as stale;
   the first frame above the floor is forwarded and written at once. Entries
-  without security (MAC sequence window) are restored unchanged.
+  without security are restored unchanged; their MAC sequence number is not
+  checked, and a new one is not written.
 - Cost: after a router reboot up to `N − 1` genuinely new frames per
   batched GPD are rejected until the GPD's counter passes the floor: about
   an hour for a sensor reporting every 60 s. Switches no longer pay it
