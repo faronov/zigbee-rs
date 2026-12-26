@@ -98,7 +98,7 @@ const FAILURE: u8 = 0x01;
 #[cfg(feature = "app-description")]
 pub(super) use imp::PendingState;
 #[cfg(feature = "app-description")]
-pub use imp::{APP_DESCRIPTION_TIMEOUT_MS, ApplicationDescriptionReports, MAX_REPORTS};
+pub use imp::{APP_DESCRIPTION_TIMEOUT_MS, ApplicationDescriptionReports};
 
 #[cfg(feature = "app-description")]
 mod imp {
@@ -114,10 +114,6 @@ mod imp {
     /// default, 20 s).
     pub const APP_DESCRIPTION_TIMEOUT_MS: u32 = 20_000;
 
-    /// Reports the sink waits for (report identifiers `0..32`); a GPD that
-    /// describes more is paired once it has these.
-    pub const MAX_REPORTS: u8 = 32;
-
     /// Report descriptors the sink learned for a GPD.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ApplicationDescriptionReports {
@@ -127,8 +123,8 @@ mod imp {
         pub total_reports: u8,
         /// Report descriptors in `reports`.
         pub report_count: u8,
-        /// Report descriptors not reported before (identifiers from
-        /// [`MAX_REPORTS`] on may repeat), back to back as received ([`crate::app_description::Reports`] parses them).
+        /// Report descriptors not reported before, back to back as received
+        /// ([`crate::app_description::Reports`] parses them).
         pub reports: heapless::Vec<u8, MAX_GPD_PAYLOAD>,
     }
 
@@ -143,8 +139,8 @@ mod imp {
         deadline_ms: u32,
         /// `total_reports` of the first Application Description (0: none).
         total: u8,
-        /// Report identifiers received.
-        received: u32,
+        /// Report identifiers received, one bit each.
+        received: [u32; 8],
     }
 
     /// The pending commissionings plus the GPD being collected.
@@ -182,8 +178,8 @@ mod imp {
         }
     }
 
-    fn all_reports(total: u8) -> u32 {
-        u32::MAX >> (32 - u32::from(total.min(MAX_REPORTS)))
+    fn report_bit(id: u8) -> (usize, u32) {
+        (usize::from(id / 32), 1 << (id % 32))
     }
 
     impl<const N: usize, const Q: usize> Sink<N, Q> {
@@ -264,9 +260,9 @@ mod imp {
                 Some(c) if c.gpd.matches(&gpd) => (c.total, c.received),
                 Some(c) => {
                     self.drop_pending(&c.gpd);
-                    (0, 0)
+                    (0, [0; 8])
                 }
-                None => (0, 0),
+                None => (0, [0; 8]),
             };
             self.drop_pending(&gpd);
             if self.pending.is_full() {
@@ -360,14 +356,16 @@ mod imp {
             let mut reports = heapless::Vec::new();
             let mut report_count = 0;
             for r in desc.iter() {
-                // Reports beyond `MAX_REPORTS` are passed on unrecorded.
-                let bit = 1u32.checked_shl(r.report_id.into()).unwrap_or(0);
-                if (bit == 0 || c.received & bit == 0) && reports.extend_from_slice(r.raw).is_ok() {
-                    c.received |= bit;
+                let (word, bit) = report_bit(r.report_id);
+                if c.received[word] & bit == 0 && reports.extend_from_slice(r.raw).is_ok() {
+                    c.received[word] |= bit;
                     report_count += 1;
                 }
             }
-            let complete = c.received == all_reports(total);
+            let complete = (0..total).all(|id| {
+                let (word, bit) = report_bit(id);
+                c.received[word] & bit != 0
+            });
             let gpd_id = c.gpd;
             if report_count != 0 {
                 self.event(SinkEvent::ApplicationDescription(
