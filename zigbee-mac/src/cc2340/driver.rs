@@ -499,7 +499,9 @@ impl Cc2340Driver {
             self.rx_fifo_reset_pending = true;
             self.stats.rx_restarts = self.stats.rx_restarts.wrapping_add(1);
         }
-        if !self.operation_active {
+        // A new channel is programmed when an operation starts: a receiver
+        // left running from before still measures the old one.
+        if !self.operation_active || self.config_dirty {
             self.start_rx()?;
         }
         let started = hardware::timer_ticks();

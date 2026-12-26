@@ -623,9 +623,12 @@ impl RadioPhy for Cc2340RadioPhy {
     }
 
     fn sleep(&mut self) -> Result<(), PhyError> {
+        // Stop the receiver before looking: a frame it completes meanwhile
+        // has been acknowledged, and device standby would lose it.
+        let stopped = self.driver.prepare_active_wait();
         self.release_stale_rx();
         self.holds_frame = self.driver.peek_rx_head().is_some();
-        self.driver.sleep().map_err(|error| {
+        stopped.and(self.driver.sleep()).map_err(|error| {
             log::warn!("[CC2340] radio sleep failed: {error:?}");
             PhyError::Hardware
         })
