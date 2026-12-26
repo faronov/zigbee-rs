@@ -560,6 +560,82 @@ fn successive_retransmissions_each_wait_a_full_ack_window() {
     );
 }
 
+/// Both ends of one acknowledged command, a Toggle: whatever copies and
+/// acknowledgements are lost, it is delivered once, and the sender claims a
+/// delivery only if there was one. With maintenance once a second the last
+/// copy leaves 6 s after the first. Every copy keeps the radius asked for.
+#[test]
+#[cfg(feature = "router")]
+fn a_repeated_command_is_delivered_once_whatever_is_lost() {
+    for period_us in [100_000, 1_000_000] {
+        for lost in 0..=u8::MAX {
+            let mut sender = aps_node(DeviceType::Router, LOCAL_SHORT);
+            let mut receiver = aps_node(DeviceType::Router, PEER_SHORT);
+            for (aps, peer) in [(&mut sender, PEER_SHORT), (&mut receiver, LOCAL_SHORT)] {
+                aps.nwk_mut().update_neighbor_address(peer, [0x33; 8]);
+            }
+            let mut request = secured_request(
+                ApsAddressMode::Short,
+                ApsAddress::Short(PEER_SHORT),
+                &[0x01, 0x2A, 0x02],
+            );
+            request.tx_options.security_enabled = false;
+            request.radius = 5;
+            block_on(sender.apsde_data_request(&request)).unwrap();
+            let mut copy = Some(nwk_payload(sender.nwk().mac().tx_history().last().unwrap()));
+            let (mut on_air, mut arrived, mut deliveries) = (0, 0, 0);
+            let mut arrives = || {
+                on_air += 1;
+                lost & 1 << (on_air - 1) == 0
+            };
+            while sender.has_pending_ack() {
+                if let Some(frame) = copy.take()
+                    && arrives()
+                {
+                    arrived += 1;
+                    let mut buf = ApsFrameBuffer::new();
+                    deliveries += usize::from(
+                        receiver
+                            .process_incoming_aps_frame(
+                                &frame,
+                                LOCAL_SHORT,
+                                PEER_SHORT,
+                                200,
+                                IncomingNwkSecurity::new(true, Some(LOCAL_IEEE)),
+                                &mut buf,
+                            )
+                            .is_some(),
+                    );
+                    receiver.complete_data_persistence();
+                    block_on(receiver.send_pending_aps_ack()).unwrap();
+                    let ack = nwk_payload(receiver.nwk().mac().tx_history().last().unwrap());
+                    if arrives() {
+                        sender.process_incoming_aps_frame(
+                            &ack,
+                            PEER_SHORT,
+                            LOCAL_SHORT,
+                            200,
+                            IncomingNwkSecurity::new(true, Some(PARENT_IEEE)),
+                            &mut buf,
+                        );
+                        continue;
+                    }
+                }
+                advance_aps_clock(&mut sender, period_us);
+                advance_aps_clock(&mut receiver, period_us);
+                copy = sender.age_ack_table().pop().map(|retry| {
+                    assert_eq!(retry.radius, 5);
+                    retry.frame
+                });
+            }
+            assert_eq!(deliveries, arrived.min(1), "lost {lost:08b}");
+            if sender.consecutive_ack_failures() == 0 {
+                assert_eq!(deliveries, 1, "lost {lost:08b}");
+            }
+        }
+    }
+}
+
 /// Unicasts that exhaust every retry count as end-to-end failures until
 /// an APS ACK proves delivery again (parent-loss evidence for a SED).
 #[test]

@@ -339,6 +339,8 @@ pub struct PendingApsAck {
 #[derive(Debug, Clone)]
 pub struct ApsRetransmission {
     pub dst_addr: zigbee_types::ShortAddress,
+    /// NWK radius of the original transmission; 0: the default.
+    pub radius: u8,
     pub frame: heapless::Vec<u8, 128>,
 }
 
@@ -450,12 +452,13 @@ pub const REMOTE_INDIRECT_HOLD_US: u32 = 7_680_000;
 struct ApsDuplicateEntry {
     src_addr: u16,
     aps_counter: u8,
-    /// `Some(window)` for a *completed fragmented* transaction: every later
-    /// block with this (source, APS counter) is a retransmission caused by a
-    /// lost final acknowledgement, and `window` is the first block of the
-    /// final receive window that acknowledgement must repeat
-    /// (R22 §2.2.8.4.5.2). `None` for an unfragmented frame.
-    fragment_window: Option<u8>,
+    /// A *completed fragmented* transaction: every later block with this
+    /// (source, APS counter) is a retransmission caused by a lost
+    /// acknowledgement (R22 §2.2.8.4.5.2).
+    fragmented: bool,
+    /// Checksum of an unfragmented frame's cluster and payload: a later
+    /// message that has the same counter again is none of its repeats.
+    content: u16,
     accepted_at_us: u32,
     active: bool,
 }
@@ -465,7 +468,8 @@ impl ApsDuplicateEntry {
         Self {
             src_addr: 0,
             aps_counter: 0,
-            fragment_window: None,
+            fragmented: false,
+            content: 0,
             accepted_at_us: 0,
             active: false,
         }
@@ -507,6 +511,8 @@ struct PendingApsAckEntry {
     pinned: bool,
     /// Remaining retries (decremented each timeout tick)
     retries: u8,
+    /// NWK radius of the retries; 0: the default.
+    radius: u8,
     /// Monotonic microsecond timestamp of the transmission this entry is
     /// currently waiting on — the original send, or the most recent retry.
     ///
@@ -923,7 +929,7 @@ impl<M: MacDriver> ApsLayer<M> {
             }) => {
                 for entry in self.dup_table.iter_mut() {
                     if entry.active
-                        && entry.fragment_window.is_some()
+                        && entry.fragmented
                         && entry.src_addr == src_addr
                         && entry.aps_counter == aps_counter
                     {
@@ -949,21 +955,28 @@ impl<M: MacDriver> ApsLayer<M> {
     /// Look up a live duplicate-rejection entry.
     ///
     /// `fragmented` selects the transaction kind: an unfragmented frame and a
-    /// fragmented transaction never match each other's entries.
-    fn find_duplicate(&self, src_addr: u16, aps_counter: u8, fragmented: bool) -> Option<usize> {
+    /// fragmented transaction (`content` 0) never match each other's entries.
+    fn find_duplicate(
+        &self,
+        src_addr: u16,
+        aps_counter: u8,
+        content: u16,
+        fragmented: bool,
+    ) -> Option<usize> {
         let now = self.nwk.mac().monotonic_micros();
         let timeout = self.duplicate_rejection_timeout_us();
         self.dup_table.iter().position(|entry| {
             Self::dup_entry_live(entry, now, timeout)
                 && entry.src_addr == src_addr
                 && entry.aps_counter == aps_counter
-                && entry.fragment_window.is_some() == fragmented
+                && entry.content == content
+                && entry.fragmented == fragmented
         })
     }
 
     /// Record an accepted transaction in the duplicate-rejection table,
     /// reusing an expired slot first and otherwise the oldest one.
-    fn record_duplicate(&mut self, src_addr: u16, aps_counter: u8, fragment_window: Option<u8>) {
+    fn record_duplicate(&mut self, src_addr: u16, aps_counter: u8, content: u16, fragmented: bool) {
         let now = self.nwk.mac().monotonic_micros();
         let timeout = self.duplicate_rejection_timeout_us();
         let mut best: Option<(usize, u32)> = None;
@@ -981,7 +994,8 @@ impl<M: MacDriver> ApsLayer<M> {
             self.dup_table[idx] = ApsDuplicateEntry {
                 src_addr,
                 aps_counter,
-                fragment_window,
+                fragmented,
+                content,
                 accepted_at_us: now,
                 active: true,
             };
@@ -992,12 +1006,23 @@ impl<M: MacDriver> ApsLayer<M> {
     /// duplicate. If not a duplicate, records it in the table.
     ///
     /// An entry stays live for `apsDuplicateRejectionTimeout` milliseconds of
-    /// the platform monotonic clock (R22 §2.2.8.4.2).
-    pub fn is_aps_duplicate(&mut self, src_addr: u16, aps_counter: u8) -> bool {
-        if self.find_duplicate(src_addr, aps_counter, false).is_some() {
+    /// the platform monotonic clock (R22 §2.2.8.4.2) after the last copy: its
+    /// sender, which repeats it, may do so once more.
+    pub fn is_aps_duplicate(
+        &mut self,
+        src_addr: u16,
+        aps_counter: u8,
+        cluster_id: u16,
+        payload: &[u8],
+    ) -> bool {
+        let content = payload.iter().fold(cluster_id, |sum, byte| {
+            sum.rotate_left(5) ^ u16::from(*byte)
+        });
+        if let Some(index) = self.find_duplicate(src_addr, aps_counter, content, false) {
+            self.dup_table[index].accepted_at_us = self.nwk.mac().monotonic_micros();
             return true;
         }
-        self.record_duplicate(src_addr, aps_counter, None);
+        self.record_duplicate(src_addr, aps_counter, content, false);
         false
     }
 
@@ -1123,6 +1148,7 @@ impl<M: MacDriver> ApsLayer<M> {
                     confirmed: false,
                     pinned,
                     retries: 3,
+                    radius: 0,
                     waiting_since_us: now,
                     original_frame: heapless::Vec::new(),
                     security,
@@ -1145,6 +1171,7 @@ impl<M: MacDriver> ApsLayer<M> {
             confirmed: false,
             pinned,
             retries: 3,
+            radius: 0,
             waiting_since_us: now,
             original_frame: heapless::Vec::new(),
             security,
@@ -1221,6 +1248,7 @@ impl<M: MacDriver> ApsLayer<M> {
             confirmed: false,
             pinned,
             retries: 3,
+            radius: 0,
             waiting_since_us: now,
             original_frame: heapless::Vec::new(),
             security,
@@ -1557,10 +1585,15 @@ impl<M: MacDriver> ApsLayer<M> {
         let mut retransmit = heapless::Vec::<ApsRetransmission, APS_ACK_TABLE_SIZE>::new();
         for index in due {
             let dst_addr = zigbee_types::ShortAddress(self.ack_table[index].dst_addr);
+            let radius = self.ack_table[index].radius;
             let Some(security) = self.ack_table[index].security else {
                 let frame = self.ack_table[index].original_frame.clone();
                 retransmit
-                    .push(ApsRetransmission { dst_addr, frame })
+                    .push(ApsRetransmission {
+                        dst_addr,
+                        radius,
+                        frame,
+                    })
                     .expect("retransmission capacity matches the ACK table");
                 continue;
             };
@@ -1568,7 +1601,11 @@ impl<M: MacDriver> ApsLayer<M> {
             match self.resecure_retransmission(&security, &plaintext) {
                 Some(frame) => {
                     retransmit
-                        .push(ApsRetransmission { dst_addr, frame })
+                        .push(ApsRetransmission {
+                            dst_addr,
+                            radius,
+                            frame,
+                        })
                         .expect("retransmission capacity matches the ACK table");
                 }
                 None => {
@@ -1591,11 +1628,15 @@ impl<M: MacDriver> ApsLayer<M> {
         {
             self.poll_fragment_tx_timeout();
             while !retransmit.is_full() {
-                let Some((dst_addr, _, _, frame)) = self.next_due_fragment() else {
+                let Some((dst_addr, _, radius, frame)) = self.next_due_fragment() else {
                     break;
                 };
                 retransmit
-                    .push(ApsRetransmission { dst_addr, frame })
+                    .push(ApsRetransmission {
+                        dst_addr,
+                        radius,
+                        frame,
+                    })
                     .expect("capacity checked above");
             }
         }

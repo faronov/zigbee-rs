@@ -706,6 +706,7 @@ fn fragments_sharing_one_counter_reassemble_in_block_order() {
     // The ACK is unicast back to the sender; a router only transmits to a
     // known next hop (R22 §3.6.3.3), so the sender must be a neighbour.
     aps.nwk_mut().update_neighbor_address(PEER_SHORT, [0x33; 8]);
+    aps.aib_mut().aps_max_window_size = 8;
     let counter = 0x42;
     assert!(
         deliver(
@@ -830,22 +831,28 @@ fn an_aborted_final_fragment_is_accepted_on_retry() {
 
 /// `apsDuplicateRejectionTimeout` is in milliseconds of real time: no
 /// number of maintenance calls expires an entry early, and the entry
-/// expires after the timeout even without any maintenance call.
+/// expires that long after the last copy even without any maintenance call.
 #[test]
 #[cfg(feature = "router")]
 fn duplicate_rejection_expires_by_elapsed_time_not_call_count() {
     let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
     let timeout_ms = u32::from(aps.aib().aps_duplicate_rejection_timeout);
-    assert!(!aps.is_aps_duplicate(0x1234, 1));
+    assert!(!aps.is_aps_duplicate(0x1234, 1, 6, b"toggle"));
     for _ in 0..10_000 {
         aps.age_dup_table();
     }
-    assert!(aps.is_aps_duplicate(0x1234, 1));
+    assert!(aps.is_aps_duplicate(0x1234, 1, 6, b"toggle"));
     advance_aps_clock(&mut aps, timeout_ms * 1000 - 1);
-    assert!(aps.is_aps_duplicate(0x1234, 1));
+    assert!(aps.is_aps_duplicate(0x1234, 1, 6, b"toggle"));
+    // That copy may be followed by another one.
     advance_aps_clock(&mut aps, 1);
+    assert!(aps.is_aps_duplicate(0x1234, 1, 6, b"toggle"));
+    // The counter has come round: the content is another one.
+    assert!(!aps.is_aps_duplicate(0x1234, 1, 6, b"off"));
+    assert!(!aps.is_aps_duplicate(0x1234, 1, 8, b"toggle"));
+    advance_aps_clock(&mut aps, timeout_ms * 1000);
     assert!(
-        !aps.is_aps_duplicate(0x1234, 1),
+        !aps.is_aps_duplicate(0x1234, 1, 6, b"toggle"),
         "expired without age_dup_table"
     );
 }
