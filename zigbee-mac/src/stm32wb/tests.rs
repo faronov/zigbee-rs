@@ -52,6 +52,8 @@ struct ScriptedTransport {
     /// Extra events delivered before a scan confirm.
     scan_events: StdVec<Event>,
     scan_status: u8,
+    /// Channels an ED scan leaves out.
+    unscanned_channels: u32,
     /// Simulate a wedged mailbox: accept requests, never confirm.
     swallow_confirms: bool,
 }
@@ -67,6 +69,7 @@ impl ScriptedTransport {
             data_status: status::SUCCESS,
             scan_events: StdVec::new(),
             scan_status: status::SUCCESS,
+            unscanned_channels: 0,
             swallow_confirms: false,
         }
     }
@@ -117,7 +120,8 @@ impl WbMacTransport for ScriptedTransport {
                     self.events.push_back(event);
                 }
                 let energy = if scan_type == super::sap::SapScanType::Ed {
-                    (0..channels.count_ones() as u8).map(|i| i * 10).collect()
+                    let scanned = channels & !self.unscanned_channels;
+                    (0..scanned.count_ones() as u8).map(|i| i * 10).collect()
                 } else {
                     heapless::Vec::new()
                 };
@@ -126,7 +130,7 @@ impl WbMacTransport for ScriptedTransport {
                     Some(Event::ScanConfirm {
                         status: self.scan_status,
                         scan_type: scan_type as u8,
-                        unscanned_channels: 0,
+                        unscanned_channels: self.unscanned_channels,
                         energy,
                     }),
                 )
@@ -942,6 +946,21 @@ fn energy_scan_maps_results_to_channels() {
         .map(|ed| (ed.channel, ed.energy))
         .collect();
     assert_eq!(pairs, [(11, 0), (15, 10), (26, 20)]);
+
+    // Channel 15 was not scanned: the second value is channel 26's.
+    mac.transport_mut().unscanned_channels = 1 << 15;
+    let confirm = block_on(mac.mlme_scan(MlmeScanRequest {
+        scan_type: ScanType::Ed,
+        channel_mask: ChannelMask(1 << 11 | 1 << 15 | 1 << 26),
+        scan_duration: 1,
+    }))
+    .unwrap();
+    let pairs: StdVec<(u8, u8)> = confirm
+        .energy_list
+        .iter()
+        .map(|ed| (ed.channel, ed.energy))
+        .collect();
+    assert_eq!(pairs, [(11, 0), (26, 10)]);
 }
 
 #[test]

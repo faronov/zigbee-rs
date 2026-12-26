@@ -532,6 +532,7 @@ impl<T: WbMacTransport> crate::MacDriver for Stm32wbMac<T> {
         let pan_descriptors = self.scanning.take().unwrap_or_default();
         let Event::ScanConfirm {
             status: scan_status,
+            unscanned_channels,
             energy,
             ..
         } = result?
@@ -546,7 +547,13 @@ impl<T: WbMacTransport> crate::MacDriver for Stm32wbMac<T> {
         };
         if req.scan_type == ScanType::Ed {
             status_result(scan_status)?;
-            let scanned = (11u8..=26).filter(|channel| channels & (1 << channel) != 0);
+            // One value per channel it did scan, in ascending order. With any
+            // other number of values it is unknown which channel each is for.
+            let scanned = channels & !unscanned_channels;
+            if energy.len() != scanned.count_ones() as usize {
+                return Err(MacError::Other);
+            }
+            let scanned = (11u8..=26).filter(|channel| scanned & (1 << channel) != 0);
             for (channel, energy) in scanned.zip(energy) {
                 let _ = confirm.energy_list.push(EdValue { channel, energy });
             }
