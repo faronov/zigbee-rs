@@ -898,7 +898,6 @@ impl<M: MacDriver> NwkLayer<M> {
             awaiting_link_status: false,
             #[cfg(feature = "router")]
             route_recorded: false,
-            extended_pan_id: network.extended_pan_id,
             active: true,
         };
         let _ = self.neighbors.add_or_update(parent);
@@ -1396,7 +1395,6 @@ impl<M: MacDriver> NwkLayer<M> {
                         awaiting_link_status: false,
                         #[cfg(feature = "router")]
                         route_recorded: false,
-                        extended_pan_id: network.extended_pan_id,
                         active: true,
                     };
                     let _ = self.neighbors.add_or_update(parent);

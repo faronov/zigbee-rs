@@ -88,7 +88,7 @@ impl ApsSecurity {
         }
         self.key_table.clear();
         self.global_replay_table.clear();
-        self.stale_incoming_floors.clear();
+        self.stale_incoming_floors = super::StaleFloors::NONE;
         self.global_outgoing = None;
     }
 }

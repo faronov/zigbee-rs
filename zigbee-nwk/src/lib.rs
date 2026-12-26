@@ -1962,7 +1962,6 @@ impl<M: MacDriver> NwkLayer<M> {
             awaiting_link_status: is_router,
             #[cfg(feature = "router")]
             route_recorded: false,
-            extended_pan_id: self.nib.extended_pan_id,
             active: true,
         };
         if device_type == neighbor::NeighborDeviceType::EndDevice {
@@ -2670,7 +2669,6 @@ impl<M: MacDriver> NwkLayer<M> {
             awaiting_link_status: dev_type == neighbor::NeighborDeviceType::Router,
             #[cfg(feature = "router")]
             route_recorded: false,
-            extended_pan_id: self.nib.extended_pan_id,
             active: true,
         };
 
@@ -2870,7 +2868,6 @@ impl<M: MacDriver> NwkLayer<M> {
             awaiting_link_status: requested_type == neighbor::NeighborDeviceType::Router,
             #[cfg(feature = "router")]
             route_recorded: false,
-            extended_pan_id: self.nib.extended_pan_id,
             active: true,
         };
         // A secured rejoin authenticates the child immediately, so arm its R22

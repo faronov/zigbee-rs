@@ -346,6 +346,26 @@ pub struct ApsLinkKeyEntry {
     pub incoming_frame_counter_valid: bool,
 }
 
+/// One bit per key-table slot.
+struct StaleFloors([u32; MAX_KEY_TABLE_ENTRIES.div_ceil(32)]);
+
+impl StaleFloors {
+    const NONE: Self = Self([0; MAX_KEY_TABLE_ENTRIES.div_ceil(32)]);
+
+    fn get(&self, slot: usize) -> bool {
+        self.0[slot / 32] & (1 << (slot % 32)) != 0
+    }
+
+    fn set(&mut self, slot: usize, stale: bool) {
+        let bit = 1 << (slot % 32);
+        if stale {
+            self.0[slot / 32] |= bit;
+        } else {
+            self.0[slot / 32] &= !bit;
+        }
+    }
+}
+
 // ── APS Security context ────────────────────────────────────────
 
 /// APS security state — manages link keys and APS-level encryption.
@@ -369,7 +389,8 @@ pub struct ApsSecurity {
     /// whenever the global key value changes.
     global_replay_table: heapless::Vec<ApsReplayCounter, MAX_ACTIVE_GLOBAL_REPLAY_DOMAINS>,
     /// Key-pair entries whose key was replaced by [`Self::add_key`] while carrying a committed incoming floor: that floor was established under the previous key and no frame has yet been verified with the new one.
-    stale_incoming_floors: heapless::Vec<(IeeeAddress, ApsKeyType), MAX_KEY_TABLE_ENTRIES>,
+    /// One bit per `key_table` slot. It moves with the slot's entry and is clear in every unused slot.
+    stale_incoming_floors: StaleFloors,
     #[cfg(feature = "global-aps-counter")]
     global_outgoing: Option<GlobalApsCounter>,
 }
@@ -381,7 +402,7 @@ impl ApsSecurity {
             default_tc_link_key: DEFAULT_TC_LINK_KEY,
             distributed_security_link_key: None,
             global_replay_table: heapless::Vec::new(),
-            stale_incoming_floors: heapless::Vec::new(),
+            stale_incoming_floors: StaleFloors::NONE,
             #[cfg(feature = "global-aps-counter")]
             global_outgoing: None,
         }
@@ -393,15 +414,8 @@ impl ApsSecurity {
         key_type: ApsKeyType,
         stale: bool,
     ) {
-        match (self.stale_floor_index(partner, key_type), stale) {
-            (None, true) => {
-                // Capacity equals the key table, so this cannot overflow.
-                let _ = self.stale_incoming_floors.push((*partner, key_type));
-            }
-            (Some(index), false) => {
-                self.stale_incoming_floors.swap_remove(index);
-            }
-            _ => {}
+        if let Some(index) = self.key_index(partner, key_type) {
+            self.stale_incoming_floors.set(index, stale);
         }
     }
 
@@ -409,14 +423,8 @@ impl ApsSecurity {
     /// established under a previous key value (the key was replaced and no
     /// frame has been verified with the new key since).
     pub fn incoming_floor_predates_key(&self, partner: &IeeeAddress, key_type: ApsKeyType) -> bool {
-        self.stale_floor_index(partner, key_type).is_some()
-    }
-
-    #[inline(never)]
-    fn stale_floor_index(&self, partner: &IeeeAddress, key_type: ApsKeyType) -> Option<usize> {
-        self.stale_incoming_floors
-            .iter()
-            .position(|(address, kind)| address == partner && *kind == key_type)
+        self.key_index(partner, key_type)
+            .is_some_and(|index| self.stale_incoming_floors.get(index))
     }
 
     /// Reset the incoming replay floor of a key-pair entry only if it belongs
@@ -532,7 +540,6 @@ impl ApsSecurity {
     pub fn remove_key(&mut self, partner: &IeeeAddress, key_type: ApsKeyType) -> bool {
         if let Some(idx) = self.key_index(partner, key_type) {
             self.wipe_and_remove_key_slot(idx);
-            self.set_stale_incoming_floor(partner, key_type, false);
             true
         } else {
             false
@@ -541,9 +548,13 @@ impl ApsSecurity {
 
     /// Remove the entry at `index` without leaving its key — or a stale copy
     /// of any other key — in a released slot: the entry is swapped (both
-    /// slots rewritten) to the tail, wiped there in place, then popped.
+    /// slots rewritten) to the tail, wiped there in place, then popped. The
+    /// tail entry's stale-floor bit goes to `index` with it.
     fn wipe_and_remove_key_slot(&mut self, index: usize) {
         let last = self.key_table.len() - 1;
+        let tail_is_stale = self.stale_incoming_floors.get(last);
+        self.stale_incoming_floors.set(index, tail_is_stale);
+        self.stale_incoming_floors.set(last, false);
         self.key_table.swap(index, last);
         zigbee_crypto::zeroize_key(&mut self.key_table[last].key);
         if let Some(mut removed) = self.key_table.pop() {
@@ -559,7 +570,7 @@ impl ApsSecurity {
         }
         self.key_table.clear();
         self.global_replay_table.clear();
-        self.stale_incoming_floors.clear();
+        self.stale_incoming_floors = StaleFloors::NONE;
     }
 
     /// Remove application link keys while retaining Trust Center link keys.
@@ -572,8 +583,6 @@ impl ApsSecurity {
                 index += 1;
             }
         }
-        self.stale_incoming_floors
-            .retain(|(_, kind)| *kind != ApsKeyType::ApplicationLinkKey);
     }
 
     /// Index of the key-pair entry for `(partner, key_type)`. Every key-table
@@ -1024,6 +1033,100 @@ mod ccm_tests {
                 .incoming_frame_counter,
             51
         );
+    }
+
+    /// The stale mark belongs to a `(partner, key type)`: it follows the entry
+    /// to another slot, and a slot's next entry does not inherit it. Compared
+    /// with a model over a long random run of all operations on the table.
+    #[test]
+    fn stale_floors_follow_their_entries_through_every_table_change() {
+        const KINDS: [ApsKeyType; 2] = [
+            ApsKeyType::TrustCenterLinkKey,
+            ApsKeyType::ApplicationLinkKey,
+        ];
+        // More pairs than slots with 16 entries: a refused add is covered too.
+        const PARTNERS: usize = 10;
+        let mut security = ApsSecurity::new();
+        // Key value and stale mark of every installed pair.
+        let mut model = [[None::<(u8, bool)>; 2]; PARTNERS];
+        let mut random = 0x2545_F491u32;
+        let (mut moved, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            let partner = (random >> 8) as usize % PARTNERS;
+            let kind = (random >> 16) as usize % 2;
+            let address = [partner as u8; 8];
+            match random % 64 {
+                0..=31 => {
+                    let mut entry =
+                        link_key_entry(partner as u8, (random >> 20) as u8 % 3, KINDS[kind]);
+                    entry.incoming_frame_counter_valid = random >> 24 & 1 != 0;
+                    let (key, valid) = (entry.key[0], entry.incoming_frame_counter_valid);
+                    if security.add_key(entry).is_err() {
+                        refused += 1;
+                        assert_eq!(security.key_count(), MAX_KEY_TABLE_ENTRIES);
+                        continue;
+                    }
+                    let stale = match model[partner][kind] {
+                        None => false,
+                        Some((old, stale)) if old == key => stale,
+                        Some(_) => valid,
+                    };
+                    model[partner][kind] = Some((key, stale));
+                }
+                32..=50 => {
+                    let tail = security
+                        .key_table
+                        .last()
+                        .map(|entry| (entry.partner_address, entry.key_type));
+                    let removed = security.remove_key(&address, KINDS[kind]);
+                    assert_eq!(removed, model[partner][kind].take().is_some());
+                    moved += u32::from(removed && tail != Some((address, KINDS[kind])));
+                }
+                51..=56 => {
+                    security.commit_frame_counter(&address, KINDS[kind], u32::MAX);
+                    if let Some((_, stale)) = &mut model[partner][kind] {
+                        *stale = false;
+                    }
+                }
+                57..=60 => {
+                    let stale = model[partner][kind].is_some_and(|(_, stale)| stale);
+                    assert_eq!(
+                        security.reset_stale_incoming_floor(&address, KINDS[kind]),
+                        stale
+                    );
+                    if let Some((_, stale)) = &mut model[partner][kind] {
+                        *stale = false;
+                    }
+                }
+                61..=62 => {
+                    security.clear_application_link_keys();
+                    model.iter_mut().for_each(|kinds| kinds[1] = None);
+                }
+                _ => {
+                    security.clear_keys();
+                    model = Default::default();
+                }
+            }
+            for (partner, kinds) in model.iter().enumerate() {
+                for (kind, expected) in kinds.iter().enumerate() {
+                    assert_eq!(
+                        security.incoming_floor_predates_key(&[partner as u8; 8], KINDS[kind]),
+                        expected.is_some_and(|(_, stale)| stale),
+                    );
+                }
+            }
+            let unused = security.key_count()..MAX_KEY_TABLE_ENTRIES;
+            assert!(
+                unused
+                    .clone()
+                    .all(|slot| !security.stale_incoming_floors.get(slot))
+            );
+        }
+        assert!(moved > 100, "entries moved to another slot: {moved}");
+        assert!(MAX_KEY_TABLE_ENTRIES > 2 * PARTNERS || refused > 0);
     }
 
     #[test]

@@ -1031,7 +1031,8 @@ impl<M: MacDriver> ZdoLayer<M> {
                 Relationship::UnauthenticatedChild => 3,
             };
             off += NeighborTableRecord {
-                extended_pan_id: entry.extended_pan_id,
+                // Every neighbor is a member of this network.
+                extended_pan_id: self.nwk().nib().extended_pan_id,
                 extended_addr: entry.ieee_address,
                 network_addr: entry.network_address,
                 device_type,
@@ -2716,7 +2717,9 @@ mod tests {
     #[test]
     #[cfg(any(not(feature = "end-device"), feature = "router"))]
     fn mgmt_lqi_response_carries_only_the_records_that_fit_one_frame() {
+        const EXTENDED_PAN_ID: [u8; 8] = [0xE1, 2, 3, 4, 5, 6, 7, 8];
         let mut zdo = test_zdo_for(DeviceType::Router);
+        zdo.nwk_mut().nib_mut().extended_pan_id = EXTENDED_PAN_ID;
         let neighbors = zigbee_nwk::neighbor::MAX_NEIGHBORS.min(16) as u8;
         for index in 0..neighbors {
             zdo.nwk_mut()
@@ -2745,6 +2748,7 @@ mod tests {
                 .unwrap()
                 .network_address;
             assert_eq!(first.network_addr, expected);
+            assert_eq!(first.extended_pan_id, EXTENDED_PAN_ID);
         }
 
         // A start index past the end is an empty, well-formed list.
