@@ -1289,10 +1289,11 @@ jobs:
           ls -la ${ELF}.bin ${ELF}.hex
 
           # Fetch the converter from one immutable Microsoft UF2 revision.
-          curl --fail --location --retry 3 \
+          # raw.githubusercontent.com can answer 503 for a minute: wait it out.
+          curl --fail --location --retry 10 --retry-delay 15 --retry-all-errors \
             "https://raw.githubusercontent.com/microsoft/uf2/${UF2_COMMIT}/utils/uf2conv.py" \
             -o /tmp/uf2conv.py
-          curl --fail --location --retry 3 \
+          curl --fail --location --retry 10 --retry-delay 15 --retry-all-errors \
             "https://raw.githubusercontent.com/microsoft/uf2/${UF2_COMMIT}/utils/uf2families.json" \
             -o /tmp/uf2families.json
           # Convert .hex → .uf2 (hex already contains base address info)
@@ -3282,7 +3283,7 @@ jobs:
         run: |
           OUT=target/nrf52840-ncp
           for file in uf2conv.py uf2families.json; do
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/$file" \
+            curl -fsSL --retry 10 --retry-delay 15 --retry-all-errors -o "$RUNNER_TEMP/$file" \
               "https://raw.githubusercontent.com/microsoft/uf2/${UF2_COMMIT}/utils/$file"
           done
           # nrf_release.py writes the same blocks as uf2conv from the HEX.
