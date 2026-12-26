@@ -590,6 +590,11 @@ struct StageFacts {
     hashed_supported: bool,
 }
 
+/// `LinkBlock::rx_floor` of a record: 0 says that nothing was received.
+pub(crate) fn rx_floor(wire: u32) -> Option<u32> {
+    (wire != 0).then_some(wire)
+}
+
 /// Validate and stage one record; `Ok(Some(note))` reports a deviation,
 /// `Err` violates 9.4 rule 2.
 fn stage(
@@ -660,10 +665,8 @@ fn stage(
                 Some(_) => result = Some(note::CHILD_DEMOTED),
                 None => {}
             }
-            let nwk = (0x0001..=0xFFF7)
-                .contains(&device.nwk)
-                .then_some(device.nwk);
-            let child = device.child.is_some();
+            let child_nwk = Some(device.nwk)
+                .filter(|nwk| device.child.is_some() && (0x0001..=0xFFF7).contains(nwk));
             match &device.link {
                 Some(link) => {
                     let key = RestoredKey {
@@ -671,9 +674,8 @@ fn stage(
                         key: Some(link.key),
                         origin: link.origin,
                         attrs: link.attrs,
-                        nwk,
-                        child,
-                        rx_floor: link.rx_floor,
+                        child_nwk,
+                        rx_floor: rx_floor(link.rx_floor),
                     };
                     // A key takes the place of a keyless registration (that
                     // device is registered when it is heard).
@@ -701,9 +703,8 @@ fn stage(
                         key: None,
                         origin: 0,
                         attrs: 2,
-                        nwk,
-                        child,
-                        rx_floor: 0,
+                        child_nwk,
+                        rx_floor: None,
                     });
                 }
             }

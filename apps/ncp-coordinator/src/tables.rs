@@ -298,9 +298,8 @@ fn push_devices<C: CoordinatorPort>(
                 key: Some(link.key),
                 origin,
                 attrs,
-                nwk: None,
-                child: false,
-                rx_floor: link.rx_floor,
+                child_nwk: None,
+                rx_floor: crate::backup::rx_floor(link.rx_floor),
             })
         }
         _ => None,

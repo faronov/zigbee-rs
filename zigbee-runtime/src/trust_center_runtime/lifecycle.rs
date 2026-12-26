@@ -30,7 +30,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         // Decode straight into the (not yet live) state: no by-value copy.
         if self.store.load_into(&mut self.state)? {
             if !self.state.matches_network(&extended_pan_id) {
-                self.store.clear()?;
+                // The store below supersedes it. An erase before that could
+                // bring back an older one with this extended PAN ID.
                 self.state.reset(extended_pan_id);
             }
         } else {

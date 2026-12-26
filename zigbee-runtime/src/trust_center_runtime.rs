@@ -127,9 +127,9 @@ pub struct LinkKeyRestore {
     pub attributes: zigbee_bdb::trust_center::TrustCenterKeyAttributes,
     /// Parent and short address, where they are known.
     pub location: Option<(IeeeAddress, ShortAddress)>,
-    /// The highest APS frame counter already received under this key: no
-    /// frame at or below it is accepted. 0: none was received.
-    pub incoming_floor: u32,
+    /// The highest APS frame counter already received under this key, which
+    /// can be 0: no frame at or below it is accepted. `None`: none was.
+    pub incoming_floor: Option<u32>,
     /// Whether it is a router, where the backup says so (a child's).
     pub is_router: Option<bool>,
 }

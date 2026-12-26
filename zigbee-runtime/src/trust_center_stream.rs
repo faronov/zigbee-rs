@@ -185,6 +185,10 @@ impl<S, const SECTOR_SIZE: usize> TrustCenterStreamJournal<S, SECTOR_SIZE> {
     }
 }
 
+/// Generations between a replacement and the snapshot it stands for: far more
+/// than a sector holds, so a lost one in between is not taken for it.
+const REPLACEMENT_GAP: u32 = 1 << 16;
+
 impl<S: NorFlash, const SECTOR_SIZE: usize> TrustCenterStreamJournal<S, SECTOR_SIZE> {
     /// Store `state` after the current snapshot, or in the other sector
     /// when it does not fit or `rollover` asks for the move.
@@ -216,8 +220,21 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> TrustCenterStreamJournal<S, SECTOR_S
             Some(located) => (1 - located.sector, 0),
             None => (0, 0),
         });
+        self.store_at(sector, slot, append.is_none(), stream, state)
+    }
+
+    /// Write `state` at `(sector, slot)`, after an `erase` of the sector, and
+    /// make it the current snapshot.
+    fn store_at(
+        &mut self,
+        sector: usize,
+        slot: usize,
+        erase: bool,
+        stream: Stream,
+        state: &PersistentTrustCenterState,
+    ) -> Result<(), TrustCenterStoreError> {
         let result = (|| {
-            if append.is_none() {
+            if erase {
                 let start = self.sectors[sector];
                 #[cfg(feature = "journal-pre-erase")]
                 self.spare
@@ -233,7 +250,7 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> TrustCenterStreamJournal<S, SECTOR_S
         match result {
             Ok(()) => {
                 self.current = Some(Located {
-                    generation,
+                    generation: stream.generation,
                     sector,
                     slot,
                     slots: stream.chunks,
@@ -251,6 +268,25 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> TrustCenterStreamJournal<S, SECTOR_S
                 Err(error)
             }
         }
+    }
+
+    /// The snapshot `current` is a replacement of
+    /// ([`TrustCenterDeviceStore::store_replacement`]); `None` when it is the
+    /// database of a network that ran. A replacement is the first of its
+    /// sector, [`REPLACEMENT_GAP`] generations after the newest one in the
+    /// other sector. Every other snapshot follows its predecessor by one, so
+    /// the distance tells them apart, without a mark of its own. Firmware
+    /// that does not know it reads the newest one, as always.
+    fn replaced_by(&mut self, current: Located) -> Result<Option<Located>, TrustCenterStoreError> {
+        if current.slot != 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .newest_framed(Some(current.generation))?
+            .filter(|older| {
+                older.sector != current.sector
+                    && current.generation - older.generation >= REPLACEMENT_GAP
+            }))
     }
 
     fn geometry_ok(&self) -> bool {
@@ -580,6 +616,46 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> TrustCenterDeviceStore
 
     fn store(&mut self, state: &PersistentTrustCenterState) -> Result<(), TrustCenterStoreError> {
         self.store_snapshot(state, false)
+    }
+
+    /// Always into the sector that does not hold the database of the last
+    /// network that ran.
+    fn store_replacement(
+        &mut self,
+        state: &PersistentTrustCenterState,
+    ) -> Result<(), TrustCenterStoreError> {
+        let Some(current) = self.current()? else {
+            return self.store(state);
+        };
+        state.validate()?;
+        let last_run = self.replaced_by(current)?.unwrap_or(current);
+        let generation = last_run
+            .generation
+            .checked_add(REPLACEMENT_GAP)
+            .ok_or(TrustCenterStoreError::GenerationExhausted)?;
+        let stream = Self::stream_for(state, generation)?;
+        self.store_at(1 - last_run.sector, 0, true, stream, state)
+    }
+
+    fn load_last_run_into(
+        &mut self,
+        state: &mut PersistentTrustCenterState,
+    ) -> Result<bool, TrustCenterStoreError> {
+        let last_run = match self.current()? {
+            Some(current) => self.replaced_by(current)?,
+            None => return Ok(false),
+        };
+        match last_run {
+            Some(located) => self.decode_snapshot(located, state),
+            None => self.load_into(state),
+        }
+    }
+
+    fn holds_replacement(&mut self) -> Result<bool, TrustCenterStoreError> {
+        match self.current()? {
+            Some(current) => Ok(self.replaced_by(current)?.is_some()),
+            None => Ok(false),
+        }
     }
 
     #[cfg(feature = "journal-pre-erase")]
@@ -1093,6 +1169,71 @@ mod tests {
     impl Journal {
         fn storage_mut_for_test(&mut self) -> &mut MockFlash {
             &mut self.storage
+        }
+    }
+
+    fn last_run(journal: &mut Journal) -> Option<PersistentTrustCenterState> {
+        let mut state = PersistentTrustCenterState::new([0; 8]);
+        journal
+            .load_last_run_into(&mut state)
+            .unwrap()
+            .then_some(state)
+    }
+
+    /// Replacements never touch the snapshot of the last network that ran,
+    /// however many follow each other and wherever the power is cut. The next
+    /// ordinary store makes the newest one that of a network that runs.
+    #[test]
+    fn a_replacement_keeps_the_last_snapshot_that_ran() {
+        let (small, whole) = (3, MAX_TRUST_CENTER_DEVICES);
+        for (devices, before) in [(small, 1), (small, 5), (whole, 1), (whole, 2)] {
+            let mut kept = journal(MockFlash::new());
+            for tag in 0..before {
+                kept.store(&state(devices, tag, false)).unwrap();
+            }
+            let ran = state(devices, before, false);
+            kept.store(&ran).unwrap();
+            assert!(!kept.holds_replacement().unwrap());
+            assert_eq!(last_run(&mut kept).as_ref(), Some(&ran));
+            for (round, count) in [(0x20, whole), (0x21, small), (0x22, whole)] {
+                let next = state(count, round, false);
+                for cut in 1.. {
+                    kept = reopen(kept);
+                    kept.storage_mut_for_test().cut_after = Some(cut);
+                    let stored = kept.store_replacement(&next).is_ok();
+                    kept = reopen(kept);
+                    assert_eq!(last_run(&mut kept).as_ref(), Some(&ran), "cut at {cut}");
+                    if stored {
+                        break;
+                    }
+                }
+                assert!(kept.holds_replacement().unwrap());
+                assert_eq!(kept.load().unwrap(), Some(next));
+            }
+            let started = state(small, 0x23, false);
+            kept.store(&started).unwrap();
+            assert!(!kept.holds_replacement().unwrap());
+            assert_eq!(last_run(&mut kept), Some(started));
+        }
+    }
+
+    /// Ordinary stores, with their moves between the sectors, are never taken
+    /// for a replacement.
+    #[test]
+    fn an_ordinary_snapshot_is_no_replacement() {
+        let mut journal = journal(MockFlash::new());
+        assert!(!journal.holds_replacement().unwrap());
+        for round in 0..60u8 {
+            let devices = [3, 40, MAX_TRUST_CENTER_DEVICES][usize::from(round % 3)];
+            let next = state(devices, round, false);
+            if round % 5 == 0 {
+                journal.store_snapshot(&next, true).unwrap();
+            } else {
+                journal.store(&next).unwrap();
+            }
+            journal = reopen(journal);
+            assert!(!journal.holds_replacement().unwrap(), "round {round}");
+            assert_eq!(last_run(&mut journal), Some(next), "round {round}");
         }
     }
 

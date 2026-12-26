@@ -2880,7 +2880,7 @@ defines both layouts.
 | Journal | Geometry | Size | Calculation |
 |---|---|---:|---|
 | `SecurityStateJournal` (NWK and global APS reservations, keys, APS replay floors) | 2 × 16 KiB logical sectors | 32 KiB | Coordinator guide: 16 KiB sectors for the full 64-entry replay table |
-| `TrustCenterStreamJournal` (256 cached entries) | 2 × 32 KiB | 64 KiB | Implemented snapshot (record version 7; version 6 is still read): 43 B header + 256 × 75 B (per-key counter fields still encoded) + 1 + 8 × 16 B allowlist + 3 B rotation + 1 + 32 removal intents × 16 B + 22 B trailer (global APS limit, EZSP hashed-TCLK root) = 19 910 B, **streamed** across 5 × 4 KiB chunk slots (4 060 B payload each) with a single commit marker after all chunks. The planned 72 B entries (rev/host-ack) and delta appends are not implemented: every store writes a full snapshot (a sector holds 8 one-chunk or one 5-chunk snapshot). |
+| `TrustCenterStreamJournal` (256 cached entries) | 2 × 32 KiB | 64 KiB | Implemented snapshot (record version 7; version 6 is still read): 43 B header + 256 × 75 B (per-key counter fields still encoded) + 1 + 8 × 16 B allowlist + 3 B rotation + 1 + 32 removal intents × 16 B + 22 B trailer (global APS limit, EZSP hashed-TCLK root) = 19 910 B, **streamed** across 5 × 4 KiB chunk slots (4 060 B payload each) with a single commit marker after all chunks. The planned 72 B entries (rev/host-ack) and delta appends are not implemented: every store writes a full snapshot (a sector holds 8 one-chunk or one 5-chunk snapshot). The snapshot of a network that is being installed always goes into the sector without the last network that ran, 2¹⁶ generations later, so that network's incoming counters can still be read when the new one never starts; older firmware reads the newest snapshot, as before. |
 | `ChildTableJournal` (64 children) | 2 × 4 KiB, 1 024 B slots | 8 KiB | 906 B record + trailer |
 | GP journal (Proxy 8 + Sink 16) | 2 × 8 KiB, 1 024 B slots | 16 KiB | Sink snapshot 1 + 16 × (1 + 45) = 737 B fits a slot. The proxy+sink pair uses 2 slots. 8 KiB sectors give room for adaptive counter records (32 B). |
 | APS tables (bindings, groups, application keys) | 2 × 4 KiB | 8 KiB | as on routers |
@@ -3210,7 +3210,8 @@ Rules:
    has run on since. Outgoing: both starts are at least what the NCP has used,
    also after `NWK_LEAVE_RESET`, a power cut or several attempts. Incoming: a
    device that is staged with the key it had keeps the higher `rx_floor`, but
-   not after `NWK_LEAVE_RESET`, which erases the keys. An NCP that has not run the network knows
+   not after `NWK_LEAVE_RESET`, which erases the keys. That also holds after
+   restores or formations in between that failed. An NCP that has not run the network knows
    only the backup's counters: a frame received since the backup was made is
    taken once more, until the device's next APS-secured frame. NCPs up to
    0.1.13 drop every `rx_floor` at a restore.

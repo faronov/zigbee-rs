@@ -771,13 +771,13 @@ pub struct RestoredKey {
     pub origin: u8,
     /// `LinkBlock::attrs`: 0 provisional, 1 unverified, 2 verified.
     pub attrs: u8,
-    /// Short address, when the backup knows it.
-    pub nwk: Option<u16>,
-    /// A child of the NCP (its parent is the NCP).
-    pub child: bool,
+    /// Short address of a child of the NCP (its parent is the NCP), when the
+    /// backup knows it.
+    pub child_nwk: Option<u16>,
     /// `LinkBlock::rx_floor`: the highest APS frame counter received under
-    /// this key; 0 when none was.
-    pub rx_floor: u32,
+    /// this key, which can be 0 when it comes from the NCP's own table; `None`
+    /// when none was (0 on the wire).
+    pub rx_floor: Option<u32>,
 }
 
 /// A child of the NCP carried by a backup (`DEVICE` record with a child

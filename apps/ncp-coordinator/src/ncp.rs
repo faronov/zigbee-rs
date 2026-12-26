@@ -1873,9 +1873,8 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                         key: Some(request.key),
                         origin: 3,
                         attrs: request.attrs,
-                        nwk: None,
-                        child: false,
-                        rx_floor: 0,
+                        child_nwk: None,
+                        rx_floor: None,
                     }))
                 };
                 status_only(queues, status);

@@ -3339,8 +3339,13 @@ where
             // The factory-new security record is the cross-journal reset
             // tombstone. Clear a possibly stale same-EPID Trust Center table
             // before formation can make it look current again.
+            #[cfg(not(feature = "ncp-capacity"))]
             self.trust_center
                 .clear(self.coordinator.node_mut().device_mut())?;
+            // A host can still restore the network before this one, should the
+            // formation fail.
+            #[cfg(feature = "ncp-capacity")]
+            self.retire_trust_center(0)?;
         }
         self.coordinator.initialize().await?;
         self.ensure_trust_center_initialized().await?;
@@ -4404,8 +4409,34 @@ where
     /// table ([`TrustCenterRuntime::keep_incoming_floors`]).
     #[cfg(feature = "ncp-capacity")]
     pub fn keep_incoming_floors(&mut self) -> Result<(), RouterAppError> {
-        let (device, store) = self.coordinator.node_mut().device_and_security_store_mut();
+        let node = self.coordinator.node_mut();
+        if !node
+            .load_security_state()?
+            .is_some_and(|state| state.commissioned)
+        {
+            // Nothing was received since they were kept.
+            return Ok(());
+        }
+        let (device, store) = node.device_and_security_store_mut();
         self.trust_center.keep_incoming_floors(device, store)?;
+        Ok(())
+    }
+
+    /// While no network is in NV: put the Trust Center's table out of the way
+    /// ([`TrustCenterRuntime::retire_database`]). NV is asked here: a caller
+    /// can take a failed read for no network.
+    #[cfg(feature = "ncp-capacity")]
+    pub fn retire_trust_center(&mut self, aps_limit: u32) -> Result<(), RouterAppError> {
+        if self
+            .coordinator
+            .node_mut()
+            .load_security_state()?
+            .is_some_and(|state| state.commissioned)
+        {
+            return Ok(());
+        }
+        self.trust_center
+            .retire_database(self.coordinator.node_mut().device_mut(), aps_limit)?;
         Ok(())
     }
 

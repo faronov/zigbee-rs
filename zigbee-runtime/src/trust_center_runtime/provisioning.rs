@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// The extended PAN ID of a database without a network
+/// ([`TrustCenterRuntime::retire_database`]).
+#[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
+const NO_NETWORK: IeeeAddress = *b"no-netwk";
+
 impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
     /// Provision and durably install an install-code-derived key before join.
     pub fn provision_install_code<M: MacDriver>(
@@ -184,6 +189,9 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
     /// its network ends: those of the live keys, or without them those of
     /// the replay journal, which the end of the network clears.
     /// [`Self::raise_incoming_floors`] reads them for the next network.
+    ///
+    /// Only for a network that is in NV. When it did not start yet, its
+    /// database is still a replacement: it takes the place of the one before.
     #[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
     pub fn keep_incoming_floors<M: MacDriver, R: SecurityStateStore>(
         &mut self,
@@ -224,6 +232,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                     raised = true;
                 }
             })?;
+            raised |= self.store.holds_replacement()?;
         }
         let stored = if raised {
             self.store.store(&self.state)
@@ -235,45 +244,95 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
     }
 
     /// Raise the incoming floors of `keys` (device, key, floor) to those the
-    /// durable database has for the same device with the same key. A device
-    /// without a key (`None`) is compared by `hashed_root`, which its key is
-    /// derived from. The runtime is closed.
+    /// last network that ran had for the same device with the same key, also
+    /// after a replacement that never became one. A device without a key gets
+    /// the one derived from `hashed_root`, and is compared by that. The
+    /// runtime is closed.
     #[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
-    pub fn raise_incoming_floors<'k>(
+    pub fn raise_incoming_floors<'k, M: MacDriver>(
         &mut self,
+        device: &mut ZigbeeDevice<M>,
         hashed_root: Option<zigbee_aps::security::AesKey>,
         keys: impl Iterator<
             Item = (
                 IeeeAddress,
                 Option<zigbee_aps::security::AesKey>,
-                &'k mut u32,
+                &'k mut Option<u32>,
             ),
         >,
     ) -> Result<(), TrustCenterRuntimeError> {
-        use zigbee_bdb::trust_center::TrustCenterKeyOrigin;
         if self.live {
             return Err(TrustCenterError::RequestNotPermitted.into());
         }
-        if self.store.load_into(&mut self.state)? {
-            let same_root =
-                hashed_root.is_some() && self.state.ezsp_hashed_link_key_root() == hashed_root;
+        let mut raised = Ok(());
+        if self.store.load_last_run_into(&mut self.state)? {
             for (address, key, floor) in keys {
                 let Some(stored) = self.state.device(&address) else {
                     continue;
                 };
-                let same = match key {
-                    Some(key) => stored.device.link_key == key,
-                    None => {
-                        same_root && stored.device.key_origin == TrustCenterKeyOrigin::EzspHashed
+                if !stored.incoming_frame_counter_valid || !stored.device.link_key_known() {
+                    continue;
+                }
+                let key = match (key, hashed_root) {
+                    (Some(key), _) => key,
+                    (None, Some(root)) => {
+                        let Some(key) = zigbee_aps::security::derive_ezsp_hashed_link_key_with(
+                            device.mac_mut(),
+                            &root,
+                            &address,
+                        ) else {
+                            raised = Err(TrustCenterRuntimeError::KeyDerivationFailed);
+                            break;
+                        };
+                        key
                     }
+                    (None, None) => continue,
                 };
-                if same && stored.incoming_frame_counter_valid {
-                    *floor = stored.incoming_frame_counter.max(*floor);
+                if stored.device.link_key == key {
+                    *floor = (*floor).max(Some(stored.incoming_frame_counter));
                 }
             }
         }
         self.state.reset([0; 8]);
-        Ok(())
+        raised
+    }
+
+    /// While no network is in NV: puts an empty database that names no
+    /// network over the one found there, with the limit of the outgoing APS
+    /// counter. That one belongs to a network that ended or never came to be.
+    /// It stays readable for [`Self::raise_incoming_floors`].
+    ///
+    /// This firmware never takes such a database over. Firmware up to NCP
+    /// 0.1.13 can, for a new network with the same extended PAN ID, and it
+    /// reads the limit nowhere else.
+    #[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
+    pub fn retire_database<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        aps_limit: u32,
+    ) -> Result<(), TrustCenterRuntimeError> {
+        self.close(device);
+        let found = self.store.load_into(&mut self.state)?;
+        let known = if found {
+            self.state.global_aps_limit()
+        } else {
+            0
+        };
+        let limit = aps_limit.max(known);
+        let retired = if found {
+            self.state.matches_network(&NO_NETWORK) && known == limit
+        } else {
+            limit == 0
+        };
+        let stored = if retired {
+            Ok(())
+        } else {
+            self.state.reset(NO_NETWORK);
+            self.state.set_global_aps_limit(limit);
+            self.store.store_replacement(&self.state)
+        };
+        self.state.reset([0; 8]);
+        stored.map_err(Into::into)
     }
 
     /// Write the database of a network that is about to be installed (an NCP
@@ -331,7 +390,9 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             );
         }
         let stored = if derived_all {
-            self.store.store(&self.state).map_err(Into::into)
+            self.store
+                .store_replacement(&self.state)
+                .map_err(Into::into)
         } else {
             Err(TrustCenterRuntimeError::KeyDerivationFailed)
         };
@@ -391,8 +452,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         if let Some(stored) = live_mut(&mut self.state, self.live)?.device_mut(address)
             && !unknown
         {
-            stored.incoming_frame_counter = key.incoming_floor;
-            stored.incoming_frame_counter_valid = key.incoming_floor != 0;
+            stored.incoming_frame_counter = key.incoming_floor.unwrap_or(0);
+            stored.incoming_frame_counter_valid = key.incoming_floor.is_some();
         }
         Ok(true)
     }

@@ -9,6 +9,7 @@
 use core::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use embedded_storage::nor_flash::{ErrorType, NorFlash, ReadNorFlash};
 use ncp_coordinator_app::port::{
     CoordinatorPort, FormParams, NetworkImage, NetworkState, OpError, RestoredChild, RestoredKey,
     TrustCenterImage,
@@ -35,9 +36,9 @@ use zigbee_runtime::security_store::{
     ReplayCounterTombstone, SecurityStateStore, SecurityStoreError,
 };
 use zigbee_runtime::trust_center_store::{
-    PersistentTrustCenterState, RamTrustCenterDeviceStore, TrustCenterDeviceStore,
-    TrustCenterStoreError,
+    PersistentTrustCenterState, TrustCenterDeviceStore, TrustCenterStoreError,
 };
+use zigbee_runtime::trust_center_stream::TrustCenterStreamJournal;
 use zigbee_types::ChannelMask;
 use zigbee_zcl::DeviceId;
 
@@ -102,6 +103,8 @@ const FAULTS: [Fault; 3] = [Fault::Cut, Fault::Fail, Fault::Check];
 thread_local! {
     static WRITES_LEFT: Cell<Option<u32>> = const { Cell::new(None) };
     static FAULT: Cell<Fault> = const { Cell::new(Fault::Cut) };
+    /// Reads of the security record that fail next.
+    static FAILED_READS: Cell<u32> = const { Cell::new(0) };
 }
 
 fn arm(writes: u32, fault: Fault) {
@@ -137,11 +140,66 @@ fn write<T, E>(error: E, make: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     }
 }
 
+const TRUST_CENTER_SECTOR: usize = 32 * 1024;
+/// The Trust Center's journal as the NCP images have it: a restore depends on
+/// where it puts what.
+type TrustCenterJournal = TrustCenterStreamJournal<Flash, TRUST_CENTER_SECTOR>;
+
+/// The journal's two flash sectors.
+#[derive(Default)]
+struct Flash(Vec<u8>);
+
+impl Flash {
+    fn at(&mut self, from: u32, len: usize) -> &mut [u8] {
+        self.0.resize(2 * TRUST_CENTER_SECTOR, 0xFF);
+        &mut self.0[from as usize..][..len]
+    }
+}
+
+impl ErrorType for Flash {
+    type Error = core::convert::Infallible;
+}
+
+impl ReadNorFlash for Flash {
+    const READ_SIZE: usize = 1;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        bytes.copy_from_slice(self.at(offset, bytes.len()));
+        Ok(())
+    }
+
+    fn capacity(&self) -> usize {
+        2 * TRUST_CENTER_SECTOR
+    }
+}
+
+impl NorFlash for Flash {
+    const WRITE_SIZE: usize = 1;
+    const ERASE_SIZE: usize = 4096;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+        self.at(from, (to - from) as usize).fill(0xFF);
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+        for (cell, byte) in self.at(offset, bytes.len()).iter_mut().zip(bytes) {
+            assert_eq!(*cell & byte, *byte, "programmed over a zero");
+            *cell &= byte;
+        }
+        Ok(())
+    }
+}
+
+fn trust_center_journal(flash: Flash) -> TrustCenterJournal {
+    TrustCenterJournal::new(flash, 0, TRUST_CENTER_SECTOR as u32)
+}
+
 /// The NCP's journals, which survive a boot.
 struct Nv {
     security: RamSecurityStateStore,
     children: RamChildTableStore,
-    trust_center: RamTrustCenterDeviceStore,
+    trust_center: TrustCenterJournal,
     aps: RamApsTableStore,
     gp: RamGpProxyStore,
 }
@@ -150,6 +208,10 @@ struct Faulty<'n, T>(&'n mut T);
 
 impl SecurityStateStore for Faulty<'_, RamSecurityStateStore> {
     fn load(&mut self) -> Result<Option<PersistentSecurityState>, SecurityStoreError> {
+        if FAILED_READS.get() > 0 {
+            FAILED_READS.set(FAILED_READS.get() - 1);
+            return Err(SecurityStoreError::Hardware);
+        }
         self.0.load()
     }
     fn store(&mut self, state: &PersistentSecurityState) -> Result<(), SecurityStoreError> {
@@ -193,7 +255,7 @@ impl ChildTableStore for Faulty<'_, RamChildTableStore> {
     }
 }
 
-impl TrustCenterDeviceStore for Faulty<'_, RamTrustCenterDeviceStore> {
+impl TrustCenterDeviceStore for Faulty<'_, TrustCenterJournal> {
     fn load_into(
         &mut self,
         state: &mut PersistentTrustCenterState,
@@ -205,6 +267,23 @@ impl TrustCenterDeviceStore for Faulty<'_, RamTrustCenterDeviceStore> {
     }
     fn clear(&mut self) -> Result<(), TrustCenterStoreError> {
         write(TrustCenterStoreError::Hardware, || self.0.clear())
+    }
+    fn store_replacement(
+        &mut self,
+        state: &PersistentTrustCenterState,
+    ) -> Result<(), TrustCenterStoreError> {
+        write(TrustCenterStoreError::Hardware, || {
+            self.0.store_replacement(state)
+        })
+    }
+    fn load_last_run_into(
+        &mut self,
+        state: &mut PersistentTrustCenterState,
+    ) -> Result<bool, TrustCenterStoreError> {
+        self.0.load_last_run_into(state)
+    }
+    fn holds_replacement(&mut self) -> Result<bool, TrustCenterStoreError> {
+        self.0.holds_replacement()
     }
 }
 
@@ -241,6 +320,10 @@ impl GpProxyStore for Faulty<'_, RamGpProxyStore> {
 /// One boot of the NCP over `$nv`.
 macro_rules! boot {
     ($nv:ident, |$port:ident| $body:block) => {{
+        // A boot knows of the journal only what its flash has.
+        let journal = trust_center_journal(Flash::default());
+        let flash = std::mem::replace(&mut $nv.trust_center, journal).into_storage();
+        $nv.trust_center = trust_center_journal(flash);
         let mut profile = profile();
         let mut device = device(&profile);
         let mut security = Faulty(&mut $nv.security);
@@ -329,9 +412,8 @@ impl Network {
                 key: Some([id; 16]),
                 origin: 2,
                 attrs: 2,
-                nwk: None,
-                child: Some(id) == self.child,
-                rx_floor: 0,
+                child_nwk: None,
+                rx_floor: None,
             })
             .collect();
         let image = self.image();
@@ -419,7 +501,7 @@ fn old_network() -> Nv {
     let mut nv = Nv {
         security: RamSecurityStateStore::new(),
         children: RamChildTableStore::new(),
-        trust_center: RamTrustCenterDeviceStore::new(),
+        trust_center: trust_center_journal(Flash::default()),
         aps: RamApsTableStore::new(),
         gp: RamGpProxyStore::new(),
     };
@@ -866,9 +948,8 @@ fn an_unknown_origin_is_not_a_device_without_a_key() {
             key,
             origin,
             attrs: 2,
-            nwk: None,
-            child: false,
-            rx_floor: 0,
+            child_nwk: None,
+            rx_floor: None,
         };
         let global = Some(*b"ZigBeeAlliance09");
         let keys = [
@@ -905,9 +986,8 @@ fn a_key_that_cannot_be_derived_fails_the_restore() {
             key: None,
             origin: 0,
             attrs: 0,
-            nwk: None,
-            child: false,
-            rx_floor: 0,
+            child_nwk: None,
+            rx_floor: None,
         }];
         let trust_center = TrustCenterImage {
             hashed_root: Some([0x55; 16]),
@@ -946,18 +1026,28 @@ fn restore_backup<A: TcApp<Mac = MockMac>>(
     key: [u8; 16],
     hashed_root: Option<[u8; 16]>,
 ) -> Result<(), OpError> {
+    let key = hashed_root.is_none().then_some(key);
+    restore_device(port, key, hashed_root, Some(BACKUP_FLOOR))
+}
+
+/// Restores [`OLD`] with [`DEVICE`] as its only device.
+fn restore_device<A: TcApp<Mac = MockMac>>(
+    port: &mut TcPort<A>,
+    key: Option<[u8; 16]>,
+    hashed_root: Option<[u8; 16]>,
+    rx_floor: Option<u32>,
+) -> Result<(), OpError> {
     let image = NetworkImage {
         aps_fc_start: BACKUP_APS,
         ..OLD.image()
     };
     let mut keys = [RestoredKey {
         ieee: DEVICE,
-        key: hashed_root.is_none().then_some(key),
-        origin: 2,
+        key,
+        origin: 3,
         attrs: 2,
-        nwk: None,
-        child: false,
-        rx_floor: BACKUP_FLOOR,
+        child_nwk: None,
+        rx_floor,
     }];
     pollster::block_on(port.clear_for_network(&image))?;
     port.raise_incoming_floors(&mut keys, hashed_root)?;
@@ -985,16 +1075,20 @@ fn floor<A: TcApp<Mac = MockMac>>(port: &TcPort<A>) -> u32 {
 /// counter since the last store of the Trust Center's table is in the replay
 /// journal only.
 fn used_network(hashed_root: Option<[u8; 16]>) -> Nv {
+    let key = hashed_root.is_none().then_some(DEVICE_KEY);
+    network_that_heard(key, hashed_root, HEARD)
+}
+
+fn network_that_heard(key: Option<[u8; 16]>, hashed_root: Option<[u8; 16]>, heard: u32) -> Nv {
     let mut nv = Nv {
         security: RamSecurityStateStore::new(),
         children: RamChildTableStore::new(),
-        trust_center: RamTrustCenterDeviceStore::new(),
+        trust_center: trust_center_journal(Flash::default()),
         aps: RamApsTableStore::new(),
         gp: RamGpProxyStore::new(),
     };
     let key = boot!(nv, |port| {
-        restore_backup(&mut port, DEVICE_KEY, hashed_root).unwrap();
-        assert_eq!(floor(&port), BACKUP_FLOOR);
+        restore_device(&mut port, key, hashed_root, None).unwrap();
         pollster::block_on(port.init(0, USED_APS)).unwrap();
         port.device(0).unwrap().link.unwrap().key
     });
@@ -1007,7 +1101,7 @@ fn used_network(hashed_root: Option<[u8; 16]>) -> Nv {
                 },
                 DEVICE,
                 &key,
-                HEARD,
+                heard,
             ),
         ))
         .unwrap();
@@ -1123,9 +1217,8 @@ fn the_whole_table_is_restored_at_once() {
                 key: Some([index as u8 ^ 0xA5; 16]),
                 origin: 2,
                 attrs: 2,
-                nwk: None,
-                child: false,
-                rx_floor: 1 + index as u32,
+                child_nwk: None,
+                rx_floor: Some(1 + index as u32),
             })
             .collect()
     }
@@ -1155,7 +1248,7 @@ fn the_whole_table_is_restored_at_once() {
                         .collect();
                     let expected: Vec<_> = keys()
                         .iter()
-                        .map(|key| (key.ieee, key.key.unwrap(), key.rx_floor))
+                        .map(|key| (key.ieee, key.key.unwrap(), key.rx_floor.unwrap()))
                         .collect();
                     assert_eq!(known, expected, "{writes} writes");
                 }
@@ -1186,5 +1279,218 @@ fn the_whole_table_is_restored_at_once() {
                 (DEVICES - 1, 1)
             );
         });
+    });
+}
+
+/// The same key keeps its counter however the backup gives it: as such, or as
+/// the root it is derived from. What the backup calls it does not matter.
+#[test]
+fn a_derived_key_is_the_same_as_that_key_given() {
+    on_large_stack(|| {
+        let root = Some([0x55; 16]);
+        let derived = zigbee_aps::security::derive_ezsp_hashed_link_key(&[0x55; 16], &DEVICE);
+        for (before, after, floor_after) in [
+            ((Some(derived), None), (None, root), HEARD),
+            ((None, root), (Some(derived), None), HEARD),
+            ((Some([0x57; 16]), root), (None, root), BACKUP_FLOOR),
+        ] {
+            let mut nv = network_that_heard(before.0, before.1, HEARD);
+            boot!(nv, |port| {
+                restore_device(&mut port, after.0, after.1, Some(BACKUP_FLOOR)).unwrap();
+                assert_eq!(floor(&port), floor_after, "{before:?} {after:?}");
+            });
+        }
+    });
+}
+
+/// 0 is a counter like any other: a frame with it is not taken again after a
+/// restore whose backup knows of none.
+#[test]
+fn a_counter_of_zero_is_kept() {
+    on_large_stack(|| {
+        let valid = |heard: Option<u32>| {
+            let mut nv = match heard {
+                Some(heard) => network_that_heard(Some(DEVICE_KEY), None, heard),
+                None => old_network(),
+            };
+            boot!(nv, |port| {
+                restore_device(&mut port, Some(DEVICE_KEY), None, None).unwrap();
+                let security = port.app().device().aps().security();
+                let key = security
+                    .find_key(&DEVICE, ApsKeyType::TrustCenterLinkKey)
+                    .unwrap();
+                (key.incoming_frame_counter, key.incoming_frame_counter_valid)
+            })
+        };
+        assert_eq!(valid(Some(0)), (0, true));
+        assert_eq!(valid(None), (0, false));
+    });
+}
+
+/// The counters of the last network that ran outlive networks that never came
+/// to be, also several different ones after each other: each fails at every
+/// write, by a power cut or an error, in one session or with a restart. Then
+/// the old backup is restored.
+#[test]
+fn a_network_that_never_was_forgets_no_counter() {
+    #[derive(Debug, Clone, Copy)]
+    enum Attempt {
+        Restore(Network),
+        Form,
+    }
+    fn attempt<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>, attempt: Attempt) {
+        let _ = match attempt {
+            Attempt::Restore(network) => network.install(port),
+            Attempt::Form => pollster::block_on(port.form(ncp_chosen())),
+        };
+    }
+    on_large_stack(|| {
+        let mut kept = 0;
+        for fault in FAULTS {
+            for second in [Attempt::Restore(B), Attempt::Restore(A), Attempt::Form] {
+                for restart in [true, false] {
+                    if fault == Fault::Cut && !restart {
+                        continue;
+                    }
+                    for writes in 0..12 {
+                        let label = format!("{fault:?} at {writes}, {second:?}, {restart}");
+                        let mut nv = used_network(None);
+                        boot!(nv, |port| {
+                            arm(writes, fault);
+                            attempt(&mut port, Attempt::Restore(A));
+                            if !restart {
+                                arm(writes, fault);
+                                attempt(&mut port, second);
+                            }
+                        });
+                        if restart {
+                            boot!(nv, |port| {
+                                arm(writes, fault);
+                                attempt(&mut port, second);
+                            });
+                        }
+                        disarm();
+                        let there = nv.security.load().unwrap();
+                        if there
+                            .is_some_and(|state| state.commissioned && state.pan_id != OLD.pan_id)
+                        {
+                            // It became a network: its counters are the last.
+                            continue;
+                        }
+                        kept += 1;
+                        boot!(nv, |port| {
+                            restore_backup(&mut port, DEVICE_KEY, None).unwrap();
+                            assert_eq!(floor(&port), HEARD, "{label}");
+                        });
+                    }
+                }
+            }
+        }
+        assert!(kept > 50, "{kept}");
+    });
+}
+
+/// A network that was committed and never started is the last one all the
+/// same: the counters of its newer backup stay when an older one follows.
+#[test]
+fn a_committed_network_need_not_start_to_keep_its_counters() {
+    on_large_stack(|| {
+        let newer = HEARD + 400;
+        let mut committed = 0;
+        for writes in 0..12 {
+            let mut nv = used_network(None);
+            boot!(nv, |port| {
+                arm(writes, Fault::Cut);
+                let _ = restore_device(&mut port, Some(DEVICE_KEY), None, Some(newer));
+            });
+            disarm();
+            let is_newer = nv.trust_center.load().unwrap().is_some_and(|table| {
+                let device = table.device(&DEVICE);
+                device.is_some_and(|device| device.incoming_frame_counter == newer)
+            });
+            let there = nv.security.load().unwrap().unwrap().commissioned && is_newer;
+            // A replacement still: the start would have stored it again.
+            committed += u32::from(there && nv.trust_center.holds_replacement().unwrap());
+            boot!(nv, |port| {
+                restore_backup(&mut port, DEVICE_KEY, None).unwrap();
+                let least = if there { newer } else { HEARD };
+                assert_eq!(floor(&port), least, "cut at {writes}");
+            });
+        }
+        assert!(committed > 0);
+    });
+}
+
+/// A security record that cannot be read is no reason to put the table of its
+/// network aside.
+#[test]
+fn a_failed_read_costs_no_table() {
+    on_large_stack(|| {
+        for reads in 1..5 {
+            let mut nv = old_network();
+            FAILED_READS.set(reads);
+            boot!(nv, |port| {
+                let _ = pollster::block_on(port.form(ncp_chosen()));
+            });
+            FAILED_READS.set(0);
+            assert_eq!(started(&mut nv), Some(OLD.contents()), "{reads} reads");
+        }
+    });
+}
+
+/// A network the NCP is asked to form by itself needs counters too: without
+/// any left nothing is stored.
+#[test]
+fn a_formation_without_counters_left_stores_nothing() {
+    on_large_stack(|| {
+        let mut nv = old_network();
+        boot!(nv, |port| {
+            pollster::block_on(port.init(0, u32::MAX - 0x400)).unwrap();
+            pollster::block_on(port.leave_reset(false)).unwrap();
+            assert_eq!(
+                pollster::block_on(port.form(ncp_chosen())),
+                Err(OpError::InvalidParameter)
+            );
+            assert_eq!(port.state(), NetworkState::None);
+        });
+        assert_eq!(started(&mut nv), None);
+    });
+}
+
+/// Without a network in NV the newest Trust Center database names none and has
+/// no device, and it holds the APS counter's limit: NCP 0.1.13 takes a
+/// database over by its extended PAN ID alone, and reads the limit there only.
+/// After a failure that is so from the next start on.
+#[test]
+fn an_ended_network_leaves_no_table_for_older_firmware() {
+    on_large_stack(|| {
+        for wipe in [true, false] {
+            for fault in FAULTS {
+                for writes in 0..12 {
+                    let label = format!("wipe {wipe}, {fault:?} at {writes}");
+                    let mut nv = used_network(None);
+                    let done = boot!(nv, |port| {
+                        arm(writes, fault);
+                        if wipe {
+                            pollster::block_on(port.leave_reset(false)).is_ok()
+                        } else {
+                            A.install(&mut port).is_ok()
+                        }
+                    });
+                    // A finished wipe leaves nothing to the next start.
+                    if !(disarm() && done) {
+                        started(&mut nv);
+                    }
+                    let network = nv.security.load().unwrap();
+                    if network.is_some_and(|state| state.commissioned) {
+                        continue;
+                    }
+                    let table = nv.trust_center.load().unwrap().expect(&label);
+                    assert!(!table.matches_network(&IEEE), "{label}");
+                    assert!(table.devices().is_empty(), "{label}");
+                    assert!(table.global_aps_limit() >= USED_APS, "{label}");
+                }
+            }
+        }
     });
 }

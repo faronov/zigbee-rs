@@ -68,3 +68,8 @@ critical-section = { version = "1.2", features = ["std"] }
 embedded-storage = "0.3"
 pollster = "0.4"
 zigbee-mac = { path = "../../zigbee-mac", features = ["mock"] }
+
+# The fault tests write and read whole Trust Center journals thousands of
+# times.
+[profile.dev.package.zigbee-runtime]
+opt-level = 2

@@ -444,7 +444,7 @@ fn restored(address: IeeeAddress, key: u8, origin: TrustCenterKeyOrigin) -> Link
         origin,
         attributes: TrustCenterKeyAttributes::Verified,
         location: None,
-        incoming_floor: 0,
+        incoming_floor: None,
         is_router: None,
     }
 }
@@ -496,7 +496,7 @@ fn a_restored_key_keeps_its_incoming_floor() {
         )
         .unwrap();
     let keys = [CHILD_A, CHILD_B].map(|address| LinkKeyRestore {
-        incoming_floor: 50_000,
+        incoming_floor: Some(50_000),
         ..restored(address, 0x5A, TrustCenterKeyOrigin::GeneratedUnique)
     });
     assert_eq!(fill_in(&mut runtime, &mut device, &keys), [Ok(()), Ok(())]);
@@ -558,7 +558,7 @@ fn a_known_device_is_not_touched_by_a_restored_key() {
     let stores = runtime.store.stores;
 
     let same = LinkKeyRestore {
-        incoming_floor: 7,
+        incoming_floor: Some(7),
         ..restored(CHILD_A, 0x11, TrustCenterKeyOrigin::GeneratedUnique)
     };
     let other = restored(CHILD_A, 0x22, TrustCenterKeyOrigin::GeneratedUnique);
