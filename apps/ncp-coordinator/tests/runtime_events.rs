@@ -2105,6 +2105,19 @@ fn router_aps_command(
     counter: u32,
     command: &[u8],
 ) -> MacFrame {
+    router_aps_command_as(key, router, router.1, link_key, counter, command)
+}
+
+/// [`router_aps_command`] whose APS security header names `claimed` as the
+/// sender.
+fn router_aps_command_as(
+    key: &[u8; 16],
+    router: (ShortAddress, [u8; 8]),
+    claimed: [u8; 8],
+    link_key: &[u8; 16],
+    counter: u32,
+    command: &[u8],
+) -> MacFrame {
     let header = ApsHeader {
         frame_control: ApsFrameControl {
             frame_type: ApsFrameType::Command as u8,
@@ -2118,7 +2131,7 @@ fn router_aps_command(
     let security_header = ApsSecurityHeader {
         security_control: (KEY_ID_DATA_KEY << 3) | (1 << 5),
         frame_counter: counter,
-        source_address: Some(router.1),
+        source_address: Some(claimed),
         key_seq_number: None,
     };
     let mut aps = [0u8; 96];
@@ -2145,6 +2158,83 @@ fn router_aps_command(
         counter,
         &aps[..aad_len + encrypted.len()],
     )
+}
+
+/// Nothing a device sends ends the coordinator's network: no Leave, no command
+/// in the coordinator's own name (it has no link key with itself, so one would
+/// pass under the well-known key), no claim on the address 0x0000.
+#[test]
+fn no_frame_from_a_device_ends_the_network() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let router = (admitted_router(&mut port), ROUTER_IEEE);
+    let child = associate(&mut port, LEGACY_IEEE);
+    let key = network_key(&port);
+    let (own, pan) = (port.ieee(), port.info().pan_id);
+
+    let named = |counter, command: &[u8]| {
+        router_aps_command_as(&key, router, own, &DEFAULT_TC_LINK_KEY, counter, command)
+    };
+    let nwk_command = |counter, command: &[u8]| {
+        secured_nwk_frame(
+            &key,
+            NwkFrameType::Command,
+            router,
+            ShortAddress::COORDINATOR,
+            counter,
+            command,
+        )
+    };
+    let mut left = vec![0x06]; // Update-Device: "device left"
+    left.extend_from_slice(&LEGACY_IEEE);
+    left.extend_from_slice(&child.0.to_le_bytes());
+    left.push(0x02);
+    let mut remove = vec![0x07]; // Remove-Device
+    remove.extend_from_slice(&own);
+    let frames = [
+        (
+            "NWK Leave request",
+            nwk_command(1000, &[NwkCommandId::Leave as u8, 1 << 6]),
+        ),
+        ("own Remove-Device", named(1001, &remove)),
+        ("own Update-Device", named(1002, &left)),
+        (
+            "address conflict on 0x0000",
+            nwk_command(1003, &[NwkCommandId::NetworkStatus as u8, 0x0D, 0, 0]),
+        ),
+        (
+            "announcement of 0x0000",
+            relayed_device_annce(&key, router, [0xAB; 8], ShortAddress::COORDINATOR, 1004),
+        ),
+    ];
+    for (name, frame) in frames {
+        let sent = mac(&mut port).tx_history().len();
+        receive(&mut port, router.0, -40, frame);
+        steps(&mut port, 5);
+        assert!(
+            port.app().tc_table().device(&LEGACY_IEEE).is_some(),
+            "{name}: device lost"
+        );
+        assert!(port.running(), "{name}");
+        assert_eq!(
+            port.state(),
+            ncp_coordinator_app::port::NetworkState::Up,
+            "{name}"
+        );
+        assert_eq!(
+            (port.info().pan_id, network_key(&port)),
+            (pan, key),
+            "{name}"
+        );
+        assert!(
+            mac(&mut port).tx_history()[sent..]
+                .iter()
+                .all(|tx| tx.payload.as_slice()[0] & 0x07 != 3),
+            "{name}: the coordinator asked to join"
+        );
+    }
+    // It still serves: the next admission works.
+    associate(&mut port, [0xCD; 8]);
 }
 
 /// The router's Update-Device "standard device unsecured join" for

@@ -1954,10 +1954,11 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         previous: ShortAddress,
         resolution: zigbee_nwk::conflict::AddressConflictResolution,
     ) -> Option<event_loop::StackEvent> {
-        // A build without the routing capability can only rejoin, so the
-        // resolution the NWK layer chose is unused there.
-        let _ = resolution;
         log::warn!("[RX] Address conflict on our address 0x{:04X}", previous.0);
+        // A coordinator has no parent: a rejoin would end its network.
+        if resolution == zigbee_nwk::conflict::AddressConflictResolution::Keep {
+            return None;
+        }
         #[cfg(feature = "router")]
         if resolution == zigbee_nwk::conflict::AddressConflictResolution::NewLocalAddress {
             let assigned = self
