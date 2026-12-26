@@ -43,6 +43,9 @@ time-driver = ["dep:embassy-time-driver", "dep:embassy-time-queue-utils"]
 # interrupt handler, so firmware builds need `rt` too (host tests do not).
 # End-device images leave it off.
 isr-ack = []
+# 16 instead of 8 entries in each Frame Pending source-match table (+80 B
+# RAM), for network co-processors whose NWK layer holds 16 indirect frames.
+fp-table-16 = []
 # Interrupt-driven USART0 host link (`usart::host`): receive and transmit
 # rings serviced by the `USART0_RX` / `USART0_TX` handlers, for network
 # co-processor images. Defines both handlers, so firmware builds need `rt`.

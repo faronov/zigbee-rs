@@ -1,5 +1,5 @@
 [English](efr32.md) | **Русский**
-<!-- source: efr32.md sha256:61de191b5383 -->
+<!-- source: efr32.md sha256:70538c70f76f -->
 
 > Сокращённый перевод; нормативный текст — английская версия: [efr32.md](efr32.md).
 
@@ -203,7 +203,7 @@ TX 10 дБм по умолчанию; логи только через SEGGER R
 
 - **MAC.** Роутер: `Efr32s2RouterMac = SoftMacCore<Efr32s2RadioPhy,
   Parent<8, 8, 0>>` с фичей HAL `isr-ack`. Imm-Ack решается в прерывании FRC,
-  бит Frame Pending берётся из таблицы HAL (8 коротких + 8 расширенных
+  бит Frame Pending берётся из таблицы HAL (8 коротких + 8 расширенных, в NCP 16 + 16
   адресов), опрос, подтверждённый с FP = 0, доходит до стека с флагом
   `acked_without_frame_pending`, и кадр ждёт следующего опроса. ED и SED
   используют опрашиваемый ACK (всегда FP = 0); `tools/check-role-symbols.sh`

@@ -390,8 +390,9 @@ Parent<8, 8, 0>>` with the HAL feature `isr-ack`. The `FRC` RX-done
 interrupt decides every Imm-Ack and timer interrupts send it (see
 *Interrupt Imm-Ack* below), so the PHY reports `hardware_auto_ack` and the
 core never calls `send_ack`. The Frame
-Pending bit comes from an 8 short + 8 extended source-match table in the
-HAL that the core arms through `RadioPhy::set_ack_frame_pending` whenever
+Pending bit comes from an 8 short + 8 extended source-match table (16 + 16
+in the NCP, `fp-table-16`: as many as the NWK layer holds indirect frames)
+in the HAL that the core arms through `RadioPhy::set_ack_frame_pending` whenever
 it queues indirect data or an association response. `PENDING = 0`: the HAL
 table is the only Frame Pending owner, as on TLSR8258. A Data Request
 the interrupt acknowledged with FP = 0 is queued with a flag (bit 7 of its

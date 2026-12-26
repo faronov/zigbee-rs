@@ -31,7 +31,7 @@ wstk-brd4187 = ["efr32mg24-product/wstk-brd4187", "dep:efr32mg24-brd4187"]
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = { version = "0.7", features = ["device"] }
 # The chip and PA variant come from the board crate.
-efr32s2-hal = { path = "../../efr32s2-hal", features = ["rt", "time-driver", "isr-ack", "usart0-host"] }
+efr32s2-hal = { path = "../../efr32s2-hal", features = ["rt", "time-driver", "isr-ack", "fp-table-16", "usart0-host"] }
 rf-bm-mg24b1 = { path = "../../boards/rf-bm-mg24b1", optional = true, features = ["host-uart"] }
 sonoff-dongle-m = { path = "../../boards/sonoff-dongle-m", optional = true, features = ["host-uart"] }
 efr32mg24-brd4187 = { path = "../../boards/efr32mg24-brd4187", optional = true, features = ["host-uart"] }
@@ -52,7 +52,8 @@ zigbee-runtime = { path = "../../zigbee-runtime", default-features = false, feat
     "green-power-ncp",
 ] }
 # `pan-coordinator`: MLME-START with short address 0x0000. The HAL's
-# Frame Pending source table stays 8 short + 8 extended.
+# Frame Pending source table has 16 short + 16 extended entries
+# (`fp-table-16`), as many as the NWK layer holds indirect frames.
 zigbee-mac = { path = "../../zigbee-mac", features = ["efr32mg24", "pan-coordinator", "ncp-capacity"] }
 zigbee-aps = { path = "../../zigbee-aps" }
 zigbee-bdb = { path = "../../zigbee-bdb", default-features = false }
