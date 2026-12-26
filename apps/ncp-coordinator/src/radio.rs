@@ -22,6 +22,11 @@ const SUPERFRAME_US: u64 = 15_360;
 /// ≈ 4.2 s).
 pub const MAX_SCAN_US: u64 = 60_000_000;
 
+/// Longest single measurement: 65 superframes, about 1 s. The host link is
+/// not served during one, and it is declared down after 3 s, so a longer
+/// `duration_exp` is measured in parts of this length.
+const MAX_PART_EXP: u8 = 6;
+
 /// An accepted energy scan.
 #[derive(Debug, Clone)]
 pub struct EnergyScan {
@@ -29,6 +34,8 @@ pub struct EnergyScan {
     mask: u32,
     remaining: u32,
     duration_exp: u8,
+    /// Parts of the current channel's measurement still to do.
+    parts_left: u16,
     passes_left: u8,
     /// Channels measured at least once.
     measured: u32,
@@ -40,6 +47,11 @@ pub struct EnergyScan {
     status: Status,
     /// The last pass measured a channel: let the stack run before the next.
     pub yielded: bool,
+}
+
+/// Measurements of [`MAX_PART_EXP`] that cover one of `duration_exp`.
+fn parts(duration_exp: u8) -> u16 {
+    1 << duration_exp.saturating_sub(MAX_PART_EXP)
 }
 
 impl EnergyScan {
@@ -61,6 +73,7 @@ impl EnergyScan {
             mask,
             remaining: mask,
             duration_exp: request.duration_exp,
+            parts_left: parts(request.duration_exp),
             passes_left: request.count,
             measured: 0,
             done: 0,
@@ -76,13 +89,22 @@ impl EnergyScan {
         (self.remaining != 0).then(|| self.remaining.trailing_zeros() as u8)
     }
 
+    /// ScanDuration of the next measurement.
     pub fn duration_exp(&self) -> u8 {
-        self.duration_exp
+        self.duration_exp.min(MAX_PART_EXP)
     }
 
-    /// Record the measurement of `channel`. A failed measurement ends the
-    /// scan with its status; channels already measured are reported.
-    pub fn record(&mut self, channel: u8, result: Result<u8, OpError>) {
+    /// Record a measurement of `channel`; `true` when the channel is done
+    /// (a long one takes several). A failed measurement ends the scan with
+    /// its status; channels already measured are reported.
+    pub fn record(&mut self, channel: u8, result: Result<u8, OpError>) -> bool {
+        self.parts_left = self.parts_left.saturating_sub(1);
+        if let (Ok(energy), true) = (&result, self.parts_left != 0) {
+            let slot = &mut self.energy[usize::from(channel - 11)];
+            *slot = (*slot).max(*energy);
+            return false;
+        }
+        self.parts_left = parts(self.duration_exp);
         self.remaining &= !(1 << channel);
         self.done = self.done.saturating_add(1);
         match result {
@@ -107,6 +129,7 @@ impl EnergyScan {
                 self.remaining = self.mask;
             }
         }
+        true
     }
 
     /// `EVT_SCAN_PROGRESS` counts: measurements done and planned.
@@ -238,6 +261,24 @@ mod tests {
             duration_exp,
             count,
         }
+    }
+
+    #[test]
+    fn a_long_measurement_is_done_in_parts_and_keeps_the_maximum() {
+        // One channel, 257 superframes (3.95 s): longer than the host link
+        // survives without service.
+        let mut scan = EnergyScan::new(1, &request(1 << 15, 8, 1)).unwrap();
+        let mut steps = 0;
+        for energy in [10, 90, 20, 30] {
+            assert_eq!(scan.next_channel(), Some(15));
+            assert!(((1u64 << scan.duration_exp()) + 1) * SUPERFRAME_US < 1_500_000);
+            steps += 1;
+            assert_eq!(scan.record(15, Ok(energy)), steps == 4);
+        }
+        assert_eq!(scan.next_channel(), None);
+        assert_eq!(scan.progress(), (1, 1));
+        let (status, results) = scan.results(|energy| energy as i8);
+        assert_eq!((status, results[0].energy), (Status::Success, 90));
     }
 
     #[test]

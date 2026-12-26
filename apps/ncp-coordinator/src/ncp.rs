@@ -2135,8 +2135,11 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         if let Some(channel) = scan.next_channel() {
             let result = await_out_of_line!(port.energy_detect(channel, scan.duration_exp()));
             if let Some(scan) = self.energy_scan.as_mut() {
-                scan.record(channel, result);
+                let channel_done = scan.record(channel, result);
                 scan.yielded = true;
+                if !channel_done {
+                    return true;
+                }
                 let (done, total) = scan.progress();
                 let progress = EvtScanProgress {
                     req_tid: scan.tid,
