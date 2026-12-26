@@ -344,6 +344,12 @@ pub trait MacRole: role_sealed::Sealed {
         false
     }
 
+    /// Forget the senders of [`Self::repeated_frame`] whose window is over.
+    /// Every receive window calls it: the microsecond clock wraps after
+    /// 71 minutes, and an older entry would look fresh again.
+    #[doc(hidden)]
+    fn expire_repeated(&mut self, _now_us: u32) {}
+
     /// Retransmissions rejected since boot (wrapping); `None` without the
     /// table.
     #[doc(hidden)]
@@ -548,6 +554,15 @@ impl RxRetransmissions {
     fn forget(&mut self) {
         for heard in &mut self.heard {
             heard.source = 0;
+        }
+    }
+
+    /// Forget the senders not heard for [`RX_RETRANSMISSION_WINDOW_US`].
+    fn expire(&mut self, now_us: u32) {
+        for heard in &mut self.heard {
+            if now_us.wrapping_sub(heard.at_us) >= RX_RETRANSMISSION_WINDOW_US {
+                heard.source = 0;
+            }
         }
     }
 
@@ -1450,6 +1465,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
         mut want: Want<'_>,
     ) -> Result<Option<Heard>, MacError> {
         let started_at = self.phy.monotonic_micros();
+        self.role.expire_repeated(started_at);
 
         for _ in 0..MAX_RX_FRAMES {
             let elapsed = self.phy.monotonic_micros().wrapping_sub(started_at);
@@ -2820,6 +2836,30 @@ mod tests {
             [0x03]
         );
         assert_eq!(core.rx_retransmissions_rejected(), Some(0));
+    }
+
+    #[cfg(feature = "rx-retransmission-filter")]
+    #[test]
+    fn a_quiet_sender_is_forgotten_before_the_clock_wraps() {
+        let mut core = parent_receiving(&[unicast_data(0x2A, 0x0011, TO_ROUTER, 0x01)]);
+        let heard_at = core.phy_mut().now_us;
+        assert!(block_on(core.receive_data(5_000)).is_ok());
+        core.phy_mut().now_us = heard_at.wrapping_add(RX_RETRANSMISSION_WINDOW_US * 2);
+        assert!(block_on(core.receive_data(5_000)).is_err());
+
+        // One wrap (71 minutes) later the same DSN is a new frame.
+        core.phy_mut().now_us = heard_at.wrapping_add(30_000);
+        core.phy_mut()
+            .rx_frames
+            .push_back(Ok(Some(unicast_data(0x2A, 0x0011, TO_ROUTER, 0x02))))
+            .unwrap();
+        assert_eq!(
+            block_on(core.receive_data(5_000))
+                .unwrap()
+                .payload
+                .as_slice(),
+            [0x02]
+        );
     }
 
     #[cfg(feature = "rx-retransmission-filter")]
