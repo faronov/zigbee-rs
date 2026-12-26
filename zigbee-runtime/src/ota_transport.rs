@@ -35,7 +35,7 @@ use crate::ota::OtaManager;
 use zigbee_mac::MacDriver;
 use zigbee_types::ShortAddress;
 use zigbee_zcl::ClusterId;
-use zigbee_zcl::clusters::ota::{CMD_IMAGE_NOTIFY, OtaState};
+use zigbee_zcl::clusters::ota::{CMD_IMAGE_BLOCK_REQUEST, CMD_IMAGE_NOTIFY, OtaState};
 use zigbee_zcl::frame::ZclFrameType;
 
 /// Result of handing a [`StackEvent`] to [`OtaSession::handle_event`].
@@ -78,6 +78,8 @@ pub struct OtaSession {
     /// Server whose offer is waiting for [`Self::accept_offer`]
     /// (`auto_accept = false` only).
     offer_server: Option<(u16, u8)>,
+    /// Monotonic time (us) of the last block request.
+    last_block_us: Option<u32>,
 }
 
 impl OtaSession {
@@ -88,6 +90,7 @@ impl OtaSession {
             cleanup_pending: false,
             activation_pending: false,
             offer_server: None,
+            last_block_us: None,
         }
     }
 
@@ -305,6 +308,19 @@ impl OtaSession {
                 self.cleanup_pending = false;
                 return;
             };
+            // A server that set a MinimumBlockPeriod gets its block requests
+            // no closer than that: the next service call tries again.
+            let block_request = frame.zcl_data.get(2) == Some(&CMD_IMAGE_BLOCK_REQUEST.0);
+            let now = device.mac().monotonic_micros();
+            let period_us = u32::from(manager.cluster().minimum_block_period_ms()) * 1_000;
+            if block_request
+                && self
+                    .last_block_us
+                    .is_some_and(|last| now.wrapping_sub(last) < period_us)
+            {
+                manager.requeue_pending_frame(frame);
+                return;
+            }
             if device
                 .send_zcl_frame(
                     ShortAddress(server),
@@ -318,13 +334,18 @@ impl OtaSession {
             {
                 // Requeue for the next call; the request carries its own
                 // offset, so resending it cannot corrupt the download. The
-                // manager's response timeout bounds the retries.
-                if !manager.requeue_pending_frame(frame) {
-                    manager.end_session();
-                    self.server = None;
-                    self.cleanup_pending = false;
+                // manager's response timeout bounds the retries. Nothing
+                // bounds them for the notice that the transfer failed: it is
+                // sent once, and the session ends below either way.
+                if !self.cleanup_pending {
+                    if !manager.requeue_pending_frame(frame) {
+                        manager.end_session();
+                        self.server = None;
+                    }
+                    return;
                 }
-                return;
+            } else if block_request {
+                self.last_block_us = Some(now);
             }
         }
         if self.cleanup_pending {
@@ -348,6 +369,7 @@ mod tests {
     use core::task::{Context, Poll, Waker};
     use std::sync::Arc;
     use std::task::Wake;
+    use zigbee_mac::PlatformServices;
     use zigbee_mac::mock::MockMac;
     use zigbee_nwk::DeviceType;
     use zigbee_zcl::clusters::ota::{
@@ -955,6 +977,84 @@ mod tests {
         ));
         assert!(matches!(outcome, OtaEventOutcome::Consumed(None)));
         assert_eq!(mgr.state(), OtaState::QuerySent);
+    }
+
+    /// The notice that a transfer failed is sent once: a server that cannot
+    /// be reached any more does not keep the session, and another server may
+    /// start one.
+    #[test]
+    fn a_failure_notice_that_cannot_be_sent_does_not_hold_the_session() {
+        let mut session = OtaSession::new();
+        let mut device = joined_device();
+        let mut mgr = manager(ENDPOINT);
+        // A file of another manufacturer fails once its header is complete.
+        let ota_file = build_ota_file(0x9999, 0x0001, 2);
+        for event in [
+            image_notify(SERVER_A, ENDPOINT),
+            query_response(SERVER_A, 2, ota_file.len() as u32),
+            block_response_event(SERVER_A, ENDPOINT, 2, 0, &ota_file[..48]),
+        ] {
+            block_on(session.handle_event(&mut device, &mut mgr, ENDPOINT, &event));
+        }
+        device.mac_mut().set_tx_failures(u32::MAX);
+        let last = block_response_event(SERVER_A, ENDPOINT, 2, 48, &ota_file[48..]);
+        let outcome = block_on(session.handle_event(&mut device, &mut mgr, ENDPOINT, &last));
+        assert!(matches!(
+            outcome,
+            OtaEventOutcome::Consumed(Some(StackEvent::OtaFailed))
+        ));
+        assert_eq!(mgr.state(), OtaState::Idle);
+
+        device.mac_mut().set_tx_failures(0);
+        block_on(session.handle_event(
+            &mut device,
+            &mut mgr,
+            ENDPOINT,
+            &image_notify(SERVER_B, ENDPOINT),
+        ));
+        assert_eq!(mgr.state(), OtaState::QuerySent);
+    }
+
+    /// A server that sets a MinimumBlockPeriod gets its block requests no
+    /// closer than that, after WAIT_FOR_DATA and after every block.
+    #[test]
+    fn block_requests_keep_the_minimum_block_period() {
+        let mut session = OtaSession::new();
+        let mut device = joined_device();
+        let mut mgr = manager(ENDPOINT);
+        let ota_file = build_ota_file(0x1234, 0x0001, 2);
+        for event in [
+            image_notify(SERVER_A, ENDPOINT),
+            query_response(SERVER_A, 2, ota_file.len() as u32),
+        ] {
+            block_on(session.handle_event(&mut device, &mut mgr, ENDPOINT, &event));
+        }
+        // Status WAIT_FOR_DATA, no wait, 1000 ms between requests.
+        let mut wait = [0u8; 11];
+        wait[0] = 0x97;
+        wait[9..].copy_from_slice(&1_000u16.to_le_bytes());
+        let mut wait = command_event(
+            SERVER_A,
+            ENDPOINT,
+            ClusterId::OTA_UPGRADE.0,
+            CMD_IMAGE_BLOCK_RESPONSE.0,
+            &wait,
+        );
+        // It answers the first block request, the second one after the query.
+        if let StackEvent::CommandReceived { seq_number, .. } = &mut wait {
+            *seq_number = 1;
+        }
+        let block = block_response_event(SERVER_A, ENDPOINT, 2, 0, &ota_file[..48]);
+        for event in [wait, block] {
+            device.mac_mut().clear_tx_history();
+            block_on(session.handle_event(&mut device, &mut mgr, ENDPOINT, &event));
+            for quarter in 1..=4 {
+                assert!(device.mac().tx_history().is_empty(), "quarter {quarter}");
+                block_on(device.mac_mut().delay_micros(250_000));
+                block_on(session.service(&mut device, &mut mgr, u16::from(quarter == 4)));
+            }
+            assert_eq!(device.mac().tx_history().len(), 1);
+        }
     }
 
     /// Offer, accept and start downloading `ota_file` from `server`.

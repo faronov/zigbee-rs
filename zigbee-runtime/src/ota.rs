@@ -550,10 +550,13 @@ impl<F: FirmwareWriter> OtaManager<F> {
         self.reset_session();
     }
 
-    /// Return to idle after a session ended, keeping a suspended download
-    /// for resumption and discarding everything else (see [`Self::abort`]).
+    /// Return to idle, keeping a suspended download, or the staged part of a
+    /// running one, for resumption and discarding everything else (see
+    /// [`Self::abort`]).
     pub fn end_session(&mut self) {
-        if self.suspended {
+        if self.can_suspend() {
+            self.suspend();
+        } else if self.suspended {
             self.reset_session();
         } else {
             self.abort();

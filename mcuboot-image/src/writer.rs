@@ -42,7 +42,7 @@ use zigbee_runtime::firmware_writer::{FirmwareError, FirmwareWriter, ResumeRecor
 use crate::boot::{Layout, Mode, TrialState, confirm, trial_state};
 use crate::image::{ImageHeader, ImageVersion, KeySet, validate_with_set};
 use crate::loader_info::crc32;
-use crate::trailer::{BOOT_MAGIC, MagicState, magic_address};
+use crate::trailer::{BOOT_MAGIC, MagicState, magic_address, read_magic};
 
 /// Staging buffer; must be a multiple of the flash write size.
 const STAGE: usize = 64;
@@ -412,12 +412,26 @@ impl<F: NorFlash> FirmwareWriter for SlotWriter<F> {
         entry[..4].copy_from_slice(&staged.to_le_bytes());
         entry[4..].copy_from_slice(&(!staged).to_le_bytes());
         let address = base + self.resume_next;
-        self.resume_next += RESUME_ENTRY_LEN;
-        self.flash.write(address, &entry).is_ok()
+        let written = self.flash.write(address, &entry).is_ok();
+        // `read_resume` stops at the first erased entry: one that a failed
+        // write left erased belongs to the next checkpoint, or none after it
+        // would be found.
+        let erased = [0xFF; RESUME_ENTRY_LEN as usize];
+        if written || self.flash.read(address, &mut entry).is_err() || entry != erased {
+            self.resume_next += RESUME_ENTRY_LEN;
+        }
+        written
     }
 
     fn resume(&mut self) -> Option<ResumeRecord> {
         if self.checkpoint_interval() == 0 {
+            return None;
+        }
+        // An activation that lost power left a part of the request magic: the
+        // download has to start over with an erased trailer, or its
+        // activation would fail again.
+        let (secondary, slot_size) = (self.layout.secondary, self.layout.slot_size);
+        if read_magic(&mut self.flash, secondary, slot_size).ok()? != MagicState::Erased {
             return None;
         }
         let (mut record, next) = self.read_resume()?;

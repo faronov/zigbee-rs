@@ -54,6 +54,8 @@ pub(crate) struct MockFlash {
     pub data: Vec<u8>,
     pub budget: Option<usize>,
     pub operations: usize,
+    /// The next write fails without changing anything.
+    pub refuse_write: bool,
 }
 
 impl MockFlash {
@@ -62,6 +64,7 @@ impl MockFlash {
             data: vec![0xFF; FLASH_LEN],
             budget: None,
             operations: 0,
+            refuse_write: false,
         }
     }
 
@@ -134,6 +137,9 @@ impl NorFlash for MockFlash {
             offset.is_multiple_of(4) && bytes.len().is_multiple_of(4),
             "unaligned write {offset:#x}"
         );
+        if core::mem::take(&mut self.refuse_write) {
+            return Err(MockError::PowerLoss);
+        }
         let fail = self.spend();
         let len = if fail { bytes.len() / 2 } else { bytes.len() };
         for (index, byte) in bytes[..len].iter().enumerate() {
@@ -791,6 +797,50 @@ mod writer {
             let flash = core::mem::replace(writer.flash_mut(), MockFlash::new());
             assert_eq!(resumable(flash).resume(), None);
         }
+    }
+
+    #[test]
+    fn a_refused_checkpoint_does_not_hide_the_later_ones() {
+        let mut writer = resumable(dirty_flash(V1));
+        let last = stage_with_checkpoints(&mut writer, V2, 1500, 48, 512);
+        writer.flash_mut().refuse_write = true;
+        assert!(!writer.checkpoint(&resume_record(last, V2)));
+        let mut offset = 1500;
+        for chunk in V2[offset as usize..3000].chunks(48) {
+            writer.write_block(offset, chunk).unwrap();
+            offset += chunk.len() as u32;
+        }
+        assert!(writer.checkpoint(&resume_record(offset, V2)));
+        let flash = core::mem::replace(writer.flash_mut(), MockFlash::new());
+        assert_eq!(resumable(flash).resume().map(|r| r.staged), Some(SECTOR));
+    }
+
+    /// Power loss while the request is written: the loader sees none, and
+    /// the download is not resumed onto the torn trailer, where its
+    /// activation could only fail again.
+    #[test]
+    fn a_torn_request_restarts_the_download() {
+        let mut writer = resumable(dirty_flash(V1));
+        stage_with_checkpoints(&mut writer, V2, V2.len(), 48, 512);
+        writer.verify(V2.len() as u32, None).unwrap();
+        writer.flash_mut().budget = Some(1);
+        assert_eq!(writer.activate(), Err(FirmwareError::ActivateFailed));
+        writer.flash_mut().budget = None;
+        let mut flash = core::mem::replace(writer.flash_mut(), MockFlash::new());
+        assert_eq!(
+            boot(&mut flash, &CONFIG, |_| {}).unwrap().update,
+            Update::None
+        );
+
+        let mut writer = resumable(flash);
+        assert_eq!(writer.resume(), None);
+        download(&mut writer, V2, 48);
+        writer.verify(V2.len() as u32, None).unwrap();
+        writer.activate().unwrap();
+        assert_eq!(
+            boot(writer.flash_mut(), &CONFIG, |_| {}).unwrap().update,
+            Update::Installed
+        );
     }
 
     #[test]
