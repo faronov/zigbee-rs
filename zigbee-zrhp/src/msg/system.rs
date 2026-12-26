@@ -474,6 +474,18 @@ wire_struct! {
     }
 }
 
+wire_struct! {
+    /// `EVT_STACK_FAILING`.
+    pub struct EvtStackFailing {
+        /// Time since the first failure, ms.
+        pub since_ms: u32,
+        /// Failed steps since.
+        pub failures: u32,
+        /// Time left until the NCP restarts itself, ms.
+        pub restart_ms: u32,
+    }
+}
+
 message_def! {
     SysNegotiateReq<'a> = ids::SYS_NEGOTIATE, Request;
     SysNegotiateRsp<'a> = ids::SYS_NEGOTIATE, Response;
@@ -491,6 +503,7 @@ message_def! {
     EvtIndicationsDropped = ids::EVT_INDICATIONS_DROPPED, Event;
     EvtFatal<'a> = ids::EVT_FATAL, Event;
     EvtProtocolError = ids::EVT_PROTOCOL_ERROR, Event;
+    EvtStackFailing = ids::EVT_STACK_FAILING, Event;
 }
 
 #[cfg(test)]

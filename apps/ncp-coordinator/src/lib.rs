@@ -59,6 +59,7 @@ pub mod retry;
 pub mod route_record;
 pub mod serve;
 pub mod setup;
+pub mod stack_health;
 pub mod status;
 pub mod tables;
 pub mod tc;

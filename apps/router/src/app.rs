@@ -130,6 +130,8 @@ struct IdleMaintenance {
     quiescent: bool,
     /// The last joined step was an idle one.
     last_step_idle: bool,
+    /// The last step received a frame.
+    last_step_received: bool,
     /// When the maintenance (the runtime tick) last ran, MAC µs.
     last_run_us: u32,
     /// Longest next receive window set by the composition root, µs.
@@ -147,6 +149,7 @@ impl IdleMaintenance {
         Self {
             quiescent: false,
             last_step_idle: false,
+            last_step_received: false,
             last_run_us: now_us,
             wait_limit_us: None,
             outer_deadline_us: None,
@@ -2305,7 +2308,10 @@ where
             match received {
                 Ok(indication) => {
                     #[cfg(feature = "idle-maintenance")]
-                    self.note_activity();
+                    {
+                        self.note_activity();
+                        self.idle.last_step_received = true;
+                    }
                     let receive_elapsed_us = self.now_us().wrapping_sub(started_us);
                     self.parts
                         .diagnostics
@@ -2520,6 +2526,7 @@ where
         #[cfg(feature = "idle-maintenance")]
         {
             self.idle.last_step_idle = false;
+            self.idle.last_step_received = false;
         }
         if self.pending_factory_reset.is_some() {
             Ok(StepEvents::default())
@@ -3420,6 +3427,13 @@ where
     #[cfg(feature = "idle-maintenance")]
     pub const fn last_step_idle(&self) -> bool {
         self.coordinator.core.idle.last_step_idle
+    }
+
+    /// Whether the last [`Self::step`] received a frame, also when it failed
+    /// afterwards.
+    #[cfg(feature = "idle-maintenance")]
+    pub const fn last_step_received(&self) -> bool {
+        self.coordinator.core.idle.last_step_received
     }
 
     pub async fn complete_pending_factory_reset_and_recommission(

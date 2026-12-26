@@ -35,9 +35,11 @@ use crate::log_ring::LogRing;
 use crate::ncp::{Ncp, PlatformRequest};
 use crate::platform::NcpPlatform;
 use crate::port::CoordinatorPort;
+use crate::stack_health::{Action, StackHealth};
 use crate::status::NcpStatus;
 use crate::tc::{TcApp, TcPort};
 use crate::transport::HostTransport;
+use router_app::RouterAppError;
 
 /// The monotonic time base of the NCP loop and the log ring. Static
 /// functions, so every call is direct (the stack gates follow direct calls
@@ -168,10 +170,10 @@ macro_rules! pass {
             }
             .map(|us| us.min(u64::from(u32::MAX)) as u32);
             $loop.port.limit_next_wait(limit);
-            if let Err(error) = $loop.port.step().await {
-                log::error!("stack step failed: {:?}", error);
-            }
+            let result = $loop.port.step().await;
+            $loop.stack_stepped(result);
         } else {
+            $loop.health = StackHealth::new();
             let until = $loop
                 .ncp
                 .next_deadline()
@@ -190,6 +192,7 @@ pub struct NcpLoop<'r, const LOG_N: usize, T, A: TcApp, P, K> {
     pub log: &'r LogRing<LOG_N>,
     /// Last status reported to [`NcpHooks::status`].
     status: Option<NcpStatus>,
+    health: StackHealth,
     /// [`NcpPlatform::radio_frames`] at the last pass.
     radio_frames: Option<u32>,
     clock: PhantomData<fn() -> K>,
@@ -216,6 +219,7 @@ where
             platform,
             log,
             status: None,
+            health: StackHealth::new(),
             radio_frames: None,
             clock: PhantomData,
         }
@@ -243,6 +247,31 @@ where
                 hooks.radio_activity();
             }
             self.radio_frames = Some(frames);
+        }
+    }
+
+    /// Log a failed step (once a second), and tell the host about a stack
+    /// that keeps failing, at last with a restart ([`StackHealth`]).
+    fn stack_stepped(&mut self, result: Result<(), RouterAppError>) {
+        let now_us = K::now_us();
+        let step = self.port.last_step();
+        let Err(error) = result else {
+            self.health.succeeded(step, now_us);
+            return;
+        };
+        let (log, action) = self.health.failed(
+            step,
+            now_us,
+            self.ncp.host_ready(),
+            self.ncp.transfer_open(now_us),
+        );
+        if log {
+            log::error!("stack step failed: {:?}", error);
+        }
+        match action {
+            Some(Action::Warn(failing)) => self.ncp.note_stack_failing(failing),
+            Some(Action::Restart(failing)) => self.ncp.restart_failed_stack(failing, now_us),
+            None => {}
         }
     }
 
