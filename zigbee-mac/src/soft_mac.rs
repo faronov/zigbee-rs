@@ -1551,7 +1551,12 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
                         backoff_exponent =
                             core::cmp::min(backoff_exponent.saturating_add(1), self.pib.max_be());
                     }
-                    Err(error) => return Err(phy_error(error)),
+                    Err(error) => {
+                        if error == PhyError::ChannelBusy {
+                            self.phy.channel_access_failed();
+                        }
+                        return Err(phy_error(error));
+                    }
                 }
             }
         }
@@ -2116,6 +2121,7 @@ mod tests {
         hw_pending: heapless::Vec<(MacAddress, bool), 8>,
         hw_pending_cleared: bool,
         rx_on_when_idle: Option<bool>,
+        channel_access_failures: u8,
         /// Mock time that one `try_transmit` takes.
         tx_duration_us: u32,
         /// Frames heard outside `receive`, and those that arrive after the
@@ -2170,6 +2176,7 @@ mod tests {
                 hw_pending: heapless::Vec::new(),
                 hw_pending_cleared: false,
                 rx_on_when_idle: None,
+                channel_access_failures: 0,
                 tx_duration_us: 0,
                 rx_duration_us: 0,
                 held: heapless::Deque::new(),
@@ -2344,6 +2351,10 @@ mod tests {
 
         fn set_rx_on_when_idle(&mut self, enabled: bool) {
             self.rx_on_when_idle = Some(enabled);
+        }
+
+        fn channel_access_failed(&mut self) {
+            self.channel_access_failures += 1;
         }
     }
 
@@ -4159,6 +4170,51 @@ mod tests {
         assert!(core.phy().delayed_us >= UNIT_BACKOFF_PERIOD_US);
         assert_eq!(core.phy().rx_frames.len(), 1);
         assert!(core.phy().offload_calls.is_empty());
+    }
+
+    /// A radio with CCA on a channel that stays busy: the frame is given up
+    /// after macMaxCSMABackoffs, and never sent without a clear channel.
+    #[test]
+    fn a_busy_channel_ends_in_a_channel_access_failure() {
+        for acknowledged in [true, false] {
+            let mut core = core_of::<AckWaitTx, false>();
+            let limit = core.pib().max_csma_backoffs();
+            for _ in 0..=limit {
+                core.phy_mut()
+                    .tx_results
+                    .push_back(Err(PhyError::ChannelBusy))
+                    .unwrap();
+            }
+            let result = if acknowledged {
+                block_on(core.transmit_acknowledged(&[0x61, 0x88, 0x2A])).map(|_| ())
+            } else {
+                block_on(core.transmit_csma(&[0x41, 0x88, 0x2A]))
+            };
+            assert_eq!(result, Err(MacError::ChannelAccessFailure));
+            assert_eq!(core.phy().tx_attempts, limit + 1);
+            assert_eq!(core.phy().channel_access_failures, 1);
+        }
+    }
+
+    #[test]
+    fn a_channel_that_clears_before_the_limit_costs_only_backoffs() {
+        let mut core = core_of::<AckWaitTx, false>();
+        let limit = core.pib().max_csma_backoffs();
+        for _ in 0..limit {
+            core.phy_mut()
+                .tx_results
+                .push_back(Err(PhyError::ChannelBusy))
+                .unwrap();
+        }
+        core.phy_mut()
+            .offload_results
+            .push_back(Ok(Some(AckResult::default())))
+            .unwrap();
+
+        block_on(core.transmit_acknowledged(&[0x61, 0x88, 0x2A])).unwrap();
+
+        assert_eq!(core.phy().tx_attempts, limit + 1);
+        assert_eq!(core.phy().channel_access_failures, 0);
     }
 
     #[test]

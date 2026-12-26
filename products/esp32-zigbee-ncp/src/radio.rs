@@ -53,8 +53,10 @@ pub const fn lqi_to_dbm(lqi: u8) -> i8 {
 /// ACK request, of those without ACK, failed starts (radio busy or no
 /// TX-done; retried as a busy channel), deferred starts, child Data
 /// Requests ACKed by the radio, of those with Frame Pending, stalled
-/// automatic ACKs recovered, received frames a full receive queue dropped.
-pub type MacCounters = [u32; 9];
+/// automatic ACKs recovered, received frames a full receive queue dropped,
+/// starts the clear channel assessment refused (channel busy), those it could
+/// not measure for, frames given up because of these two.
+pub type MacCounters = [u32; 12];
 
 #[cfg(test)]
 mod tests {

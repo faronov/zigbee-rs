@@ -226,11 +226,19 @@ pub(crate) fn enable_rx_abort_events(events: u32) {
         });
 }
 
+/// Whether an ED scan or a clear channel assessment reports the highest or the
+/// average sample. This is bit 13 on every chip (ESP-IDF
+/// `ieee802154_struct.h`); the PAC's `ed_sample_mode` is bits 11 and 12, the
+/// sampling rate.
 #[inline(always)]
 pub(crate) fn set_ed_sample_mode(ed_sample_mode: EdSampleMode) {
-    IEEE802154::regs()
-        .ed_scan_cfg()
-        .modify(|_, w| unsafe { w.ed_sample_mode().bits(ed_sample_mode as u8) });
+    const AVERAGE: u32 = 1 << 13;
+    IEEE802154::regs().ed_scan_cfg().modify(|r, w| unsafe {
+        w.bits(match ed_sample_mode {
+            EdSampleMode::Max => r.bits() & !AVERAGE,
+            EdSampleMode::Avg => r.bits() | AVERAGE,
+        })
+    });
 }
 
 #[inline(always)]
@@ -417,6 +425,12 @@ pub(crate) fn set_rx_addr(addr: *mut u8) {
         .modify(|_, w| unsafe { w.rxdma_addr().bits(addr as u32) });
 }
 
+/// Reason of the last transmit abort, as a `TxAbortReason` discriminant.
+#[inline(always)]
+pub(crate) fn tx_abort_reason() -> u8 {
+    IEEE802154::regs().tx_status().read().tx_abort_status().bits()
+}
+
 #[inline(always)]
 pub(crate) fn abort_tx() {
     IEEE802154::regs()
@@ -437,8 +451,8 @@ pub(crate) fn abort_rx() {
         .modify(|_, w| unsafe { w.rx_abort_status().bits(0) });
 }
 
-/// ED scan length in symbols (16 µs); `ieee802154-energy-detect`.
-#[cfg(feature = "ieee802154-energy-detect")]
+/// Length in symbols (16 µs) of the next ED scan or clear channel
+/// assessment.
 #[inline(always)]
 pub(crate) fn set_ed_duration(duration_symbols: u32) {
     IEEE802154::regs()

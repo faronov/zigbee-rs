@@ -127,7 +127,7 @@ nRF52840). Слотом может быть `StaticCell` (ESP32) или лока
 | `type Tx =` | PHY реализует | ядро оставляет себе |
 |---|---|---|
 | `zigbee_mac::SoftwareTx` | `try_transmit` (один CCA + TX) и `send_ack` | CSMA-CA, ожидание ACK, повторы |
-| `zigbee_mac::AckWaitTx` | `try_transmit_acknowledged(frame)`: один CCA + TX + ожидание Imm-Ack в ISR или ядре радио. Возвращает `Ok(Some(ack))`, `Ok(None)`, если ACK не пришёл, или `ChannelBusy`. Используется EFR32, PHY62x2, CC2340 (PBE) и ESP32-C6/H2 (сырой TX плюс программное окно ACK: в esp-radio 0.17 нет пригодного CCA или механизма повторов). | отступы CSMA-CA, повторы |
+| `zigbee_mac::AckWaitTx` | `try_transmit_acknowledged(frame)`: один CCA + TX + ожидание Imm-Ack в ISR или ядре радио. Возвращает `Ok(Some(ack))`, `Ok(None)`, если ACK не пришёл, или `ChannelBusy`. Используется EFR32, PHY62x2, CC2340 (PBE) и ESP32-C6/H2 (CCA + TX силами радио плюс программное окно ACK: в esp-radio 0.17 нет механизма повторов). | отступы CSMA-CA, повторы |
 | `zigbee_mac::FullTx` | `transmit_offloaded(frame, ack_requested, TxParams)`: полная последовательность CSMA-CA, ожидания ACK и повторов. `TxParams` передаёт `macMaxCSMABackoffs`, `macMinBE`, `macMaxBE` и `macMaxFrameRetries`. Используется TLSR8258. | ничего |
 
 Неиспользуемые методы сохраняют реализацию по умолчанию `Unsupported`.

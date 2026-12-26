@@ -59,7 +59,7 @@ The local driver has none of these:
 | --- | --- | --- |
 | `mod.rs` | `vendor/esp-radio` | as the 0.18 copy: `PhyClockGuard`/`PhyInitGuard` and `enable_phy()` from `esp_phy`, `#![allow(missing_docs)]`. Plus `tx_power_table()` and `mod txpower` for the S31, appended at the end |
 | `raw.rs` | `vendor/esp-radio` | as the 0.18 copy: imports from `crate::radio_clocks` and `crate::sys`; `esp_phy` PHY enable; ZB_MAC bound by `IEEE802154::bind_mac_interrupt`. The C6 `coex_pti_tab_ptr` fix-up also runs on the C5 and **S31** (`cfg(any(esp32c6, esp32c5, esp32s31))`; upstream 1.0 does it for every chip with Wi-Fi) |
-| `hal.rs`, `frame.rs`, `fcf.rs`, `suspend.rs`, `rx_queue.rs`, `stall.rs` | `vendor/esp-radio` | none |
+| `hal.rs`, `frame.rs`, `fcf.rs`, `suspend.rs`, `rx_queue.rs`, `stall.rs`, `cca.rs` | `vendor/esp-radio` | none |
 | `pib.rs` | the C6/H2 driver's (upstream 0.17/0.18) | `cfg_select!` instead of `cfg_if!` (esp-radio 1.0 has no `cfg-if`), and the S31 TX power below |
 | `txpower.rs` | new | S31 TX power (below); host tests |
 

@@ -41,6 +41,7 @@ pub use self::raw::AckPendingFn;
 #[cfg(feature = "ieee802154-triggered-tx")]
 pub use self::raw::{TRIGGERED_LATE_US, TriggerFn, TriggeredOutcome};
 
+mod cca;
 mod fcf;
 mod frame;
 mod hal;
@@ -50,6 +51,7 @@ mod rx_queue;
 #[cfg(feature = "ieee802154-triggered-tx")]
 mod stall;
 mod suspend;
+pub use cca::CcaRefusal;
 pub use suspend::SuspendError;
 
 /// IEEE 802.15.4 errors
@@ -319,18 +321,21 @@ impl<'a> Ieee802154<'a> {
 
     /// Transmit a raw frame
     pub fn transmit_raw(&mut self, frame: &[u8]) -> Result<(), Error> {
-        self.transmit_raw_keeping(frame, usize::MAX, false)
+        self.transmit_raw_keeping(frame, false, usize::MAX, false)
     }
 
     /// [`Self::transmit_raw`] that first drops the received frames behind
     /// the first `keep_received` (local patch: a sleepy end device discards
     /// what it heard while it was not receiving). With `await_ack` the
     /// frame's Imm-Ack goes to [`Self::take_ack`], not into the receive
-    /// queue.
+    /// queue. With `cca` the radio first assesses the channel for 128 µs
+    /// (`Config::cca_mode`, `Config::cca_threshold`); when it does not send,
+    /// the TX-done callback runs and [`Self::take_cca_refusal`] tells why.
     #[inline(always)]
     pub fn transmit_raw_keeping(
         &mut self,
         frame: &[u8],
+        cca: bool,
         keep_received: usize,
         await_ack: bool,
     ) -> Result<(), Error> {
@@ -344,7 +349,7 @@ impl<'a> Ieee802154<'a> {
         let ack_sequence = if await_ack { frame.get(2).copied() } else { None };
         raw::transmit_keeping(
             self.transmit_buffer.as_ptr(),
-            false,
+            cca,
             keep_received,
             ack_sequence,
         )
@@ -358,6 +363,13 @@ impl<'a> Ieee802154<'a> {
     pub fn take_ack(&mut self) -> Option<bool> {
         raw::ensure_receive_enabled();
         raw::take_ack()
+    }
+
+    /// Why the clear channel assessment refused the last
+    /// [`Self::transmit_raw_keeping`], once (local patch); `None` when the
+    /// frame was sent.
+    pub fn take_cca_refusal(&mut self) -> Option<CcaRefusal> {
+        raw::take_cca_refusal()
     }
 
     /// Received frames waiting in the queue (local patch).
@@ -572,7 +584,7 @@ impl Ieee802154<'_> {
         raw::energy_detect::start(duration_symbols)
     }
 
-    /// The completed measurement (maximum/average RSS in dBm), once.
+    /// The completed measurement (the highest sample in dBm), once.
     pub fn take_energy_detect(&mut self) -> Option<i8> {
         raw::energy_detect::take()
     }

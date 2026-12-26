@@ -450,6 +450,10 @@ pub trait RadioPhy {
     /// receive inside [`Self::receive`] keep the no-op default.
     fn set_rx_on_when_idle(&mut self, _enabled: bool) {}
 
+    /// The software MAC gave a frame up: every CSMA-CA attempt it may make
+    /// ended in [`PhyError::ChannelBusy`]. For a backend's counters only.
+    fn channel_access_failed(&mut self) {}
+
     /// Put the transceiver into its lowest-power idle state between
     /// sleepy-device poll windows. The next PHY operation, or
     /// [`Self::wake`], must make it usable again.
