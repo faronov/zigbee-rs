@@ -42,6 +42,8 @@ mod hal;
 mod pib;
 mod raw;
 mod rx_queue;
+#[cfg(feature = "ieee802154-triggered-tx")]
+mod stall;
 mod suspend;
 pub use suspend::SuspendError;
 
@@ -403,6 +405,15 @@ impl<'a> Ieee802154<'a> {
         raw::disarm_triggered();
     }
 
+    /// Whether a triggered transmission is counting down or on air. It is
+    /// sent on the channel tuned at its instant: do not change it meanwhile.
+    /// Never `true` for longer than its delay and 20 ms (local patch
+    /// `ieee802154-triggered-watchdog`).
+    #[cfg(feature = "ieee802154-triggered-tx")]
+    pub fn triggered_tx_active(&self) -> bool {
+        raw::triggered_active()
+    }
+
     /// Outcome of the last triggered transmission, once.
     #[cfg(feature = "ieee802154-triggered-tx")]
     pub fn take_triggered_tx_outcome(&mut self) -> Option<raw::TriggeredOutcome> {
@@ -586,7 +597,7 @@ pub fn rx_dropped() -> u32 {
     raw::rx_dropped()
 }
 
-/// `TxAck` stalls left by the watchdog since boot (local patch
+/// Stalls of an automatic ACK or a triggered transmission left since boot (local patch
 /// `ieee802154-tx-ack-watchdog`, declared last).
 #[cfg(feature = "ieee802154-tx-ack-watchdog")]
 pub fn tx_ack_recoveries() -> u32 {

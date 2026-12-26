@@ -734,7 +734,7 @@ fn radio_watch(now_us: u64) {
     let recoveries = esp_radio::ieee802154::tx_ack_recoveries();
     if recoveries != RECOVERIES.swap(recoveries, Relaxed) {
         log::warn!(
-            "[RADIO] stalled automatic ACK left ({} since boot)",
+            "[RADIO] the driver left a stall ({} since boot)",
             recoveries
         );
     }

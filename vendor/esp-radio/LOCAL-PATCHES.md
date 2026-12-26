@@ -461,3 +461,36 @@ and `Ieee802154::take_ack()`.
   again.
 - **Limit:** a bit written during the ACK's preamble (160 us) is not detected.
   When exactly the hardware takes the bit is not documented.
+
+## Give up a stalled triggered transmission (`ieee802154-triggered-watchdog`)
+
+Part of `ieee802154-triggered-tx`, no feature of its own. The decision is in
+`src/ieee802154/stall.rs`, host-tested through `products/esp32-zigbee-devkit`.
+
+- **Cause:** only TIMER0_OVERFLOW leaves the countdown and only TX_DONE ends
+  the triggered frame. If one of them does not come, every transmission is
+  refused as busy for ever and, with the state left in `Transmit`, the receiver
+  is not restarted. The `TxAck` watchdog does not see it. Read in the code, not
+  observed.
+- **Patch:** `can_transmit`, `transmit_*` and `ensure_receive_enabled` (every
+  receive poll) give up a countdown 10 ms after its end and a frame 10 ms after
+  its start, when no event is pending. The outcome is `Busy`; the receiver is
+  restarted. Counted in `tx_ack_recoveries()`.
+
+## A scan waits for the triggered transmission
+
+- **Cause:** a channel change or an energy detection during the countdown (20
+  ms for Green Power) did not touch the timer: the reply went out on the scanned
+  channel, or ended the measurement.
+- **Patch:** `apply_config` and `start_energy_detect` refuse with `Busy` during
+  the countdown. `triggered_tx_active()` lets the caller wait for its end;
+  `zigbee-mac` does so before it changes the configuration or measures.
+
+## The abort of an automatic ACK after its RX_DONE (`ieee802154-tx-ack-abort`)
+
+- **Cause:** when RX_DONE and the RX_ABORT of the same frame's automatic ACK
+  were handled in one interrupt (held back by a flash erase), the abort was
+  looked at first, in `Receive`, and ignored. RX_DONE then entered `TxAck`,
+  which only the watchdog left, 2 ms later at the next poll.
+- **Patch:** the order of ESP-IDF v5.5.1: TX_ACK-phase aborts after RX_DONE.
+  The receiver is off after such an abort, so no later frame can be meant.
