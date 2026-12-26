@@ -148,6 +148,9 @@ pub mod capacity {
     /// `install_key_table`: `SEC_SET_INSTALL_KEY` entries held at once
     /// (only with capability [`super::caps::INSTALL_KEYS`]).
     pub const INSTALL_KEY_TABLE: u8 = 22;
+    /// `max_restore_link_keys`: devices with a link key a restore takes. An
+    /// NCP that does not say takes 64.
+    pub const MAX_RESTORE_LINK_KEYS: u8 = 23;
 }
 
 /// Config IDs for `SYS_SET_CONFIG` / `SYS_GET_CONFIG` (7.1).

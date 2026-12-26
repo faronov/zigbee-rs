@@ -335,9 +335,9 @@ drop-counting stores (no leak, no double drop).
   another parent); bit0 or bit1: `INVALID_PARAMETER`.
 * BACKUP: export (`NODE`, `NETWORK`, keys, `DEVICE` records, `APS_GROUP`
   records with flags bit3, `RS_PARAMS`, `END` with CRC-32C, generated per
-  read) and restore (records validated per 9.4 rule 2, staged in RAM with up
-  to 64 link keys (the host pushes further ones after the commit), 64
-  children and 16 APS groups, `END` checked at commit,
+  read) and restore (records validated per 9.4 rule 2, staged in RAM with the
+  link keys of the whole table (256 devices, 128 with `compact`;
+  `max_restore_link_keys`), 64 children and 16 APS groups, `END` checked at commit,
   counter rules 4/6 including the 2²⁰ unknown-TCLK margin, IEEE override
   with flags bit0; children are written to the durable child table before
   the resume and keep their parent and short address; groups beyond the

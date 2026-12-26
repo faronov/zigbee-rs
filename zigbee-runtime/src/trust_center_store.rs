@@ -964,6 +964,31 @@ pub trait TrustCenterDeviceStore {
     fn store(&mut self, state: &PersistentTrustCenterState) -> Result<(), TrustCenterStoreError>;
     fn clear(&mut self) -> Result<(), TrustCenterStoreError>;
 
+    /// Store the database of a network that is not in NV yet. The one of the
+    /// last network that ran stays available to [`Self::load_last_run_into`]
+    /// until the next [`Self::store`], which a network makes when it starts.
+    /// A store that cannot hold both loses the older one.
+    fn store_replacement(
+        &mut self,
+        state: &PersistentTrustCenterState,
+    ) -> Result<(), TrustCenterStoreError> {
+        self.store(state)
+    }
+
+    /// [`Self::load_into`], but past a replacement
+    /// ([`Self::store_replacement`]) whose network did not start.
+    fn load_last_run_into(
+        &mut self,
+        state: &mut PersistentTrustCenterState,
+    ) -> Result<bool, TrustCenterStoreError> {
+        self.load_into(state)
+    }
+
+    /// Whether the newest database is such a replacement.
+    fn holds_replacement(&mut self) -> Result<bool, TrustCenterStoreError> {
+        Ok(false)
+    }
+
     /// Erase one more unit of the sector the next rollover will need, ahead
     /// of time (`journal-pre-erase`; see `TrustCenterStreamJournal`). Call it
     /// only when an erase may stall the caller. Returns whether it erased

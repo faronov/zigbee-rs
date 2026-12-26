@@ -132,6 +132,18 @@ pub trait TcApp {
         key: &dyn Fn(usize) -> Option<LinkKeyRestore>,
         taken: &mut dyn FnMut(usize, Result<(), OpError>),
     ) -> Result<(), OpError>;
+    /// Take the newest incoming counters into the Trust Center's durable
+    /// table, before its network ends.
+    fn keep_incoming_floors(&mut self) -> Result<(), OpError>;
+    /// While no network is in NV: put the Trust Center's table out of the way
+    /// ([`TrustCenterCoordinatorApp::retire_trust_center`]).
+    fn retire_trust_center(&mut self, aps_limit: u32) -> Result<(), OpError>;
+    /// See [`CoordinatorPort::raise_incoming_floors`].
+    fn raise_incoming_floors(
+        &mut self,
+        keys: &mut [RestoredKey],
+        hashed_root: Option<[u8; 16]>,
+    ) -> Result<(), OpError>;
     /// The EmberZNet hashed-TCLK root of a restored network.
     fn ezsp_hashed_root(&self) -> Option<[u8; 16]>;
     /// Write the Trust Center database of a network that is about to be
@@ -418,6 +430,29 @@ where
             .map_err(link_key_error)
     }
 
+    fn keep_incoming_floors(&mut self) -> Result<(), OpError> {
+        TrustCenterCoordinatorApp::keep_incoming_floors(self).map_err(|_| OpError::Storage)
+    }
+
+    fn retire_trust_center(&mut self, aps_limit: u32) -> Result<(), OpError> {
+        TrustCenterCoordinatorApp::retire_trust_center(self, aps_limit)
+            .map_err(|_| OpError::Storage)
+    }
+
+    fn raise_incoming_floors(
+        &mut self,
+        keys: &mut [RestoredKey],
+        hashed_root: Option<[u8; 16]>,
+    ) -> Result<(), OpError> {
+        let (trust_center, device) = self.trust_center_and_device_mut();
+        let keys = keys
+            .iter_mut()
+            .map(|key| (key.ieee, key.key, &mut key.rx_floor));
+        trust_center
+            .raise_incoming_floors(device, hashed_root, keys)
+            .map_err(link_key_error)
+    }
+
     fn ezsp_hashed_root(&self) -> Option<[u8; 16]> {
         self.trust_center().ezsp_hashed_link_key_root()
     }
@@ -487,10 +522,7 @@ fn link_key_restore(key: &RestoredKey, global: &[u8; 16], own: [u8; 8]) -> Optio
         attributes,
         // The parent of a non-child is not in the backup: its location
         // stays unknown until it is heard (its next Update-Device).
-        location: key
-            .nwk
-            .filter(|_| key.child)
-            .map(|nwk| (own, ShortAddress(nwk))),
+        location: key.child_nwk.map(|nwk| (own, ShortAddress(nwk))),
         incoming_floor: key.rx_floor,
         is_router: None,
     })
@@ -637,6 +669,10 @@ impl<A: TcApp> TcPort<A> {
         // Probed after construction so that the port is built in place in
         // the caller's frame (the boot chain).
         port.stored = stored_network(&mut port.app);
+        // A power cut can have left the table of a network that ended.
+        if port.stored.is_none() {
+            retire_table(&mut port.app, 0);
+        }
         port
     }
 
@@ -1046,6 +1082,34 @@ fn stored_network<A: TcApp>(app: &mut A) -> Option<StoredNetwork> {
     })
 }
 
+/// The outgoing counter bounds in NV: the durable NWK reservation (kept by a
+/// wipe as a factory-new tombstone) and the global APS counter. Its own frame:
+/// the security record stays out of the async callers' poll frames.
+#[inline(never)]
+fn counter_bounds<A: TcApp>(app: &mut A) -> Result<(u32, u32), OpError> {
+    let (nwk, ended) = {
+        let (_, store) = app.device_and_store_mut();
+        store
+            .load()
+            .map_err(|_| OpError::Storage)?
+            .map_or((0, 0), |state| {
+                (state.global_counter_limit, state.ended_networks_aps_limit())
+            })
+    };
+    Ok((nwk, app.aps_counter_bound()?.max(ended)))
+}
+
+/// [`TcPort::retire_trust_center`]. It takes the app alone, so that
+/// [`TcPort::new`] still builds the port in place.
+#[inline(never)]
+fn retire_table<A: TcApp>(app: &mut A, aps_bound: u32) {
+    let retired =
+        counter_bounds(app).and_then(|(_, aps)| app.retire_trust_center(aps.max(aps_bound)));
+    if let Err(error) = retired {
+        log::warn!("the ended network's Trust Center table stays: {error:?}");
+    }
+}
+
 impl<A: TcApp> CoordinatorPort for TcPort<A> {
     fn ieee(&self) -> [u8; 8] {
         self.ieee
@@ -1443,10 +1507,13 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         if !params.ncp_chosen_identity() {
             return self.form_with_identity(&params).await;
         }
+        self.retain_counter_bounds()?;
+        self.check_counters(0, 0)?;
         // A wipe in this session (`NWK_LEAVE_RESET`) consumed the one
-        // initialization. One that failed is finished first.
+        // initialization. One that failed is finished first; the Trust
+        // Center's table stays, as after a failed restore.
         if !self.app.rearm_initialize() {
-            self.end_network(false, false).await?;
+            self.end_network(false, true).await?;
             self.app.rearm_initialize();
         }
         // After that wipe, which resets the channels too.
@@ -1593,7 +1660,10 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
 
     async fn leave_reset(&mut self, announce_leave: bool) -> Result<(), OpError> {
         self.retain_counter_bounds()?;
-        self.end_network(announce_leave, false).await
+        self.store_aps_bound()?;
+        let ended = self.end_network(announce_leave, false).await;
+        self.retire_trust_center();
+        ended
     }
 
     fn ack_slots_available(&self) -> Option<usize> {
@@ -1938,22 +2008,28 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         // next may reuse the same keys (a restore of its own backup), so it
         // starts above them whatever the image says.
         self.retain_counter_bounds()?;
-        let nwk = image.nwk_fc_start.max(self.retained_nwk_bound);
-        let aps = image.aps_fc_start.max(self.retained_aps_bound);
-        // The APS counter starts above the first NWK reservation.
-        if nwk.max(aps) > u32::MAX - MIN_COUNTERS_LEFT {
-            log::warn!("no frame counters left for this network");
-            return Err(OpError::InvalidParameter);
+        self.check_counters(image.nwk_fc_start, image.aps_fc_start)?;
+        // With a failure up to here the network runs on.
+        self.app.keep_incoming_floors()?;
+        self.store_aps_bound()?;
+        let ended = self.end_network(false, true).await;
+        if ended.is_err() {
+            self.retire_trust_center();
         }
-        self.end_network(false, true).await
+        ended
     }
 
     /// The last three steps of the order a network is replaced in:
     ///
-    /// 1. the security record ends the old network and keeps its counter
+    /// 0. the Trust Center's database takes the newest incoming counters,
+    ///    and the security record the limit of the outgoing APS counter;
+    /// 1. the security record ends the old network and keeps both counter
     ///    limits;
     /// 2. the child, APS and Green Power tables are cleared;
-    /// 3. the Trust Center's database replaces the old one, in one store;
+    /// 3. the Trust Center's database replaces the old one, in one store. The
+    ///    one of the last network that ran stays beside it until a network
+    ///    starts: its incoming counters are needed when this one never comes
+    ///    to be;
     /// 4. the child table, also an empty one;
     /// 5. the security record of the new network.
     ///
@@ -1961,7 +2037,8 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
     /// every new network, whatever NV seems to hold: a power cut or a failed
     /// store can have left a part of another one. A network exists with the
     /// last write only, and it is complete then. A Trust Center database
-    /// found without a network is only ever replaced or erased.
+    /// found without a network is never taken over: an empty one is put over
+    /// it as soon as that is seen ([`TcApp::retire_trust_center`]).
     async fn install_network(
         &mut self,
         image: &NetworkImage,
@@ -1971,32 +2048,13 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         if self.running || stored_network(&mut self.app).is_some() {
             return Err(OpError::InvalidState);
         }
-        let mut state = PersistentSecurityState::empty();
-        state.commissioned = true;
-        state.extended_pan_id = image.ext_pan_id;
-        state.pan_id = image.pan_id;
-        state.short_address = 0x0000;
-        state.ieee_address = self.ieee;
-        state.channel = image.channel;
-        state.depth = 0;
-        state.parent_address = 0xFFFF;
-        state.update_id = image.nwk_update_id;
-        state.update_id_valid = true;
-        state.network_key = image.network_key;
-        state.key_sequence = image.key_seq;
-        // The resume reserves `[limit, limit + stride)` from here (a
-        // commissioned record never holds 0).
-        state.global_counter_limit = image.nwk_fc_start.max(self.retained_nwk_bound).max(1);
-        state.validate().map_err(|_| OpError::InvalidParameter)?;
-        let keys = self.store_trust_center(image, children, trust_center)?;
-        store_child_table(&mut self.app, image.ext_pan_id, children)?;
-        let stored = {
-            let (_, store) = self.app.device_and_store_mut();
-            store.store(&state)
+        let keys = match self.store_network(image, children, trust_center) {
+            Ok(keys) => keys,
+            Err(error) => {
+                self.retire_trust_center();
+                return Err(error);
+            }
         };
-        // Also after an error: the record can be there all the same.
-        self.stored = stored_network(&mut self.app);
-        stored.map_err(|_| OpError::Storage)?;
         // The start takes the network over as after a reboot.
         let attributes = self.app.device_mut().bdb_mut().attributes_mut();
         if image.channel_mask != 0 {
@@ -2202,6 +2260,14 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
 
     fn ezsp_hashed_supported(&self) -> bool {
         true
+    }
+
+    fn raise_incoming_floors(
+        &mut self,
+        keys: &mut [RestoredKey],
+        hashed_root: Option<[u8; 16]>,
+    ) -> Result<(), OpError> {
+        self.app.raise_incoming_floors(keys, hashed_root)
     }
 
     fn ezsp_hashed_root(&self) -> Option<[u8; 16]> {
@@ -2480,6 +2546,22 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
         (**self).restore_link_keys(count, key, taken)
     }
 
+    fn keep_incoming_floors(&mut self) -> Result<(), OpError> {
+        (**self).keep_incoming_floors()
+    }
+
+    fn retire_trust_center(&mut self, aps_limit: u32) -> Result<(), OpError> {
+        (**self).retire_trust_center(aps_limit)
+    }
+
+    fn raise_incoming_floors(
+        &mut self,
+        keys: &mut [RestoredKey],
+        hashed_root: Option<[u8; 16]>,
+    ) -> Result<(), OpError> {
+        (**self).raise_incoming_floors(keys, hashed_root)
+    }
+
     fn ezsp_hashed_root(&self) -> Option<[u8; 16]> {
         (**self).ezsp_hashed_root()
     }
@@ -2536,6 +2618,67 @@ impl<A: TcApp> TcPort<A> {
         ended.map_err(|_| OpError::Storage)
     }
 
+    /// Steps 3 to 5 of [`CoordinatorPort::install_network`]. Its own frame:
+    /// the security record stays out of the async callers' poll frames.
+    #[inline(never)]
+    fn store_network(
+        &mut self,
+        image: &NetworkImage,
+        children: &[RestoredChild],
+        trust_center: &TrustCenterImage<'_>,
+    ) -> Result<InstalledKeys, OpError> {
+        let mut state = PersistentSecurityState::empty();
+        state.commissioned = true;
+        state.extended_pan_id = image.ext_pan_id;
+        state.pan_id = image.pan_id;
+        state.short_address = 0x0000;
+        state.ieee_address = self.ieee;
+        state.channel = image.channel;
+        state.depth = 0;
+        state.parent_address = 0xFFFF;
+        state.update_id = image.nwk_update_id;
+        state.update_id_valid = true;
+        state.network_key = image.network_key;
+        state.key_sequence = image.key_seq;
+        // The resume reserves `[limit, limit + stride)` from here (a
+        // commissioned record never holds 0).
+        state.global_counter_limit = image.nwk_fc_start.max(self.retained_nwk_bound).max(1);
+        state.raise_ended_networks_aps_limit(self.retained_aps_bound);
+        state.validate().map_err(|_| OpError::InvalidParameter)?;
+        let keys = self.store_trust_center(image, children, trust_center)?;
+        store_child_table(&mut self.app, image.ext_pan_id, children)?;
+        let stored = {
+            let (_, store) = self.app.device_and_store_mut();
+            store.store(&state)
+        };
+        // Also after an error: the record can be there all the same.
+        self.stored = stored_network(&mut self.app);
+        stored.map_err(|_| OpError::Storage)?;
+        Ok(keys)
+    }
+
+    /// Without a network in NV: the table of the one that ended, or of one
+    /// that never came to be, is put out of the way. Best effort: this
+    /// firmware does not take it over in any case.
+    fn retire_trust_center(&mut self) {
+        if self.stored.is_none() {
+            retire_table(&mut self.app, self.retained_aps_bound);
+        }
+    }
+
+    /// Whether a network can start, and start again, with these counters and
+    /// those this NCP has used before.
+    fn check_counters(&self, nwk_start: u32, aps_start: u32) -> Result<(), OpError> {
+        let nwk = nwk_start.max(self.retained_nwk_bound);
+        let aps = aps_start.max(self.retained_aps_bound);
+        // The APS counter starts above the first NWK reservation.
+        if nwk.max(aps) > u32::MAX - MIN_COUNTERS_LEFT {
+            log::warn!("no frame counters left for this network");
+            return Err(OpError::InvalidParameter);
+        }
+        Ok(())
+    }
+
     /// The start is complete: the stack is on the network and the Trust
     /// Center serves it. Only then the port runs.
     fn check_started(&self) -> Result<(), OpError> {
@@ -2554,22 +2697,27 @@ impl<A: TcApp> TcPort<A> {
         self.stored = stored_network(&mut self.app);
     }
 
-    /// Folds the outgoing counter bounds of the network in NV into the
-    /// session bounds: the durable NWK reservation (kept by a wipe as a
-    /// factory-new tombstone) and the global APS counter. Its own frame: the
-    /// security record stays out of the async callers' poll frames.
-    #[inline(never)]
+    /// Folds the outgoing counter bounds in NV into the session bounds.
     fn retain_counter_bounds(&mut self) -> Result<(), OpError> {
-        let nwk = {
-            let (_, store) = self.app.device_and_store_mut();
-            store
-                .load()
-                .map_err(|_| OpError::Storage)?
-                .map_or(0, |state| state.global_counter_limit)
-        };
-        let aps = self.app.aps_counter_bound()?;
+        let (nwk, aps) = counter_bounds(&mut self.app)?;
         self.retained_nwk_bound = self.retained_nwk_bound.max(nwk);
         self.retained_aps_bound = self.retained_aps_bound.max(aps);
+        Ok(())
+    }
+
+    /// Keeps the APS bound in the security record, before the Trust Center's
+    /// journal that has it is replaced or erased. The end of the network
+    /// leaves it there. Its own frame, as above.
+    #[inline(never)]
+    fn store_aps_bound(&mut self) -> Result<(), OpError> {
+        let (_, store) = self.app.device_and_store_mut();
+        let mut state = store
+            .load()
+            .map_err(|_| OpError::Storage)?
+            .unwrap_or_else(PersistentSecurityState::empty);
+        if state.raise_ended_networks_aps_limit(self.retained_aps_bound) {
+            store.store(&state).map_err(|_| OpError::Storage)?;
+        }
         Ok(())
     }
 

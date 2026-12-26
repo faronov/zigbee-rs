@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// The extended PAN ID of a database without a network
+/// ([`TrustCenterRuntime::retire_database`]).
+#[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
+const NO_NETWORK: IeeeAddress = *b"no-netwk";
+
 impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
     /// Provision and durably install an install-code-derived key before join.
     pub fn provision_install_code<M: MacDriver>(
@@ -142,7 +147,15 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         let mut unstored = 0u64;
         for index in 0..count {
             let Some(new) = key(index) else { continue };
-            match self.fill_in_once(device, &key, index, &new) {
+            let twice = (0..index)
+                .filter_map(&key)
+                .any(|earlier| earlier.address == new.address);
+            let filled = if twice {
+                Err(TrustCenterError::DuplicateDevice.into())
+            } else {
+                self.fill_in_unstored(device, &new)
+            };
+            match filled {
                 Ok(true) => unstored |= 1 << index,
                 Ok(false) => taken(index, Ok(())),
                 Err(error) => taken(index, Err(error)),
@@ -172,9 +185,159 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         Ok(())
     }
 
+    /// Take the newest incoming counters into the durable database, before
+    /// its network ends: those of the live keys, or without them those of
+    /// the replay journal, which the end of the network clears.
+    /// [`Self::raise_incoming_floors`] reads them for the next network.
+    ///
+    /// Only for a network that is in NV. When it did not start yet, its
+    /// database is still a replacement: it takes the place of the one before.
+    #[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
+    pub fn keep_incoming_floors<M: MacDriver, R: SecurityStateStore>(
+        &mut self,
+        device: &ZigbeeDevice<M>,
+        replay_store: &mut R,
+    ) -> Result<(), TrustCenterRuntimeError> {
+        use crate::security_store::PersistentReplayCounter;
+        use zigbee_aps::security::{ApsKeyOrigin, ApsReplayCounter, ApsReplayOrigin};
+        if self.live {
+            return self.checkpoint_live_counters(device);
+        }
+        let mut raised = false;
+        if self.store.load_into(&mut self.state)? {
+            let state = &mut self.state;
+            replay_store.visit_replay_counters(&mut |replay| {
+                if let PersistentReplayCounter::Aps(replay) = replay
+                    && let ApsReplayOrigin::KeyPair {
+                        partner,
+                        key_type: ApsKeyType::TrustCenterLinkKey,
+                    } = replay.origin
+                    && let Some(stored) = state.device_mut(&partner)
+                    // Received under this very key.
+                    && replay
+                        == ApsReplayCounter::from_verified(
+                            ApsKeyOrigin::KeyPair {
+                                partner,
+                                key_type: ApsKeyType::TrustCenterLinkKey,
+                            },
+                            partner,
+                            &stored.device.link_key,
+                            replay.counter,
+                        )
+                    && (!stored.incoming_frame_counter_valid
+                        || stored.incoming_frame_counter < replay.counter)
+                {
+                    stored.incoming_frame_counter = replay.counter;
+                    stored.incoming_frame_counter_valid = true;
+                    raised = true;
+                }
+            })?;
+            raised |= self.store.holds_replacement()?;
+        }
+        let stored = if raised {
+            self.store.store(&self.state)
+        } else {
+            Ok(())
+        };
+        self.state.reset([0; 8]);
+        stored.map_err(Into::into)
+    }
+
+    /// Raise the incoming floors of `keys` (device, key, floor) to those the
+    /// last network that ran had for the same device with the same key, also
+    /// after a replacement that never became one. A device without a key gets
+    /// the one derived from `hashed_root`, and is compared by that. The
+    /// runtime is closed.
+    #[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
+    pub fn raise_incoming_floors<'k, M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        hashed_root: Option<zigbee_aps::security::AesKey>,
+        keys: impl Iterator<
+            Item = (
+                IeeeAddress,
+                Option<zigbee_aps::security::AesKey>,
+                &'k mut Option<u32>,
+            ),
+        >,
+    ) -> Result<(), TrustCenterRuntimeError> {
+        if self.live {
+            return Err(TrustCenterError::RequestNotPermitted.into());
+        }
+        let mut raised = Ok(());
+        if self.store.load_last_run_into(&mut self.state)? {
+            for (address, key, floor) in keys {
+                let Some(stored) = self.state.device(&address) else {
+                    continue;
+                };
+                if !stored.incoming_frame_counter_valid || !stored.device.link_key_known() {
+                    continue;
+                }
+                let key = match (key, hashed_root) {
+                    (Some(key), _) => key,
+                    (None, Some(root)) => {
+                        let Some(key) = zigbee_aps::security::derive_ezsp_hashed_link_key_with(
+                            device.mac_mut(),
+                            &root,
+                            &address,
+                        ) else {
+                            raised = Err(TrustCenterRuntimeError::KeyDerivationFailed);
+                            break;
+                        };
+                        key
+                    }
+                    (None, None) => continue,
+                };
+                if stored.device.link_key == key {
+                    *floor = (*floor).max(Some(stored.incoming_frame_counter));
+                }
+            }
+        }
+        self.state.reset([0; 8]);
+        raised
+    }
+
+    /// While no network is in NV: puts an empty database that names no
+    /// network over the one found there, with the limit of the outgoing APS
+    /// counter. That one belongs to a network that ended or never came to be.
+    /// It stays readable for [`Self::raise_incoming_floors`].
+    ///
+    /// This firmware never takes such a database over. Firmware up to NCP
+    /// 0.1.13 can, for a new network with the same extended PAN ID, and it
+    /// reads the limit nowhere else.
+    #[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
+    pub fn retire_database<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        aps_limit: u32,
+    ) -> Result<(), TrustCenterRuntimeError> {
+        self.close(device);
+        let found = self.store.load_into(&mut self.state)?;
+        let known = if found {
+            self.state.global_aps_limit()
+        } else {
+            0
+        };
+        let limit = aps_limit.max(known);
+        let retired = if found {
+            self.state.matches_network(&NO_NETWORK) && known == limit
+        } else {
+            limit == 0
+        };
+        let stored = if retired {
+            Ok(())
+        } else {
+            self.state.reset(NO_NETWORK);
+            self.state.set_global_aps_limit(limit);
+            self.store.store_replacement(&self.state)
+        };
+        self.state.reset([0; 8]);
+        stored.map_err(Into::into)
+    }
+
     /// Write the database of a network that is about to be installed (an NCP
-    /// restore), with one store: what `network` says and `count` devices (at
-    /// most [`MAX_RESTORED_TOGETHER`]). The runtime is closed, before and after:
+    /// restore), with one store: what `network` says and `count` devices, as
+    /// many as the table holds. The runtime is closed, before and after:
     /// it takes the database over when it is initialized on that network,
     /// as after a restart. The caller stores the network's own record last.
     ///
@@ -204,7 +367,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         // else uses the state before it is closed again.
         self.live = true;
         let mut derived_all = true;
-        for index in 0..count.min(MAX_RESTORED_TOGETHER) {
+        for index in 0..count {
             let Some(mut new) = key(index) else { continue };
             if new.origin == TrustCenterKeyOrigin::Unknown && network.hashed_root.is_some() {
                 let Some(derived) = self.derive_ezsp_link_key(device, &new.address) else {
@@ -215,14 +378,21 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                 new.origin = TrustCenterKeyOrigin::EzspHashed;
                 new.attributes = TrustCenterKeyAttributes::Verified;
             }
-            let filled = self.fill_in_once(device, &key, index, &new);
+            // The table was empty: a device it has was given before.
+            let filled = if self.table.device(&new.address).is_some() {
+                Err(TrustCenterError::DuplicateDevice.into())
+            } else {
+                self.fill_in_unstored(device, &new)
+            };
             taken(
                 index,
                 filled.map(|_| new.origin != TrustCenterKeyOrigin::Unknown),
             );
         }
         let stored = if derived_all {
-            self.store.store(&self.state).map_err(Into::into)
+            self.store
+                .store_replacement(&self.state)
+                .map_err(Into::into)
         } else {
             Err(TrustCenterRuntimeError::KeyDerivationFailed)
         };
@@ -230,23 +400,6 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         self.state.reset([0; 8]);
         self.table.clear();
         stored
-    }
-
-    /// [`Self::fill_in_unstored`] of the key at `index`, once per device.
-    fn fill_in_once<M: MacDriver>(
-        &mut self,
-        device: &mut ZigbeeDevice<M>,
-        key: &impl Fn(usize) -> Option<LinkKeyRestore>,
-        index: usize,
-        new: &LinkKeyRestore,
-    ) -> Result<bool, TrustCenterRuntimeError> {
-        if (0..index)
-            .filter_map(key)
-            .any(|earlier| earlier.address == new.address)
-        {
-            return Err(TrustCenterError::DuplicateDevice.into());
-        }
-        self.fill_in_unstored(device, new)
     }
 
     /// One key of [`Self::restore_link_keys`] in the table and the live
@@ -299,8 +452,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         if let Some(stored) = live_mut(&mut self.state, self.live)?.device_mut(address)
             && !unknown
         {
-            stored.incoming_frame_counter = key.incoming_floor;
-            stored.incoming_frame_counter_valid = key.incoming_floor != 0;
+            stored.incoming_frame_counter = key.incoming_floor.unwrap_or(0);
+            stored.incoming_frame_counter_valid = key.incoming_floor.is_some();
         }
         Ok(true)
     }

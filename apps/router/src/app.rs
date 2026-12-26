@@ -3339,8 +3339,13 @@ where
             // The factory-new security record is the cross-journal reset
             // tombstone. Clear a possibly stale same-EPID Trust Center table
             // before formation can make it look current again.
+            #[cfg(not(feature = "ncp-capacity"))]
             self.trust_center
                 .clear(self.coordinator.node_mut().device_mut())?;
+            // A host can still restore the network before this one, should the
+            // formation fail.
+            #[cfg(feature = "ncp-capacity")]
+            self.retire_trust_center(0)?;
         }
         self.coordinator.initialize().await?;
         self.ensure_trust_center_initialized().await?;
@@ -4400,6 +4405,41 @@ where
         )
     }
 
+    /// Take the newest incoming counters into the Trust Center's durable
+    /// table ([`TrustCenterRuntime::keep_incoming_floors`]).
+    #[cfg(feature = "ncp-capacity")]
+    pub fn keep_incoming_floors(&mut self) -> Result<(), RouterAppError> {
+        let node = self.coordinator.node_mut();
+        if !node
+            .load_security_state()?
+            .is_some_and(|state| state.commissioned)
+        {
+            // Nothing was received since they were kept.
+            return Ok(());
+        }
+        let (device, store) = node.device_and_security_store_mut();
+        self.trust_center.keep_incoming_floors(device, store)?;
+        Ok(())
+    }
+
+    /// While no network is in NV: put the Trust Center's table out of the way
+    /// ([`TrustCenterRuntime::retire_database`]). NV is asked here: a caller
+    /// can take a failed read for no network.
+    #[cfg(feature = "ncp-capacity")]
+    pub fn retire_trust_center(&mut self, aps_limit: u32) -> Result<(), RouterAppError> {
+        if self
+            .coordinator
+            .node_mut()
+            .load_security_state()?
+            .is_some_and(|state| state.commissioned)
+        {
+            return Ok(());
+        }
+        self.trust_center
+            .retire_database(self.coordinator.node_mut().device_mut(), aps_limit)?;
+        Ok(())
+    }
+
     /// End the network and stay without one: the next one is formed or
     /// installed by a host ([`Self::rearm_initialize`]), never by a step,
     /// also after a failure. `announce_leave`: transmit a NWK Leave first.
@@ -4407,7 +4447,8 @@ where
     /// The security record ends the network first, then the child, APS and
     /// Green Power tables are cleared. The Trust Center's durable table is
     /// erased last; with `keep_trust_center` it stays, for the caller to
-    /// replace it with that of the next network.
+    /// replace it with that of the next network
+    /// ([`Self::keep_incoming_floors`] first).
     pub async fn end_network(
         &mut self,
         announce_leave: bool,

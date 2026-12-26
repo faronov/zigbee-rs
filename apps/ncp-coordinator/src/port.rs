@@ -507,6 +507,19 @@ pub trait CoordinatorPort {
         Err(OpError::Unsupported)
     }
 
+    /// Raise [`RestoredKey::rx_floor`] of `keys` to the incoming counters
+    /// the network that ended had for the same device with the same key, so
+    /// that an older backup does not make old frames valid again. Between
+    /// [`Self::clear_for_network`] and [`Self::install_network`].
+    fn raise_incoming_floors(
+        &mut self,
+        keys: &mut [RestoredKey],
+        hashed_root: Option<[u8; 16]>,
+    ) -> Result<(), OpError> {
+        let _ = (keys, hashed_root);
+        Ok(())
+    }
+
     /// Write `image` (and the NCP's `children`) to NV and start it (host
     /// formation parameters, `BKP_RESTORE_COMMIT`), after
     /// [`Self::clear_for_network`]. An error before the network is in NV
@@ -758,13 +771,13 @@ pub struct RestoredKey {
     pub origin: u8,
     /// `LinkBlock::attrs`: 0 provisional, 1 unverified, 2 verified.
     pub attrs: u8,
-    /// Short address, when the backup knows it.
-    pub nwk: Option<u16>,
-    /// A child of the NCP (its parent is the NCP).
-    pub child: bool,
+    /// Short address of a child of the NCP (its parent is the NCP), when the
+    /// backup knows it.
+    pub child_nwk: Option<u16>,
     /// `LinkBlock::rx_floor`: the highest APS frame counter received under
-    /// this key; 0 when none was.
-    pub rx_floor: u32,
+    /// this key, which can be 0 when it comes from the NCP's own table; `None`
+    /// when none was (0 on the wire).
+    pub rx_floor: Option<u32>,
 }
 
 /// A child of the NCP carried by a backup (`DEVICE` record with a child

@@ -78,8 +78,9 @@ use crate::tables::{device_record, group_record};
 /// NCP children staged by a restore; more are `CHILD_DEMOTED` (they
 /// rejoin).
 pub const MAX_STAGED_CHILDREN: usize = 64;
-/// Device link keys staged by a restore; more are `HOST_BACKED`.
-pub const MAX_STAGED_KEYS: usize = 64;
+/// Device link keys staged by a restore, as many as the Trust Center's table
+/// holds; more are `HOST_BACKED`.
+pub const MAX_STAGED_KEYS: usize = zigbee_bdb::trust_center::MAX_TRUST_CENTER_DEVICES;
 /// APS groups staged by a restore (also bounded by the port's
 /// `group_capacity`); more are `IGNORED`.
 pub const MAX_STAGED_GROUPS: usize = MAX_GROUPS;
@@ -134,7 +135,6 @@ pub struct Restore {
     tclk_counter_known: bool,
     /// `EZSP_HASHED_TCLK` root (spec 7.5).
     hashed_root: Option<[u8; 16]>,
-    keys: Vec<RestoredKey, MAX_STAGED_KEYS>,
     host_backed: u16,
     children: Vec<RestoredChild, MAX_STAGED_CHILDREN>,
     groups: Vec<GroupView, MAX_STAGED_GROUPS>,
@@ -147,6 +147,9 @@ pub struct Restore {
 pub struct BackupState {
     export: Option<Export>,
     restore: Option<Restore>,
+    /// The device link keys of `restore`. Beside it: 9 KiB that never pass
+    /// over the stack.
+    keys: Vec<RestoredKey, MAX_STAGED_KEYS>,
     next_txn: u16,
 }
 
@@ -155,7 +158,31 @@ impl BackupState {
         Self {
             export: None,
             restore: None,
+            keys: Vec::new(),
             next_txn: 0,
+        }
+    }
+
+    /// [`Self::new`] in place.
+    ///
+    /// # Safety
+    /// `slot` is valid, aligned and unused storage.
+    pub(crate) unsafe fn write_into(slot: *mut Self) {
+        // A new field must be written below.
+        let _exhaustive = |state: &Self| {
+            let Self {
+                export: _,
+                restore: _,
+                keys: _,
+                next_txn: _,
+            } = state;
+        };
+        // SAFETY: as the caller promises; every field is written once.
+        unsafe {
+            core::ptr::addr_of_mut!((*slot).export).write(None);
+            core::ptr::addr_of_mut!((*slot).restore).write(None);
+            core::ptr::addr_of_mut!((*slot).keys).write(Vec::new());
+            core::ptr::addr_of_mut!((*slot).next_txn).write(0);
         }
     }
 
@@ -393,6 +420,7 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
             // staged; COMMIT stops and replaces it, ABORT leaves it as is
             // (9.4 rule 1).
             let txn = state.txn();
+            state.keys.clear();
             state.restore = Some(Restore {
                 txn,
                 allow_ieee: request.flags & 0x01 != 0,
@@ -405,7 +433,6 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
                 network_key: None,
                 tclk_counter_known: false,
                 hashed_root: None,
-                keys: Vec::new(),
                 host_backed: 0,
                 children: Vec::new(),
                 groups: Vec::new(),
@@ -454,7 +481,7 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
                     group_capacity: port.group_capacity(),
                     hashed_supported: port.ezsp_hashed_supported(),
                 };
-                match stage(restore, &record, &facts) {
+                match stage(restore, &mut state.keys, &record, &facts) {
                     Ok(Some(n)) => {
                         let _ = notes.push(RestoreNote { index, note: n });
                     }
@@ -520,7 +547,7 @@ pub(crate) async fn commit_staged<C: CoordinatorPort, P: NcpPlatform>(
         Some(restore) => {
             // The rest of it would be read from the network that follows.
             state.export = None;
-            let result = match commit(restore, port, platform).await {
+            let result = match commit(restore, &mut state.keys, port, platform).await {
                 Ok(response) => {
                     installed = true;
                     restore_groups(port, &restore.groups).map(|()| response)
@@ -528,6 +555,7 @@ pub(crate) async fn commit_staged<C: CoordinatorPort, P: NcpPlatform>(
                 Err(status) => Err(status),
             };
             state.restore = None;
+            state.keys.clear();
             result
         }
         None => Err(Status::NotFound),
@@ -562,9 +590,19 @@ struct StageFacts {
     hashed_supported: bool,
 }
 
+/// `LinkBlock::rx_floor` of a record: 0 says that nothing was received.
+pub(crate) fn rx_floor(wire: u32) -> Option<u32> {
+    (wire != 0).then_some(wire)
+}
+
 /// Validate and stage one record; `Ok(Some(note))` reports a deviation,
 /// `Err` violates 9.4 rule 2.
-fn stage(restore: &mut Restore, record: &Record<'_>, facts: &StageFacts) -> Result<Option<u8>, ()> {
+fn stage(
+    restore: &mut Restore,
+    keys: &mut Vec<RestoredKey, MAX_STAGED_KEYS>,
+    record: &Record<'_>,
+    facts: &StageFacts,
+) -> Result<Option<u8>, ()> {
     let own_ieee = facts.own_ieee;
     let group_capacity = facts.group_capacity;
     restore.counters.add(record);
@@ -627,10 +665,8 @@ fn stage(restore: &mut Restore, record: &Record<'_>, facts: &StageFacts) -> Resu
                 Some(_) => result = Some(note::CHILD_DEMOTED),
                 None => {}
             }
-            let nwk = (0x0001..=0xFFF7)
-                .contains(&device.nwk)
-                .then_some(device.nwk);
-            let child = device.child.is_some();
+            let child_nwk = Some(device.nwk)
+                .filter(|nwk| device.child.is_some() && (0x0001..=0xFFF7).contains(nwk));
             match &device.link {
                 Some(link) => {
                     let key = RestoredKey {
@@ -638,19 +674,14 @@ fn stage(restore: &mut Restore, record: &Record<'_>, facts: &StageFacts) -> Resu
                         key: Some(link.key),
                         origin: link.origin,
                         attrs: link.attrs,
-                        nwk,
-                        child,
-                        rx_floor: link.rx_floor,
+                        child_nwk,
+                        rx_floor: rx_floor(link.rx_floor),
                     };
                     // A key takes the place of a keyless registration (that
                     // device is registered when it is heard).
-                    let staged = match restore.keys.push(key) {
+                    let staged = match keys.push(key) {
                         Ok(()) => true,
-                        Err(key) => match restore
-                            .keys
-                            .iter_mut()
-                            .rev()
-                            .find(|staged| staged.key.is_none())
+                        Err(key) => match keys.iter_mut().rev().find(|staged| staged.key.is_none())
                         {
                             Some(slot) => {
                                 *slot = key;
@@ -667,14 +698,13 @@ fn stage(restore: &mut Restore, record: &Record<'_>, facts: &StageFacts) -> Resu
                 None => {
                     // Known to the Trust Center without a key; beyond the
                     // staging capacity it is registered when heard.
-                    let _ = restore.keys.push(RestoredKey {
+                    let _ = keys.push(RestoredKey {
                         ieee: device.ieee.0,
                         key: None,
                         origin: 0,
                         attrs: 2,
-                        nwk,
-                        child,
-                        rx_floor: 0,
+                        child_nwk,
+                        rx_floor: None,
                     });
                 }
             }
@@ -745,6 +775,7 @@ const ZIGBEE_ALLIANCE_09: [u8; 16] = *b"ZigBeeAlliance09";
 
 async fn commit<C: CoordinatorPort, P: NcpPlatform>(
     restore: &Restore,
+    staged_keys: &mut Vec<RestoredKey, MAX_STAGED_KEYS>,
     port: &mut C,
     platform: &mut P,
 ) -> Result<BkpRestoreCommitRsp, Status> {
@@ -801,12 +832,14 @@ async fn commit<C: CoordinatorPort, P: NcpPlatform>(
             .map_err(crate::firmware::status_of)?;
         port.set_ieee(ieee).await.map_err(op_status)?;
     }
+    port.raise_incoming_floors(staged_keys, restore.hashed_root)
+        .map_err(op_status)?;
     // The staged keys keep their origin, verification state and incoming
     // floor: a factory-reset device re-pairing after the restore gets the
     // global key, and a known device can secure-rejoin.
     let trust_center = TrustCenterImage {
         hashed_root: restore.hashed_root,
-        keys: &restore.keys,
+        keys: staged_keys,
     };
     let keys = port
         .install_network(&image, &restore.children, &trust_center)

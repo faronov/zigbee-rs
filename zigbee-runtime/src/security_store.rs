@@ -289,6 +289,10 @@ pub struct PersistentSecurityState {
     pub trust_center_address: IeeeAddress,
     pub trust_center_link_key: [u8; 16],
     /// Persisted exclusive upper bound, never the live counter.
+    ///
+    /// A coordinator has no link key with itself and keeps something else
+    /// here: only [`Self::ended_networks_aps_limit`] and
+    /// [`Self::raise_ended_networks_aps_limit`] may touch it there.
     pub tclk_counter_limit: u32,
     pub tclk_incoming_counter: u32,
     pub tclk_incoming_counter_valid: bool,
@@ -387,6 +391,26 @@ impl PersistentSecurityState {
             device_announce_pending: false,
             parent_link_provisional: false,
         }
+    }
+
+    /// Exclusive upper bound of the global outgoing APS counter this
+    /// coordinator used in the networks it ended, for the next one: its
+    /// link keys can be the same. The Trust Center's journal, which holds
+    /// the counter of the network that runs, is replaced or erased with it.
+    ///
+    /// It is kept in `tclk_counter_limit`, which a coordinator has no use
+    /// for and every reset preserves, so the record has no new format.
+    /// Firmware that does not know it keeps it through resets too, and
+    /// writes 0 when it installs a network.
+    pub const fn ended_networks_aps_limit(&self) -> u32 {
+        self.tclk_counter_limit
+    }
+
+    /// Raises [`Self::ended_networks_aps_limit`]; `false` when it was there.
+    pub fn raise_ended_networks_aps_limit(&mut self, limit: u32) -> bool {
+        let raised = limit > self.tclk_counter_limit;
+        self.tclk_counter_limit = self.tclk_counter_limit.max(limit);
+        raised
     }
 
     /// Whether this record describes a node that formed and owns the PAN.
