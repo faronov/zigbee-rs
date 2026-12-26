@@ -952,6 +952,178 @@ fn restored_groups_are_stored_before_the_answer() {
     assert!(stored());
 }
 
+/// A restore of `$backup`, staged; its transaction.
+macro_rules! staged {
+    ($host:ident, $exchange:ident, $backup:expr) => {{
+        let begin = $host.request(&BkpRestoreBegin {
+            flags: 0,
+            nwk_margin: 0,
+            aps_margin: 0,
+            expected_records: 0,
+        });
+        $exchange!();
+        let txn = $host.response(begin).body::<BkpRestoreBeginRsp>().txn;
+        let mut payload = txn.to_le_bytes().to_vec();
+        payload.extend_from_slice(&$backup);
+        let put = $host.request_raw(ids::BKP_RESTORE_PUT, &payload);
+        $exchange!();
+        assert_eq!($host.response(put).status(), 0);
+        txn
+    }};
+}
+
+/// A COMMIT that waits in the queue runs its own restore only: one begun
+/// after an ABORT in the same batch stays staged.
+#[test]
+fn a_queued_commit_never_runs_another_restore() {
+    setup!(ncp, host, port, platform, pipe, log, now, exchange);
+    let form = host.request(&form_request(0x5EA7, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let backup = export_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+    );
+    let txn = staged!(host, exchange, backup);
+    let commit = host.request(&BkpRestoreCommit { txn });
+    let abort = host.request(&BkpRestoreAbort { txn });
+    let begin = host.request(&BkpRestoreBegin {
+        flags: 0,
+        nwk_margin: 0,
+        aps_margin: 0,
+        expected_records: 0,
+    });
+    exchange!();
+    assert_eq!(host.response(abort).status(), 0);
+    let next = host.response(begin).body::<BkpRestoreBeginRsp>().txn;
+    assert_ne!(next, txn);
+    assert_eq!(host.response(commit).status(), Status::NotFound.to_u8());
+    let mut payload = next.to_le_bytes().to_vec();
+    payload.extend_from_slice(&backup);
+    let put = host.request_raw(ids::BKP_RESTORE_PUT, &payload);
+    let commit = host.request(&BkpRestoreCommit { txn: next });
+    exchange!();
+    assert_eq!(host.response(put).status(), 0);
+    assert_eq!(host.response(commit).status(), 0);
+}
+
+/// An export ends with the network it was begun on: its later records would
+/// be those of the next one, under a valid checksum.
+#[test]
+fn an_export_ends_with_its_network() {
+    setup!(ncp, host, port, platform, pipe, log, now, exchange);
+    let form = host.request(&form_request(0x5EA7, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let backup = export_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+    );
+    macro_rules! begin {
+        () => {{
+            let begin = host.request(&BkpExportBegin { flags: 0x03 });
+            exchange!();
+            let txn = host.response(begin).body::<BkpExportBeginRsp>().txn;
+            assert_eq!(read!(txn), 0);
+            txn
+        }};
+    }
+    macro_rules! read {
+        ($txn:expr) => {{
+            let read = host.request(&BkpExportRead {
+                txn: $txn,
+                max_bytes: 40,
+            });
+            exchange!();
+            host.response(read).status()
+        }};
+    }
+    let export = begin!();
+    let txn = staged!(host, exchange, backup);
+    assert_eq!(read!(export), 0, "staging replaces nothing");
+    let commit = host.request(&BkpRestoreCommit { txn });
+    exchange!();
+    assert_eq!(host.response(commit).status(), 0);
+    assert_eq!(read!(export), Status::NotFound.to_u8());
+
+    let export = begin!();
+    let leave = host.request(&NwkLeaveReset { flags: 0 });
+    exchange!();
+    assert_eq!(host.response(leave).status(), 0);
+    let form = host.request(&form_request(0x1A62, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    assert_eq!(read!(export), Status::NotFound.to_u8());
+}
+
+/// A channel change belongs to the network it was announced on: a restore
+/// waits for it, a wipe cancels it.
+#[test]
+fn a_channel_change_never_moves_the_next_network() {
+    setup!(ncp, host, port, platform, pipe, log, now, exchange);
+    // The switch is due 9 s after the request, which `exchange` makes at 0.
+    macro_rules! past_the_switch {
+        () => {
+            while pollster::block_on(ncp.drive_with(&mut port, &mut platform, || 9_100_000)) {}
+            exchange!();
+        };
+    }
+    let form = host.request(&form_request(0x5EA7, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let backup = export_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+    );
+    let txn = staged!(host, exchange, backup);
+    // Both in one batch: the change is pending when the commit is run.
+    let change = host.request(&NwkChangeChannel {
+        channel: 20,
+        nwk_update_id: 0,
+    });
+    let commit = host.request(&BkpRestoreCommit { txn });
+    exchange!();
+    assert_eq!(host.response(change).status(), 0);
+    assert_eq!(host.response(commit).status(), Status::Busy.to_u8());
+    past_the_switch!();
+    assert_eq!(port.info().channel, 20);
+    // It is still staged.
+    let commit = host.request(&BkpRestoreCommit { txn });
+    exchange!();
+    assert_eq!(host.response(commit).status(), 0);
+    assert_eq!(port.info().channel, 15);
+
+    let change = host.request(&NwkChangeChannel {
+        channel: 20,
+        nwk_update_id: 0,
+    });
+    exchange!();
+    assert_eq!(host.response(change).status(), 0);
+    let leave = host.request(&NwkLeaveReset { flags: 0 });
+    exchange!();
+    assert_eq!(host.response(leave).status(), 0);
+    let form = host.request(&form_request(0x1A62, 1 << 25));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    past_the_switch!();
+    assert_eq!(port.info().channel, 25);
+}
+
 fn form_request(pan_id: u16, channel_mask: u32) -> NwkForm {
     NwkForm {
         channel_mask,

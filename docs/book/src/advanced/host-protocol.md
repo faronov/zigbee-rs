@@ -3159,6 +3159,14 @@ counts those keys in `link_keys_host_backed` without a note.
 than 2²⁰ below its end. Nothing has changed then, and a running network goes
 on.
 
+`COMMIT` answers `BUSY` between `NWK_CHANGE_CHANNEL` and
+`EVT_CHANNEL_CHANGED`. The restore stays staged; the host commits it again
+after the event. `NWK_LEAVE_RESET` cancels a pending channel change, without
+the event.
+
+An export ends with the network it was begun on, at a `COMMIT` or a
+`NWK_LEAVE_RESET`: `BKP_EXPORT_READ` answers `NOT_FOUND` then.
+
 Rules:
 
 1. `BEGIN` opens a staging area; it is accepted with the network up,

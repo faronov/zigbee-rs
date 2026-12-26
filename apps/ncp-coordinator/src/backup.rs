@@ -164,6 +164,11 @@ impl BackupState {
         self.next_txn
     }
 
+    /// The network is gone: an export of it ends (`NOT_FOUND`).
+    pub(crate) fn end_export(&mut self) {
+        self.export = None;
+    }
+
     /// A restore is staging (`SYS_GET_STATUS.restore_in_progress`).
     pub const fn restore_in_progress(&self) -> bool {
         self.restore.is_some()
@@ -260,7 +265,7 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
     keys_exportable: bool,
     state: &mut BackupState,
     port: &mut C,
-) -> bool {
+) -> Option<u16> {
     let id = message.header.msg_id;
     let tid = message.header.tid;
     let payload = message.payload;
@@ -275,7 +280,7 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
                 Ok(value) => value,
                 Err(_) => {
                     status(queues, Status::InvalidParameter);
-                    return false;
+                    return None;
                 }
             }
         };
@@ -285,7 +290,7 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
             let request = decode!(BkpExportBegin);
             if port.state() != NetworkState::Up || port.devices_unknown() {
                 status(queues, Status::InvalidState);
-                return false;
+                return None;
             }
             let keys = request.flags & export_flags::KEYS != 0 && keys_exportable;
             let devices = if request.flags & export_flags::DEVICES != 0 {
@@ -325,11 +330,11 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
             let request = decode!(BkpExportRead);
             let Some(export) = state.export.as_mut().filter(|e| e.txn == request.txn) else {
                 status(queues, Status::NotFound);
-                return false;
+                return None;
             };
             if port.devices_unknown() {
                 status(queues, Status::InvalidState);
-                return false;
+                return None;
             }
             let limit = usize::from(request.max_bytes).clamp(32, MAX_EXPORT_CHUNK);
             let mut payload = [0u8; 2 + MAX_EXPORT_CHUNK];
@@ -362,7 +367,7 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
             let written = w.len();
             if written == 0 && !done {
                 status(queues, Status::InvalidParameter);
-                return false;
+                return None;
             }
             payload[1] = u8::from(!done);
             let _ = queues
@@ -382,7 +387,7 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
             let request = decode!(BkpRestoreBegin);
             if state.restore.is_some() {
                 status(queues, Status::InProgress);
-                return false;
+                return None;
             }
             // A running network keeps serving while the records are
             // staged; COMMIT stops and replaces it, ABORT leaves it as is
@@ -416,12 +421,12 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
         ids::BKP_RESTORE_PUT => {
             if payload.len() < 2 {
                 status(queues, Status::InvalidParameter);
-                return false;
+                return None;
             }
             let txn = u16::from_le_bytes([payload[0], payload[1]]);
             let Some(restore) = state.restore.as_mut().filter(|r| r.txn == txn) else {
                 status(queues, Status::NotFound);
-                return false;
+                return None;
             };
             let mut notes: Vec<RestoreNote, 16> = Vec::new();
             let mut accepted = 0u16;
@@ -465,7 +470,7 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
                 // 9.4 rule 2: a violation aborts the transaction.
                 state.restore = None;
                 status(queues, Status::InvalidParameter);
-                return false;
+                return None;
             }
             let response = zigbee_zrhp::msg::backup::BkpRestorePutRsp {
                 accepted,
@@ -486,22 +491,24 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
             let request = decode!(BkpRestoreCommit);
             if state.restore.as_ref().is_none_or(|r| r.txn != request.txn) {
                 status(queues, Status::NotFound);
-                return false;
+                return None;
             }
             // Answered by `commit_staged` once the stack ran it.
-            return true;
+            return Some(request.txn);
         }
         _ => status(queues, Status::UnsupportedCommand),
     }
-    false
+    None
 }
 
-/// Run a queued `BKP_RESTORE_COMMIT` and queue its response; `true` when
-/// a network was installed. That is also so when only its groups could not be
-/// stored, which is answered as a failure.
+/// Run a queued `BKP_RESTORE_COMMIT` of the restore `txn` and queue its
+/// response; `true` when a network was installed. That is also so when only
+/// its groups could not be stored, which is answered as a failure. A restore
+/// begun since the request came in is another one: it stays.
 pub(crate) async fn commit_staged<C: CoordinatorPort, P: NcpPlatform>(
     queues: &mut EndpointQueues<QUEUE_BYTES>,
     tid: u16,
+    txn: u16,
     state: &mut BackupState,
     port: &mut C,
     platform: &mut P,
@@ -509,17 +516,22 @@ pub(crate) async fn commit_staged<C: CoordinatorPort, P: NcpPlatform>(
     // Committed in place: the staged keys (2 KiB) are never moved onto
     // the stack or into the future.
     let mut installed = false;
-    let result = match state.restore.as_ref() {
-        Some(restore) => match commit(restore, port, platform).await {
-            Ok(response) => {
-                installed = true;
-                restore_groups(port, &restore.groups).map(|()| response)
-            }
-            Err(status) => Err(status),
-        },
+    let result = match state.restore.as_ref().filter(|r| r.txn == txn) {
+        Some(restore) => {
+            // The rest of it would be read from the network that follows.
+            state.export = None;
+            let result = match commit(restore, port, platform).await {
+                Ok(response) => {
+                    installed = true;
+                    restore_groups(port, &restore.groups).map(|()| response)
+                }
+                Err(status) => Err(status),
+            };
+            state.restore = None;
+            result
+        }
         None => Err(Status::NotFound),
     };
-    state.restore = None;
     let id = ids::BKP_RESTORE_COMMIT;
     match result {
         Ok(response) => {
