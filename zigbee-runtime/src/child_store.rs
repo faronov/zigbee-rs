@@ -99,6 +99,15 @@ const CHILD_FLAG_V3_MASK: u8 =
 /// best-effort delivery.
 pub const MAX_CHILD_REMOVAL_ATTEMPTS: u8 = 3;
 
+/// Failed direct Rejoin Responses (each with its MAC retransmissions) before
+/// a child that listens is given up. Counted in RAM: a restart tries again.
+pub const MAX_CHILD_REASSIGNMENT_ATTEMPTS: u8 = 3;
+
+/// Pause after a departure notification the Trust Center did not take. It is
+/// retried until it is delivered, and while the Trust Center is away an
+/// attempt on every step would keep the channel busy.
+pub const CHILD_DEPARTURE_RETRY_US: u32 = 5_000_000;
+
 /// Errors from the child-table store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildStoreError {
@@ -338,6 +347,10 @@ impl PersistentChild {
         Ok(child)
     }
 
+    const fn transaction_pending(&self) -> bool {
+        self.removal_pending || self.departure_pending || self.reassignment_address.is_some()
+    }
+
     fn validate(&self) -> Result<(), ChildStoreError> {
         // A child that never negotiated is stored at the R22 default; anything
         // above the highest defined enumeration is a corrupt record rather
@@ -478,11 +491,22 @@ impl PersistentChildTable {
 
     /// Durably stage a replacement address before sending the unsolicited
     /// Rejoin Response required for a child-address conflict.
+    ///
+    /// `Ok(false)` when there is nothing to stage: the child already moves to
+    /// another address (every router that sees the conflict reports it, R22
+    /// 3.6.1.9.3), it is being removed or has left, or the proposed address
+    /// was taken meanwhile. A conflict that remains is reported again.
     pub fn stage_reassignment(
         &mut self,
         ieee_address: &IeeeAddress,
         new_short_address: u16,
     ) -> Result<bool, ChildStoreError> {
+        if self.children.iter().any(|child| {
+            child.short_address == new_short_address
+                || child.reassignment_address == Some(new_short_address)
+        }) {
+            return Ok(false);
+        }
         let Some(child) = self
             .children
             .iter_mut()
@@ -490,11 +514,8 @@ impl PersistentChildTable {
         else {
             return Ok(false);
         };
-        if child.reassignment_address == Some(new_short_address) {
+        if child.transaction_pending() {
             return Ok(false);
-        }
-        if child.reassignment_address.is_some() || child.removal_pending {
-            return Err(ChildStoreError::Corrupt);
         }
         child.reassignment_address = Some(new_short_address);
         self.validate()?;
@@ -508,28 +529,13 @@ impl PersistentChildTable {
             .find(|child| child.reassignment_address.is_some())
     }
 
-    /// Commit a delivered child-address reassignment.
-    pub fn complete_reassignment(
-        &mut self,
-        ieee_address: &IeeeAddress,
-    ) -> Result<bool, ChildStoreError> {
-        let Some(child) = self
-            .children
-            .iter_mut()
-            .find(|child| child.ieee_address == *ieee_address)
-        else {
-            return Ok(false);
-        };
-        let Some(new_short_address) = child.reassignment_address.take() else {
-            return Err(ChildStoreError::Corrupt);
-        };
-        child.short_address = new_short_address;
-        self.validate()?;
-        Ok(true)
-    }
-
     /// Retain a departed child until its parent has notified the centralized
     /// Trust Center with Update-Device(DeviceLeft).
+    ///
+    /// A child with a pending removal or reassignment in this table is live:
+    /// it came back after it left, so that transaction goes on and there is
+    /// no departure to report (`Ok(false)`). One that is really gone is not in
+    /// the captured table any more, and its departure ends the transaction.
     pub fn stage_departure(
         &mut self,
         mut departed: PersistentChild,
@@ -539,11 +545,8 @@ impl PersistentChildTable {
             .iter_mut()
             .find(|child| child.ieee_address == departed.ieee_address)
         {
-            if child.departure_pending {
+            if child.transaction_pending() {
                 return Ok(false);
-            }
-            if child.removal_pending || child.reassignment_address.is_some() {
-                return Err(ChildStoreError::Corrupt);
             }
             child.departure_pending = true;
             self.validate()?;
@@ -553,7 +556,10 @@ impl PersistentChildTable {
         departed.removal_attempts = 0;
         departed.reassignment_address = None;
         departed.departure_pending = true;
-        self.push(departed)?;
+        if self.push(departed).is_err() {
+            log::warn!("[ChildStore] Full: a departure is not reported");
+            return Ok(false);
+        }
         self.validate()?;
         Ok(true)
     }
@@ -589,12 +595,14 @@ impl PersistentChildTable {
 
     /// Stage a durable remove-children cascade. Existing per-child transactions
     /// are superseded because leaving the network removes every child.
+    ///
+    /// Of two requests that differ in the rejoin bit, the one that leaves for
+    /// good wins, in whatever order they come.
     pub fn stage_leave_cascade(&mut self, rejoin: bool) -> Result<bool, ChildStoreError> {
         if self.leave_cascade_pending {
-            if self.leave_cascade_rejoin != rejoin {
-                return Err(ChildStoreError::Corrupt);
-            }
-            return Ok(false);
+            let changed = self.leave_cascade_rejoin && !rejoin;
+            self.leave_cascade_rejoin &= rejoin;
+            return Ok(changed);
         }
         self.leave_cascade_pending = true;
         self.leave_cascade_rejoin = rejoin;
@@ -687,8 +695,8 @@ impl PersistentChildTable {
     }
 
     /// Validate the whole table: it names a real network, every child is
-    /// structurally valid, and no two children share a short address or IEEE
-    /// identity.
+    /// structurally valid, no two records share an IEEE identity, and no two
+    /// children that are still here share a short address.
     pub fn validate(&self) -> Result<(), ChildStoreError> {
         if self.children.len() > MAX_PERSISTED_CHILDREN {
             return Err(ChildStoreError::Corrupt);
@@ -707,8 +715,15 @@ impl PersistentChildTable {
         for (index, child) in self.children.iter().enumerate() {
             child.validate()?;
             for other in &self.children[index + 1..] {
+                if child.ieee_address == other.ieee_address {
+                    return Err(ChildStoreError::Corrupt);
+                }
+                // A departed child gave its short address back: another child
+                // may hold it before the departure is reported.
+                if child.departure_pending || other.departure_pending {
+                    continue;
+                }
                 if child.short_address == other.short_address
-                    || child.ieee_address == other.ieee_address
                     || child
                         .reassignment_address
                         .is_some_and(|address| address == other.short_address)
@@ -1353,21 +1368,17 @@ mod tests {
     }
 
     #[test]
-    fn pending_reassignment_round_trips_and_commits() {
+    fn pending_reassignment_round_trips() {
         let mut original = table(&[child(1, 0x0002, 8), child(2, 0x0003, 14)]);
         assert!(original.stage_reassignment(&[1; 8], 0x1234).unwrap());
 
         let mut encoded = [0u8; MAX_ENCODED_CHILD_TABLE_LEN];
         let len = original.encode(&mut encoded);
-        let mut decoded = PersistentChildTable::decode(&encoded[..len]).unwrap();
+        let decoded = PersistentChildTable::decode(&encoded[..len]).unwrap();
         let pending = decoded.pending_reassignment().unwrap();
         assert_eq!(pending.ieee_address, [1; 8]);
         assert_eq!(pending.short_address, 0x0002);
         assert_eq!(pending.reassignment_address, Some(0x1234));
-
-        assert!(decoded.complete_reassignment(&[1; 8]).unwrap());
-        assert_eq!(decoded.child(&[1; 8]).unwrap().short_address, 0x1234);
-        assert_eq!(decoded.child(&[1; 8]).unwrap().reassignment_address, None);
     }
 
     #[test]
@@ -1729,6 +1740,18 @@ mod tests {
         assert!(decoded.leave_cascade_pending());
         assert!(decoded.leave_cascade_rejoin());
         assert!(decoded.children().all(|child| child.removal_pending));
+    }
+
+    #[test]
+    fn of_two_leave_requests_the_one_without_rejoin_wins() {
+        let mut original = table(&[child(1, 0x0002, 8)]);
+        assert!(original.stage_leave_cascade(true).unwrap());
+        assert!(!original.stage_leave_cascade(true).unwrap());
+        assert!(original.stage_leave_cascade(false).unwrap());
+        assert!(!original.leave_cascade_rejoin());
+        assert!(!original.stage_leave_cascade(true).unwrap());
+        assert!(!original.leave_cascade_rejoin());
+        assert!(original.leave_cascade_pending());
     }
 
     #[test]

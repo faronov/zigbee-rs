@@ -184,7 +184,7 @@ fn a_departure_drops_only_the_route_through_the_reporting_parent() {
     neighbour_with_cost(&mut tc, NEXT_HOP, 1);
     assert!(tc.note_device_joined_through(BEHIND_PEER, BEHIND_PEER_IEEE, PEER));
     assert!(
-        !tc.note_device_left_parent(BEHIND_PEER, NEXT_HOP),
+        !tc.note_device_left_parent(BEHIND_PEER, BEHIND_PEER_IEEE, NEXT_HOP),
         "another router's report"
     );
     assert_eq!(tc.routing.next_hop(BEHIND_PEER), Some(PEER));
@@ -193,10 +193,14 @@ fn a_departure_drops_only_the_route_through_the_reporting_parent() {
     // route, and the old parent's late departure report leaves it.
     assert!(tc.note_device_joined_through(BEHIND_PEER, BEHIND_PEER_IEEE, NEXT_HOP));
     assert_eq!(tc.routing.next_hop(BEHIND_PEER), Some(NEXT_HOP));
-    assert!(!tc.note_device_left_parent(BEHIND_PEER, PEER));
+    assert!(!tc.note_device_left_parent(BEHIND_PEER, BEHIND_PEER_IEEE, PEER));
     assert_eq!(tc.routing.next_hop(BEHIND_PEER), Some(NEXT_HOP));
 
-    assert!(tc.note_device_left_parent(BEHIND_PEER, NEXT_HOP));
+    // The same address belongs to another device by now.
+    assert!(!tc.note_device_left_parent(BEHIND_PEER, ORIGIN_IEEE, NEXT_HOP));
+    assert_eq!(tc.routing.next_hop(BEHIND_PEER), Some(NEXT_HOP));
+
+    assert!(tc.note_device_left_parent(BEHIND_PEER, BEHIND_PEER_IEEE, NEXT_HOP));
     assert_eq!(tc.routing.next_hop(BEHIND_PEER), None);
 }
 
@@ -971,7 +975,7 @@ fn source_routes_rank_below_direct_links_and_yield_to_newer_join_reports() {
         concentrator.source_route_table.lookup(ORIGIN),
         Some([PEER].as_slice())
     );
-    concentrator.note_device_left_parent(ORIGIN, PEER);
+    concentrator.note_device_left_parent(ORIGIN, ORIGIN_IEEE, PEER);
     assert!(concentrator.source_route_table.lookup(ORIGIN).is_none());
 }
 

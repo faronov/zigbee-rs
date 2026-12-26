@@ -889,7 +889,9 @@ where
         table.validate()?;
         Ok([
             table.pending_removal().map(|child| child.ieee_address),
-            table.pending_departure().map(|child| child.ieee_address),
+            node.device()
+                .next_child_departure(&table)
+                .map(|child| child.ieee_address),
         ])
     }
 

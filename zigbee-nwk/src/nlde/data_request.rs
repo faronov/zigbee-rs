@@ -588,6 +588,8 @@ impl<M: MacDriver> NwkLayer<M> {
             // application or lifecycle data already queued for the child.
             self.indirect
                 .remove_kind(request_address, IndirectFrameKind::RejoinResponse);
+            self.indirect
+                .remove_kind(request_address, IndirectFrameKind::AddressChange);
             self.queue_indirect(
                 request_address,
                 &frame[..frame_len],

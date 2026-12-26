@@ -262,10 +262,11 @@ fn child_reassignment_intent_survives_reboot_before_the_response() {
             .pending_reassignment()
             .is_some()
     );
-    assert!(matches!(
+    assert_eq!(
         block_on(rebooted.service_pending_child_reassignment(&mut store)).unwrap(),
-        ChildReassignmentOutcome::Pending { .. }
-    ));
+        ChildReassignmentOutcome::None,
+        "nothing to do before the child polls"
+    );
     assert_eq!(
         rebooted
             .bdb()
@@ -302,6 +303,249 @@ fn child_reassignment_intent_survives_reboot_before_the_response() {
     );
 }
 
+/// A router whose child listens all the time, with a reassignment staged.
+fn staged_reassignment_of_a_listening_child() -> (
+    ZigbeeDevice<MockMac, Router>,
+    FailingChildStore,
+    ShortAddress,
+) {
+    let child = ShortAddress(0x89AB);
+    let mut device = centralized_router();
+    let mut capabilities = sleepy_child_capabilities();
+    capabilities.rx_on_when_idle = true;
+    device
+        .bdb_mut()
+        .zdo_mut()
+        .nwk_mut()
+        .handle_child_rejoin(child, CHILD_IEEE, capabilities.to_byte(), true)
+        .unwrap();
+    let mut store = FailingChildStore::default();
+    device.save_child_table(&mut store).unwrap();
+    block_on(device.reassign_conflicting_child(child, CHILD_IEEE));
+    assert!(device.stage_pending_child_reassignment(&mut store).unwrap());
+    device.mac_mut().clear_tx_history();
+    (device, store, child)
+}
+
+#[test]
+fn a_listening_child_that_does_not_acknowledge_ends_its_reassignment() {
+    use crate::child_store::{ChildReassignmentOutcome, MAX_CHILD_REASSIGNMENT_ATTEMPTS};
+
+    let (mut device, mut store, child) = staged_reassignment_of_a_listening_child();
+    device.mac_mut().set_tx_failures(u32::MAX);
+    for _ in 1..MAX_CHILD_REASSIGNMENT_ATTEMPTS {
+        assert!(matches!(
+            block_on(device.service_pending_child_reassignment(&mut store)).unwrap(),
+            ChildReassignmentOutcome::Retry { .. }
+        ));
+    }
+    assert_eq!(
+        block_on(device.service_pending_child_reassignment(&mut store)).unwrap(),
+        ChildReassignmentOutcome::None
+    );
+    // It may be at either address by now: it is no child at both, and the
+    // address it left can be given again.
+    assert!(store.load().unwrap().unwrap().is_empty());
+    let nwk = device.bdb().zdo().nwk();
+    assert!(nwk.known_child_by_ieee(&CHILD_IEEE).is_none());
+
+    // It rejoins, and the next conflict has all its attempts.
+    device.mac_mut().set_tx_failures(0);
+    listening_child(&mut device, 0x22, child);
+    device.save_child_table(&mut store).unwrap();
+    block_on(device.reassign_conflicting_child(child, CHILD_IEEE));
+    assert!(device.stage_pending_child_reassignment(&mut store).unwrap());
+    device
+        .mac_mut()
+        .set_tx_failures(u32::from(MAX_CHILD_REASSIGNMENT_ATTEMPTS) - 1);
+    for _ in 1..MAX_CHILD_REASSIGNMENT_ATTEMPTS {
+        block_on(device.service_pending_child_reassignment(&mut store)).unwrap();
+    }
+    assert!(matches!(
+        block_on(device.service_pending_child_reassignment(&mut store)).unwrap(),
+        ChildReassignmentOutcome::Completed { .. }
+    ));
+}
+
+#[test]
+fn a_reassignment_of_a_child_that_is_gone_ends() {
+    let (mut device, mut store, child) = staged_reassignment_of_a_listening_child();
+    device.bdb_mut().zdo_mut().nwk_mut().remove_neighbor(child);
+    assert_eq!(
+        block_on(device.service_pending_child_reassignment(&mut store)).unwrap(),
+        crate::child_store::ChildReassignmentOutcome::None
+    );
+    assert!(store.load().unwrap().unwrap().is_empty());
+    assert!(!device.save_child_table_if_dirty(&mut store).unwrap());
+}
+
+#[test]
+fn a_failed_store_after_the_child_moved_does_not_poison_later_snapshots() {
+    let (mut device, mut store, child) = staged_reassignment_of_a_listening_child();
+    store.fail_writes = true;
+    assert_eq!(
+        block_on(device.service_pending_child_reassignment(&mut store)),
+        Err(ChildStoreError::Hardware)
+    );
+    let moved = device
+        .bdb()
+        .zdo()
+        .nwk()
+        .known_child_by_ieee(&CHILD_IEEE)
+        .unwrap();
+    assert_ne!(moved, child);
+    store.fail_writes = false;
+    device.save_child_table(&mut store).unwrap();
+    let table = store.load().unwrap().unwrap();
+    assert!(table.pending_reassignment().is_none());
+    assert_eq!(table.child(&CHILD_IEEE).unwrap().short_address, moved.0);
+}
+
+fn listening_child(device: &mut ZigbeeDevice<MockMac, Router>, ieee: u8, short: ShortAddress) {
+    let mut capabilities = sleepy_child_capabilities();
+    capabilities.rx_on_when_idle = true;
+    assert_eq!(
+        device.bdb_mut().zdo_mut().nwk_mut().handle_child_rejoin(
+            short,
+            [ieee; 8],
+            capabilities.to_byte(),
+            true
+        ),
+        Ok(short)
+    );
+}
+
+#[test]
+fn a_child_that_takes_the_replacement_address_ends_the_reassignment() {
+    let (mut device, mut store, _) = staged_reassignment_of_a_listening_child();
+    let replacement = store
+        .load()
+        .unwrap()
+        .unwrap()
+        .pending_reassignment()
+        .unwrap()
+        .reassignment_address
+        .unwrap();
+    listening_child(&mut device, 0x33, ShortAddress(replacement));
+    device.save_child_table(&mut store).unwrap();
+    let table = store.load().unwrap().unwrap();
+    assert_eq!(table.len(), 2);
+    assert!(table.pending_reassignment().is_none());
+}
+
+#[test]
+fn a_departed_childs_address_may_be_used_before_its_departure_is_reported() {
+    let (mut device, mut store) = staged_remote_departure();
+    listening_child(&mut device, 0x33, ShortAddress(0x89AB));
+    device.save_child_table(&mut store).unwrap();
+    let table = store.load().unwrap().unwrap();
+    assert_eq!(table.pending_departure().unwrap().short_address, 0x89AB);
+    assert_eq!(table.child(&[0x33; 8]).unwrap().short_address, 0x89AB);
+}
+
+/// A child that left and is back, but not authenticated yet: its departure
+/// waits without a flash write, and the others are reported meanwhile.
+#[test]
+fn a_departure_of_a_child_that_is_back_waits_without_writing() {
+    let (mut device, mut store) = staged_remote_departure();
+    let nwk = device.bdb_mut().zdo_mut().nwk_mut();
+    nwk.nib_mut().permit_joining = true;
+    nwk.handle_child_rejoin(
+        ShortAddress(0x89AB),
+        CHILD_IEEE,
+        sleepy_child_capabilities().to_byte(),
+        false,
+    )
+    .unwrap();
+    store.fail_writes = true;
+    device.mac_mut().clear_tx_history();
+    for _ in 0..50 {
+        assert_eq!(
+            block_on(device.service_pending_child_departure(&mut store)).unwrap(),
+            crate::child_store::ChildDepartureOutcome::None
+        );
+        assert!(!device.save_child_table_if_dirty(&mut store).unwrap());
+    }
+    assert!(device.mac().tx_history().is_empty());
+    assert!(device.child_departure_pending());
+
+    // Authenticated, it is a child again and has not left.
+    store.fail_writes = false;
+    listening_child(&mut device, 0x22, ShortAddress(0x89AB));
+    assert!(device.save_child_table_if_dirty(&mut store).unwrap());
+    assert!(!device.child_departure_pending());
+    assert!(store.load().unwrap().unwrap().pending_departure().is_none());
+}
+
+/// A sleepy child that does not poll does not hold up the others.
+#[test]
+fn a_reassignment_that_waits_for_a_poll_does_not_hold_up_the_next() {
+    use crate::child_store::ChildReassignmentOutcome;
+
+    let sleepy = ShortAddress(0x1AAA);
+    let mut device = centralized_router();
+    let mut store = FailingChildStore::default();
+    device
+        .bdb_mut()
+        .zdo_mut()
+        .nwk_mut()
+        .handle_child_rejoin(
+            sleepy,
+            CHILD_IEEE,
+            sleepy_child_capabilities().to_byte(),
+            true,
+        )
+        .unwrap();
+    listening_child(&mut device, 0x33, ShortAddress(0x2BBB));
+    device.save_child_table(&mut store).unwrap();
+    for (short, ieee) in [(sleepy, CHILD_IEEE), (ShortAddress(0x2BBB), [0x33; 8])] {
+        block_on(device.reassign_conflicting_child(short, ieee));
+        assert!(device.stage_pending_child_reassignment(&mut store).unwrap());
+    }
+    assert!(matches!(
+        block_on(device.service_pending_child_reassignment(&mut store)).unwrap(),
+        ChildReassignmentOutcome::Pending { child_address, .. } if child_address == CHILD_IEEE
+    ));
+    assert!(matches!(
+        block_on(device.service_pending_child_reassignment(&mut store)).unwrap(),
+        ChildReassignmentOutcome::Completed { child_address, .. } if child_address == [0x33; 8]
+    ));
+    assert_eq!(
+        block_on(device.service_pending_child_reassignment(&mut store)).unwrap(),
+        ChildReassignmentOutcome::None
+    );
+}
+
+/// With the Trust Center out of reach departures pile up. They give way to
+/// the children that are here.
+#[test]
+fn departures_that_fill_the_table_do_not_stop_its_snapshots() {
+    use crate::child_store::MAX_PERSISTED_CHILDREN;
+
+    let mut device = centralized_router();
+    let mut store = FailingChildStore::default();
+    device.save_child_table(&mut store).unwrap();
+    for index in 0..=MAX_PERSISTED_CHILDREN as u8 {
+        let short = ShortAddress(0x4000 + u16::from(index));
+        listening_child(&mut device, index + 1, short);
+        device.save_child_table_if_dirty(&mut store).unwrap();
+        device.bdb_mut().zdo_mut().nwk_mut().remove_neighbor(short);
+        block_on(
+            device.dispatch_parent_nwk_outcome(crate::ParentNwkOutcome::DeviceLeft {
+                src: short,
+                ieee: [index + 1; 8],
+            }),
+        );
+        device.stage_pending_child_departure(&mut store).unwrap();
+        device.save_child_table_if_dirty(&mut store).unwrap();
+    }
+    listening_child(&mut device, 0xEE, ShortAddress(0x5000));
+    device.save_child_table_if_dirty(&mut store).unwrap();
+    let table = store.load().unwrap().unwrap();
+    assert_eq!(table.len(), MAX_PERSISTED_CHILDREN);
+    assert!(!table.child(&[0xEE; 8]).unwrap().departure_pending);
+}
+
 #[test]
 fn remove_device_cancels_a_queued_reassignment_response() {
     use crate::child_store::{ChildReassignmentOutcome, ChildTableStore, RamChildTableStore};
@@ -323,7 +567,7 @@ fn remove_device_cancels_a_queued_reassignment_response() {
             .bdb()
             .zdo()
             .nwk()
-            .has_pending_indirect_kind(CHILD, zigbee_nwk::IndirectFrameKind::RejoinResponse)
+            .has_pending_indirect_kind(CHILD, zigbee_nwk::IndirectFrameKind::AddressChange)
     );
 
     assert!(device.stage_child_removal(&mut store, &CHILD_IEEE).unwrap());
@@ -332,7 +576,7 @@ fn remove_device_cancels_a_queued_reassignment_response() {
             .bdb()
             .zdo()
             .nwk()
-            .has_pending_indirect_kind(CHILD, zigbee_nwk::IndirectFrameKind::RejoinResponse)
+            .has_pending_indirect_kind(CHILD, zigbee_nwk::IndirectFrameKind::AddressChange)
     );
     let staged = store.load().unwrap().unwrap();
     assert!(staged.pending_reassignment().is_none());
@@ -393,7 +637,20 @@ fn child_departure_submission_failure_keeps_durable_intent_for_retry() {
     assert!(store.load().unwrap().unwrap().pending_departure().is_some());
     assert_eq!(device.role_state.child_departure_remote_submitted, None);
 
+    // The route is back, the pause is not over: nothing is sent.
     device.mac_mut().set_tx_failures(0);
+    for _ in 0..10 {
+        assert!(matches!(
+            block_on(device.service_pending_child_departure(&mut store)).unwrap(),
+            ChildDepartureOutcome::Retry { .. }
+        ));
+    }
+    assert!(device.mac().tx_history().is_empty());
+    block_on(
+        device
+            .mac_mut()
+            .delay_micros(crate::child_store::CHILD_DEPARTURE_RETRY_US),
+    );
     assert_eq!(
         block_on(device.service_pending_child_departure(&mut store)).unwrap(),
         ChildDepartureOutcome::Completed {
@@ -576,6 +833,7 @@ fn rejoined_child_supersedes_unsent_departure_without_losing_its_membership() {
         block_on(device.service_pending_child_departure(&mut store)).unwrap(),
         crate::child_store::ChildDepartureOutcome::None
     );
+    assert!(device.save_child_table_if_dirty(&mut store).unwrap());
     let snapshot = store.load().unwrap().unwrap();
     assert!(snapshot.pending_departure().is_none());
     assert_eq!(
@@ -642,7 +900,7 @@ fn local_trust_center_departure_requires_explicit_completion() {
     assert!(rebooted.take_pending_security_indication().is_some());
     assert_eq!(
         rebooted.complete_local_child_departure(&mut store, &[0x55; 8]),
-        Err(crate::child_store::ChildStoreError::Corrupt),
+        Ok(false),
         "a completion for another address must not delete the journal"
     );
     assert!(store.load().unwrap().unwrap().pending_departure().is_some());

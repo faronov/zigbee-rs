@@ -393,7 +393,11 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         };
         let nwk = device.aps_mut().nwk_mut();
         if indication.status == zigbee_aps::apsme::ApsUpdateDeviceStatus::DeviceLeft {
-            nwk.note_device_left_parent(indication.device_short_address, parent);
+            nwk.note_device_left_parent(
+                indication.device_short_address,
+                indication.device_address,
+                parent,
+            );
         } else if matches!(
             action,
             TrustCenterAction::TransportNetworkKey { .. } | TrustCenterAction::None

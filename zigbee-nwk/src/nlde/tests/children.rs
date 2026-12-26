@@ -142,6 +142,38 @@ fn pending_indirect_kind_check_distinguishes_queued_from_expired_rejoin_response
     assert_eq!(parent.indirect_queue().pending_count(ORIGIN), 1);
 }
 
+/// An address changes hands without the frames that wait for its holder: the
+/// next child there would get them, a Leave among them.
+#[test]
+#[cfg(feature = "router")]
+fn a_child_that_gives_its_address_back_leaves_no_frame_for_the_next_one() {
+    let pending = |parent: &NwkLayer<MockMac>| {
+        (
+            parent.indirect_queue().pending_count(ORIGIN),
+            parent.mac.indirect_pending_history().last().copied(),
+        )
+    };
+    let cleared = (0, Some((MacAddress::Short(PAN, ORIGIN), false)));
+
+    // It leaves on its own.
+    let mut parent = parent_with_sleepy_child();
+    parent.enqueue_indirect_for_child(ORIGIN, &[1]).unwrap();
+    parent.nib.security_enabled = false;
+    deliver_leave(&mut parent, ORIGIN, OUR_ADDR, LEAVE_INDICATION);
+    assert_eq!(pending(&parent), cleared);
+
+    // It gets another address, unless a neighbor has that one.
+    let mut parent = parent_with_sleepy_child();
+    parent.enqueue_indirect_for_child(ORIGIN, &[1]).unwrap();
+    neighbour_with_cost(&mut parent, PEER, 1);
+    assert!(!parent.reassign_child_address(ORIGIN, PEER, ORIGIN_IEEE));
+    assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), Some(ORIGIN));
+    assert_eq!(parent.indirect_queue().pending_count(ORIGIN), 1);
+    assert!(parent.reassign_child_address(ORIGIN, FAR, ORIGIN_IEEE));
+    assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), Some(FAR));
+    assert_eq!(pending(&parent), cleared);
+}
+
 #[test]
 #[cfg(feature = "router")]
 fn cancelling_rejoin_response_preserves_unrelated_indirect_data() {

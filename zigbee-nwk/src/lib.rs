@@ -188,6 +188,9 @@ pub enum IndirectFrameKind {
     ChildUpdate,
     /// A NWK Rejoin Response delivered only after the child polls.
     RejoinResponse,
+    /// The unsolicited Rejoin Response that gives a child another address
+    /// (`NwkLayer::mark_queued_address_change`).
+    AddressChange,
     Leave,
 }
 
@@ -1004,13 +1007,17 @@ impl<M: MacDriver> NwkLayer<M> {
     }
 
     /// Commit a parent-selected replacement address while preserving the
-    /// child's authenticated relationship and timeout state.
+    /// child's authenticated relationship and timeout state. `false`, and
+    /// nothing changed: no such child, or a neighbor has the new address.
     pub fn reassign_child_address(
         &mut self,
         old_address: ShortAddress,
         new_address: ShortAddress,
         ieee_address: IeeeAddress,
     ) -> bool {
+        if self.neighbors.find_by_short(new_address).is_some() {
+            return false;
+        }
         let Some(entry) = self.neighbors.find_by_short_mut(old_address) else {
             return false;
         };
@@ -1023,6 +1030,7 @@ impl<M: MacDriver> NwkLayer<M> {
             return false;
         }
         entry.network_address = new_address;
+        self.drop_child_queue(old_address);
         self.routing.remove(old_address);
         self.address_map.update(new_address, ieee_address);
         true
@@ -1131,11 +1139,8 @@ impl<M: MacDriver> NwkLayer<M> {
                 .neighbors
                 .expire_unauthenticated(UNAUTHENTICATED_CHILD_TIMEOUT_SECS);
             for child in unauthorized {
-                self.indirect.remove_all(child);
+                self.drop_child_queue(child);
                 self.routing.remove(child);
-                let _ = self
-                    .mac
-                    .set_indirect_data_pending(MacAddress::Short(self.nib.pan_id, child), false);
                 log::warn!("[NWK] Unauthenticated child 0x{:04X} expired", child.0);
             }
         }
@@ -1286,6 +1291,31 @@ impl<M: MacDriver> NwkLayer<M> {
         child: ShortAddress,
     ) -> Result<bool, MacError> {
         self.cancel_pending_indirect_kind(child, IndirectFrameKind::RejoinResponse)
+    }
+
+    /// The Rejoin Response just queued for `child` tells it to use another
+    /// address (R22 §3.6.1.9.3).
+    pub fn mark_queued_address_change(&mut self, child: ShortAddress) {
+        self.indirect.change_kind(
+            child,
+            IndirectFrameKind::RejoinResponse,
+            IndirectFrameKind::AddressChange,
+        );
+    }
+
+    /// Cancel the queued address change of every child `keep` does not name.
+    pub fn retain_address_changes(&mut self, keep: impl Fn(ShortAddress) -> bool) {
+        const KIND: IndirectFrameKind = IndirectFrameKind::AddressChange;
+        loop {
+            let ended = self
+                .indirect
+                .pending_children()
+                .find(|child| self.indirect.has_pending_kind(*child, KIND) && !keep(*child));
+            let Some(child) = ended else {
+                return;
+            };
+            let _ = self.cancel_pending_indirect_kind(child, KIND);
+        }
     }
 
     /// Enable concentrator mode with a single interval (periodic many-to-one
@@ -1768,8 +1798,22 @@ impl<M: MacDriver> NwkLayer<M> {
     /// `parent` reported that `device` left (Update-Device "device left"):
     /// drop a normal route to it through that parent, and a source route
     /// whose last relay is that parent. Returns whether a route was dropped.
+    ///
+    /// Not when another device than `ieee` has the address by now: the report
+    /// may come late.
     #[cfg(feature = "router")]
-    pub fn note_device_left_parent(&mut self, device: ShortAddress, parent: ShortAddress) -> bool {
+    pub fn note_device_left_parent(
+        &mut self,
+        device: ShortAddress,
+        ieee: IeeeAddress,
+        parent: ShortAddress,
+    ) -> bool {
+        if self
+            .find_ieee_by_short(device)
+            .is_some_and(|holder| holder != ieee)
+        {
+            return false;
+        }
         #[cfg(feature = "concentrator")]
         if self
             .source_route_table
@@ -2091,14 +2135,20 @@ impl<M: MacDriver> NwkLayer<M> {
 
     /// The part of [`Self::evict_child`] every way to lose a child shares:
     /// its queued frames and its neighbour entry.
-    fn forget_child(&mut self, short: ShortAddress) {
+    pub(crate) fn forget_child(&mut self, short: ShortAddress) {
+        self.drop_child_queue(short);
+        self.neighbors.remove(short);
+    }
+
+    /// The child at `short` gives its address back: what is queued for it must
+    /// not reach the next child there.
+    fn drop_child_queue(&mut self, short: ShortAddress) {
         self.indirect.remove_all(short);
         #[cfg(feature = "adaptive-indirect")]
         self.poll_estimates.forget(short);
         let _ = self
             .mac
             .set_indirect_data_pending(MacAddress::Short(self.nib.pan_id, short), false);
-        self.neighbors.remove(short);
     }
 
     /// Remove every child relationship and its coupled runtime state.

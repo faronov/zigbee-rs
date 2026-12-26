@@ -174,6 +174,8 @@ pub struct ParentState {
     pub(crate) child_reassignment_pending: bool,
     /// Old child address whose indirect Rejoin Response reached the MAC.
     pub(crate) delivered_child_reassignment: Option<ShortAddress>,
+    /// Failed direct address changes of the child at this old address.
+    pub(crate) child_reassignment_failures: Option<(ShortAddress, u8)>,
     /// Child removed by an authenticated Leave frame but not yet committed as
     /// a durable DeviceLeft notification intent.
     pub(crate) pending_child_departure: Option<crate::PendingChildDeparture>,
@@ -181,9 +183,12 @@ pub struct ParentState {
     pub(crate) child_departure_pending: bool,
     /// A local coordinator/Trust Center indication has been emitted for the
     /// current departure and is waiting for composition-root persistence.
-    pub(crate) child_departure_local_queued: bool,
+    pub(crate) child_departure_local_queued: Option<IeeeAddress>,
     /// Local submission whose child-journal completion still needs to commit.
     pub(crate) child_departure_remote_submitted: Option<IeeeAddress>,
+    /// When the Trust Center last did not take a departure
+    /// (`monotonic_micros`): it is not asked again at once, for any child.
+    pub(crate) child_departure_failed_at: Option<u32>,
     /// Parent-directed remove-children Leave accepted by NWK but not yet
     /// committed to the child journal. The value is the Leave rejoin bit.
     pub(crate) pending_child_leave_cascade: Option<bool>,
@@ -209,10 +214,12 @@ impl RoleState for ParentState {
             pending_child_reassignment: None,
             child_reassignment_pending: false,
             delivered_child_reassignment: None,
+            child_reassignment_failures: None,
             pending_child_departure: None,
             child_departure_pending: false,
-            child_departure_local_queued: false,
+            child_departure_local_queued: None,
             child_departure_remote_submitted: None,
+            child_departure_failed_at: None,
             pending_child_leave_cascade: None,
             child_leave_cascade_pending: false,
             rx_activity: false,
@@ -864,7 +871,7 @@ impl DeviceRole for Router {
             || state.delivered_child_reassignment.is_some()
             || state.pending_child_departure.is_some()
             || state.child_departure_pending
-            || state.child_departure_local_queued
+            || state.child_departure_local_queued.is_some()
             || state.child_departure_remote_submitted.is_some()
             || state.pending_child_leave_cascade.is_some()
             || state.child_leave_cascade_pending

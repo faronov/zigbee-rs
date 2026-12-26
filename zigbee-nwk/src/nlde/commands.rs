@@ -658,6 +658,10 @@ impl<M: MacDriver> NwkLayer<M> {
             )
             .then_some(entry.ieee_address)
         });
+        #[cfg(feature = "router")]
+        if departing_child.is_some() {
+            self.forget_child(src);
+        }
         self.neighbors.remove(src);
         // The departed device's address is free for reuse: routes to it or
         // through it are stale from now on.

@@ -187,6 +187,20 @@ impl IndirectQueue {
         }
     }
 
+    /// Give one child's transactions of one kind another meaning.
+    pub(crate) fn change_kind(
+        &mut self,
+        child: ShortAddress,
+        from: IndirectFrameKind,
+        to: IndirectFrameKind,
+    ) {
+        for entry in &mut self.entries {
+            if entry.active && entry.dst_addr == child && entry.kind == from {
+                entry.kind = to;
+            }
+        }
+    }
+
     /// Remove only transactions of one kind for one child.
     pub(crate) fn remove_kind(&mut self, child: ShortAddress, kind: IndirectFrameKind) -> bool {
         let mut removed = false;
