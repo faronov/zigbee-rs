@@ -163,7 +163,8 @@ RADIO ADDRESS ──PPI──▶ TIMER0 CAPTURE[1]       (turnaround estimate)
 задача вычитывает через `RadioPhy::receive`. Кадр, пришедший при заполненном
 кольце, не подтверждается, и отправитель повторяет его. Если ISR выполняется
 позже срока сравнения, он отказывается от ACK и учитывает его в `acks_late`.
-PHY сообщает `hardware_auto_ack = true`.
+Data Request тогда тоже отбрасывается: дочернее устройство не получило ответа
+и опросит снова. PHY сообщает `hardware_auto_ack = true`.
 
 Frame Pending следует модели ядра `PENDING = 0`: `NrfRouterMac` — это
 `SoftMacCore<NrfIsrRadioPhy, Parent<8, 8, 0>>`, и ядро заполняет таблицу

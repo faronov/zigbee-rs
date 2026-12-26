@@ -210,12 +210,11 @@ pub const PHR_POLL_ACKED_WITHOUT_FRAME_PENDING: u8 = 0x80;
 /// [`PHR_POLL_ACKED_WITHOUT_FRAME_PENDING`] when [`classify`]'s ACK decision
 /// `ack` for a Data Request is Frame Pending = 0.
 ///
-/// The flag is the decision written into the Imm-Ack image itself, so it is
-/// set even when that ACK was then abandoned as late (the child retries its
-/// poll), as the software-ACK path reports its decision whether or not the
-/// ACK got on air. The flag lives in the frame's own slot: nothing is kept
-/// per child, and a frame the ring could not keep takes its decision with
-/// it.
+/// The flag is the decision written into the Imm-Ack image itself; a poll
+/// whose ACK was abandoned as late is not retained at all
+/// ([`kept_without_ack`]). The flag lives in the frame's own slot: nothing is
+/// kept per child, and a frame the ring could not keep takes its decision
+/// with it.
 pub fn committed_phr(phr: u8, frame: &[u8], ack: Option<(u8, bool)>) -> u8 {
     let length = phr & !PHR_POLL_ACKED_WITHOUT_FRAME_PENDING;
     if matches!(ack, Some((_, false))) && data_request_source(frame).is_some() {
@@ -223,6 +222,14 @@ pub fn committed_phr(phr: u8, frame: &[u8], ack: Option<(u8, bool)>) -> u8 {
     } else {
         length
     }
+}
+
+/// Whether a frame that asked for an Imm-Ack is retained although the ACK was
+/// not sent. A Data Request is not: the child heard no answer and is not
+/// listening, so a frame sent to it now would be lost. It polls again. Any
+/// other frame is good as it is, and its sender repeats it.
+pub fn kept_without_ack(frame: &[u8]) -> bool {
+    data_request_source(frame).is_none()
 }
 
 /// Copy a committed RX slot (PHR from [`committed_phr`], PSDU without FCS,
@@ -367,6 +374,22 @@ mod tests {
                 ack: Some((8, false))
             }
         );
+    }
+
+    #[test]
+    fn a_poll_whose_ack_was_not_sent_is_not_served() {
+        let poll = data_request(0x5678, 7);
+        assert!(!kept_without_ack(&poll));
+        let coordinator = MacAddress::Short(PAN, ShortAddress(0x1234));
+        let poll = crate::frames::build_data_request(9, &coordinator, &[9; 8]);
+        assert!(!kept_without_ack(&poll));
+        // Data and other commands are kept: the sender repeats them.
+        let mut data = data_request(0x5678, 8);
+        data[0] = 0x61;
+        assert!(kept_without_ack(&data));
+        let mut association = data_request(0x5678, 9);
+        association[9] = 0x01;
+        assert!(kept_without_ack(&association));
     }
 
     #[test]

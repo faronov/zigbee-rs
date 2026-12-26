@@ -57,7 +57,7 @@ use super::embassy_nrf::{Peripheral, PeripheralRef, into_ref, peripherals};
 use super::{NrfAesError, NrfAesState, NrfEcbToken, NrfHardwareAes128, Rng, RngInstance};
 use crate::nrf_ack::{
     NrfRadioCounters, PendingTable, RxClass, ack_dma_image, ack_turnaround, ack_txen_compare,
-    classify, committed_phr, read_committed_slot,
+    classify, committed_phr, kept_without_ack, read_committed_slot,
 };
 use crate::pib::MacPib;
 use crate::{
@@ -489,6 +489,13 @@ impl Shared {
                 match ack {
                     Some((sequence, frame_pending))
                         if self.schedule_ack(sequence, frame_pending) => {}
+                    // The ACK came too late to be sent (the interrupt waited
+                    // for a flash erase).
+                    Some(_) if !kept_without_ack(frame) => {
+                        self.count -= 1;
+                        self.rx_or_off();
+                        return false;
+                    }
                     _ => self.rx_or_off(),
                 }
                 // The poll's ACK decision rides in its own slot's PHR. Written

@@ -154,7 +154,8 @@ The 129 µs delay is Nordic's `nrf_802154` budget for a 192 µs aTurnaroundTime:
 24-slot ring (128 B per slot) that the task drains through
 `RadioPhy::receive`. A frame that arrives while the ring is full is not
 acknowledged, so the sender retries it. When the ISR runs after the compare
-deadline, it abandons the ACK and counts it in `acks_late`. The PHY reports
+deadline, it abandons the ACK and counts it in `acks_late`. A Data Request is
+then dropped, too: the child heard no answer and polls again. The PHY reports
 `hardware_auto_ack = true`.
 
 Frame Pending follows the core's `PENDING = 0` model: `NrfRouterMac` is
