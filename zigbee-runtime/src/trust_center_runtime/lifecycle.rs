@@ -91,7 +91,14 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         };
         self.store.store(state)?;
         for stored in state.devices() {
-            install_key(device, stored)?;
+            // One device that cannot be reached any more, not a network that
+            // does not start.
+            if let Err(error) = install_key(device, stored) {
+                log::error!(
+                    "[TC] No link key for {:02X?}: {error:?}",
+                    stored.device.ieee_address
+                );
+            }
         }
         #[cfg(feature = "global-aps-counter")]
         {
@@ -329,7 +336,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         if elapsed_secs != 0 {
             let policy = TrustCenterPolicy::from_attributes(device.bdb().attributes());
             let action = self.table.tick(policy, elapsed_secs);
-            self.execute_action(device, action).await?;
+            let result = self.execute_action(device, action).await;
+            self.defer_transport_error(result)?;
             self.discard_abandoned_link_keys()?;
             self.checkpoint_table(device)?;
         }

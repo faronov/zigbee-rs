@@ -792,6 +792,65 @@ fn device_announce_completion_is_atomic_and_does_not_admit_unknown_peers() {
     assert_eq!(durable.device(&CHILD_A).unwrap().is_router, Some(true));
 }
 
+/// A device joined through a router whose record is gone before the device
+/// used its network key: the delivery runs into its deadline, also over a
+/// restart. Every poll, and every start, used to end in an error.
+#[test]
+fn an_undelivered_network_key_without_its_parents_record_runs_into_its_deadline() {
+    for restart in [false, true] {
+        let (mut device, mut security_store) = coordinator_with_security_store();
+        let parent = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        lenient(&mut device);
+        join(&mut runtime, &mut device, CHILD_A, parent);
+        for (source_address, device_address, device_short_address, status) in [
+            (
+                CHILD_A,
+                CHILD_B,
+                ShortAddress(0x3344),
+                ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
+            ),
+            (TC, CHILD_A, parent, ApsUpdateDeviceStatus::DeviceLeft),
+        ] {
+            block_on(runtime.handle_indication(
+                &mut device,
+                ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                    source_address,
+                    device_address,
+                    device_short_address,
+                    status,
+                }),
+            ))
+            .unwrap();
+        }
+        runtime
+            .complete_pending_device_revocation(&mut device, CHILD_A)
+            .unwrap();
+        if restart {
+            let snapshot = runtime.store_mut().load().unwrap().unwrap();
+            let mut store = RamTrustCenterDeviceStore::new();
+            store.store(&snapshot).unwrap();
+            device = restored_coordinator(&mut security_store);
+            lenient(&mut device);
+            runtime = TrustCenterRuntime::new(store);
+            block_on(runtime.initialize(&mut device)).unwrap();
+            assert!(runtime.is_initialized());
+        }
+        assert!(runtime.table().device(&CHILD_A).is_none());
+        assert!(runtime.table().device(&CHILD_B).is_some());
+
+        let timeout = device.bdb().attributes().trust_center_node_join_timeout;
+        run_seconds(&mut runtime, &mut device, u32::from(timeout) + 2);
+        assert_eq!(
+            runtime.pending_device_replay_tombstone(),
+            Some(CHILD_B),
+            "restart {restart}"
+        );
+        assert!(runtime.table().device(&CHILD_B).is_none());
+    }
+}
+
 #[test]
 fn remote_initial_key_waits_for_child_evidence_not_tunnel_delivery() {
     let (mut device, mut security_store) = coordinator_with_security_store();
