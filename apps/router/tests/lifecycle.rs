@@ -5450,6 +5450,263 @@ fn trust_center_local_device_left_store_failure_requeues_before_child_cleanup() 
 }
 
 #[cfg(feature = "trust-center")]
+fn from_device(short: u16, payload: MacFrame) -> McpsDataIndication {
+    McpsDataIndication {
+        src_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(short)),
+        dst_address: MacAddress::Short(PanId(PAN_ID), ShortAddress::COORDINATOR),
+        lqi: 220,
+        payload,
+        security_use: false,
+    }
+}
+
+/// A Request-Key that is not granted (another pair is being served; the
+/// device names itself) is dropped, and the next command is received.
+#[cfg(feature = "trust-center")]
+#[test]
+fn trust_center_goes_on_receiving_after_a_refused_request() {
+    use zigbee_runtime::trust_center_store::PendingApplicationLinkKey;
+    const DEVICES: [([u8; 8], u16); 3] = [
+        ([0xA1; 8], 0x41A1),
+        ([0xA2; 8], 0x41A2),
+        ([0xA3; 8], 0x41A3),
+    ];
+    const KEY: [u8; 16] = [0x97; 16];
+
+    let mut trust_center_store = FaultTrustCenterStore::default();
+    let mut security = RamSecurityStateStore::new();
+    security.store(&commissioned_coordinator_state()).unwrap();
+    for boot in 0..2 {
+        let mut test_profile = profile();
+        let mut device = coordinator_device(&mut test_profile);
+        // Nothing is deliverable: the first key stays pending.
+        device.mac_mut().set_tx_failures(u32::MAX);
+        let node = ZigbeeNode::new(&mut device, &mut security, &mut test_profile);
+        let mut app = TrustCenterCoordinatorApp::new(
+            node,
+            PersistentChildren::new(CountingChildStore::default()),
+            trust_center_store.clone(),
+            &POLICY,
+            RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+        )
+        .unwrap()
+        .with_test_gp_store();
+        block_on(app.initialize()).unwrap();
+        if boot == 0 {
+            for (address, _) in DEVICES {
+                app.provision_trust_center_link_key(address, KEY).unwrap();
+            }
+            drop(app);
+            let mut state = trust_center_store.state().unwrap();
+            for (address, short) in DEVICES {
+                let device = &mut state.device_mut(&address).unwrap().device;
+                device.parent_address = LOCAL_IEEE;
+                device.short_address = ShortAddress(short);
+            }
+            state.set_pending_application_key(Some(PendingApplicationLinkKey {
+                initiator_address: DEVICES[0].0,
+                responder_address: DEVICES[1].0,
+                key: [0x5C; 16],
+                delivered_to_initiator: false,
+                delivered_to_responder: false,
+            }));
+            trust_center_store.store(&state).unwrap();
+            continue;
+        }
+        let (source, short) = DEVICES[2];
+        let mut application_key = vec![ApsCommandId::RequestKey as u8, 0x02];
+        application_key.extend_from_slice(&DEVICES[0].0);
+        let mut with_itself = vec![ApsCommandId::RequestKey as u8, 0x02];
+        with_itself.extend_from_slice(&source);
+        let link_key = vec![ApsCommandId::RequestKey as u8, 0x04];
+        for (counter, command) in [(1u32, application_key), (2, with_itself), (3, link_key)] {
+            let mac = app.node_mut().device_mut().mac_mut();
+            mac.set_rx_delay_us(0);
+            mac.enqueue_rx(from_device(
+                short,
+                secured_aps_command_frame(
+                    ShortAddress(short),
+                    source,
+                    ShortAddress::COORDINATOR,
+                    KEY,
+                    (counter as u8, counter, 100 + counter),
+                    &command,
+                ),
+            ));
+            let events = block_on(app.step()).unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, StackEvent::ApsSecurityIndication(_))),
+                "request {counter} was received"
+            );
+            assert!(
+                !app.node()
+                    .device()
+                    .security_indication_persistence_pending()
+            );
+        }
+        assert_eq!(
+            app.trust_center_mut()
+                .store_mut()
+                .state()
+                .unwrap()
+                .pending_application_key()
+                .unwrap()
+                .responder_address,
+            DEVICES[1].0
+        );
+    }
+}
+
+/// A journal write that fails once costs one command, not the receiver. The
+/// barrier of the lost command ends in the next step: replay floor, then ACK.
+#[cfg(feature = "trust-center")]
+#[test]
+fn trust_center_store_failure_does_not_stop_later_indications() {
+    const PARENT_IEEE: [u8; 8] = [0xA4; 8];
+    const PARENT_SHORT: u16 = 0x42A4;
+    const PARENT_KEY: [u8; 16] = [0x98; 16];
+    const DEPARTED_IEEE: [u8; 8] = [0xA5; 8];
+
+    let trust_center_store = FaultTrustCenterStore::default();
+    let mut security = RamSecurityStateStore::new();
+    security.store(&commissioned_coordinator_state()).unwrap();
+    let mut test_profile = profile();
+    let mut device = coordinator_device(&mut test_profile);
+    let node = ZigbeeNode::new(&mut device, &mut security, &mut test_profile);
+    let mut app = TrustCenterCoordinatorApp::new(
+        node,
+        PersistentChildren::new(CountingChildStore::default()),
+        trust_center_store.clone(),
+        &POLICY,
+        RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+    app.provision_trust_center_link_key(PARENT_IEEE, PARENT_KEY)
+        .unwrap();
+    app.provision_trust_center_link_key(DEPARTED_IEEE, [0x99; 16])
+        .unwrap();
+    trust_center_store.fail_next_store();
+    for (counter, stored) in [(82, false), (83, true), (84, false)] {
+        if counter == 84 {
+            app.provision_trust_center_link_key(DEPARTED_IEEE, [0x99; 16])
+                .unwrap();
+            trust_center_store.fail_next_store();
+        }
+        let mac = app.node_mut().device_mut().mac_mut();
+        mac.set_rx_delay_us(0);
+        mac.enqueue_rx(from_device(
+            PARENT_SHORT,
+            update_device_frame(
+                ShortAddress(PARENT_SHORT),
+                PARENT_IEEE,
+                PARENT_KEY,
+                DEPARTED_IEEE,
+                ShortAddress(0x43A5),
+                counter,
+                ApsUpdateDeviceStatus::DeviceLeft,
+            ),
+        ));
+        assert_eq!(block_on(app.step()).is_ok(), stored);
+        assert_eq!(
+            trust_center_store
+                .state()
+                .unwrap()
+                .device(&DEPARTED_IEEE)
+                .is_none(),
+            stored
+        );
+    }
+
+    // A network that is left takes its unfinished commands with it.
+    assert!(
+        app.node()
+            .device()
+            .security_indication_persistence_pending()
+    );
+    block_on(app.urgent_factory_reset_and_recommission()).unwrap();
+    assert!(
+        !app.node()
+            .device()
+            .security_indication_persistence_pending()
+    );
+}
+
+/// The core step fails after it took the command from the APS layer (here:
+/// storing the child table), so the Trust Center never sees the event.
+#[cfg(feature = "trust-center")]
+#[test]
+fn a_step_that_fails_after_receiving_a_command_does_not_stop_the_receiver() {
+    const DEVICE: [u8; 8] = [0xA6; 8];
+    const SHORT: u16 = 0x42A6;
+    const KEY: [u8; 16] = [0x9A; 16];
+
+    let child_store = FaultChildStore::default();
+    let mut security = RamSecurityStateStore::new();
+    security.store(&commissioned_coordinator_state()).unwrap();
+    let mut test_profile = profile();
+    let mut device = coordinator_device(&mut test_profile);
+    let node = ZigbeeNode::new(&mut device, &mut security, &mut test_profile);
+    let mut app = TrustCenterCoordinatorApp::new(
+        node,
+        PersistentChildren::new(child_store.clone()),
+        FaultTrustCenterStore::default(),
+        &POLICY,
+        RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+    app.provision_trust_center_link_key(DEVICE, KEY).unwrap();
+    block_on(app.step()).unwrap();
+
+    let nwk = app.node_mut().device_mut().aps_mut().nwk_mut();
+    nwk.restore_child([0xA7; 8], ShortAddress(0x42A7), true, true, false, 8);
+    child_store.fail_next_store();
+    for counter in [7u32, 8] {
+        let mac = app.node_mut().device_mut().mac_mut();
+        mac.set_rx_delay_us(0);
+        mac.enqueue_rx(from_device(
+            SHORT,
+            secured_aps_command_frame(
+                ShortAddress(SHORT),
+                DEVICE,
+                ShortAddress::COORDINATOR,
+                KEY,
+                (counter as u8, counter, 200 + counter),
+                &[ApsCommandId::RequestKey as u8, 0x04],
+            ),
+        ));
+        let result = block_on(app.step());
+        if counter == 7 {
+            assert_eq!(
+                result.err(),
+                Some(RouterAppError::ChildStore(ChildStoreError::Hardware))
+            );
+            continue;
+        }
+        assert!(
+            result
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, StackEvent::ApsSecurityIndication(_)))
+        );
+    }
+    drop(app);
+    let mut floors = Vec::new();
+    security
+        .visit_replay_counters(&mut |floor| floors.push(floor))
+        .unwrap();
+    assert!(
+        matches!(&floors[..], [PersistentReplayCounter::Aps(replay)] if replay.counter == 8),
+        "{floors:?}"
+    );
+}
+
+#[cfg(feature = "trust-center")]
 #[test]
 fn trust_center_device_left_replay_failure_retries_ack_after_tc_commit() {
     const PARENT_IEEE: [u8; 8] = [0x82; 8];

@@ -848,6 +848,7 @@ impl TrustCenterTable {
                     ApplicationLinkKeyRequestPolicy::AnyPair => true,
                 };
                 if responder == trust_center_address
+                    || responder == indication.source_address
                     || self
                         .device(&responder)
                         .is_none_or(|responder| !responder.link_key_known())
