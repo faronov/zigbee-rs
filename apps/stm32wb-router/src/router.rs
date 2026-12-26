@@ -351,7 +351,6 @@ pub async fn run<P: ApplicationProfile>(app: &mut App<P>, buttons: &mut [Button]
     let mut awaiting_since: Option<Instant> = None;
     // The first summary comes early so a fresh log shows the network state.
     let mut next_summary = Instant::now() + FIRST_SUMMARY_DELAY;
-    let mut step_errors = platform::StepErrors::new();
     loop {
         let now_ms = Instant::now().as_millis();
         for button in buttons.iter_mut() {
@@ -371,9 +370,8 @@ pub async fn run<P: ApplicationProfile>(app: &mut App<P>, buttons: &mut [Button]
 
         // Bounded by the product's 20 ms receive slice (or an earlier
         // runtime deadline).
-        match app.step().await {
-            Ok(_) => step_errors.ok(),
-            Err(error) => step_errors.handle(app.parts_mut(), ARCHETYPE, error).await,
+        if let Err(error) = app.step().await {
+            platform::fatal(app.parts_mut(), ARCHETYPE, error);
         }
         reset_if_mailbox_faulted(app).await;
         crate::leds::publish_permit_join(permit_join_open(app));

@@ -14,14 +14,13 @@ use embassy_nrf::gpio::{Input, Output};
 use embassy_nrf::interrupt::{InterruptExt, Priority};
 use embassy_nrf::nvmc::Nvmc;
 use embassy_nrf::{bind_interrupts, interrupt, peripherals, rng, uarte};
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::Instant;
 use nrf52840_router_product as product;
 use router_app::{
     DiagnosticEvent, Diagnostics, NodeArchetype, RouterAppError, RouterParts, RouterStatus,
     StackEventSummary, StatusSink, Supervisor,
 };
 use zigbee_mac::nrf::{NrfEcbToken, NrfIsrRadioPhy, NrfRadioIrq};
-use zigbee_runtime::binding_persistence::BindingPersistenceError;
 
 bind_interrupts!(pub struct Irqs {
     RADIO => NrfRadioIrq;
@@ -302,52 +301,6 @@ pub type Parts = RouterParts<LedStatus, ResetSupervisor, LogDiagnostics>;
 
 pub fn parts(led: Output<'static>) -> Parts {
     RouterParts::new(LedStatus::new(led), ResetSupervisor, LogDiagnostics)
-}
-
-/// Spacing between retries of a retry-safe `step()` failure.
-const STEP_RETRY_BACKOFF: Duration = Duration::from_millis(250);
-/// Consecutive retry-safe failures tolerated before resetting (~10 s).
-const STEP_RETRY_LIMIT: u8 = 40;
-
-/// Classifies `step()` errors. Delivery failures of a prepared binding ACK or
-/// response (typically "no route yet" right after a resume) are retry-safe:
-/// the runtime keeps the prepared frames and never re-applies the binding,
-/// so the next `step()` retries them. Everything else resets.
-pub struct StepErrors {
-    consecutive: u8,
-}
-
-impl StepErrors {
-    pub const fn new() -> Self {
-        Self { consecutive: 0 }
-    }
-
-    pub fn ok(&mut self) {
-        self.consecutive = 0;
-    }
-
-    pub async fn handle(
-        &mut self,
-        parts: &mut Parts,
-        archetype: NodeArchetype,
-        error: RouterAppError,
-    ) {
-        let retryable = matches!(
-            error,
-            RouterAppError::Binding(
-                BindingPersistenceError::Acknowledgement(_) | BindingPersistenceError::Response(_)
-            )
-        );
-        if !retryable || self.consecutive >= STEP_RETRY_LIMIT {
-            fatal(parts, archetype, error)
-        }
-        self.consecutive += 1;
-        log::warn!(
-            "[NRF] retrying after {error:?} ({}/{STEP_RETRY_LIMIT})",
-            self.consecutive
-        );
-        Timer::after(STEP_RETRY_BACKOFF).await;
-    }
 }
 
 /// Record, show and reset on an unrecoverable lifecycle error.

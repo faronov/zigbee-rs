@@ -28,6 +28,15 @@ pub struct PreparedBindingResponse {
     source: ShortAddress,
     cluster: u16,
     payload: [u8; 2],
+    aps_counter: u8,
+}
+
+impl PreparedBindingResponse {
+    /// Source and APS counter of the request, which its APS acknowledgement
+    /// echoes.
+    pub const fn request(&self) -> (ShortAddress, u8) {
+        (self.source, self.aps_counter)
+    }
 }
 
 /// R22 Table 2-145 `NOT_AUTHORIZED`.
@@ -501,6 +510,7 @@ impl<M: MacDriver> ZdoLayer<M> {
             source,
             cluster,
             payload: response,
+            aps_counter: ind.aps_counter,
         }))
     }
 

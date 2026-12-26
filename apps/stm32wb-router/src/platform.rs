@@ -1,13 +1,10 @@
 //! Capability adapters of the STM32WB router compositions: lifecycle status
-//! and diagnostics on the log, the reset supervisor, and the `step()` error
-//! policy.
+//! and diagnostics on the log, and the reset supervisor.
 
-use embassy_time::{Duration, Timer};
 use router_app::{
     DiagnosticEvent, Diagnostics, NodeArchetype, RouterAppError, RouterParts, RouterStatus,
     StackEventSummary, StatusSink, Supervisor,
 };
-use zigbee_runtime::binding_persistence::BindingPersistenceError;
 
 /// Reject an all-zero/all-ones UID64 before it reaches the stack.
 pub fn check_ieee(ieee: [u8; 8]) {
@@ -183,61 +180,6 @@ pub fn parts(publish: fn(RouterStatus), commission_button: &'static str) -> Part
         ResetSupervisor,
         LogDiagnostics::new(commission_button),
     )
-}
-
-/// Spacing between retries of a retry-safe `step()` failure.
-const STEP_RETRY_BACKOFF: Duration = Duration::from_millis(250);
-/// Consecutive retry-safe failures tolerated before resetting (~10 s).
-const STEP_RETRY_LIMIT: u8 = 40;
-
-/// Classifies `step()` errors. Delivery failures of a prepared binding ACK or
-/// response (typically "no route yet" right after a resume) are retry-safe:
-/// the runtime keeps the prepared frames and never re-applies the binding,
-/// so the next `step()` retries them. Everything else resets.
-#[derive(Default)]
-pub struct StepErrors {
-    consecutive: u8,
-}
-
-impl StepErrors {
-    pub const fn new() -> Self {
-        Self { consecutive: 0 }
-    }
-
-    pub fn ok(&mut self) {
-        self.consecutive = 0;
-    }
-
-    /// Reset on a fatal error; back off before the next `step()` otherwise.
-    pub async fn handle(
-        &mut self,
-        parts: &mut Parts,
-        archetype: NodeArchetype,
-        error: RouterAppError,
-    ) {
-        self.record(parts, archetype, error);
-        Timer::after(STEP_RETRY_BACKOFF).await;
-    }
-
-    // Not inlined into the caller's async state machine: `RouterAppError`'s
-    // (inline) `Debug` stays in this crate, once.
-    #[inline(never)]
-    fn record(&mut self, parts: &mut Parts, archetype: NodeArchetype, error: RouterAppError) {
-        let retryable = matches!(
-            error,
-            RouterAppError::Binding(
-                BindingPersistenceError::Acknowledgement(_) | BindingPersistenceError::Response(_)
-            )
-        );
-        if !retryable || self.consecutive >= STEP_RETRY_LIMIT {
-            fatal(parts, archetype, error)
-        }
-        self.consecutive += 1;
-        log::warn!(
-            "[WB] retrying after {error:?} ({}/{STEP_RETRY_LIMIT})",
-            self.consecutive
-        );
-    }
 }
 
 /// Record, show and reset on an unrecoverable lifecycle error.
