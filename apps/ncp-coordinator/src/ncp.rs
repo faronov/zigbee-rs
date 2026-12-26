@@ -623,12 +623,19 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 };
                 self.respond_status(ids::SYS_SET_IEEE, tid, status);
             }
-            Op::RestoreCommit { tid } => {
+            // The devices of the network that runs are about to change the
+            // channel: it is not replaced before the NCP followed them. The
+            // restore stays staged.
+            Op::RestoreCommit { tid, .. } if self.pending_channel.is_some() => {
+                self.respond_status(ids::BKP_RESTORE_COMMIT, tid, Status::Busy);
+            }
+            Op::RestoreCommit { tid, txn } => {
                 let id = ids::BKP_RESTORE_COMMIT;
                 let before = self.queued(id);
                 let installed = crate::backup::commit_staged(
                     &mut self.queues,
                     tid,
+                    txn,
                     &mut self.backup,
                     port,
                     platform,
@@ -710,6 +717,11 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     port.clear_endpoints();
                 }
                 let wiped = result.is_ok();
+                if port.state() != NetworkState::Up {
+                    // What was going on with that network ends with it.
+                    self.pending_channel = None;
+                    self.backup.end_export();
+                }
                 await_out_of_line!(self.restore_tx_power(port, wiped));
                 let status = op_status(result);
                 self.respond_status(ids::NWK_LEAVE_RESET, accepted_tid(accepted_us), status);
@@ -1938,10 +1950,10 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     state.backup,
                     port,
                 );
-                if commit
+                if let Some(txn) = commit
                     && state
                         .ops
-                        .push_back((Op::RestoreCommit { tid }, now_us))
+                        .push_back((Op::RestoreCommit { tid, txn }, now_us))
                         .is_err()
                 {
                     status_only(queues, Status::Busy);
@@ -2953,7 +2965,7 @@ fn answered_later(op: &Op, slot: u64) -> Option<(u16, u16)> {
         Op::LeaveReset { .. } => Some((ids::NWK_LEAVE_RESET, accepted_tid(slot))),
         Op::ChangeChannel { tid, .. } => Some((ids::NWK_CHANGE_CHANNEL, *tid)),
         Op::SetIeee { tid, .. } => Some((ids::SYS_SET_IEEE, *tid)),
-        Op::RestoreCommit { tid } => Some((ids::BKP_RESTORE_COMMIT, *tid)),
+        Op::RestoreCommit { tid, .. } => Some((ids::BKP_RESTORE_COMMIT, *tid)),
         Op::SetTxPower { tid, .. } => Some((ids::NWK_SET_TX_POWER, *tid)),
         Op::Init { .. } | Op::Form { .. } | Op::Data(_) => None,
     }

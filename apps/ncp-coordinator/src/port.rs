@@ -267,9 +267,10 @@ pub enum Op {
         tid: u16,
         ieee: Option<[u8; 8]>,
     },
-    /// `BKP_RESTORE_COMMIT` of the staged restore.
+    /// `BKP_RESTORE_COMMIT` of the restore `txn`.
     RestoreCommit {
         tid: u16,
+        txn: u16,
     },
     /// `NWK_SET_TX_POWER` with the platform's supported step `dbm`.
     SetTxPower {

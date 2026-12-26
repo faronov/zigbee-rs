@@ -3321,6 +3321,12 @@ where
     }
 
     pub async fn initialize(&mut self) -> Result<(), RouterAppError> {
+        let core = &self.coordinator.core;
+        if core.initialized && core.node.device().is_joined() && !self.trust_center.is_initialized()
+        {
+            // The coordinator started and the Trust Center did not.
+            return self.ensure_trust_center_initialized().await;
+        }
         let commissioned = self
             .coordinator
             .node_mut()

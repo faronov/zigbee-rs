@@ -579,6 +579,40 @@ fn a_failed_wipe_never_forms_a_network() {
     });
 }
 
+/// A restore whose network is in NV but did not start is started by the
+/// host's next `NWK_INIT`, without a reboot.
+#[test]
+fn a_start_that_failed_is_tried_again() {
+    on_large_stack(|| {
+        let mut again = 0;
+        for fault in [Fault::Fail, Fault::Check] {
+            for writes in 1.. {
+                let mut nv = old_network();
+                let done = boot!(nv, |port| {
+                    pollster::block_on(port.init(0, 0)).unwrap();
+                    arm(writes, fault);
+                    let result = A.install(&mut port);
+                    let done = disarm();
+                    if result.is_err() && port.state() == NetworkState::FormedDown {
+                        again += 1;
+                        pollster::block_on(port.init(0, 0)).unwrap();
+                        assert_eq!(port.state(), NetworkState::Up);
+                        steps(&mut port, 3);
+                        assert_eq!(contents(&mut port), A.contents(), "{fault:?} at {writes}");
+                    }
+                    done
+                });
+                if done {
+                    break;
+                }
+            }
+        }
+        // The network's record whose check fails, and the reservations of the
+        // network's and the Trust Center's counters.
+        assert!(again >= 5, "{again}");
+    });
+}
+
 /// A port whose stack is not on a network any more stops, instead of letting
 /// a step form one.
 #[test]

@@ -1414,6 +1414,9 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
                 return Err(OpError::NotFormed);
             }
             self.raise_nwk_floor(nwk_fc_floor)?;
+            // A start before it can have failed after the stack was on the
+            // network: only what is missing is done again.
+            self.app.rearm_initialize();
             self.app
                 .initialize()
                 .await
