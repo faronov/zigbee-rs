@@ -419,7 +419,12 @@ fragmentation directly — it works behind the scenes:
 
 1. **Sender side**: When `ApsTxOptions::fragmentation_permitted` is `true` and
    the payload exceeds `APS_MAX_PAYLOAD` (80 bytes), the APS layer sends it as
-   numbered blocks in windows of `apsMaxWindowSize` (1..=8).
+   numbered blocks in windows of `apsMaxWindowSize` (1..=8). Both sides need
+   the same value, and no frame carries it: the default is 1, as in the Home
+   Automation profile and other makers' devices. A peer with a larger window
+   (this stack used 8 before) does not answer a single block; when the first
+   one stays unanswered, the blocks after it are sent once, and such a peer
+   then acknowledges its window.
 
 2. **Receiver side**: `FragmentReassembly` stores each block by block number
    for the session `(src_addr, aps_counter)`, answers with the R22 windowed
@@ -628,9 +633,9 @@ pub struct Aib {
     pub aps_use_extended_pan_id: IeeeAddress,
     pub aps_use_insecure_join: bool,       // default: true
     pub aps_interframe_delay: u8,          // ms between frames (default: 10)
-    pub aps_max_window_size: u8,           // fragmentation window (default: 8)
+    pub aps_max_window_size: u8,           // fragmentation window (default: 1)
     pub aps_max_frame_retries: u8,         // fragment retries (default: 3)
-    pub aps_duplicate_rejection_timeout: u16, // ms (default: 3000)
+    pub aps_duplicate_rejection_timeout: u16, // ms (default: 10000)
     pub aps_trust_center_address: IeeeAddress,
     pub aps_security_enabled: bool,        // default: true
     pub aps_outgoing_frame_counter: u32,
@@ -681,12 +686,15 @@ Every APS operation returns an `ApsStatus` code:
 
 The APS layer maintains a **duplicate rejection table** (16 entries with the
 `router` feature, 4 otherwise) that remembers recently seen
-`(src_addr, aps_counter)` pairs with the monotonic time they were accepted.
-This prevents delivering the same frame twice when NWK-level retransmission is
-active.
+`(src_addr, aps_counter)` pairs, a checksum of the content and the monotonic
+time of the last copy. This prevents delivering the same frame twice when its
+sender missed the acknowledgement and repeats it, or when NWK-level
+retransmission is active.
 
-Entries expire after `aib.aps_duplicate_rejection_timeout` (default: 3000 ms)
-of the platform monotonic clock, independent of how often you call
+Entries expire `aib.aps_duplicate_rejection_timeout` (default: 10000 ms) after
+the last copy on the platform monotonic clock: longer than the pause between
+two copies of one frame, also when the copies in between are lost (4.5 s from
+this stack, up to 9 s from others). This is independent of how often you call
 `aps.age_dup_table()`; calling it periodically only reclaims slots early.
 
 ## ACK Tracking and Retransmission

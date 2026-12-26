@@ -45,8 +45,10 @@ pub struct Aib {
     pub aps_channel_timer: u32,
 
     // ── Fragmentation ───────────────────────────────────
-    /// Maximum number of octets in a single APS transmission
-    /// (before fragmentation). Set based on NWK payload capacity.
+    /// `apsMaxWindowSize`: blocks of a fragmented message sent before an
+    /// acknowledgement (1..=8). Both sides have to use the same value; it is
+    /// 1 in the field (Home Automation profile, EmberZNet, Z-Stack), and the
+    /// sender finds a peer with a larger one ([`crate::fragment_tx`]).
     pub aps_max_window_size: u8,
 
     /// Maximum number of retries for fragmented transmissions.
@@ -54,7 +56,16 @@ pub struct Aib {
 
     // ── Duplicate rejection ─────────────────────────────
     /// APS duplicate rejection table timeout (ms).
-    /// How long to remember received APS counters for dedup.
+    /// How long a received frame is remembered after its last copy.
+    ///
+    /// It has to outlast the longest pause between two copies that arrive: a
+    /// sender repeats a frame three times, this stack every 1.5 s (4.5 s if
+    /// the two in between are lost, plus its maintenance period), others
+    /// every 1.6 s to 3 s, and after 9.3 s when the frame may wait at a
+    /// sleepy device's parent. The 8-bit counter comes round again in 10 s
+    /// only at more than 25 APS frames per second from one device, and then
+    /// the content still tells a new frame from a repeat. A full table
+    /// forgets its oldest entry, whatever its age.
     pub aps_duplicate_rejection_timeout: u16,
 
     // ── Security ────────────────────────────────────────
@@ -81,9 +92,9 @@ impl Aib {
             aps_last_channel_energy: 0,
             aps_last_channel_failure_rate: 0,
             aps_channel_timer: 0,
-            aps_max_window_size: 8,
+            aps_max_window_size: 1,
             aps_max_frame_retries: 3,
-            aps_duplicate_rejection_timeout: 3000,
+            aps_duplicate_rejection_timeout: 10_000,
             aps_trust_center_address: [0u8; 8],
             aps_security_enabled: true,
             aps_outgoing_frame_counter: 0,

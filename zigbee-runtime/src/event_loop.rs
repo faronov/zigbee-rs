@@ -597,7 +597,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
     pub(crate) async fn run_aps_maintenance(&mut self) {
         let aps = self.bdb.zdo_mut().aps_mut();
         let retransmit_frames = aps.age_ack_table();
-        let radius = aps.nwk().nib().max_depth.saturating_mul(2);
+        let default_radius = aps.nwk().nib().max_depth.saturating_mul(2);
         for retransmission in retransmit_frames.iter() {
             // An APS retry repeats the *original unicast* (R22 §2.2.5.2.2).
             // Broadcasting it instead would flood the network with a frame
@@ -607,7 +607,10 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
                 .nwk_mut()
                 .nlde_data_request(
                     retransmission.dst_addr,
-                    radius,
+                    match retransmission.radius {
+                        0 => default_radius,
+                        radius => radius,
+                    },
                     &retransmission.frame,
                     true,
                     true,

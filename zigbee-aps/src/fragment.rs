@@ -423,9 +423,10 @@ impl FragmentReassembly {
         // Acknowledge when every later block of the window is present: that
         // covers the last block of the window or transaction, and a
         // retransmission that fills the last gap (R22 §2.2.8.4.5.2 (1)-(3)).
+        // A block received again means that its sender waits: tell it which
+        // blocks are here.
         let window_end = entry.window_end(window_size);
-        let ack = (block.saturating_add(1)..window_end)
-            .all(|later| entry.has(later))
+        let ack = (!stored || (block.saturating_add(1)..window_end).all(|later| entry.has(later)))
             .then(|| entry.ack(fragmentation, window_size));
         FragmentOutcome::Pending { ack, stored }
     }

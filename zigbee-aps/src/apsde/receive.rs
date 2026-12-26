@@ -222,7 +222,13 @@ impl<M: MacDriver> ApsLayer<M> {
                         self.queue_data_ack(&header, nwk_src, aps_key_origin);
                         return None;
                     }
-                    if self.is_aps_duplicate(nwk_src.0, header.aps_counter) {
+                    let content = if used_decrypted_buf {
+                        decrypted_buf.payload()
+                    } else {
+                        after_header
+                    };
+                    let cluster = header.cluster_id.unwrap_or(0);
+                    if self.is_aps_duplicate(nwk_src.0, header.aps_counter, cluster, content) {
                         log::info!(
                             "APS duplicate rejected: src=0x{:04X} counter={}",
                             nwk_src.0,
@@ -553,10 +559,17 @@ impl<M: MacDriver> ApsLayer<M> {
         }
         let src = nwk_src.0;
         let counter = header.aps_counter;
-        if let Some(index) = self.find_duplicate(src, counter, true) {
+        let window_size = self.aib.aps_max_window_size;
+        let block = if ext.fragmentation == crate::frames::FRAG_FIRST {
+            0
+        } else {
+            ext.block_number
+        };
+        if self.find_duplicate(src, counter, 0, true).is_some() {
             // The transaction was already delivered: the originator missed
-            // the final acknowledgement, so repeat it (R22 §2.2.4.1.3).
-            let window_start = self.dup_table[index].fragment_window.unwrap_or(0);
+            // the acknowledgement of this block's window, so repeat it
+            // (R22 §2.2.4.1.3).
+            let window_start = block - block % crate::fragment::clamp_window_size(window_size);
             self.queue_data_ack_inner(
                 header,
                 nwk_src,
@@ -572,12 +585,6 @@ impl<M: MacDriver> ApsLayer<M> {
 
         let src_ieee = self.nwk.find_ieee_by_short(nwk_src).and_then(nonzero_ieee);
         let now = self.nwk.mac().monotonic_micros();
-        let window_size = self.aib.aps_max_window_size;
-        let block = if ext.fragmentation == crate::frames::FRAG_FIRST {
-            0
-        } else {
-            ext.block_number
-        };
         let outcome = {
             let payload: &[u8] = if block_in_decrypted_buf {
                 &decrypted_buf.data[..decrypted_buf.len]
@@ -622,7 +629,7 @@ impl<M: MacDriver> ApsLayer<M> {
                     &mut decrypted_buf.data,
                 )?;
                 decrypted_buf.len = len;
-                self.record_duplicate(src, counter, Some(ack.window_start));
+                self.record_duplicate(src, counter, 0, true);
                 self.pending_rx_rollback = Some(rollback);
                 self.queue_data_ack_inner(header, nwk_src, aps_security, Some(ack));
                 log::debug!(

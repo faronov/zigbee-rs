@@ -1,5 +1,5 @@
 [English](aps.md) | **Русский**
-<!-- source: aps.md sha256:f0172a20f6c5 -->
+<!-- source: aps.md sha256:4158bbc167c0 -->
 
 # Уровень APS
 
@@ -426,7 +426,12 @@ Cargo feature `fragmentation`, которую включает `router`. В об
 1. **На стороне отправителя**: если `ApsTxOptions::fragmentation_permitted`
    равно `true`, а полезная нагрузка превышает `APS_MAX_PAYLOAD` (80 байт),
    уровень APS отправляет её пронумерованными блоками окнами по
-   `apsMaxWindowSize` (1..=8).
+   `apsMaxWindowSize` (1..=8). Значение у обеих сторон должно совпадать, но ни
+   один кадр его не передаёт: по умолчанию 1, как в профиле Home Automation и у
+   устройств других производителей. Узел с большим окном (раньше этот стек
+   использовал 8) на одиночный блок не отвечает; если первый блок остался без
+   ответа, один раз отправляются следующие за ним, и такой узел подтверждает
+   своё окно.
 
 2. **На стороне получателя**: `FragmentReassembly` сохраняет каждый блок по его
    номеру для сеанса `(src_addr, aps_counter)`, отвечает оконным
@@ -640,9 +645,9 @@ pub struct Aib {
     pub aps_use_extended_pan_id: IeeeAddress,
     pub aps_use_insecure_join: bool,       // default: true
     pub aps_interframe_delay: u8,          // ms between frames (default: 10)
-    pub aps_max_window_size: u8,           // fragmentation window (default: 8)
+    pub aps_max_window_size: u8,           // fragmentation window (default: 1)
     pub aps_max_frame_retries: u8,         // fragment retries (default: 3)
-    pub aps_duplicate_rejection_timeout: u16, // ms (default: 3000)
+    pub aps_duplicate_rejection_timeout: u16, // ms (default: 10000)
     pub aps_trust_center_address: IeeeAddress,
     pub aps_security_enabled: bool,        // default: true
     pub aps_outgoing_frame_counter: u32,
@@ -693,12 +698,15 @@ aps.apsme_set_u8(AibAttribute::ApsInterframeDelay, 20);
 
 Уровень APS ведёт **таблицу отбраковки дубликатов** (16 записей с feature
 `router`, 4 без неё). В ней запоминаются недавно увиденные пары
-`(src_addr, aps_counter)` вместе с монотонным временем их приёма. Это не даёт
-доставить один и тот же кадр дважды, когда работают повторные передачи на
-уровне NWK.
+`(src_addr, aps_counter)`, контрольная сумма содержимого и монотонное время
+последней копии. Это не даёт доставить один и тот же кадр дважды, когда
+отправитель не получил подтверждение и повторяет его или когда работают
+повторные передачи на уровне NWK.
 
 Записи истекают через `aib.aps_duplicate_rejection_timeout` (по умолчанию
-3000 мс) по монотонным часам платформы — независимо от того, как часто вы
+10000 мс) после последней копии по монотонным часам платформы: это дольше паузы
+между двумя копиями одного кадра, даже если промежуточные копии потеряны (4,5 с
+у этого стека, до 9 с у других). Срок не зависит от того, как часто вы
 вызываете `aps.age_dup_table()`; периодический вызов лишь раньше освобождает
 слоты.
 

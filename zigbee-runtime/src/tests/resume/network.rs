@@ -576,9 +576,6 @@ fn simple_desc_for_endpoint_242_describes_the_green_power_role() {
 #[test]
 fn oversized_router_send_is_fragmented_and_reports_its_delivery() {
     let mut device = resumed_router();
-    // One block per window, so each acknowledgement has to release the
-    // next block.
-    device.aps_mut().aib_mut().aps_max_window_size = 1;
     let zcl: [u8; 150] = core::array::from_fn(|index| index as u8);
 
     block_on(device.send_zcl_frame(COORDINATOR, 1, 1, 0x0000, &zcl))
@@ -632,7 +629,7 @@ fn unacknowledged_fragmented_send_reports_no_ack_from_maintenance() {
     let mut device = resumed_router();
     let zcl = [0x5A; 150];
     block_on(device.send_zcl_frame(COORDINATOR, 1, 1, 0x0000, &zcl)).unwrap();
-    assert_eq!(device.mac().tx_history().len(), 3, "a whole window is sent");
+    assert_eq!(device.mac().tx_history().len(), 1, "a whole window is sent");
 
     let mut confirm = None;
     for _ in 0..=zigbee_aps::fragment::APSC_MAX_FRAME_RETRIES + 1 {

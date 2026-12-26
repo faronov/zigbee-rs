@@ -159,7 +159,7 @@ impl<M: MacDriver> ApsLayer<M> {
                         // Track the *plaintext* frame: a retry must be secured
                         // again with a fresh counter, never replayed as the
                         // same nonce and ciphertext.
-                        self.register_secured_ack_pending(
+                        let entry = self.register_secured_ack_pending(
                             aps_counter,
                             nwk_dst.0,
                             &plaintext[..plaintext_len],
@@ -169,6 +169,9 @@ impl<M: MacDriver> ApsLayer<M> {
                                 header_len: aps_hdr_len as u8,
                             },
                         );
+                        if let Some(entry) = entry {
+                            self.ack_table[entry].radius = radius;
+                        }
                     }
                     Ok(ApsdeDataConfirm {
                         status: ApsStatus::Success,
@@ -233,7 +236,11 @@ impl<M: MacDriver> ApsLayer<M> {
         match nwk_result {
             Ok(_) => {
                 if req.tx_options.ack_request {
-                    self.register_ack_pending(aps_counter, nwk_dst.0, &aps_buf[..total_len]);
+                    let entry =
+                        self.register_ack_pending(aps_counter, nwk_dst.0, &aps_buf[..total_len]);
+                    if let Some(entry) = entry {
+                        self.ack_table[entry].radius = radius;
+                    }
                 }
                 Ok(ApsdeDataConfirm {
                     status: ApsStatus::Success,
