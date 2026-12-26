@@ -136,6 +136,13 @@ pub const fn is_data_type_enabled(dt: ZclDataType) -> bool {
     !matches!(dt, ZclDataType::Float32 | ZclDataType::Float64)
 }
 
+/// Whether attributes of this type can be reported in the current build. A
+/// reportable change of a semi-precision float needs the `float32`
+/// arithmetic.
+pub const fn is_reporting_type_enabled(dt: ZclDataType) -> bool {
+    is_data_type_enabled(dt) && (cfg!(feature = "float32") || !matches!(dt, ZclDataType::Float16))
+}
+
 /// Maximum size (bytes) of an inline string/octet-string value.
 pub const MAX_STRING_LEN: usize = 32;
 
@@ -730,6 +737,9 @@ mod tests {
     fn disabled_float32_rejects_wire_values_without_losing_public_variant() {
         assert!(!is_data_type_enabled(ZclDataType::Float32));
         assert!(ZclValue::deserialize(ZclDataType::Float32, &[0, 0, 0, 0]).is_none());
+        // Float16 is still read and written, but not reported.
+        assert!(is_data_type_enabled(ZclDataType::Float16));
+        assert!(!super::is_reporting_type_enabled(ZclDataType::Float16));
         assert!(
             ZclValue::Float32(2.0)
                 .exceeds_threshold(&ZclValue::Float32(1.0), &ZclValue::Float32(0.5))

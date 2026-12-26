@@ -73,6 +73,7 @@ use zigbee_runtime::node::{NodeError, ZigbeeNode};
 use zigbee_runtime::role::EndDevice;
 use zigbee_runtime::security_store::SecurityStateStore;
 use zigbee_zcl::ClusterId;
+use zigbee_zcl::clusters::Cluster;
 use zigbee_zcl::clusters::poll_control::{CMD_CHECK_IN, FastPollEvent};
 use zigbee_zcl::foundation::reporting::ReportDirection;
 
@@ -87,6 +88,14 @@ use crate::ota::{OtaActivationOutcome, OtaEventOutcome, OtaLifecycle, is_ota_eve
 use crate::parts::{SensorSedParts, SensorSedResources};
 use crate::policy::{self, SensorPolicy, ShortPressAction, SleepDepth, UserActionPolicy};
 use crate::reset_cause::ResetCause;
+
+/// A Poll Control quarter-second.
+const QS_MS: u32 = 250;
+
+/// A periodic sample due within this time is taken before the runtime clock
+/// is charged: the clock counts whole seconds, so a report can fall due up to
+/// a second before the sample it is meant to carry.
+const SAMPLE_EARLY_MS: u32 = 1_000;
 
 type SensorNode<'a, M, S, P> = ZigbeeNode<'a, M, S, P, EndDevice>;
 
@@ -499,7 +508,6 @@ where
     /// send the periodic Check-in, after which the device fast-polls for the
     /// configured response timeout.
     async fn service_poll_control(&mut self) {
-        const QS_MS: u32 = 250;
         let now = self.mark();
         let elapsed_ms = W::elapsed_ms(now, self.last_poll_control);
         self.last_poll_control = now;
@@ -549,7 +557,9 @@ where
         if self.check_in_elapsed_ms < check_in_ms {
             return;
         }
-        self.check_in_elapsed_ms = 0;
+        // The next one is due an interval after this one was, not after it
+        // was sent; whole intervals missed meanwhile are skipped.
+        self.check_in_elapsed_ms %= check_in_ms;
         self.checkpoint_security();
         let sent = self
             .node
@@ -566,6 +576,21 @@ where
         if sent.is_ok() {
             self.poll_control_fast = Some((self.mark(), response_ms));
         }
+    }
+
+    /// Time until the next Poll Control Check-in, if the profile fits a Poll
+    /// Control server and Check-ins are enabled.
+    fn check_in_remaining_ms(&mut self, now: W::Mark) -> Option<u32> {
+        let interval_ms = self
+            .node
+            .profile_mut()
+            .poll_control_mut()?
+            .check_in_interval_qs()
+            .saturating_mul(QS_MS);
+        let elapsed_ms = self
+            .check_in_elapsed_ms
+            .saturating_add(W::elapsed_ms(now, self.last_poll_control));
+        (interval_ms != 0).then(|| interval_ms.saturating_sub(elapsed_ms))
     }
 
     fn fast_poll_active(&mut self) -> bool {
@@ -635,6 +660,7 @@ where
     /// short-press action would otherwise be unrecoverable without a power
     /// cycle, so it falls back to the bounded unjoined backoff instead.
     fn enter_factory_new_after_leave(&mut self) {
+        self.forget_network_settings();
         // An explicit leave waits for the user; it must not be followed by
         // an automatic fresh join that an earlier failure scheduled.
         self.fallback_rejoin_due = false;
@@ -658,6 +684,18 @@ where
         } else {
             self.awaiting_button = false;
             self.schedule_join_backoff();
+        }
+    }
+
+    /// The device left its network: what a client configured there must not
+    /// follow it to the next one. Default reporting replaces the reporting
+    /// configuration, and the Poll Control server returns to the product's
+    /// intervals.
+    #[inline(never)]
+    fn forget_network_settings(&mut self) {
+        self.node.restore_default_reporting();
+        if let Some(poll_control) = self.node.profile_mut().poll_control_mut() {
+            poll_control.reset_to_factory_defaults();
         }
     }
 
@@ -935,7 +973,8 @@ where
     /// An APS ACK is end-to-end proof. One is recognised when the ACK table
     /// stops waiting without a new exhausted-retry failure, or when the
     /// failure count returns to zero. Without proof for the shortest
-    /// configured reporting maximum interval plus `missed_report_grace_ms`
+    /// configured reporting maximum interval (of the reports that go to a
+    /// device, not only to groups) plus `missed_report_grace_ms`
     /// a report was due but not acknowledged: that counts one parent-loss
     /// strike, and every report is forced due so the next tick produces
     /// fresh evidence (an ACK, or an APS failure).
@@ -948,10 +987,15 @@ where
         self.prev_ack_pending = ack_pending;
         self.prev_ack_failures = failures;
 
+        let acknowledged_interval_s = self.acknowledged_report_interval_s();
+
         // Proof that the running image works on the network confirms it to
-        // the bootloader: an APS ACK of a report, or — without report ACKs —
-        // being joined (this runs only on joined waits).
-        if !self.image_confirmed && (acked || !self.policy.recovery.report_aps_ack) {
+        // the bootloader: an APS ACK of a report, or — without report ACKs,
+        // which reports bound only to groups never get — being joined (this
+        // runs only on joined waits).
+        if !self.image_confirmed
+            && (acked || !self.policy.recovery.report_aps_ack || acknowledged_interval_s.is_none())
+        {
             self.image_confirmed = self.resources.ota.confirm_image(&mut self.node);
         }
 
@@ -959,7 +1003,7 @@ where
         let max_interval_s = if grace_ms == 0 {
             None
         } else {
-            self.shortest_report_max_interval_s()
+            acknowledged_interval_s.filter(|interval_s| *interval_s != 0xFFFF)
         };
         let Some(max_interval_s) = max_interval_s.filter(|_| !acked) else {
             self.report_proof_ms = 0;
@@ -976,20 +1020,25 @@ where
     }
 
     /// Shortest periodic maximum interval among this endpoint's reporting
-    /// configurations, if any attribute reports periodically.
-    fn shortest_report_max_interval_s(&self) -> Option<u16> {
-        self.node
-            .device()
-            .reporting()
-            .configs()
-            .filter(|(endpoint, _, config)| {
-                *endpoint == self.endpoint
-                    && config.direction == ReportDirection::Send
-                    && config.max_interval != 0
-                    && config.max_interval != 0xFFFF
-            })
-            .map(|(_, _, config)| config.max_interval)
-            .min()
+    /// configurations whose reports a device can acknowledge: 0xFFFF when
+    /// none of them is periodic, `None` without such a configuration.
+    #[inline(never)]
+    fn acknowledged_report_interval_s(&self) -> Option<u16> {
+        let device = self.node.device();
+        let mut shortest = None;
+        for (endpoint, cluster_id, config) in device.reporting().configs() {
+            if endpoint == self.endpoint
+                && config.direction == ReportDirection::Send
+                && device.reports_to_a_device(endpoint, cluster_id)
+            {
+                let interval_s = match config.max_interval {
+                    0 => 0xFFFF,
+                    interval_s => interval_s,
+                };
+                shortest = Some(shortest.unwrap_or(0xFFFF).min(interval_s));
+            }
+        }
+        shortest
     }
 
     /// Start the staged rejoin once parent-loss evidence reaches the
@@ -1145,6 +1194,7 @@ where
         if !self.factory_reset().await {
             return false;
         }
+        self.forget_network_settings();
         // The old network is given up: the fresh join is a new session and
         // its interview gets a full fast-poll budget.
         self.fast_budget = FastPollBudget::default();
@@ -1224,6 +1274,12 @@ where
                     percentage: battery.measurement.percentage_remaining / 2,
                 });
                 self.node.profile_mut().update_battery(battery.measurement);
+                self.node
+                    .device_mut()
+                    .bdb_mut()
+                    .zdo_mut()
+                    .power_descriptor_mut()
+                    .set_battery_level(battery.measurement.percentage_remaining);
             }
             Ok(None) => {}
             Err(_) => self
@@ -1528,6 +1584,9 @@ where
                     .record(DiagnosticEvent::CommissioningComplete { success: false });
                 if self.node.device().secure_rejoin_pending() {
                     self.record_failed_rejoin();
+                } else if !self.node.device().bdb().is_on_network() {
+                    // The Trust Center link-key exchange failed.
+                    self.forget_network_settings();
                 }
                 false
             }
@@ -1688,6 +1747,16 @@ where
         secs
     }
 
+    /// Take the periodic sample if it is due within `early_ms`.
+    async fn sample_if_due(&mut self, early_ms: u32) {
+        if self.elapsed_ms(self.last_report).saturating_add(early_ms)
+            >= self.policy.sample_interval_ms
+        {
+            self.last_report = self.mark();
+            self.read_sensors(SampleTrigger::Periodic).await;
+        }
+    }
+
     /// Periodic joined-state tasks: sensor read/report, the main runtime
     /// tick, Identify LED, and Device_annce retries.
     ///
@@ -1700,10 +1769,7 @@ where
     /// [`charge_runtime_clock`](Self::charge_runtime_clock); OTA still sees
     /// the full elapsed time.
     async fn service_periodic_joined(&mut self, precharged_secs: u16) {
-        if self.elapsed_ms(self.last_report) >= self.policy.sample_interval_ms {
-            self.last_report = self.mark();
-            self.read_sensors(SampleTrigger::Periodic).await;
-        }
+        self.sample_if_due(0).await;
 
         let tick_elapsed = self.take_runtime_elapsed_secs();
         self.tick_and_handle(tick_elapsed).await;
@@ -1980,6 +2046,9 @@ where
                 self.policy.sample_interval_ms,
             ),
         );
+        if let Some(check_in_ms) = self.check_in_remaining_ms(now) {
+            wait_ms = shorten(wait_ms, check_in_ms);
+        }
         if self.annce_retries_left > 0 {
             wait_ms = shorten(
                 wait_ms,
@@ -2199,6 +2268,8 @@ where
         if self.node.device().is_joined() {
             let mut precharged_secs = 0;
             if poll_due {
+                // Charging the clock sends the reports due by now.
+                self.sample_if_due(SAMPLE_EARLY_MS).await;
                 precharged_secs = self.charge_runtime_clock().await;
                 if self.node.device().is_joined() {
                     self.service_joined_polls().await;
@@ -2240,6 +2311,7 @@ where
         // The service half of `step_initialized` for a timer wake, whose
         // poll is always due.
         if self.node.device().is_joined() {
+            self.sample_if_due(SAMPLE_EARLY_MS).await;
             let precharged_secs = self.charge_runtime_clock().await;
             if self.node.device().is_joined() {
                 self.service_joined_polls().await;

@@ -232,12 +232,12 @@ impl<S: SettingsStore> IasZonePersistence<S> {
     }
 
     /// Whether the stack still holds `network`'s commissioning (joined or
-    /// not): it is commissioned and the NIB keeps its extended PAN ID.
+    /// not): it is a member and the NIB keeps its extended PAN ID.
     fn holds_network<M: MacDriver, R: DeviceRole>(
         device: &ZigbeeDevice<M, R>,
         network: IeeeAddress,
     ) -> bool {
-        device.bdb().is_on_network() && device.bdb().zdo().nwk().nib().extended_pan_id == network
+        device.holds_network() && device.bdb().zdo().nwk().nib().extended_pan_id == network
     }
 
     /// Apply the zones of the stored `record` when it is `network`'s;

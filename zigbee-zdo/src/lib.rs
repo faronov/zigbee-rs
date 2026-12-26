@@ -653,6 +653,9 @@ impl<M: MacDriver> ZdoLayer<M> {
     pub fn set_power_descriptor(&mut self, desc: PowerDescriptor) {
         self.power_descriptor = desc;
     }
+    pub fn power_descriptor_mut(&mut self) -> &mut PowerDescriptor {
+        &mut self.power_descriptor
+    }
     pub fn power_descriptor(&self) -> &PowerDescriptor {
         &self.power_descriptor
     }

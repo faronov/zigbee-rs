@@ -365,7 +365,8 @@ async fn run(app: &'static mut App, boot: sensor_sed_app::BootRecord) -> ! {
     #[cfg(feature = "reporting-persist")]
     if let Some(persistence) = reporting.as_mut() {
         // A failed restore keeps the product defaults; the next sync
-        // replaces the unreadable snapshot.
+        // replaces the unreadable snapshot. Without a parent at boot the
+        // first sync after the rejoin restores.
         let (device, poll_control) = app.device_and_poll_control_mut();
         let _ = persistence.restore_with(device, poll_control);
     }
@@ -386,10 +387,7 @@ async fn run(app: &'static mut App, boot: sensor_sed_app::BootRecord) -> ! {
         #[cfg(feature = "reporting-persist")]
         if let Some(persistence) = reporting.as_mut() {
             let (device, poll_control) = app.device_and_poll_control_mut();
-            if persistence
-                .sync_with(device, poll_control.as_deref())
-                .is_err()
-            {
+            if persistence.sync_with(device, poll_control).is_err() {
                 // Flash refused the commit: stop for this boot instead of
                 // re-erasing the window on every wake.
                 reporting = None;

@@ -231,6 +231,28 @@ impl Default for PowerDescriptor {
 impl PowerDescriptor {
     pub const WIRE_SIZE: usize = 2;
 
+    /// Power source bits: constant (mains), rechargeable battery and
+    /// disposable battery.
+    pub const SOURCE_MAINS: u8 = 0x01;
+    pub const SOURCE_RECHARGEABLE: u8 = 0x02;
+    pub const SOURCE_DISPOSABLE: u8 = 0x04;
+
+    /// Set the level of the current source from its remaining charge in
+    /// half percent (ZCL BatteryPercentageRemaining; above 200 is unknown):
+    /// the nearest of 100 %, 66 % and 33 %, or critical below 10 %. A
+    /// constant source has no charge and stays at 100 %.
+    pub fn set_battery_level(&mut self, half_percent: u8) {
+        if self.current_power_source & Self::SOURCE_MAINS != 0 || half_percent > 200 {
+            return;
+        }
+        self.current_power_level = match half_percent {
+            167.. => 0x0C,
+            100.. => 0x08,
+            20.. => 0x04,
+            _ => 0x00,
+        };
+    }
+
     pub fn serialize(&self, buf: &mut [u8]) -> Result<usize, ZdoError> {
         if buf.len() < Self::WIRE_SIZE {
             return Err(ZdoError::BufferTooSmall);

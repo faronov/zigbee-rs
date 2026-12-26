@@ -616,6 +616,7 @@ fn test_device<P: ApplicationProfile>(
             |endpoint| profile.configure_endpoint(endpoint),
         )
         .power_mode(policy.power_mode())
+        .power_source(zigbee_zcl::clusters::basic::PowerSource::Battery)
         .automatic_polling(false)
         .build();
     device.bdb_mut().initialize().expect("BDB initialize");
@@ -1449,13 +1450,11 @@ fn reporting_completion_uses_short_grace_then_the_slow_wait_depth() {
     exercise_reporting_completion(false);
 }
 
-/// A report deadline 1 ms past a whole number of slow polls.
+/// A fast-poll window that ends 1 ms past a whole number of fast polls.
 const RESIDUE_POLICY: SensorPolicy = SensorPolicy {
-    sample_interval_ms: 10_001,
     fast_poll_ms: 250,
-    slow_poll_ms: 1_000,
-    restored_fast_ms: 2_500,
-    slow_sleep_depth: SleepDepth::Idle,
+    restored_fast_ms: 2_501,
+    fast_sleep_depth: SleepDepth::Idle,
     ..BASE_POLICY
 };
 
@@ -1464,7 +1463,7 @@ const RESIDUE_POLICY: SensorPolicy = SensorPolicy {
 /// SUSPEND/LOW32K reject a sleep below their PM wake floor (`TooShort`), so its
 /// controller busy-waits such a residue instead of failing the wait.
 #[test]
-fn a_report_deadline_residue_requests_a_one_ms_wait_at_the_slow_depth() {
+fn a_deadline_residue_requests_a_one_ms_low_power_wait() {
     let waits = RefCell::new(Vec::new());
     let poll_counts = RefCell::new(Vec::new());
     let delay_calls = Cell::new(0);
@@ -2896,6 +2895,14 @@ impl ProfileComponent for PolledEnvironment {
     fn expected_report_cluster_ids(&self, out: &mut ExpectedReportClusters) {
         self.inner.expected_report_cluster_ids(out);
     }
+
+    fn configure_default_reporting<M: MacDriver, R: zigbee_runtime::role::DeviceRole>(
+        &self,
+        endpoint: u8,
+        device: &mut ZigbeeDevice<M, R>,
+    ) -> Result<(), ProfileError> {
+        self.inner.configure_default_reporting(endpoint, device)
+    }
 }
 
 impl sensor_sed_app::NonOtaComponent for PolledEnvironment {}
@@ -3057,11 +3064,12 @@ fn poll_control_server_drives_check_in_and_fast_poll() {
     for _ in 0..12 {
         block_on(app.step()).unwrap();
     }
-    // Only the 3 s long poll and check-in response windows (250 ms) remain.
+    // Nothing but the 3 s long poll, cut where a Check-in is due, and the
+    // check-in response windows (250 ms).
     assert!(
         waits.borrow()[refused..]
             .iter()
-            .all(|wait| matches!(wait.timeout_ms, 250 | 3_000)),
+            .all(|wait| wait.timeout_ms <= 3_000),
         "{:?}",
         &waits.borrow()[refused..]
     );
@@ -3579,6 +3587,42 @@ fn reports_that_are_never_acknowledged_count_as_parent_loss() {
     assert!(run.commissioned, "the network is kept");
 }
 
+/// Bind every report of the sensor to a group and to nothing else.
+fn bind_reports_to_a_group(device: &mut ZigbeeDevice<MockMac, EndDevice>) {
+    let table = device.bdb_mut().zdo_mut().aps_mut().binding_table_mut();
+    for cluster in [
+        ClusterId::TEMPERATURE,
+        ClusterId::HUMIDITY,
+        ClusterId::POWER_CONFIG,
+    ] {
+        table
+            .add(zigbee_aps::binding::BindingEntry::group(
+                LOCAL_IEEE, 1, cluster.0, 0x4321,
+            ))
+            .unwrap();
+    }
+}
+
+/// Reports to a group are never acknowledged: that is no parent loss.
+#[test]
+fn reports_bound_to_a_group_are_not_missed() {
+    let run = run_bounded(
+        &MISSED_REPORT_POLICY,
+        fast_reporting_profile(),
+        NoOta,
+        bind_reports_to_a_group,
+        2_000,
+        |_, _| {},
+    );
+    assert_eq!(
+        run.anomalies(sensor_sed_app::AnomalyReason::MissedReport),
+        0,
+        "{:?}",
+        run.diagnostics
+    );
+    assert!(run.joined);
+}
+
 #[test]
 fn acknowledged_traffic_is_proof_and_never_a_missed_report() {
     let mut counter = 0x10u8;
@@ -3726,6 +3770,28 @@ fn unacknowledged_reports_never_confirm_the_image() {
         |_, _| {},
     );
     assert_eq!(calls.get(), 0);
+}
+
+/// Reports that go only to a group cannot confirm the image; staying on the
+/// network does.
+#[test]
+fn a_sensor_bound_to_a_group_confirms_the_image() {
+    let calls = Cell::new(0);
+    run_bounded(
+        &MISSED_REPORT_POLICY,
+        fast_reporting_profile(),
+        ConfirmOta {
+            calls: &calls,
+            failures: 0,
+        },
+        |device| {
+            assert_eq!(calls.get(), 0);
+            bind_reports_to_a_group(device);
+        },
+        10,
+        |_, _| {},
+    );
+    assert_eq!(calls.get(), 1);
 }
 
 /// Without report ACKs, being joined is the proof.
@@ -4667,6 +4733,11 @@ fn aps_ack_frame(acked: &ApsHeader, frame_counter: u32) -> MacFrame {
 
 /// APS header of a NWK data frame the device transmitted.
 fn transmitted_aps_header(bytes: &[u8]) -> Option<ApsHeader> {
+    transmitted_aps(bytes).map(|(header, _)| header)
+}
+
+/// APS header and payload of a NWK data frame the device transmitted.
+fn transmitted_aps(bytes: &[u8]) -> Option<(ApsHeader, Vec<u8>)> {
     let (nwk, nwk_len) = NwkHeader::parse(bytes)?;
     if nwk.frame_control.frame_type != NwkFrameType::Data as u8 || !nwk.frame_control.security {
         return None;
@@ -4682,7 +4753,7 @@ fn transmitted_aps_header(bytes: &[u8]) -> Option<ApsHeader> {
         &NETWORK_KEY,
         &security_header,
     )?;
-    ApsHeader::parse(&plaintext).map(|(header, _)| header)
+    ApsHeader::parse(&plaintext).map(|(header, len)| (header, plaintext[len..].to_vec()))
 }
 
 /// One hub request, built with the coordinator's next NWK frame counter.
@@ -4991,7 +5062,7 @@ fn a_hub_interview_after_the_fast_windows_closed_runs_at_the_fast_cadence() {
     let run = simulate_interview(
         &C6_LIGHT_SLEEP_POLICY,
         hub_interview_requests(),
-        122_400,
+        121_400,
         100,
         600,
     );
@@ -5008,7 +5079,7 @@ fn a_hub_interview_after_the_fast_windows_closed_runs_at_the_fast_cadence() {
     let before = simulate_interview(
         &C6_WITHOUT_ACTIVITY_POLICY,
         hub_interview_requests(),
-        122_400,
+        121_400,
         100,
         600,
     );
@@ -5828,4 +5899,348 @@ fn a_fresh_join_after_giving_the_network_up_gets_its_join_window() {
     let waits = RefCell::new(waits);
     let fast = fast_ms_after(&waits, joined_at.get(), 3_000);
     assert!(fast >= 1_900, "the 2 s join window: {fast} ms");
+}
+
+// ---------------------------------------------------------------------------
+// What a client sees: fresh values, punctual Check-ins, its own settings
+// ---------------------------------------------------------------------------
+
+/// Every sample is one degree above the previous one.
+struct RisingEnvironment<'a> {
+    samples: &'a Cell<i16>,
+}
+
+impl EnvironmentSource for RisingEnvironment<'_> {
+    type Error = ();
+
+    async fn sample(&mut self) -> Result<EnvironmentReading, Self::Error> {
+        self.samples.set(self.samples.get() + 1);
+        Ok(EnvironmentReading {
+            temperature_centi_celsius: self.samples.get() * 100,
+            humidity_centi_percent: 5_050,
+            pressure_tenth_kpa: None,
+        })
+    }
+}
+
+/// A battery at 50 %.
+struct HalfBattery;
+
+impl BatterySource for HalfBattery {
+    type Error = ();
+
+    async fn sample(&mut self) -> Result<Option<sensor_sed_app::BatteryReading>, Self::Error> {
+        Ok(Some(sensor_sed_app::BatteryReading {
+            millivolts: 2_900,
+            measurement: BatteryMeasurement {
+                voltage_100mv: 29,
+                percentage_remaining: 100,
+            },
+        }))
+    }
+}
+
+/// What a step of [`run_client_view`] left behind.
+struct ClientView<'a> {
+    step: usize,
+    device: &'a mut ZigbeeDevice<MockMac, EndDevice>,
+    poll_control: &'a mut PollControlCluster,
+    /// Time slept since the start.
+    slept_ms: u32,
+    samples: i16,
+}
+
+impl ClientView<'_> {
+    /// ZCL frames of `cluster` transmitted since the last call.
+    fn take_frames(&mut self, cluster: ClusterId) -> Vec<Vec<u8>> {
+        let frames = self
+            .device
+            .mac()
+            .tx_history()
+            .iter()
+            .filter_map(|tx| transmitted_aps(tx.payload.as_slice()))
+            .filter(|(header, _)| header.cluster_id == Some(cluster.0))
+            .map(|(_, payload)| payload)
+            .collect();
+        self.device.mac_mut().clear_tx_history();
+        frames
+    }
+
+    /// Reporting configuration of the measured value of `cluster`.
+    fn reporting(&self, cluster: ClusterId) -> zigbee_zcl::foundation::reporting::ReportingConfig {
+        self.device
+            .reporting()
+            .configs()
+            .find(|(_, id, _)| *id == cluster.0)
+            .expect("reporting configured")
+            .2
+            .clone()
+    }
+}
+
+static CLIENT_VIEW_POLICY: SensorPolicy = SensorPolicy {
+    sample_interval_ms: 30_000,
+    fast_poll_ms: 250,
+    slow_poll_ms: 30_000,
+    restored_fast_ms: 250,
+    ..NO_STATUS_POLICY
+};
+
+const THIRTY_SECOND_POLLS: PollControlConfig = PollControlConfig {
+    check_in_interval: 0,
+    long_poll_interval: 120,
+    short_poll_interval: 1,
+    fast_poll_timeout: 8,
+    check_in_interval_min: 0,
+    long_poll_interval_min: 4,
+    fast_poll_timeout_max: 40,
+    long_poll_interval_max: 0,
+    check_in_response_timeout: 4,
+};
+
+/// A resumed, joined sensor that polls and samples every 30 s; `batches` are
+/// the frames the parent holds at each wait.
+fn run_client_view<A: sensor_sed_app::UserActionPolicy>(
+    reporting: EnvironmentalReporting,
+    poll_control: PollControlConfig,
+    actions: A,
+    batches: Vec<Vec<MacFrame>>,
+    steps: usize,
+    mut each_step: impl FnMut(ClientView<'_>),
+) {
+    let waits = RefCell::new(Vec::new());
+    let poll_counts = RefCell::new(Vec::new());
+    let delay_calls = Cell::new(0);
+    let samples = Cell::new(0);
+    let heartbeats = Cell::new(0);
+    let diagnostics = RefCell::new(Vec::new());
+    let store_calls = Cell::new(0);
+    let mut store = CountingStore::with_state(commissioned_state(0x03), &store_calls);
+    let mut profile = DeviceProfile::new(
+        1,
+        0x0104,
+        DeviceId::TEMPERATURE_SENSOR,
+        PolledEnvironment {
+            inner: TemperatureHumidityBattery::new(
+                TemperatureRange {
+                    min_centi_celsius: -4_000,
+                    max_centi_celsius: 12_500,
+                },
+                BatteryDescriptor {
+                    size: 4,
+                    quantity: 2,
+                    rated_voltage_100mv: 15,
+                },
+                reporting,
+            ),
+            poll_control: PollControlCluster::with_config(poll_control),
+        },
+    );
+    let mut device = test_device(&profile, &CLIENT_VIEW_POLICY);
+    let node = ZigbeeNode::new(&mut device, &mut store, &mut profile);
+    let wake: RecordingWake<'_> =
+        RecordingWake::new(0, batches, &waits, &poll_counts, &delay_calls);
+    let mut app = SensorApp::new(
+        node,
+        &CLIENT_VIEW_POLICY,
+        SensorSedParts {
+            wake,
+            status: NoStatus,
+            environment: RisingEnvironment { samples: &samples },
+            battery: HalfBattery,
+            ota: NoOta,
+            actions,
+            supervisor: RecordingSupervisor {
+                heartbeats: &heartbeats,
+            },
+            diagnostics: RecordingDiagnostics {
+                events: &diagnostics,
+            },
+        },
+    )
+    .unwrap();
+    block_on(app.initialize()).unwrap();
+    for step in 0..steps {
+        block_on(app.step()).unwrap();
+        let (device, poll_control) = app.device_and_poll_control_mut();
+        each_step(ClientView {
+            step,
+            device,
+            poll_control: poll_control.unwrap(),
+            slept_ms: waits.borrow().iter().map(|wait| wait.timeout_ms).sum(),
+            samples: samples.get(),
+        });
+    }
+}
+
+/// Sample and maximum reporting interval fall due at the same wake: the
+/// report carries the sample of that wake, not the previous one.
+#[test]
+fn a_report_due_with_a_sample_carries_that_sample() {
+    let mut reports = 0;
+    run_client_view(
+        EnvironmentalReporting {
+            temperature_min_secs: 30,
+            temperature_max_secs: 30,
+            ..EnvironmentalReporting::default()
+        },
+        THIRTY_SECOND_POLLS,
+        NoUserAction,
+        Vec::new(),
+        12,
+        |mut view| {
+            for report in view.take_frames(ClusterId::TEMPERATURE) {
+                assert_eq!(report[2], 0x0A);
+                let value = i16::from_le_bytes([report[6], report[7]]);
+                assert_eq!(value, view.samples * 100, "step {}", view.step);
+                reports += 1;
+            }
+        },
+    );
+    assert!(reports >= 8, "{reports} reports");
+}
+
+/// A Check-in interval that is no multiple of the long poll interval is
+/// kept: 301 s with a 30 s poll, without shifting the later ones.
+#[test]
+fn check_ins_keep_an_interval_the_long_poll_does_not_divide() {
+    let mut sent_at = Vec::new();
+    run_client_view(
+        EnvironmentalReporting::default(),
+        PollControlConfig {
+            check_in_interval: 1_204,
+            ..THIRTY_SECOND_POLLS
+        },
+        NoUserAction,
+        Vec::new(),
+        70,
+        |mut view| {
+            if !view.take_frames(ClusterId::POLL_CONTROL).is_empty() {
+                sent_at.push(view.slept_ms);
+            }
+        },
+    );
+    assert!(sent_at.len() >= 3, "{sent_at:?}");
+    for (index, at) in sent_at.iter().enumerate() {
+        assert_eq!(*at, 301_000 * (index as u32 + 1), "{sent_at:?}");
+    }
+}
+
+/// After a removal the next network finds the product's reporting and Poll
+/// Control values, not what the client of the old network configured.
+#[test]
+fn a_leave_drops_the_settings_of_the_old_network() {
+    let check_in = zigbee_zcl::clusters::poll_control::ATTR_CHECK_IN_INTERVAL;
+    let defaults = EnvironmentalReporting::default();
+    let mut left = false;
+    run_client_view(
+        defaults,
+        THIRTY_SECOND_POLLS,
+        sensor_sed_app::JoinOnlyAction,
+        vec![
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![leave_request(false, 1)],
+        ],
+        6,
+        |view| match view.step {
+            0 => {
+                let mut config = view.reporting(ClusterId::TEMPERATURE);
+                config.max_interval = 0xFFFF;
+                view.device
+                    .reporting_mut()
+                    .configure_for_cluster(1, ClusterId::TEMPERATURE.0, config)
+                    .unwrap();
+                view.poll_control
+                    .attributes_mut()
+                    .set(check_in, zigbee_zcl::data_types::ZclValue::U32(14_400))
+                    .unwrap();
+            }
+            1 => {
+                let config = view.reporting(ClusterId::TEMPERATURE);
+                assert_eq!(config.max_interval, 0xFFFF);
+                assert_eq!(view.poll_control.check_in_interval_qs(), 14_400);
+            }
+            _ if !view.device.is_joined() => {
+                let config = view.reporting(ClusterId::TEMPERATURE);
+                assert_eq!(config.max_interval, defaults.temperature_max_secs);
+                assert_eq!(view.poll_control.check_in_interval_qs(), 0);
+                left = true;
+            }
+            _ => {}
+        },
+    );
+    assert!(left);
+}
+
+/// Minimum interval 0xFFFF with maximum 0 (ZCL r8 2.5.7.1.6) brings back the
+/// default reporting of that attribute alone.
+#[test]
+fn a_client_can_revert_one_attribute_to_its_default_reporting() {
+    let frame_control = ZclFrameHeader::build_frame_control(
+        ZclFrameType::Global,
+        false,
+        ClusterDirection::ClientToServer,
+        false,
+    );
+    let revert = [0, 0, 0, 0x29, 0xFF, 0xFF, 0, 0, 0, 0];
+    let defaults = EnvironmentalReporting::default();
+    let mut answered = false;
+    run_client_view(
+        defaults,
+        THIRTY_SECOND_POLLS,
+        NoUserAction,
+        vec![
+            vec![
+                configure_reporting_frame(ClusterId::TEMPERATURE, 0, 0x29, &[50, 0], 1),
+                configure_reporting_frame(ClusterId::HUMIDITY, 0, 0x21, &[50, 0], 2),
+            ],
+            Vec::new(),
+            vec![zcl_data_frame(
+                ClusterId::TEMPERATURE,
+                frame_control,
+                3,
+                0x06,
+                &revert,
+                3,
+            )],
+        ],
+        5,
+        |mut view| {
+            let responses = view.take_frames(ClusterId::TEMPERATURE);
+            let temperature = view.reporting(ClusterId::TEMPERATURE);
+            let intervals = (temperature.min_interval, temperature.max_interval);
+            if view.step < 2 {
+                assert_eq!(intervals, (1, 60));
+                return;
+            }
+            answered |= responses.iter().any(|frame| frame[1..] == [3, 0x07, 0x00]);
+            assert_eq!(
+                intervals,
+                (defaults.temperature_min_secs, defaults.temperature_max_secs)
+            );
+            let humidity = view.reporting(ClusterId::HUMIDITY);
+            assert_eq!((humidity.min_interval, humidity.max_interval), (1, 60));
+        },
+    );
+    assert!(answered);
+}
+
+/// The Power Descriptor names the battery and follows its measurement.
+#[test]
+fn the_power_descriptor_carries_the_measured_battery_level() {
+    run_client_view(
+        EnvironmentalReporting::default(),
+        THIRTY_SECOND_POLLS,
+        NoUserAction,
+        Vec::new(),
+        1,
+        |view| {
+            let mut bytes = [0u8; 2];
+            let descriptor = view.device.bdb().zdo().power_descriptor();
+            descriptor.serialize(&mut bytes).unwrap();
+            assert_eq!(bytes, [0x40, 0x84], "disposable battery, 66 %");
+        },
+    );
 }

@@ -162,6 +162,22 @@ fn node_mac_capabilities(device_type: DeviceType, rx_on: bool, power_source: Pow
     capabilities
 }
 
+/// Power Descriptor for the product's supply (R22 §2.3.2.4), with a full
+/// battery until a measurement updates it. Basic `PowerSource` does not tell
+/// the kind of battery: it counts as disposable.
+fn power_descriptor(power_source: PowerSource) -> zigbee_zdo::descriptors::PowerDescriptor {
+    use zigbee_zdo::descriptors::PowerDescriptor;
+    let mut descriptor = PowerDescriptor::default();
+    // Bit 7 of `PowerSource` is a battery backup.
+    if power_source as u8 & 0x7F == PowerSource::Battery as u8 {
+        descriptor.available_power_sources = PowerDescriptor::SOURCE_DISPOSABLE;
+        descriptor.current_power_source = PowerDescriptor::SOURCE_DISPOSABLE;
+    } else if power_source as u8 & 0x80 != 0 {
+        descriptor.available_power_sources |= PowerDescriptor::SOURCE_DISPOSABLE;
+    }
+    descriptor
+}
+
 /// Node Descriptor server mask for `device_type`.
 ///
 /// Always advertises the Core R22 Stack Compliance Revision (bits 9..=15);
@@ -712,7 +728,7 @@ let _ = ZigbeeDevice::builder(MockMac::new([0; 8])).build_router();
             ..Default::default()
         };
         zdo.set_node_descriptor(node_desc);
-        zdo.set_power_descriptor(zigbee_zdo::descriptors::PowerDescriptor::default());
+        zdo.set_power_descriptor(power_descriptor(self.power_source));
 
         let mut bdb = BdbLayer::new(zdo);
         bdb.set_channel_sets(self.channel_mask, ChannelMask(0));
@@ -955,7 +971,7 @@ let _ = ZigbeeDevice::builder(MockMac::new([0; 8])).build_router();
                     ..Default::default()
                 };
                 zdo.set_node_descriptor(node_desc);
-                zdo.set_power_descriptor(zigbee_zdo::descriptors::PowerDescriptor::default());
+                zdo.set_power_descriptor(power_descriptor(power_source));
             }
 
             zigbee_device_fields!(

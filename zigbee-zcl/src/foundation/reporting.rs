@@ -40,6 +40,10 @@ pub struct ReportingConfig {
     /// Minimum reporting interval in seconds.
     pub min_interval: u16,
     /// Maximum interval: 0 disables periodic reports; 0xFFFF disables automatic reports.
+    ///
+    /// 0 together with a minimum interval of 0xFFFF is no configuration but
+    /// the request to revert to the default one (see
+    /// [`reverts_to_default`](Self::reverts_to_default)).
     pub max_interval: u16,
     /// Minimum change to trigger a report (for analog types).
     pub reportable_change: Option<ZclValue>,
@@ -168,6 +172,15 @@ impl ConfigureReportingRequest {
 }
 
 impl ReportingConfig {
+    /// Whether this record asks for the device's default reporting
+    /// configuration of the attribute instead of carrying one: minimum
+    /// interval 0xFFFF with maximum interval 0 (ZCL r8 §2.5.7.1.6).
+    pub fn reverts_to_default(&self) -> bool {
+        self.direction == ReportDirection::Send
+            && self.min_interval == 0xFFFF
+            && self.max_interval == 0
+    }
+
     /// Parse one Configure Reporting attribute record (ZCL wire format).
     ///
     /// Returns the configuration and the number of bytes consumed.
@@ -306,6 +319,20 @@ impl ReportState {
 #[derive(Debug)]
 pub struct ReportingEngine {
     states: heapless::Vec<ReportState, MAX_REPORT_CONFIGS>,
+    defaults: DefaultsDue,
+}
+
+/// Default configurations the product profile has to install again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefaultsDue {
+    None,
+    /// A client asked for the default of an attribute.
+    Missing,
+    /// The device left the network the present configurations belong to.
+    All,
+    /// They are being installed: only attributes without a configuration
+    /// take one.
+    Installing,
 }
 
 impl Default for ReportingEngine {
@@ -318,7 +345,54 @@ impl ReportingEngine {
     pub const fn new() -> Self {
         Self {
             states: heapless::Vec::new(),
+            defaults: DefaultsDue::None,
         }
+    }
+
+    /// The device left its network: the configurations a client made there
+    /// end with the next [`begin_defaults`](Self::begin_defaults). An
+    /// application that never calls it keeps them.
+    pub fn network_left(&mut self) {
+        self.defaults = DefaultsDue::All;
+    }
+
+    /// Whether the product's default reporting has to be configured again:
+    /// a client asked for the default of an attribute
+    /// ([`ReportingConfig::reverts_to_default`]) or the device
+    /// [left its network](Self::network_left).
+    ///
+    /// Until [`end_defaults`](Self::end_defaults) an attribute that has a
+    /// configuration keeps it, so the whole default set can be configured
+    /// without touching what a client configured for other attributes.
+    pub fn begin_defaults(&mut self) -> bool {
+        match self.defaults {
+            DefaultsDue::None => return false,
+            DefaultsDue::All => self.states.clear(),
+            DefaultsDue::Missing | DefaultsDue::Installing => {}
+        }
+        self.defaults = DefaultsDue::Installing;
+        true
+    }
+
+    /// The default reporting [`begin_defaults`](Self::begin_defaults) asked
+    /// for is configured.
+    pub fn end_defaults(&mut self) {
+        self.defaults = DefaultsDue::None;
+    }
+
+    fn position(
+        &self,
+        endpoint: u8,
+        cluster_id: u16,
+        direction: ReportDirection,
+        attr_id: AttributeId,
+    ) -> Option<usize> {
+        self.states.iter().position(|s| {
+            s.endpoint == endpoint
+                && s.cluster_id == cluster_id
+                && s.config.direction == direction
+                && s.config.attribute_id == attr_id
+        })
     }
 
     /// Add or replace a reporting configuration (legacy, no cluster tracking).
@@ -327,25 +401,35 @@ impl ReportingEngine {
     }
 
     /// Add or replace a reporting configuration for a specific cluster.
+    ///
+    /// A record that [asks for the default](ReportingConfig::reverts_to_default)
+    /// removes the configuration; the default one follows with the next
+    /// [`begin_defaults`](Self::begin_defaults).
     pub fn configure_for_cluster(
         &mut self,
         endpoint: u8,
         cluster_id: u16,
         config: ReportingConfig,
     ) -> Result<(), ZclStatus> {
-        // Replace existing config for the same attribute on the same cluster
-        for state in self.states.iter_mut() {
-            if state.endpoint == endpoint
-                && state.cluster_id == cluster_id
-                && state.config.attribute_id == config.attribute_id
-                && state.config.direction == config.direction
-            {
+        let existing = self.position(endpoint, cluster_id, config.direction, config.attribute_id);
+        if config.reverts_to_default() {
+            if let Some(index) = existing {
+                self.states.remove(index);
+            }
+            if self.defaults == DefaultsDue::None {
+                self.defaults = DefaultsDue::Missing;
+            }
+            return Ok(());
+        }
+        if let Some(index) = existing {
+            if self.defaults != DefaultsDue::Installing {
+                let state = &mut self.states[index];
                 state.config = config;
                 state.elapsed = 0;
                 state.last_value = None;
                 state.forced = false;
-                return Ok(());
             }
+            return Ok(());
         }
         self.states
             .push(ReportState {
@@ -482,15 +566,8 @@ impl ReportingEngine {
         direction: ReportDirection,
         attr_id: AttributeId,
     ) -> Option<&ReportingConfig> {
-        self.states
-            .iter()
-            .find(|s| {
-                s.endpoint == endpoint
-                    && s.cluster_id == cluster_id
-                    && s.config.direction == direction
-                    && s.config.attribute_id == attr_id
-            })
-            .map(|s| &s.config)
+        self.position(endpoint, cluster_id, direction, attr_id)
+            .map(|index| &self.states[index].config)
     }
 
     /// Every stored configuration as `(endpoint, cluster_id, config)`, in

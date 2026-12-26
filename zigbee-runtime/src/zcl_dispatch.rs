@@ -427,6 +427,8 @@ impl<'a, 'c, const N: usize> LocalZclCtx<'a, 'c, N> {
     /// * attribute not reportable → `UNREPORTABLE_ATTRIBUTE`;
     /// * minimum interval above a finite maximum (`max` not 0x0000 and not
     ///   0xFFFF) → `INVALID_VALUE`;
+    /// * minimum 0xFFFF with maximum 0x0000 reverts the attribute to its
+    ///   default configuration (see `ReportingEngine::begin_defaults`);
     /// * maximum interval 0xFFFF stops reporting the attribute. An existing
     ///   configuration is replaced by the disabled one (the reporting engine
     ///   never reports it automatically); when none exists nothing is stored,
@@ -464,7 +466,7 @@ impl<'a, 'c, const N: usize> LocalZclCtx<'a, 'c, N> {
                 })
                 .flatten();
             let send = cfg.direction == ReportDirection::Send;
-            let status = if !zigbee_zcl::data_types::is_data_type_enabled(cfg.data_type) {
+            let status = if !zigbee_zcl::data_types::is_reporting_type_enabled(cfg.data_type) {
                 ZclStatus::InvalidDataType
             } else if let Some((access, attribute_type)) = attr_definition {
                 if send && cfg.data_type != attribute_type {

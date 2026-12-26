@@ -365,9 +365,6 @@ const REPORT_FRAME_CONTROL: u8 = 0x18;
 /// Report Attributes (ZCL r8 §2.5.11).
 const REPORT_ATTRIBUTES_COMMAND: u8 = 0x0A;
 
-/// Most bound destinations a single report fans out to.
-pub(crate) const MAX_REPORT_DESTINATIONS: usize = 4;
-
 /// One resolved Report Attributes destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReportDestination {
@@ -934,72 +931,120 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
         }
     }
 
-    /// Where reports for `(endpoint, cluster_id)` go (ZCL 2.5.11.2.1).
+    /// The binding at `index` of the table if it is one of
+    /// `(endpoint, cluster_id)` of this node.
+    fn report_binding(
+        &self,
+        index: usize,
+        endpoint: u8,
+        cluster_id: u16,
+    ) -> Option<&zigbee_aps::binding::BindingDst> {
+        let aps = self.bdb.zdo().aps();
+        let entry = aps.binding_table().entries().get(index)?;
+        (entry.src_endpoint == endpoint
+            && entry.cluster_id == cluster_id
+            && entry.src_addr == aps.nwk().nib().ieee_address)
+            .then_some(&entry.dst)
+    }
+
+    /// Where the binding at `index` sends reports, if it is one of
+    /// `(endpoint, cluster_id)` and its device's network address is known.
+    #[inline(never)]
+    fn bound_destination(
+        &self,
+        index: usize,
+        endpoint: u8,
+        cluster_id: u16,
+    ) -> Option<ReportDestination> {
+        use zigbee_aps::binding::BindingDst;
+
+        match *self.report_binding(index, endpoint, cluster_id)? {
+            BindingDst::Group(group) => Some(ReportDestination {
+                mode: ApsAddressMode::Group,
+                address: ApsAddress::Group(group),
+                endpoint: 0xFF,
+            }),
+            BindingDst::Unicast {
+                dst_addr,
+                dst_endpoint,
+            } => {
+                let aps = self.bdb.zdo().aps();
+                let short = if dst_addr == aps.aib().aps_trust_center_address {
+                    ShortAddress::COORDINATOR
+                } else {
+                    aps.nwk().find_short_by_ieee(&dst_addr)?
+                };
+                Some(ReportDestination {
+                    mode: ApsAddressMode::Short,
+                    address: ApsAddress::Short(short),
+                    endpoint: dst_endpoint,
+                })
+            }
+        }
+    }
+
+    /// Whether reports for `(endpoint, cluster_id)` go to at least one device
+    /// and can be acknowledged, not only to groups.
+    pub fn reports_to_a_device(&self, endpoint: u8, cluster_id: u16) -> bool {
+        let mut only_groups = false;
+        for index in 0..self.bdb.zdo().aps().binding_table().len() {
+            if let Some(destination) = self.bound_destination(index, endpoint, cluster_id) {
+                if destination.is_unicast() {
+                    return true;
+                }
+                only_groups = true;
+            }
+        }
+        // Without a usable binding they go to the coordinator.
+        !only_groups
+    }
+
+    /// Next destination of a report for `(endpoint, cluster_id)` (ZCL
+    /// 2.5.11.2.1), `None` after the last one. `cursor` starts at 0.
     ///
     /// Each source binding of this node is a destination; a unicast binding
     /// to the Trust Center resolves to 0x0000 because a sleepy end device
     /// usually never learns the coordinator's IEEE↔short pairing otherwise.
     /// With no binding (or none resolvable yet) reports still go to the
     /// coordinator so default reporting works before the hub binds.
-    fn report_destinations(
+    #[inline(never)]
+    fn next_report_destination(
         &self,
         endpoint: u8,
         cluster_id: u16,
-    ) -> heapless::Vec<ReportDestination, MAX_REPORT_DESTINATIONS> {
-        use zigbee_aps::binding::BindingDst;
-
-        let aps = self.bdb.zdo().aps();
-        let local = aps.nwk().nib().ieee_address;
-        let trust_center = aps.aib().aps_trust_center_address;
-        let mut destinations = heapless::Vec::new();
-        for entry in aps
-            .binding_table()
-            .find_by_source(&local, endpoint, cluster_id)
-        {
-            let destination = match entry.dst {
-                BindingDst::Group(group) => ReportDestination {
-                    mode: ApsAddressMode::Group,
-                    address: ApsAddress::Group(group),
-                    endpoint: 0xFF,
-                },
-                BindingDst::Unicast {
-                    dst_addr,
-                    dst_endpoint,
-                } => {
-                    let short = if dst_addr == trust_center {
-                        Some(ShortAddress::COORDINATOR)
-                    } else {
-                        aps.nwk().find_short_by_ieee(&dst_addr)
-                    };
-                    let Some(short) = short else {
-                        log::warn!(
-                            "[Runtime] Report binding to unknown IEEE skipped: cluster=0x{:04X}",
-                            cluster_id
-                        );
-                        continue;
-                    };
-                    ReportDestination {
-                        mode: ApsAddressMode::Short,
-                        address: ApsAddress::Short(short),
-                        endpoint: dst_endpoint,
-                    }
+        cursor: &mut usize,
+    ) -> Option<ReportDestination> {
+        let bindings = self.bdb.zdo().aps().binding_table().len();
+        while *cursor < bindings {
+            let index = *cursor;
+            *cursor += 1;
+            let Some(destination) = self.bound_destination(index, endpoint, cluster_id) else {
+                if self.report_binding(index, endpoint, cluster_id).is_some() {
+                    log::warn!(
+                        "[Runtime] Report binding to unknown IEEE skipped: cluster=0x{:04X}",
+                        cluster_id
+                    );
                 }
-            };
-            if destinations.contains(&destination) {
                 continue;
-            }
-            if destinations.push(destination).is_err() {
-                break;
+            };
+            // Two bindings can name one node and endpoint.
+            if (0..index)
+                .all(|i| self.bound_destination(i, endpoint, cluster_id) != Some(destination))
+            {
+                return Some(destination);
             }
         }
-        if destinations.is_empty() {
-            let _ = destinations.push(ReportDestination {
-                mode: ApsAddressMode::Short,
-                address: ApsAddress::Short(ShortAddress::COORDINATOR),
-                endpoint,
-            });
+        if *cursor == bindings {
+            *cursor += 1;
+            if (0..bindings).all(|i| self.bound_destination(i, endpoint, cluster_id).is_none()) {
+                return Some(ReportDestination {
+                    mode: ApsAddressMode::Short,
+                    address: ApsAddress::Short(ShortAddress::COORDINATOR),
+                    endpoint,
+                });
+            }
         }
-        destinations
+        None
     }
 
     /// Send a cluster-specific command from `endpoint` to every bound
@@ -1021,9 +1066,8 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
         if !self.is_joined() {
             return Err(SendError::NotJoined);
         }
-        let destinations = self.report_destinations(endpoint, cluster_id);
         self.send_cluster_command(
-            &destinations,
+            None,
             endpoint,
             cluster_id,
             server_to_client,
@@ -1065,13 +1109,12 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
         let Some(short) = short else {
             return Err(SendError::Aps(ApsStatus::NoShortAddress));
         };
-        let destination = [ReportDestination {
-            mode: ApsAddressMode::Short,
-            address: ApsAddress::Short(short),
-            endpoint: dst_endpoint,
-        }];
         self.send_cluster_command(
-            &destination,
+            Some(ReportDestination {
+                mode: ApsAddressMode::Short,
+                address: ApsAddress::Short(short),
+                endpoint: dst_endpoint,
+            }),
             endpoint,
             cluster_id,
             server_to_client,
@@ -1082,10 +1125,10 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
     }
 
     /// One cluster-specific command frame, default response disabled, to
-    /// each of `destinations`.
+    /// `destination` or, without one, to every bound destination.
     async fn send_cluster_command(
         &mut self,
-        destinations: &[ReportDestination],
+        destination: Option<ReportDestination>,
         endpoint: u8,
         cluster_id: u16,
         server_to_client: bool,
@@ -1105,7 +1148,15 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
         frame[2] = command_id;
         let mut last_error = ApsStatus::NoBoundDevice;
         let mut accepted = false;
-        for dst in destinations {
+        let mut cursor = 0;
+        while let Some(dst) = match destination {
+            Some(only) if cursor == 0 => {
+                cursor = 1;
+                Some(only)
+            }
+            Some(_) => None,
+            None => self.next_report_destination(endpoint, cluster_id, &mut cursor),
+        } {
             let req = ApsdeDataRequest {
                 dst_addr_mode: dst.mode,
                 dst_address: dst.address,
@@ -1154,8 +1205,6 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
             outcome.failure = Some((0, SendError::NotJoined));
             return outcome;
         }
-        let destinations = self.report_destinations(endpoint, cluster_id);
-
         // One buffer holds the whole ZCL frame: 3-byte global header followed
         // by whole records. Its size is the largest unfragmented APS payload.
         let mut zcl_buf = [0u8; REPORT_FRAME_CAP];
@@ -1184,7 +1233,8 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
             // only a chunk every destination refused stays pending.
             let mut accepted = false;
             let mut last_error = None;
-            for dst in destinations.iter() {
+            let mut cursor = 0;
+            while let Some(dst) = self.next_report_destination(endpoint, cluster_id, &mut cursor) {
                 let req = ApsdeDataRequest {
                     dst_addr_mode: dst.mode,
                     dst_address: dst.address,

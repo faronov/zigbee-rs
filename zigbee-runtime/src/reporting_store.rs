@@ -13,8 +13,9 @@
 //!   snapshots (CRC, commit marker, read-back verification, generation
 //!   ordering; an interrupted write or erase leaves the previous snapshot);
 //! - [`ReportingPersistence`] restores a matching snapshot once after the
-//!   product applied its defaults, and afterwards writes only when the
-//!   engine's configuration actually changed while joined.
+//!   product applied its defaults (when the device boots without its parent,
+//!   after the rejoin), and afterwards writes only when the engine's
+//!   configuration actually changed while joined.
 //!
 //! A snapshot may also carry the client-changeable Poll Control (0x0020)
 //! values ([`PollControlState`]) a coordinator wrote, bound to the same
@@ -521,11 +522,18 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ReportingStore for ReportingJournal<
 pub struct ReportingPersistence<S> {
     store: S,
     saved: Option<u32>,
+    /// The device booted into a pending rejoin: the snapshot of its network
+    /// is applied after the rejoin.
+    pending: bool,
 }
 
 impl<S: ReportingStore> ReportingPersistence<S> {
     pub const fn new(store: S) -> Self {
-        Self { store, saved: None }
+        Self {
+            store,
+            saved: None,
+            pending: false,
+        }
     }
 
     pub fn store_mut(&mut self) -> &mut S {
@@ -537,6 +545,10 @@ impl<S: ReportingStore> ReportingPersistence<S> {
     /// Call once after the product installed its default reporting, so a
     /// stored coordinator configuration replaces the defaults it covers.
     /// Returns the number of restored configurations.
+    ///
+    /// A device that is commissioned but not joined yet (its parent was away
+    /// at boot) keeps its defaults for now (`Ok(0)`);
+    /// [`sync`](Self::sync) applies the snapshot once it has rejoined.
     pub fn restore<M: MacDriver, R: DeviceRole>(
         &mut self,
         device: &mut ZigbeeDevice<M, R>,
@@ -551,6 +563,7 @@ impl<S: ReportingStore> ReportingPersistence<S> {
         device: &mut ZigbeeDevice<M, R>,
         mut poll_control: Option<&mut PollControlCluster>,
     ) -> Result<usize, ReportingStoreError> {
+        self.pending = !device.is_joined() && device.holds_network();
         let restored = match (device.joined_extended_pan_id(), self.store.load()?) {
             (Some(epid), Some(snapshot)) if snapshot.extended_pan_id() == epid => {
                 let applied = snapshot.apply(device.reporting_mut())?;
@@ -584,11 +597,14 @@ impl<S: ReportingStore> ReportingPersistence<S> {
 
     /// Persist the engine configuration if it changed while joined.
     ///
+    /// The first call after the rejoin that [`restore`](Self::restore) left
+    /// the snapshot waiting for applies it instead of overwriting it.
+    ///
     /// Returns `true` when a new snapshot was committed. A failed commit is
     /// retried by the next call.
     pub fn sync<M: MacDriver, R: DeviceRole>(
         &mut self,
-        device: &ZigbeeDevice<M, R>,
+        device: &mut ZigbeeDevice<M, R>,
     ) -> Result<bool, ReportingStoreError> {
         self.sync_with(device, None)
     }
@@ -597,13 +613,19 @@ impl<S: ReportingStore> ReportingPersistence<S> {
     /// client-changeable values when they changed.
     pub fn sync_with<M: MacDriver, R: DeviceRole>(
         &mut self,
-        device: &ZigbeeDevice<M, R>,
-        poll_control: Option<&PollControlCluster>,
+        device: &mut ZigbeeDevice<M, R>,
+        mut poll_control: Option<&mut PollControlCluster>,
     ) -> Result<bool, ReportingStoreError> {
         let Some(epid) = device.joined_extended_pan_id() else {
+            // A leave ends the wait: the snapshot's network is given up.
+            self.pending &= device.holds_network();
             return Ok(false);
         };
-        let snapshot = Self::capture(device, epid, poll_control.map(PollControlCluster::state))?;
+        if self.pending {
+            // An unreadable snapshot is replaced below, as after a boot.
+            let _ = self.restore_with(device, poll_control.as_deref_mut());
+        }
+        let snapshot = Self::capture(device, epid, poll_control.map(|cluster| cluster.state()))?;
         let fingerprint = snapshot.fingerprint();
         if self.saved == Some(fingerprint) {
             return Ok(false);
@@ -620,6 +642,13 @@ impl<M: MacDriver, R: DeviceRole> ZigbeeDevice<M, R> {
         self.is_joined()
             .then(|| self.bdb.zdo().nwk().nib().extended_pan_id)
             .filter(|epid| *epid != [0; 8])
+    }
+
+    /// Whether the device is a member of its network: joined, or without a
+    /// parent and to rejoin it. (The BDB `bdbNodeIsOnANetwork` flag is down
+    /// between two rejoin attempts.)
+    pub(crate) fn holds_network(&self) -> bool {
+        self.is_joined() || self.secure_rejoin_pending()
     }
 }
 
