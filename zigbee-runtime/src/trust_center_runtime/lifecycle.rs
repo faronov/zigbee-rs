@@ -13,6 +13,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
     pub(super) fn restore_before_replay<M: MacDriver>(
         &mut self,
         device: &mut ZigbeeDevice<M>,
+        #[cfg(feature = "global-aps-counter")] ended_networks_aps_limit: u32,
     ) -> Result<(), TrustCenterRuntimeError> {
         // Close the barrier before the first fallible operation, including a
         // re-initialization of a previously live runtime. A partial key-table
@@ -75,11 +76,11 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         }
         reserve_restored_ranges(state)?;
         // Global APS counter: resume at (or migrate to) the highest value any
-        // key could have used, reserved in the same atomic journal write as
+        // key could have used, also in a network before this one, reserved in the same atomic journal write as
         // the restored per-key ranges.
         #[cfg(feature = "global-aps-counter")]
         let global_start = {
-            let start = global_aps_start(state, device);
+            let start = global_aps_start(state, device).max(ended_networks_aps_limit);
             if !state.set_global_aps_limit(reserve_end(start)?) {
                 return Err(TrustCenterRuntimeError::CounterExhausted);
             }
@@ -144,6 +145,9 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         device: &mut ZigbeeDevice<M>,
         replay_store: &mut R,
     ) -> Result<(), TrustCenterRuntimeError> {
+        #[cfg(feature = "global-aps-counter")]
+        self.restore_before_replay(device, ended_networks_aps_limit(replay_store)?)?;
+        #[cfg(not(feature = "global-aps-counter"))]
         self.restore_before_replay(device)?;
         device.restore_incoming_replay_state(replay_store)?;
         if live_ref(&self.state, self.live)
@@ -326,4 +330,15 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         }
         Ok(())
     }
+}
+
+/// Its own frame: the security record stays out of the callers'.
+#[cfg(feature = "global-aps-counter")]
+#[inline(never)]
+fn ended_networks_aps_limit<R: SecurityStateStore>(
+    store: &mut R,
+) -> Result<u32, TrustCenterRuntimeError> {
+    Ok(store
+        .load()?
+        .map_or(0, |state| state.ended_networks_aps_limit()))
 }

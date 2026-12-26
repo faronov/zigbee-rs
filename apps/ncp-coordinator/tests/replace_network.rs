@@ -10,7 +10,7 @@ use core::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ncp_coordinator_app::port::{
-    CoordinatorPort, NetworkImage, NetworkState, OpError, RestoredChild, RestoredKey,
+    CoordinatorPort, FormParams, NetworkImage, NetworkState, OpError, RestoredChild, RestoredKey,
     TrustCenterImage,
 };
 use ncp_coordinator_app::tc::{TcApp, TcPort};
@@ -18,6 +18,7 @@ use router_app::{
     NoDiagnostics, NoObserver, NoStatus, NoSupervisor, PersistentApsTables, PersistentChildren,
     RouterParts, RouterPolicy, TrustCenterCoordinatorApp,
 };
+use zigbee_aps::security::{ApsKeyOrigin, ApsKeyType, ApsReplayCounter};
 use zigbee_gp::sink::SinkEntry;
 use zigbee_gp::types::GpdId;
 use zigbee_mac::mock::MockMac;
@@ -436,6 +437,19 @@ fn old_network() -> Nv {
     nv
 }
 
+fn ncp_chosen() -> FormParams {
+    FormParams {
+        channel_mask: 1 << 15,
+        pan_id: 0xFFFF,
+        ext_pan_id: [0; 8],
+        network_key: [0; 16],
+        key_seq: 0,
+        nwk_update_id: 0,
+        tx_power: 0,
+        nwk_manager: 0,
+    }
+}
+
 /// Boots the NCP and starts the network in NV; what it is, `None` without one.
 fn started(nv: &mut Nv) -> Option<Contents> {
     boot!(nv, |port| {
@@ -448,9 +462,18 @@ fn started(nv: &mut Nv) -> Option<Contents> {
     })
 }
 
-/// Nothing a stopped port does forms a network.
-fn stays_stopped<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>) {
+/// The writes that prepare the end of the old network: the last one ends it.
+const FIRST_WRITES: u32 = 2;
+
+/// Nothing a stopped port does forms a network. One whose network did not
+/// end yet runs on.
+fn stays_stopped<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>, writes: u32) {
     let state = port.state();
+    if writes < FIRST_WRITES - 1 {
+        assert_eq!(state, NetworkState::Up);
+        assert_eq!(contents(port), OLD.contents());
+        return;
+    }
     assert_ne!(state, NetworkState::Up);
     for _ in 0..20 {
         assert!(pollster::block_on(port.step()).is_err());
@@ -473,7 +496,7 @@ fn a_failed_restore_leaves_nothing_for_the_next_one() {
                     arm(first, first_fault);
                     let result = A.install(&mut port);
                     if result.is_err() {
-                        stays_stopped(&mut port);
+                        stays_stopped(&mut port, first);
                     }
                     (result, port.state())
                 });
@@ -485,13 +508,13 @@ fn a_failed_restore_leaves_nothing_for_the_next_one() {
                 let label = format!("A: {first_fault:?} at write {first}");
                 let found = started(&mut nv);
                 if result.is_err() {
-                    let formed = state == NetworkState::FormedDown;
+                    let formed = state != NetworkState::None;
                     assert_eq!(formed, found.is_some(), "{label}: {state:?}");
                 }
                 match found {
                     Some(found) if found.pan_id == OLD.pan_id => {
                         assert_eq!(found, OLD.contents(), "{label}");
-                        assert_eq!(first, 0, "{label}: the first write ends it");
+                        assert!(first < FIRST_WRITES, "{label}");
                     }
                     Some(found) => assert_eq!(found, A.contents(), "{label}"),
                     None => assert!(result.is_err(), "{label}"),
@@ -545,9 +568,9 @@ fn a_failed_restore_leaves_nothing_for_the_next_one() {
                 }
             }
         }
-        // End record, children, groups, Green Power, Trust Center, children,
-        // network, and what its start writes.
-        assert!(last >= 7, "{last} writes");
+        // APS counter, end record, children, groups, Green Power, Trust
+        // Center, children, network, and what its start writes.
+        assert!(last >= 8, "{last} writes");
     });
 }
 
@@ -564,12 +587,12 @@ fn a_failed_wipe_never_forms_a_network() {
                     pollster::block_on(port.init(0, 0)).unwrap();
                     arm(writes, fault);
                     let _ = pollster::block_on(port.leave_reset(false));
-                    stays_stopped(&mut port);
+                    stays_stopped(&mut port, writes);
                 });
                 let done = disarm();
                 if let Some(found) = started(&mut nv) {
                     assert_eq!(found, OLD.contents(), "{fault:?} at write {writes}");
-                    assert_eq!(writes, 0, "{fault:?}");
+                    assert!(writes < FIRST_WRITES, "{fault:?} at write {writes}");
                 }
                 if done {
                     break;
@@ -586,7 +609,7 @@ fn a_start_that_failed_is_tried_again() {
     on_large_stack(|| {
         let mut again = 0;
         for fault in [Fault::Fail, Fault::Check] {
-            for writes in 1.. {
+            for writes in FIRST_WRITES.. {
                 let mut nv = old_network();
                 let done = boot!(nv, |port| {
                     pollster::block_on(port.init(0, 0)).unwrap();
@@ -746,7 +769,7 @@ fn a_port_without_a_network_stops() {
             pollster::block_on(port.init(0, 0)).unwrap();
             let device = port.app_mut().device_mut();
             device.aps_mut().nwk_mut().set_joined(false);
-            stays_stopped(&mut port);
+            stays_stopped(&mut port, FIRST_WRITES);
             assert!(!port.running());
             assert_eq!(port.state(), NetworkState::FormedDown);
         });
@@ -761,26 +784,20 @@ fn a_network_is_formed_after_a_failed_wipe() {
         let mut nv = old_network();
         boot!(nv, |port| {
             pollster::block_on(port.init(0, 0)).unwrap();
-            // The security record is written, the child table is not.
-            arm(1, Fault::Fail);
+            // The network has ended, the child table is not cleared.
+            arm(FIRST_WRITES, Fault::Fail);
             assert_eq!(
                 pollster::block_on(port.leave_reset(false)),
                 Err(OpError::Storage)
             );
             assert!(!disarm());
             assert_eq!(port.state(), NetworkState::None);
-            pollster::block_on(port.form(ncp_coordinator_app::port::FormParams {
-                // Not the product's own channel, which the wipe goes back to.
+            // Not the product's own channels, which the wipe goes back to.
+            let params = FormParams {
                 channel_mask: 1 << 20,
-                pan_id: 0xFFFF,
-                ext_pan_id: [0; 8],
-                network_key: [0; 16],
-                key_seq: 0,
-                nwk_update_id: 0,
-                tx_power: 0,
-                nwk_manager: 0,
-            }))
-            .unwrap();
+                ..ncp_chosen()
+            };
+            pollster::block_on(port.form(params)).unwrap();
             let formed = contents(&mut port);
             assert!(formed.children.is_empty() && formed.keys.is_empty());
             assert!(formed.groups.is_empty() && formed.green_power == 0);
@@ -911,5 +928,185 @@ fn a_key_that_cannot_be_derived_fails_the_restore() {
         });
         let keys = started(&mut nv).unwrap().keys;
         assert!(keys.contains_key(&ieee(0x41)));
+    });
+}
+
+const DEVICE: [u8; 8] = [0x51; 8];
+const DEVICE_KEY: [u8; 16] = [0x52; 16];
+/// What the backup says: the first outgoing APS counter and the incoming one
+/// of [`DEVICE`].
+const BACKUP_APS: u32 = 5_000_000;
+const BACKUP_FLOOR: u32 = 100;
+/// How far the network went since.
+const USED_APS: u32 = 5_600_000;
+const HEARD: u32 = 500;
+
+fn restore_backup<A: TcApp<Mac = MockMac>>(
+    port: &mut TcPort<A>,
+    key: [u8; 16],
+    hashed_root: Option<[u8; 16]>,
+) -> Result<(), OpError> {
+    let image = NetworkImage {
+        aps_fc_start: BACKUP_APS,
+        ..OLD.image()
+    };
+    let mut keys = [RestoredKey {
+        ieee: DEVICE,
+        key: hashed_root.is_none().then_some(key),
+        origin: 2,
+        attrs: 2,
+        nwk: None,
+        child: false,
+        rx_floor: BACKUP_FLOOR,
+    }];
+    pollster::block_on(port.clear_for_network(&image))?;
+    port.raise_incoming_floors(&mut keys, hashed_root)?;
+    pollster::block_on(port.install_network(
+        &image,
+        &[],
+        &TrustCenterImage {
+            hashed_root,
+            keys: &keys,
+        },
+    ))
+    .map(|_| ())
+}
+
+fn floor<A: TcApp<Mac = MockMac>>(port: &TcPort<A>) -> u32 {
+    (0..)
+        .map_while(|index| port.device(index))
+        .find(|device| device.ieee == DEVICE)
+        .and_then(|device| device.link)
+        .expect("the device's key")
+        .rx_floor
+}
+
+/// NV of the restored network after it went on for a while. The incoming
+/// counter since the last store of the Trust Center's table is in the replay
+/// journal only.
+fn used_network(hashed_root: Option<[u8; 16]>) -> Nv {
+    let mut nv = Nv {
+        security: RamSecurityStateStore::new(),
+        children: RamChildTableStore::new(),
+        trust_center: RamTrustCenterDeviceStore::new(),
+        aps: RamApsTableStore::new(),
+        gp: RamGpProxyStore::new(),
+    };
+    let key = boot!(nv, |port| {
+        restore_backup(&mut port, DEVICE_KEY, hashed_root).unwrap();
+        assert_eq!(floor(&port), BACKUP_FLOOR);
+        pollster::block_on(port.init(0, USED_APS)).unwrap();
+        port.device(0).unwrap().link.unwrap().key
+    });
+    nv.security
+        .commit_replay_counter(PersistentReplayCounter::Aps(
+            ApsReplayCounter::from_verified(
+                ApsKeyOrigin::KeyPair {
+                    partner: DEVICE,
+                    key_type: ApsKeyType::TrustCenterLinkKey,
+                },
+                DEVICE,
+                &key,
+                HEARD,
+            ),
+        ))
+        .unwrap();
+    nv
+}
+
+/// The same old backup is restored again and again, with a fault at every
+/// write of the first time: no outgoing APS counter is used twice, and no
+/// frame received before is taken again.
+#[test]
+fn counters_never_go_back() {
+    on_large_stack(|| {
+        for running in [true, false] {
+            for wipe in [false, true] {
+                for fault in FAULTS {
+                    for writes in 0.. {
+                        let label =
+                            format!("running {running}, wipe {wipe}, {fault:?} at {writes}");
+                        let mut nv = used_network(None);
+                        let mut used = USED_APS;
+                        boot!(nv, |port| {
+                            if running {
+                                pollster::block_on(port.init(0, 0)).unwrap();
+                                used = port.frame_counters().aps_current;
+                                assert!(used >= USED_APS);
+                                assert_eq!(floor(&port), HEARD);
+                            }
+                            arm(writes, fault);
+                            let _ = if wipe {
+                                pollster::block_on(port.leave_reset(false))
+                            } else {
+                                restore_backup(&mut port, DEVICE_KEY, None)
+                            };
+                        });
+                        let done = disarm();
+                        // A wiped table is gone with its floors.
+                        let mut heard = if wipe { BACKUP_FLOOR } else { HEARD };
+                        for _ in 0..2 {
+                            boot!(nv, |port| {
+                                restore_backup(&mut port, DEVICE_KEY, None).unwrap();
+                                let counters = port.frame_counters();
+                                assert!(counters.aps_current >= used, "{label}: {counters:?}");
+                                used = counters.aps_current + 1;
+                                assert!(floor(&port) >= heard, "{label}: {}", floor(&port));
+                                heard = floor(&port);
+                            });
+                            // Also without the Trust Center's journal.
+                            let record = nv.security.load().unwrap().unwrap();
+                            assert!(record.ended_networks_aps_limit() >= USED_APS, "{label}");
+                        }
+                        if done {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// A network the NCP forms itself after a wipe also starts above the APS
+/// counters of the one before: devices without an exchanged key have the
+/// same well-known one there.
+#[test]
+fn a_formed_network_starts_above_the_wiped_one() {
+    on_large_stack(|| {
+        let mut nv = used_network(None);
+        boot!(nv, |port| {
+            pollster::block_on(port.leave_reset(false)).unwrap();
+        });
+        for _ in 0..2 {
+            boot!(nv, |port| {
+                pollster::block_on(port.leave_reset(false)).unwrap();
+            });
+        }
+        boot!(nv, |port| {
+            pollster::block_on(port.form(ncp_chosen())).unwrap();
+            assert!(port.frame_counters().aps_current >= USED_APS);
+        });
+    });
+}
+
+/// Another key starts with the backup's counter, and a key derived from the
+/// EmberZNet root keeps its own.
+#[test]
+fn incoming_counters_belong_to_the_key() {
+    on_large_stack(|| {
+        let mut nv = used_network(None);
+        boot!(nv, |port| {
+            restore_backup(&mut port, [0x53; 16], None).unwrap();
+            assert_eq!(floor(&port), BACKUP_FLOOR);
+        });
+        let root = Some([0x55; 16]);
+        let mut nv = used_network(root);
+        boot!(nv, |port| {
+            restore_backup(&mut port, [0; 16], root).unwrap();
+            assert_eq!(floor(&port), HEARD);
+            restore_backup(&mut port, [0; 16], Some([0x56; 16])).unwrap();
+            assert_eq!(floor(&port), BACKUP_FLOOR);
+        });
     });
 }

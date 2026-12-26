@@ -132,6 +132,15 @@ pub trait TcApp {
         key: &dyn Fn(usize) -> Option<LinkKeyRestore>,
         taken: &mut dyn FnMut(usize, Result<(), OpError>),
     ) -> Result<(), OpError>;
+    /// Take the newest incoming counters into the Trust Center's durable
+    /// table, before its network ends.
+    fn keep_incoming_floors(&mut self) -> Result<(), OpError>;
+    /// See [`CoordinatorPort::raise_incoming_floors`].
+    fn raise_incoming_floors(
+        &mut self,
+        keys: &mut [RestoredKey],
+        hashed_root: Option<[u8; 16]>,
+    ) -> Result<(), OpError>;
     /// The EmberZNet hashed-TCLK root of a restored network.
     fn ezsp_hashed_root(&self) -> Option<[u8; 16]>;
     /// Write the Trust Center database of a network that is about to be
@@ -415,6 +424,24 @@ where
             .restore_link_keys(device, count, key, |index, result| {
                 taken(index, result.map_err(link_key_error));
             })
+            .map_err(link_key_error)
+    }
+
+    fn keep_incoming_floors(&mut self) -> Result<(), OpError> {
+        TrustCenterCoordinatorApp::keep_incoming_floors(self).map_err(|_| OpError::Storage)
+    }
+
+    fn raise_incoming_floors(
+        &mut self,
+        keys: &mut [RestoredKey],
+        hashed_root: Option<[u8; 16]>,
+    ) -> Result<(), OpError> {
+        let (trust_center, _) = self.trust_center_and_device_mut();
+        let keys = keys.iter_mut().map(|key| {
+            (key.ieee, key.key, &mut key.rx_floor)
+        });
+        trust_center
+            .raise_incoming_floors(hashed_root, keys)
             .map_err(link_key_error)
     }
 
@@ -1593,6 +1620,7 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
 
     async fn leave_reset(&mut self, announce_leave: bool) -> Result<(), OpError> {
         self.retain_counter_bounds()?;
+        self.store_aps_bound()?;
         self.end_network(announce_leave, false).await
     }
 
@@ -1945,12 +1973,17 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
             log::warn!("no frame counters left for this network");
             return Err(OpError::InvalidParameter);
         }
+        // With a failure up to here the network runs on.
+        self.app.keep_incoming_floors()?;
+        self.store_aps_bound()?;
         self.end_network(false, true).await
     }
 
     /// The last three steps of the order a network is replaced in:
     ///
-    /// 1. the security record ends the old network and keeps its counter
+    /// 0. the Trust Center's database takes the newest incoming counters,
+    ///    and the security record the limit of the outgoing APS counter;
+    /// 1. the security record ends the old network and keeps both counter
     ///    limits;
     /// 2. the child, APS and Green Power tables are cleared;
     /// 3. the Trust Center's database replaces the old one, in one store;
@@ -1987,6 +2020,7 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         // The resume reserves `[limit, limit + stride)` from here (a
         // commissioned record never holds 0).
         state.global_counter_limit = image.nwk_fc_start.max(self.retained_nwk_bound).max(1);
+        state.raise_ended_networks_aps_limit(self.retained_aps_bound);
         state.validate().map_err(|_| OpError::InvalidParameter)?;
         let keys = self.store_trust_center(image, children, trust_center)?;
         store_child_table(&mut self.app, image.ext_pan_id, children)?;
@@ -2202,6 +2236,14 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
 
     fn ezsp_hashed_supported(&self) -> bool {
         true
+    }
+
+    fn raise_incoming_floors(
+        &mut self,
+        keys: &mut [RestoredKey],
+        hashed_root: Option<[u8; 16]>,
+    ) -> Result<(), OpError> {
+        self.app.raise_incoming_floors(keys, hashed_root)
     }
 
     fn ezsp_hashed_root(&self) -> Option<[u8; 16]> {
@@ -2480,6 +2522,18 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
         (**self).restore_link_keys(count, key, taken)
     }
 
+    fn keep_incoming_floors(&mut self) -> Result<(), OpError> {
+        (**self).keep_incoming_floors()
+    }
+
+    fn raise_incoming_floors(
+        &mut self,
+        keys: &mut [RestoredKey],
+        hashed_root: Option<[u8; 16]>,
+    ) -> Result<(), OpError> {
+        (**self).raise_incoming_floors(keys, hashed_root)
+    }
+
     fn ezsp_hashed_root(&self) -> Option<[u8; 16]> {
         (**self).ezsp_hashed_root()
     }
@@ -2560,16 +2614,34 @@ impl<A: TcApp> TcPort<A> {
     /// security record stays out of the async callers' poll frames.
     #[inline(never)]
     fn retain_counter_bounds(&mut self) -> Result<(), OpError> {
-        let nwk = {
+        let (nwk, ended) = {
             let (_, store) = self.app.device_and_store_mut();
             store
                 .load()
                 .map_err(|_| OpError::Storage)?
-                .map_or(0, |state| state.global_counter_limit)
+                .map_or((0, 0), |state| {
+                    (state.global_counter_limit, state.ended_networks_aps_limit())
+                })
         };
-        let aps = self.app.aps_counter_bound()?;
+        let aps = self.app.aps_counter_bound()?.max(ended);
         self.retained_nwk_bound = self.retained_nwk_bound.max(nwk);
         self.retained_aps_bound = self.retained_aps_bound.max(aps);
+        Ok(())
+    }
+
+    /// Keeps the APS bound in the security record, before the Trust Center's
+    /// journal that has it is replaced or erased. The end of the network
+    /// leaves it there. Its own frame, as above.
+    #[inline(never)]
+    fn store_aps_bound(&mut self) -> Result<(), OpError> {
+        let (_, store) = self.app.device_and_store_mut();
+        let mut state = store
+            .load()
+            .map_err(|_| OpError::Storage)?
+            .unwrap_or_else(PersistentSecurityState::empty);
+        if state.raise_ended_networks_aps_limit(self.retained_aps_bound) {
+            store.store(&state).map_err(|_| OpError::Storage)?;
+        }
         Ok(())
     }
 

@@ -4400,6 +4400,15 @@ where
         )
     }
 
+    /// Take the newest incoming counters into the Trust Center's durable
+    /// table ([`TrustCenterRuntime::keep_incoming_floors`]).
+    #[cfg(feature = "ncp-capacity")]
+    pub fn keep_incoming_floors(&mut self) -> Result<(), RouterAppError> {
+        let (device, store) = self.coordinator.node_mut().device_and_security_store_mut();
+        self.trust_center.keep_incoming_floors(device, store)?;
+        Ok(())
+    }
+
     /// End the network and stay without one: the next one is formed or
     /// installed by a host ([`Self::rearm_initialize`]), never by a step,
     /// also after a failure. `announce_leave`: transmit a NWK Leave first.
@@ -4407,7 +4416,8 @@ where
     /// The security record ends the network first, then the child, APS and
     /// Green Power tables are cleared. The Trust Center's durable table is
     /// erased last; with `keep_trust_center` it stays, for the caller to
-    /// replace it with that of the next network.
+    /// replace it with that of the next network
+    /// ([`Self::keep_incoming_floors`] first).
     pub async fn end_network(
         &mut self,
         announce_leave: bool,

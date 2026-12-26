@@ -507,6 +507,19 @@ pub trait CoordinatorPort {
         Err(OpError::Unsupported)
     }
 
+    /// Raise [`RestoredKey::rx_floor`] of `keys` to the incoming counters
+    /// the network that ended had for the same device with the same key, so
+    /// that an older backup does not make old frames valid again. Between
+    /// [`Self::clear_for_network`] and [`Self::install_network`].
+    fn raise_incoming_floors(
+        &mut self,
+        keys: &mut [RestoredKey],
+        hashed_root: Option<[u8; 16]>,
+    ) -> Result<(), OpError> {
+        let _ = (keys, hashed_root);
+        Ok(())
+    }
+
     /// Write `image` (and the NCP's `children`) to NV and start it (host
     /// formation parameters, `BKP_RESTORE_COMMIT`), after
     /// [`Self::clear_for_network`]. An error before the network is in NV

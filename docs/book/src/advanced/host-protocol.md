@@ -3205,6 +3205,16 @@ Rules:
    `table_epoch`, emits
    `EVT_TBL_EPOCH_CHANGED`, writes the IEEE override if allowed, and either
    starts the network (bit1) or leaves it for `NWK_INIT`.
+   **No counter goes back** when the NCP restores a backup of a network it
+   has run on since. Outgoing: both starts are at least what the NCP has used,
+   also after `NWK_LEAVE_RESET`, a power cut or several attempts. Incoming: a
+   device that is staged with the key it had keeps the higher `rx_floor`, but
+   not after `NWK_LEAVE_RESET`, which erases the keys. For the devices beyond
+   the staged 64 the host raises the `rx_floor` it pushes to the one it read
+   from the NCP before the restore. An NCP that has not run the network knows
+   only the backup's counters: a frame received since the backup was made is
+   taken once more, until the device's next APS-secured frame. NCPs up to
+   0.1.13 drop every `rx_floor` at a restore.
 6. Margins:
    - The zigpy library passes `nwk_margin = 0`, because zigpy's
      `restore_backup()` already adds 10 000 to the network-key counter, and

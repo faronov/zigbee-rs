@@ -516,7 +516,7 @@ pub(crate) async fn commit_staged<C: CoordinatorPort, P: NcpPlatform>(
     // Committed in place: the staged keys (2 KiB) are never moved onto
     // the stack or into the future.
     let mut installed = false;
-    let result = match state.restore.as_ref().filter(|r| r.txn == txn) {
+    let result = match state.restore.as_mut().filter(|r| r.txn == txn) {
         Some(restore) => {
             // The rest of it would be read from the network that follows.
             state.export = None;
@@ -744,7 +744,7 @@ fn stage_group(
 const ZIGBEE_ALLIANCE_09: [u8; 16] = *b"ZigBeeAlliance09";
 
 async fn commit<C: CoordinatorPort, P: NcpPlatform>(
-    restore: &Restore,
+    restore: &mut Restore,
     port: &mut C,
     platform: &mut P,
 ) -> Result<BkpRestoreCommitRsp, Status> {
@@ -801,6 +801,8 @@ async fn commit<C: CoordinatorPort, P: NcpPlatform>(
             .map_err(crate::firmware::status_of)?;
         port.set_ieee(ieee).await.map_err(op_status)?;
     }
+    port.raise_incoming_floors(&mut restore.keys, restore.hashed_root)
+        .map_err(op_status)?;
     // The staged keys keep their origin, verification state and incoming
     // floor: a factory-reset device re-pairing after the restore gets the
     // global key, and a known device can secure-rejoin.

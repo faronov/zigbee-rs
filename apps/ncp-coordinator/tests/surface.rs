@@ -2519,6 +2519,47 @@ fn restoring_an_old_backup_never_lowers_the_outgoing_counters() {
     assert!(after.aps_current >= used.aps_limit);
 }
 
+/// Nor the incoming ones: a frame received since the backup is not taken
+/// again.
+#[test]
+fn restoring_an_old_backup_never_lowers_an_incoming_counter() {
+    setup!(ncp, host, port, platform, pipe, log, now, exchange);
+    let form = host.request(&form_request(0x6B11, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let push = host.request(&TblPush {
+        table: record_type::DEVICE,
+        flags: 0,
+        records: List::new(&[device_push(DEVICE_IEEE, DEVICE_KEY)]),
+    });
+    exchange!();
+    assert_eq!(host.response(push).status(), 0);
+    let backup = export_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+    );
+    let security = port.app_mut().device_mut().aps_mut().security_mut();
+    security.commit_replay_counter(zigbee_aps::security::ApsReplayCounter::from_verified(
+        zigbee_aps::security::ApsKeyOrigin::KeyPair {
+            partner: DEVICE_IEEE,
+            key_type: zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
+        },
+        DEVICE_IEEE,
+        &DEVICE_KEY,
+        70_000,
+    ));
+    let txn = staged!(host, exchange, backup);
+    let commit = host.request(&BkpRestoreCommit { txn });
+    exchange!();
+    assert_eq!(host.response(commit).status(), 0);
+    assert_eq!(port.device(0).unwrap().link.unwrap().rx_floor, 70_000);
+}
+
 /// One NCP boot over `security` (the persistent store): negotiates and
 /// runs `body` with the NCP, host and an `exchange` closure-like macro.
 macro_rules! boot {

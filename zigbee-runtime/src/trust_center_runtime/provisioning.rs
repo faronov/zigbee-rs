@@ -172,6 +172,102 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         Ok(())
     }
 
+    /// Take the newest incoming counters into the durable database, before
+    /// its network ends: those of the live keys, or without them those of
+    /// the replay journal, which the end of the network clears.
+    /// [`Self::raise_incoming_floors`] reads them for the next network.
+    #[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
+    pub fn keep_incoming_floors<M: MacDriver, R: SecurityStateStore>(
+        &mut self,
+        device: &ZigbeeDevice<M>,
+        replay_store: &mut R,
+    ) -> Result<(), TrustCenterRuntimeError> {
+        use crate::security_store::PersistentReplayCounter;
+        use zigbee_aps::security::{ApsKeyOrigin, ApsReplayCounter, ApsReplayOrigin};
+        if self.live {
+            return self.checkpoint_live_counters(device);
+        }
+        let mut raised = false;
+        if self.store.load_into(&mut self.state)? {
+            let state = &mut self.state;
+            replay_store.visit_replay_counters(&mut |replay| {
+                if let PersistentReplayCounter::Aps(replay) = replay
+                    && let ApsReplayOrigin::KeyPair {
+                        partner,
+                        key_type: ApsKeyType::TrustCenterLinkKey,
+                    } = replay.origin
+                    && let Some(stored) = state.device_mut(&partner)
+                    // Received under this very key.
+                    && replay
+                        == ApsReplayCounter::from_verified(
+                            ApsKeyOrigin::KeyPair {
+                                partner,
+                                key_type: ApsKeyType::TrustCenterLinkKey,
+                            },
+                            partner,
+                            &stored.device.link_key,
+                            replay.counter,
+                        )
+                    && (!stored.incoming_frame_counter_valid
+                        || stored.incoming_frame_counter < replay.counter)
+                {
+                    stored.incoming_frame_counter = replay.counter;
+                    stored.incoming_frame_counter_valid = true;
+                    raised = true;
+                }
+            })?;
+        }
+        let stored = if raised {
+            self.store.store(&self.state)
+        } else {
+            Ok(())
+        };
+        self.state.reset([0; 8]);
+        stored.map_err(Into::into)
+    }
+
+    /// Raise the incoming floors of `keys` (device, key, floor) to those the
+    /// durable database has for the same device with the same key. A device
+    /// without a key (`None`) is compared by `hashed_root`, which its key is
+    /// derived from. The runtime is closed.
+    #[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
+    pub fn raise_incoming_floors<'k>(
+        &mut self,
+        hashed_root: Option<zigbee_aps::security::AesKey>,
+        keys: impl Iterator<
+            Item = (
+                IeeeAddress,
+                Option<zigbee_aps::security::AesKey>,
+                &'k mut u32,
+            ),
+        >,
+    ) -> Result<(), TrustCenterRuntimeError> {
+        use zigbee_bdb::trust_center::TrustCenterKeyOrigin;
+        if self.live {
+            return Err(TrustCenterError::RequestNotPermitted.into());
+        }
+        if self.store.load_into(&mut self.state)? {
+            let same_root =
+                hashed_root.is_some() && self.state.ezsp_hashed_link_key_root() == hashed_root;
+            for (address, key, floor) in keys {
+                let Some(stored) = self.state.device(&address) else {
+                    continue;
+                };
+                let same = match key {
+                    Some(key) => stored.device.link_key == key,
+                    None => {
+                        same_root && stored.device.key_origin == TrustCenterKeyOrigin::EzspHashed
+                    }
+                };
+                if same && stored.incoming_frame_counter_valid {
+                    *floor = stored.incoming_frame_counter.max(*floor);
+                }
+            }
+        }
+        self.state.reset([0; 8]);
+        Ok(())
+    }
+
     /// Write the database of a network that is about to be installed (an NCP
     /// restore), with one store: what `network` says and `count` devices (at
     /// most [`MAX_RESTORED_TOGETHER`]). The runtime is closed, before and after:
