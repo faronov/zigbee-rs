@@ -964,6 +964,11 @@ where
     }
 }
 
+/// Failed receive windows in a row that end the step with
+/// [`RouterAppError::Mac`]: a radio that does not come back needs a reset, one
+/// failed start does not.
+const MAX_RECEIVE_FAILURES: u8 = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EventControl {
     Continue,
@@ -1054,6 +1059,8 @@ where
     retry_delay_ms: u32,
     commissioning_attempts: u32,
     secure_rejoin_failures: u8,
+    /// Receive windows in a row the radio did not open.
+    receive_failures: u8,
     run_again_deadline_us: Option<u32>,
     last_identifying: Option<bool>,
     /// A factory reset is pending, and whether it transmits the NWK Leave
@@ -1132,6 +1139,7 @@ where
             retry_delay_ms: policy.join_retry_initial_ms,
             commissioning_attempts: 0,
             secure_rejoin_failures: 0,
+            receive_failures: 0,
             run_again_deadline_us: None,
             last_identifying: None,
             pending_factory_reset: None,
@@ -2290,7 +2298,11 @@ where
         if timeout_us != 0 || drain {
             let started_us = self.now_us();
             O::on_before_receive(self.node.device(), timeout_us);
-            match await_out_of_line!(self.node.device_mut().receive_timeout(timeout_us)) {
+            let received = await_out_of_line!(self.node.device_mut().receive_timeout(timeout_us));
+            if matches!(received, Ok(_) | Err(MacError::NoData)) {
+                self.receive_failures = 0;
+            }
+            match received {
                 Ok(indication) => {
                     #[cfg(feature = "idle-maintenance")]
                     self.note_activity();
@@ -2328,7 +2340,14 @@ where
                     }
                 }
                 Err(MacError::NoData) => {}
-                Err(error) => return Err(RouterAppError::Mac(error)),
+                // The next window starts the receiver anew (a synthesizer
+                // that did not lock, an RF core command that was refused).
+                Err(error) => {
+                    self.receive_failures = self.receive_failures.saturating_add(1);
+                    if self.receive_failures >= MAX_RECEIVE_FAILURES {
+                        return Err(RouterAppError::Mac(error));
+                    }
+                }
             }
         }
         // MAC parent commands (association, child polls) serviced around the
