@@ -900,8 +900,7 @@ fn a_relayed_broadcast_is_retransmitted_until_every_router_neighbour_relays_it()
     block_on(router.process_pending_routing());
     assert_eq!(router.mac.tx_history().len(), 1);
 
-    // NEXT_HOP stays silent: once the window closes the frame is repeated
-    // verbatim.
+    // NEXT_HOP stays silent: once the window closes the frame is repeated.
     pass_time(&mut router, 500_001);
     block_on(router.process_pending_routing());
     assert_eq!(router.mac.tx_history().len(), 2, "one retransmission");
@@ -1149,7 +1148,7 @@ fn an_unsent_broadcast_displaces_ordinary_retries_before_route_request_retries()
         sent,
         rreq,
         handle: 0,
-        heard: heapless::Vec::new(),
+        heard: Default::default(),
     };
     let mut table = BroadcastTxTable::new();
     assert!(table.schedule(entry(0, true, true)));
@@ -1482,4 +1481,135 @@ fn a_neighbours_relay_of_an_alias_broadcast_is_its_passive_ack() {
         1,
         "PEER relayed it: no echo relay and no retransmission"
     );
+}
+
+/// Everything `router` has put on air since `seen`, as `neighbour` receives
+/// it: the NWK sequence numbers of the frames it accepts.
+#[cfg(feature = "router")]
+fn accepted_by(
+    neighbour: &mut NwkLayer<MockMac>,
+    router: &NwkLayer<MockMac>,
+    seen: usize,
+) -> std::vec::Vec<u8> {
+    (seen..router.mac.tx_history().len())
+        .filter_map(|index| {
+            let on_air = recorded_frame(router, index);
+            let seq = NwkHeader::parse(&on_air).unwrap().0.seq_number;
+            block_on(neighbour.process_incoming_nwk_frame_from(&on_air, 200, Some(OUR_ADDR)))
+                .map(|_| seq)
+        })
+        .collect()
+}
+
+/// Two routers of this stack: relays wait out a random jitter and overtake
+/// each other, and the router sends other frames in between. A neighbour
+/// refuses a frame counter below the last one it has seen, so each frame gets
+/// its counter as it goes on air: whatever the order, all of them arrive.
+#[test]
+#[cfg(feature = "router")]
+fn relays_that_overtake_each_other_reach_a_neighbour() {
+    let mut overtaken = 0;
+    for round in 0..8u8 {
+        let mut origin = secured_node(DeviceType::Router, PEER, DEST_IEEE);
+        let mut router = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+        let mut neighbour = secured_node(DeviceType::Router, NEXT_HOP, [0x44; 8]);
+        neighbour_with_cost(&mut router, NEXT_HOP, 1);
+        let seqs = [round * 4, round * 4 + 1, round * 4 + 2];
+        for seq in seqs {
+            let on_air = secure_as(&mut origin, &broadcast_from(PEER, seq, 5));
+            let taken = block_on(router.process_incoming_nwk_frame_from(&on_air, 200, Some(PEER)));
+            assert!(taken.is_some());
+        }
+        block_on(router.nlde_data_request(NEXT_HOP, 5, &[1], true, false)).unwrap();
+        drain_scheduled_broadcasts(&mut router);
+        let accepted = accepted_by(&mut neighbour, &router, 0);
+        assert_eq!(accepted.len(), 4, "round {round}");
+        overtaken += usize::from(!accepted[1..].is_sorted());
+        for seq in seqs {
+            assert!(accepted.contains(&seq));
+        }
+    }
+    assert!(overtaken > 0, "no relay has overtaken another one");
+}
+
+/// A repeat is for the neighbour that missed the first copy. It has heard
+/// newer frames of this router since.
+#[test]
+#[cfg(feature = "router")]
+fn a_repeated_broadcast_reaches_a_neighbour_that_missed_the_first_copy() {
+    let mut router = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    let mut neighbour = secured_node(DeviceType::Router, NEXT_HOP, [0x44; 8]);
+    neighbour_with_cost(&mut router, NEXT_HOP, 1);
+    let everybody = ShortAddress::BROADCAST_RX_ON_WHEN_IDLE;
+    block_on(router.nlde_data_request(everybody, 5, &[7], true, false)).unwrap();
+    let missed = NwkHeader::parse(&recorded_frame(&router, 0)).unwrap().0;
+    block_on(router.nlde_data_request(NEXT_HOP, 5, &[1], true, false)).unwrap();
+    assert_eq!(accepted_by(&mut neighbour, &router, 1).len(), 1);
+    drain_scheduled_broadcasts(&mut router);
+    assert_eq!(
+        accepted_by(&mut neighbour, &router, 2),
+        [missed.seq_number],
+        "taken from the first repeat, the others are duplicates"
+    );
+}
+
+/// The same for the repeats of an originated Route Request: the destination
+/// answers. One that could not be sent is not repeated.
+#[test]
+#[cfg(feature = "router")]
+fn a_repeated_route_request_is_answered() {
+    let mut router = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    let mut destination = secured_node(DeviceType::Router, FAR, [0x22; 8]);
+    neighbour_with_cost(&mut destination, OUR_ADDR, 1);
+    router.mac.set_busy_channel(1);
+    assert!(block_on(router.discover_route(FAR)).is_err());
+    assert!(router.broadcast_tx.entries.is_empty());
+
+    block_on(router.discover_route(FAR)).unwrap();
+    router.routing.update_route(PEER, FAR, 1).unwrap();
+    block_on(router.nlde_data_request(PEER, 5, &[1], true, false)).unwrap();
+    let newer = recorded_frame(&router, 1);
+    let _ = block_on(destination.process_incoming_nwk_frame_from(&newer, 200, Some(OUR_ADDR)));
+    destination.pending_route_replies.clear();
+    drain_scheduled_broadcasts(&mut router);
+    assert_eq!(router.mac.tx_history().len(), 2 + 3);
+    accepted_by(&mut destination, &router, 2);
+    assert_eq!(destination.pending_route_replies.len(), 1);
+}
+
+/// A dense mesh: the repeats stop when all routers around have been heard. As
+/// soon as eight have, the missing ones get one more copy. A router that
+/// stopped sending Link Status is not waited for.
+#[test]
+#[cfg(feature = "router")]
+fn a_router_that_missed_a_broadcast_gets_a_copy_in_a_dense_mesh() {
+    for (routers, relaying, gone, copies) in [
+        (9, 9, 0, 1),
+        (10, 9, 0, 2),
+        (10, 9, 1, 1),
+        (9, 7, 0, 4),
+        (32, 31, 0, 2),
+    ] {
+        let mut router = node(DeviceType::Router, OUR_ADDR);
+        let address = |index: u16| ShortAddress(0x5000 + index);
+        for index in 0..routers {
+            router.update_neighbor_address(address(index), [index as u8 + 1; 8]);
+            let entry = router.neighbors.find_by_short_mut(address(index)).unwrap();
+            entry.device_type = crate::neighbor::NeighborDeviceType::Router;
+            if index >= routers - gone {
+                entry.link_status_age = crate::neighbor::ROUTER_AGE_LIMIT + 1;
+            }
+        }
+        for index in 0..relaying {
+            let copy = broadcast_from(ORIGIN, 0x21, if index == 0 { 5 } else { 4 });
+            let _ =
+                block_on(router.process_incoming_nwk_frame_from(&copy, 200, Some(address(index))));
+        }
+        drain_scheduled_broadcasts(&mut router);
+        assert_eq!(
+            router.mac.tx_history().len(),
+            copies,
+            "{relaying} of {routers} routers heard, {gone} gone"
+        );
+    }
 }

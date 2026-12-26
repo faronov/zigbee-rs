@@ -79,6 +79,7 @@ pub struct MockMac {
     early_receive_ends: u8,
     random_state: u32,
     tx_failures: u32,
+    busy_channels: u32,
     poll_failures: u32,
     #[cfg(feature = "timed-tx")]
     timed_tx: Option<bool>,
@@ -182,6 +183,7 @@ impl MockMac {
             early_receive_ends: 0,
             random_state: random_state.max(1),
             tx_failures: 0,
+            busy_channels: 0,
             poll_failures: 0,
             #[cfg(feature = "timed-tx")]
             timed_tx: None,
@@ -348,6 +350,12 @@ impl MockMac {
     /// their bounded transmit-failure recovery without hardware.
     pub fn set_tx_failures(&mut self, count: u32) {
         self.tx_failures = count;
+    }
+
+    /// Fail the next `count` MCPS-DATA transmissions with
+    /// `MacError::ChannelAccessFailure`: the frame was never on air.
+    pub fn set_busy_channel(&mut self, count: u32) {
+        self.busy_channels = count;
     }
 
     /// Polls issued through [`MacDriver::mlme_poll_joined`] (also counted
@@ -785,6 +793,10 @@ impl MacDriver for MockMac {
 
     async fn mcps_data(&mut self, req: McpsDataRequest<'_>) -> Result<McpsDataConfirm, MacError> {
         let payload = MacFrame::from_slice(req.payload).ok_or(MacError::FrameTooLong)?;
+        if self.busy_channels > 0 {
+            self.busy_channels -= 1;
+            return Err(MacError::ChannelAccessFailure);
+        }
         if self.tx_failures > 0 {
             self.tx_failures -= 1;
             return Err(MacError::NoAck);

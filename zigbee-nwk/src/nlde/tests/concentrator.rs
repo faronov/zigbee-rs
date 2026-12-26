@@ -1312,3 +1312,117 @@ fn a_router_without_the_concentrator_feature_refuses_to_be_one() {
     );
     assert!(router.mac.tx_history().is_empty());
 }
+
+/// A busy channel says nothing about the next hop: no route is given up and
+/// nobody is told of a failure; the next frame goes out as before.
+#[test]
+#[cfg(feature = "router")]
+fn a_busy_channel_leaves_every_route_in_place() {
+    use crate::routing::ConcentratorType::HighRam;
+    for many_to_one in [true, false] {
+        for relayed in [true, false] {
+            for record in [true, false] {
+                let mut router = node(DeviceType::Router, OUR_ADDR);
+                router.nib.parent_address = ShortAddress::BROADCAST;
+                neighbour_with_cost(&mut router, NEXT_HOP, 1);
+                neighbour_with_cost(&mut router, PEER, 1);
+                let destination = CONCENTRATOR;
+                if many_to_one {
+                    router
+                        .routing
+                        .update_route_many_to_one(destination, NEXT_HOP, 2, HighRam)
+                        .unwrap();
+                    if !record {
+                        router.routing.clear_route_record_required(destination);
+                    }
+                } else {
+                    router
+                        .routing
+                        .update_route(destination, NEXT_HOP, 2)
+                        .unwrap();
+                }
+                let send = |router: &mut NwkLayer<MockMac>| {
+                    if relayed {
+                        let mut bytes = [0u8; 128];
+                        let header = frame(NwkFrameType::Data, PEER, destination);
+                        let len = encode(&header, &[1], &mut bytes);
+                        let _ = block_on(router.process_incoming_nwk_frame_from(
+                            &bytes[..len],
+                            200,
+                            Some(PEER),
+                        ));
+                    } else {
+                        let _ =
+                            block_on(router.nlde_data_request(destination, 5, &[1], false, false));
+                    }
+                };
+                router.mac.set_busy_channel(1);
+                send(&mut router);
+                assert_eq!(router.routing.next_hop(destination), Some(NEXT_HOP));
+                assert!(router.pending_route_errors.is_empty());
+                send(&mut router);
+                let sent = router.mac.tx_history().last().unwrap();
+                assert_eq!(tx_short_dst(sent), Some(NEXT_HOP));
+            }
+        }
+    }
+}
+
+/// The same for a concentrator's source route.
+#[test]
+#[cfg(feature = "concentrator")]
+fn a_busy_channel_leaves_a_source_route_in_place() {
+    let mut concentrator = running_concentrator();
+    neighbour_with_cost(&mut concentrator, PEER, 1);
+    concentrator.source_route_table.insert(FAR, &[PEER]);
+    concentrator.mac.set_busy_channel(1);
+    let result = block_on(concentrator.nlde_data_request(FAR, 5, &[1], false, false));
+    assert_eq!(result.err(), Some(NwkStatus::RouteError));
+    assert!(concentrator.source_route_table.lookup(FAR).is_some());
+    concentrator.mac.set_tx_failures(1);
+    assert!(block_on(concentrator.nlde_data_request(FAR, 5, &[1], false, false)).is_err());
+    assert!(concentrator.source_route_table.lookup(FAR).is_none());
+}
+
+/// The concentrator is a neighbour, and one frame to it was lost. Its next
+/// Link Status proves the link, so neither this router nor its children wait
+/// for the next many-to-one Route Request.
+#[test]
+#[cfg(feature = "router")]
+fn a_failed_many_to_one_route_does_not_block_a_neighbour() {
+    use crate::routing::ConcentratorType::HighRam;
+    let mut router = node(DeviceType::Router, OUR_ADDR);
+    router.nib.parent_address = ShortAddress::BROADCAST;
+    neighbour_with_cost(&mut router, CONCENTRATOR, 1);
+    router
+        .routing
+        .update_route_many_to_one(CONCENTRATOR, CONCENTRATOR, 1, HighRam)
+        .unwrap();
+    router.routing.clear_route_record_required(CONCENTRATOR);
+    router.mac.set_tx_failures(1);
+    let send = |router: &mut NwkLayer<MockMac>| {
+        block_on(router.nlde_data_request(CONCENTRATOR, 30, &[1], false, true)).map(drop)
+    };
+    assert_eq!(send(&mut router), Err(NwkStatus::RouteError));
+    assert!(router.routing.has_failed_many_to_one(CONCENTRATOR));
+    assert_eq!(
+        send(&mut router),
+        Err(NwkStatus::RouteError),
+        "the link is unconfirmed now"
+    );
+
+    neighbour_with_cost(&mut router, CONCENTRATOR, 1);
+    assert_eq!(send(&mut router), Ok(()));
+    let mut bytes = [0u8; 128];
+    let len = encode(
+        &frame(NwkFrameType::Data, FAR, CONCENTRATOR),
+        &[1],
+        &mut bytes,
+    );
+    router.mac.clear_tx_history();
+    let _ = block_on(router.process_incoming_nwk_frame_from(&bytes[..len], 200, Some(FAR)));
+    assert_eq!(
+        tx_short_dst(&router.mac.tx_history()[0]),
+        Some(CONCENTRATOR)
+    );
+}

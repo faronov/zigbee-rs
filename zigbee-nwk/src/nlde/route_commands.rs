@@ -428,7 +428,6 @@ impl<M: MacDriver> NwkLayer<M> {
             // already accepted for this discovery.
             return;
         }
-        disc.residual_cost = path_cost;
         let reply_hop = disc.sender;
 
         if self
@@ -441,6 +440,13 @@ impl<M: MacDriver> NwkLayer<M> {
                 rrep.responder.0
             );
             return;
+        }
+        // Only an installed route sets the cost a later reply has to beat.
+        if let Some(disc) = self
+            .routing
+            .find_discovery_for_mut(rrep.originator, rrep.route_request_id)
+        {
+            disc.residual_cost = path_cost;
         }
 
         if rrep.originator != self.nib.network_address {

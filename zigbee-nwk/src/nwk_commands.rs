@@ -366,7 +366,11 @@ impl<M: MacDriver> NwkLayer<M> {
                 let request = self.hop_request(alternate, &buf[..total_len], seq);
                 result = self.mac.mcps_data(request).await.map(drop);
             }
-            result.map_err(|_| NwkStatus::RouteError)?;
+            // A busy channel says nothing about the route (`channel_busy`).
+            result.map_err(|error| match error {
+                zigbee_mac::MacError::ChannelAccessFailure => NwkStatus::FrameNotBuffered,
+                _ => NwkStatus::RouteError,
+            })?;
         }
         #[cfg(not(feature = "router"))]
         self.mac
@@ -411,8 +415,8 @@ impl<M: MacDriver> NwkLayer<M> {
     /// - §3.6.3.5.1: a router or coordinator repeats the broadcast
     ///   `nwkcInitialRREQRetries` (3) times, `nwkcRREQRetryInterval` (254 ms)
     ///   apart. The first copy goes on air here, so a MAC failure is still
-    ///   reported to the caller; the repeats are the same frame and MAC
-    ///   handle, carried by [`Self::service_broadcast_tx`] while the receive
+    ///   reported to the caller; the repeats keep its sequence number and MAC
+    ///   handle and are carried by [`Self::service_broadcast_tx`] while the receive
     ///   loop keeps running.
     async fn send_route_request_with_id(
         &mut self,
@@ -459,8 +463,7 @@ impl<M: MacDriver> NwkLayer<M> {
     /// `nwkcInitialRREQRetries` repeats (see
     /// [`Self::send_route_request_with_id`]).
     ///
-    /// A full broadcast schedule costs the repeats, not the request: the
-    /// first copy has already gone out and the discovery stands.
+    /// A full broadcast schedule costs the repeats, not the request.
     #[cfg(feature = "router")]
     async fn originate_route_request(&mut self, rreq_payload: &[u8]) -> Result<(), NwkStatus> {
         if !self.joined {
@@ -500,37 +503,39 @@ impl<M: MacDriver> NwkLayer<M> {
                 return Err(NwkStatus::FrameTooLong);
             }
             cmd[1..cmd_len].copy_from_slice(rreq_payload);
-            self.build_nwk_frame(&header, &cmd[..cmd_len], &mut buf)?
+            let total_len = self.build_nwk_frame(&header, &cmd[..cmd_len], &mut buf)?;
+            let deadline_us = self
+                .mac
+                .monotonic_micros()
+                .wrapping_add(RREQ_RETRY_INTERVAL_US);
+            let repeats = crate::routing::PendingBroadcast {
+                src: self.nib.network_address,
+                seq,
+                frame: heapless::Vec::new(),
+                retries_left: RREQ_INITIAL_RETRIES,
+                deadline_us,
+                sent: true,
+                rreq: true,
+                handle: seq,
+                heard: Default::default(),
+            };
+            if self
+                .schedule_broadcast(repeats, &header, &cmd[..cmd_len])
+                .is_err()
+            {
+                log::warn!("[NWK] Broadcast schedule full: Route Request without its repeats");
+            }
+            total_len
         };
 
         let request = self.hop_request(ShortAddress::BROADCAST, &buf[..total_len], seq);
-        self.mac
-            .mcps_data(request)
-            .await
-            .map_err(|_| NwkStatus::RouteError)?;
-
-        let deadline_us = self
-            .mac
-            .monotonic_micros()
-            .wrapping_add(RREQ_RETRY_INTERVAL_US);
-        if self
-            .schedule_broadcast(
-                crate::routing::PendingBroadcast {
-                    src: self.nib.network_address,
-                    seq,
-                    frame: heapless::Vec::new(),
-                    retries_left: RREQ_INITIAL_RETRIES,
-                    deadline_us,
-                    sent: true,
-                    rreq: true,
-                    handle: seq,
-                    heard: heapless::Vec::new(),
-                },
-                &buf[..total_len],
-            )
-            .is_err()
-        {
-            log::warn!("[NWK] Broadcast schedule full: Route Request sent without its repeats");
+        if self.mac.mcps_data(request).await.is_err() {
+            // The caller withdraws the discovery.
+            let own = self.nib.network_address;
+            self.broadcast_tx
+                .entries
+                .retain(|e| !(e.src == own && e.seq == seq));
+            return Err(NwkStatus::RouteError);
         }
         Ok(())
     }
@@ -1117,9 +1122,8 @@ impl<M: MacDriver> NwkLayer<M> {
     /// - only the RREQ path cost changes, carrying the cost of the path this
     ///   request travelled to reach the next hop.
     ///
-    /// NWK security is hop by hop, so the frame is re-secured through the
-    /// shared builder with *this* device's IEEE address and a fresh durable
-    /// frame counter over the header that actually goes on air.
+    /// NWK security is hop by hop: every copy is secured with *this* device's
+    /// IEEE address and a fresh durable frame counter when it goes on air.
     ///
     /// The frame is only scheduled here: R22 §3.6.3.5.2 delays the relay by
     /// 2*R[2,128] ms and repeats it `nwkcRREQRetries` (2) times at
@@ -1172,12 +1176,8 @@ impl<M: MacDriver> NwkLayer<M> {
         cmd[0] = NwkCommandId::RouteRequest as u8;
         let cmd_len = 1 + rreq.serialize(&mut cmd[1..]);
 
-        let mut buf = [0u8; crate::nlde::MAX_NWK_FRAME];
-        let total_len = self.build_nwk_frame(&header, &cmd[..cmd_len], &mut buf)?;
-
-        // The same NWK frame and MAC handle serve all three MAC broadcasts:
-        // they are retries of one discovery, not new NWK/security
-        // transactions. The NWK sequence number in the header stays the
+        // One MAC handle serves all three MAC broadcasts: they are retries of
+        // one discovery. The NWK sequence number in the header stays the
         // originator's.
         let now = self.mac.monotonic_micros();
         let sample = routing_random_sample(
@@ -1200,9 +1200,10 @@ impl<M: MacDriver> NwkLayer<M> {
                 sent: false,
                 rreq: true,
                 handle: 0,
-                heard: heapless::Vec::new(),
+                heard: Default::default(),
             },
-            &buf[..total_len],
+            &header,
+            &cmd[..cmd_len],
         )
     }
 
