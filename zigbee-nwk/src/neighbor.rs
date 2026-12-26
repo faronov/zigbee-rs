@@ -73,6 +73,10 @@ pub struct NeighborEntry {
     ///
     /// Separate from [`Self::age`], which counts seconds and drives neighbor
     /// eviction ordering and provisional-child expiry.
+    ///
+    /// An end device sends no Link Status. For an end-device child this is the
+    /// NWK sequence number of the last frame heard from it directly (0: none
+    /// yet, a real 0 is kept as 1): see `NwkLayer::release_moved_child`.
     pub link_status_age: u8,
     /// Network depth of the neighbor
     pub depth: u8,

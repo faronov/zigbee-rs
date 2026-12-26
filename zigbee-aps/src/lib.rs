@@ -528,6 +528,9 @@ struct PendingApsAckEntry {
     /// Acknowledgement wait of this transaction (`adaptive-indirect`).
     #[cfg(feature = "adaptive-indirect")]
     wait_us: u32,
+    /// `wait_us` allows for the queue this node keeps for a sleepy child.
+    #[cfg(feature = "adaptive-indirect")]
+    queued_here: bool,
 }
 
 impl PendingApsAckEntry {
@@ -1103,6 +1106,11 @@ impl<M: MacDriver> ApsLayer<M> {
         let pinned = self.pin_next_ack;
         #[cfg(feature = "adaptive-indirect")]
         let wait_us = self.ack_wait_us(dst_addr);
+        #[cfg(feature = "adaptive-indirect")]
+        let queued_here = self
+            .nwk
+            .sleepy_child_hold_secs(zigbee_types::ShortAddress(dst_addr))
+            .is_some();
         // Reuse an inactive slot, or one whose transaction is acknowledged:
         // its handle stays answerable through `ack_completions`.
         for (i, entry) in self.ack_table.iter_mut().enumerate() {
@@ -1120,6 +1128,8 @@ impl<M: MacDriver> ApsLayer<M> {
                     security,
                     #[cfg(feature = "adaptive-indirect")]
                     wait_us,
+                    #[cfg(feature = "adaptive-indirect")]
+                    queued_here,
                 };
                 let _ = entry.original_frame.extend_from_slice(frame_bytes);
                 return Some(i);
@@ -1140,6 +1150,8 @@ impl<M: MacDriver> ApsLayer<M> {
             security,
             #[cfg(feature = "adaptive-indirect")]
             wait_us,
+            #[cfg(feature = "adaptive-indirect")]
+            queued_here,
         };
         let _ = new_entry.original_frame.extend_from_slice(frame_bytes);
         if self.ack_table.push(new_entry).is_ok() {
@@ -1214,6 +1226,8 @@ impl<M: MacDriver> ApsLayer<M> {
             security,
             #[cfg(feature = "adaptive-indirect")]
             wait_us,
+            #[cfg(feature = "adaptive-indirect")]
+            queued_here,
         };
         let _ = entry.original_frame.extend_from_slice(frame_bytes);
         Some(idx)
@@ -1491,7 +1505,22 @@ impl<M: MacDriver> ApsLayer<M> {
             }
             // Wrapping subtraction: the monotonic microsecond clock rolls over
             // every ~71.6 minutes, and only the difference matters.
-            if now.wrapping_sub(entry.waiting_since_us) < entry.wait_us() {
+            // A frame queued for a child that is no longer ours went with the
+            // queue: send it again at once, the way the child has now.
+            #[cfg(feature = "adaptive-indirect")]
+            let lost = entry.queued_here
+                && self
+                    .nwk
+                    .sleepy_child_hold_secs(zigbee_types::ShortAddress(entry.dst_addr))
+                    .is_none();
+            #[cfg(feature = "adaptive-indirect")]
+            if lost {
+                entry.queued_here = false;
+                entry.wait_us = APS_ACK_WAIT_DURATION_US + REMOTE_INDIRECT_HOLD_US;
+            }
+            #[cfg(not(feature = "adaptive-indirect"))]
+            let lost = false;
+            if !lost && now.wrapping_sub(entry.waiting_since_us) < entry.wait_us() {
                 continue;
             }
             if entry.retries == 0 {

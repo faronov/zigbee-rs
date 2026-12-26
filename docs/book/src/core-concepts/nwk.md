@@ -324,6 +324,27 @@ installed route behaves like a discovered one:
 - a Route Reply or a later Update-Device replaces it;
 - it ages out after `ROUTE_EXPIRY_SECS` without traffic.
 
+### Children that moved to another parent (router builds, R22 §3.6.2.3)
+
+A sleepy device that lost its parent rejoins through another one and does not
+tell the old one. `release_moved_child` lets the old parent notice it: the
+child, its queued frames and the direct route go, and the next frame takes the
+new way. An acknowledged APS frame that waited in the queue is sent again at
+once. Evidence, all of it authenticated:
+
+- a data frame of the child that another router sent on;
+- its Device_annce, relayed by another router;
+- at the Trust Center, an Update-Device "secured rejoin" from another router.
+
+An old frame can arrive late, also after the child came back. So the evidence
+counts only if the child's NWK sequence number is newer than the last one heard
+from it directly, or if nothing, poll or frame, was heard from it directly for
+10 s or since this parent's restart. Two frames never count: a Route Record,
+whose sequence number belongs to the router that made it, and a relayed
+broadcast of a child whose receiver is always on, because its own transmission
+may have been missed (its Device_annce does count). A child given up by mistake
+is asked to rejoin at its next poll.
+
 ### Next-hop selection (router builds, R22 §3.6.3.3)
 
 `resolve_next_hop` picks the next hop for a unicast in this order:

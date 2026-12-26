@@ -387,6 +387,11 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             action,
             TrustCenterAction::TransportNetworkKey { .. } | TrustCenterAction::None
         ) {
+            if indication.status
+                == zigbee_aps::apsme::ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin
+            {
+                nwk.note_child_rejoined_elsewhere(&indication.device_address);
+            }
             nwk.note_device_joined_through(
                 indication.device_short_address,
                 indication.device_address,

@@ -54,6 +54,12 @@ use zigbee_types::{IeeeAddress, MacAddress, ShortAddress};
 
 const UNAUTHENTICATED_CHILD_TIMEOUT_SECS: u16 = 10;
 
+/// How long a frame may still be under way in the network: a broadcast
+/// transaction lives 9 s (`nwkNetworkBroadcastDeliveryTime`), a frame waiting
+/// for a route discovery or a poll no longer.
+#[cfg(feature = "router")]
+const LATE_FRAME_SECS: u16 = 10;
+
 /// Seconds a stale router child (no Link Status for more than
 /// `nwkRouterAgeLimit` periods) must also have been completely silent before
 /// it is aged out: `(nwkRouterAgeLimit + 1) × nwkLinkStatusPeriod`, so a router
@@ -487,6 +493,10 @@ pub struct NwkLayer<M: MacDriver> {
     /// an unauthenticated frame can never be treated as evidence of an address
     /// conflict.
     pub(crate) rx_authenticated: bool,
+    /// NWK sequence number of the authenticated frame being processed when
+    /// another router sent it on for its NWK source.
+    #[cfg(feature = "router")]
+    pub(crate) rx_relayed: Option<u8>,
     /// One-shot Green Power alias (GP 1.1 A.3.6.3.3) applied to the next
     /// `nlde_data_request` only: NWK source address and sequence number are
     /// replaced, while NIB address, sequence and NWK security frame counter
@@ -557,6 +567,8 @@ impl<M: MacDriver> NwkLayer<M> {
             pending_command_outcome: None,
             host_events: host_events::HostNwkEvents::new(),
             rx_authenticated: false,
+            #[cfg(feature = "router")]
+            rx_relayed: None,
             #[cfg(feature = "green-power")]
             tx_alias: None,
         }
@@ -651,6 +663,8 @@ impl<M: MacDriver> NwkLayer<M> {
                 host_events::HostNwkEvents::new,
             );
             core::ptr::addr_of_mut!((*slot).rx_authenticated).write(false);
+            #[cfg(feature = "router")]
+            core::ptr::addr_of_mut!((*slot).rx_relayed).write(None);
             #[cfg(feature = "green-power")]
             core::ptr::addr_of_mut!((*slot).tx_alias).write(None);
         }
@@ -1047,6 +1061,18 @@ impl<M: MacDriver> NwkLayer<M> {
         // A device that joined, there or here: not one that has yet to leave.
         #[cfg(feature = "router")]
         self.stray_polls.forget_removed(address);
+        // An end device announces itself after a join or rejoin. If its
+        // receiver is on, only the direct copy may have been missed, unless
+        // it names an address it got elsewhere.
+        #[cfg(feature = "router")]
+        if self.rx_relayed.is_some()
+            && let Some(entry) = self.neighbors.find_by_ieee(&ieee)
+        {
+            let sequence = self
+                .rx_relayed
+                .filter(|_| !entry.rx_on_when_idle || entry.network_address != address);
+            self.release_moved_child(entry.network_address, sequence);
+        }
         if let conflict::AddressCheck::Conflict { outcome } =
             self.note_address_information(address, ieee)
         {
@@ -1682,6 +1708,63 @@ impl<M: MacDriver> NwkLayer<M> {
         installed
     }
 
+    /// The router another device's authenticated Update-Device names reports
+    /// that `ieee` rejoined through it with the network key.
+    ///
+    /// The report has no sequence number of the device, so it counts only for
+    /// a child that has not been heard for a while; the announcement and the
+    /// frames that follow it decide the rest ([`Self::release_moved_child`]).
+    #[cfg(feature = "router")]
+    pub fn note_child_rejoined_elsewhere(&mut self, ieee: &IeeeAddress) {
+        if let Some(short) = self.known_child_by_ieee(ieee) {
+            self.release_moved_child(short, None);
+        }
+    }
+
+    /// Give up the end-device child `short`, for which another router speaks
+    /// (R22 §3.6.2.3), unless it is still ours. Returns whether it is gone.
+    ///
+    /// Otherwise its frames would wait here, where it no longer polls, until
+    /// its End Device Timeout.
+    ///
+    /// A frame of the time before the child came (back) to this parent, or a
+    /// copy of one this parent sent on itself, can arrive late. So the report
+    /// counts if
+    /// - the child sent the frame after the last one heard from it directly
+    ///   (`sequence`, its NWK sequence number, is newer), or
+    /// - nothing was heard from it directly, poll or frame, for as long as an
+    ///   old frame may still be under way, or since this parent's restart.
+    ///
+    /// A child given up by mistake polls on and is asked to rejoin
+    /// (`stray_poll`). Its replay floor stays, and so does a route the new
+    /// parent has reported.
+    #[cfg(feature = "router")]
+    #[inline(never)]
+    pub(crate) fn release_moved_child(
+        &mut self,
+        short: ShortAddress,
+        sequence: Option<u8>,
+    ) -> bool {
+        let Some(entry) = self.neighbors.find_by_short(short).filter(|entry| {
+            entry.relationship == neighbor::Relationship::Child
+                && entry.device_type == neighbor::NeighborDeviceType::EndDevice
+        }) else {
+            return false;
+        };
+        let last = entry.link_status_age;
+        let newer =
+            last != 0 && sequence.is_some_and(|new| (new.max(1).wrapping_sub(last) as i8) > 0);
+        if entry.keepalive_confirmed && entry.age < LATE_FRAME_SECS && !newer {
+            return false;
+        }
+        log::info!("[NWK] Child 0x{:04X} moved to another parent", short.0);
+        if self.routing.next_hop(short) == Some(short) {
+            self.routing.remove(short);
+        }
+        self.forget_child(short);
+        true
+    }
+
     /// `parent` reported that `device` left (Update-Device "device left"):
     /// drop a normal route to it through that parent, and a source route
     /// whose last relay is that parent. Returns whether a route was dropped.
@@ -1742,7 +1825,12 @@ impl<M: MacDriver> NwkLayer<M> {
     /// child it does not actually originate from. Covers relayed child data
     /// and secured child NWK commands as well as frames addressed to us.
     #[cfg(feature = "router")]
-    fn refresh_child_keepalive_secured(&mut self, src: ShortAddress, security_source: IeeeAddress) {
+    fn refresh_child_keepalive_secured(
+        &mut self,
+        src: ShortAddress,
+        security_source: IeeeAddress,
+        sequence: u8,
+    ) {
         if !self.can_route() {
             return;
         }
@@ -1751,6 +1839,7 @@ impl<M: MacDriver> NwkLayer<M> {
             && entry.device_type == neighbor::NeighborDeviceType::EndDevice
             && entry.ieee_address == security_source
         {
+            entry.link_status_age = sequence.max(1);
             entry.refresh_end_device_timeout();
             entry.age = 0;
             entry.keepalive_confirmed = true;
@@ -1996,11 +2085,17 @@ impl<M: MacDriver> NwkLayer<M> {
     /// route or counter can outlive the child. Shared by End Device Timeout
     /// aging and Parent Announce pruning.
     fn evict_child(&mut self, short: ShortAddress, ieee: &IeeeAddress) {
+        self.routing.remove(short);
+        self.security.clear_frame_counters_for_source(ieee);
+        self.forget_child(short);
+    }
+
+    /// The part of [`Self::evict_child`] every way to lose a child shares:
+    /// its queued frames and its neighbour entry.
+    fn forget_child(&mut self, short: ShortAddress) {
         self.indirect.remove_all(short);
         #[cfg(feature = "adaptive-indirect")]
         self.poll_estimates.forget(short);
-        self.routing.remove(short);
-        self.security.clear_frame_counters_for_source(ieee);
         let _ = self
             .mac
             .set_indirect_data_pending(MacAddress::Short(self.nib.pan_id, short), false);
@@ -2783,6 +2878,8 @@ impl<M: MacDriver> NwkLayer<M> {
                     neighbor::Relationship::UnauthenticatedChild
                 };
                 entry.age = 0;
+                // Its sequence numbers may start anew.
+                entry.link_status_age = 0;
                 // A secured rejoin re-authenticates the child, so its R22 End
                 // Device Timeout deadline is armed afresh here. A provisional
                 // (unsecured) rejoin waits for network-key proof, exactly like
