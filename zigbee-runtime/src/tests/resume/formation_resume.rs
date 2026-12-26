@@ -943,6 +943,17 @@ fn an_unknown_persisted_update_id_restores_and_persists_as_unknown() {
 
 #[test]
 fn staged_network_key_rotation_survives_reboot_and_switch() {
+    staged_rotation_survives_reboot_and_switch(4);
+}
+
+/// A Trust Center that gave up a rotation skips its sequence. Routers and end
+/// devices refused to store the switch, at every boot again.
+#[test]
+fn a_rotation_that_skips_a_sequence_survives_reboot_and_switch() {
+    staged_rotation_survives_reboot_and_switch(5);
+}
+
+fn staged_rotation_survives_reboot_and_switch(next_sequence: u8) {
     const IEEE_ADDRESS: [u8; 8] = [0x02, 0x55, 0x4E, 0x33, 0x39, 0x36, 0x34, 0x46];
     const FLOOR: u32 = 0x2400;
     const NEXT_KEY: [u8; 16] = [0xDD; 16];
@@ -969,7 +980,10 @@ fn staged_network_key_rotation_survives_reboot_and_switch() {
 
     {
         let nwk = device.bdb.zdo_mut().nwk_mut();
-        assert!(nwk.security_mut().stage_network_key(NEXT_KEY, 4));
+        assert!(
+            nwk.security_mut()
+                .stage_network_key(NEXT_KEY, next_sequence)
+        );
     }
     assert!(device.refresh_security_state(&mut store).unwrap());
     let staged = store.load().unwrap().unwrap();
@@ -977,7 +991,7 @@ fn staged_network_key_rotation_survives_reboot_and_switch() {
     assert_eq!(staged.key_sequence, 3);
     assert!(staged.staged_network_key_present);
     assert_eq!(staged.staged_network_key, NEXT_KEY);
-    assert_eq!(staged.staged_key_sequence, 4);
+    assert_eq!(staged.staged_key_sequence, next_sequence);
 
     let mut rebooted = ZigbeeDevice::builder(MockMac::new(IEEE_ADDRESS))
         .device_type(DeviceType::EndDevice)
@@ -996,13 +1010,13 @@ fn staged_network_key_rotation_survives_reboot_and_switch() {
     );
     {
         let nwk = rebooted.bdb.zdo_mut().nwk_mut();
-        assert!(nwk.security_mut().activate_network_key(4));
-        nwk.nib_mut().active_key_seq_number = 4;
+        assert!(nwk.security_mut().activate_network_key(next_sequence));
+        nwk.nib_mut().active_key_seq_number = next_sequence;
     }
     assert!(rebooted.refresh_security_state(&mut store).unwrap());
     let switched = store.load().unwrap().unwrap();
     assert_eq!(switched.network_key, NEXT_KEY);
-    assert_eq!(switched.key_sequence, 4);
+    assert_eq!(switched.key_sequence, next_sequence);
     assert!(switched.staged_network_key_present);
     assert_eq!(switched.staged_network_key, [0xCC; 16]);
     assert_eq!(switched.staged_key_sequence, 3);
