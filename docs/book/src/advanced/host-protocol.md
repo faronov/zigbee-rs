@@ -1197,8 +1197,14 @@ After a **`PEER_RESYNC`** (same cookies) the host MAY resend it with the
 same `tid` and the `RETRY` flag. The NCP keeps a result cache of the last
 64 completed host requests for the current cookie pair, holding `(tid,
 msg_id, status, ≤ 16 bytes of result)`. A `RETRY` request whose TID is in the
-cache returns the cached response without executing again. A `RETRY` request
+cache returns the cached response without executing again. One that is taken
+but still to be run is answered once, when it has run. A `RETRY` request
 whose TID is unknown is executed normally.
+
+An NCP up to 0.1.13 does not keep the answers to `BKP_RESTORE_COMMIT`,
+`NWK_LEAVE_RESET`, `NWK_CHANGE_CHANNEL`, `NWK_PERMIT_JOIN`,
+`NWK_SET_TX_POWER` and `SYS_SET_IEEE`: it runs them again. A repeated
+`BKP_RESTORE_COMMIT` is `NOT_FOUND` then, although the restore may be done.
 
 After **`PEER_RESTARTED`** the cache is gone, and the host must treat
 unconfirmed non-idempotent operations (for example `APS_DATA_REQUEST`) as

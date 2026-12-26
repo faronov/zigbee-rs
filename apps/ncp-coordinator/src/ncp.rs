@@ -624,6 +624,8 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 self.respond_status(ids::SYS_SET_IEEE, tid, status);
             }
             Op::RestoreCommit { tid } => {
+                let id = ids::BKP_RESTORE_COMMIT;
+                let before = self.queued(id);
                 let installed = crate::backup::commit_staged(
                     &mut self.queues,
                     tid,
@@ -632,6 +634,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     platform,
                 )
                 .await;
+                self.remember_answer(id, tid, before);
                 await_out_of_line!(self.restore_tx_power(port, false));
                 if installed {
                     // 9.4 rule 5: cached host table state is stale.
@@ -669,7 +672,9 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 match result {
                     Ok(()) => {
                         let response = NwkSetTxPowerRsp { applied_dbm: dbm };
+                        let before = self.queued(ids::NWK_SET_TX_POWER);
                         let _ = self.queues.response(tid, Status::Success, Some(&response));
+                        self.remember_answer(ids::NWK_SET_TX_POWER, tid, before);
                     }
                     Err(error) => {
                         self.respond_status(ids::NWK_SET_TX_POWER, tid, op_status(Err(error)))
@@ -928,6 +933,13 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                                                 Status::Busy,
                                             );
                                         }
+                                        continue;
+                                    }
+                                    // Taken already, and still to be run.
+                                    if state.ops.iter().any(|(op, slot)| {
+                                        answered_later(op, *slot)
+                                            == Some((header.msg_id, header.tid))
+                                    }) {
                                         continue;
                                     }
                                 }
@@ -2329,8 +2341,25 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         self.permit_join_seen = Some(remaining);
     }
 
+    /// Answer a queued operation with its status, now and to a `RETRY`.
     fn respond_status(&mut self, id: u16, tid: u16, status: Status) {
+        self.retry.remember(tid, id, &[status.to_u8()]);
         Self::owe_status(&mut self.queues, &mut self.deferred, id, tid, status);
+    }
+
+    /// The bytes queued on the endpoint of `id`.
+    fn queued(&mut self, id: u16) -> usize {
+        home_endpoint(id).map_or(0, |endpoint| self.queues.queue(endpoint).len())
+    }
+
+    /// Keep the answer a queued operation put on the queue after
+    /// [`Self::queued`] was `before`, for a `RETRY` (6.5).
+    fn remember_answer(&mut self, id: u16, tid: u16, before: usize) {
+        if let Some(endpoint) = home_endpoint(id)
+            && let Some(answer) = self.queues.queue(endpoint).queued().get(before..)
+        {
+            remember_response(&mut self.retry, answer, id, tid);
+        }
     }
 
     /// Queue a status response, or keep it (in order) until it fits.
@@ -2914,6 +2943,20 @@ fn next_seq(seqs: &mut [u16; Endpoint::COUNT], endpoint: Endpoint) -> u16 {
         *seq = 1;
     }
     *seq
+}
+
+/// The request (`msg_id`, TID) a queued operation answers when it has run;
+/// `None` for one answered when it was taken (its outcome is an event).
+fn answered_later(op: &Op, slot: u64) -> Option<(u16, u16)> {
+    match op {
+        Op::PermitJoin { .. } => Some((ids::NWK_PERMIT_JOIN, accepted_tid(slot))),
+        Op::LeaveReset { .. } => Some((ids::NWK_LEAVE_RESET, accepted_tid(slot))),
+        Op::ChangeChannel { tid, .. } => Some((ids::NWK_CHANGE_CHANNEL, *tid)),
+        Op::SetIeee { tid, .. } => Some((ids::SYS_SET_IEEE, *tid)),
+        Op::RestoreCommit { tid } => Some((ids::BKP_RESTORE_COMMIT, *tid)),
+        Op::SetTxPower { tid, .. } => Some((ids::NWK_SET_TX_POWER, *tid)),
+        Op::Init { .. } | Op::Form { .. } | Op::Data(_) => None,
+    }
 }
 
 /// Ops answered after completion carry the request TID in the time slot.
