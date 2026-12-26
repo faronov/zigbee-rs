@@ -305,10 +305,9 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         let state = live_ref(&self.state, self.live).ok_or(TrustCenterRuntimeError::NotJoined)?;
         if let Some(stored) = state.device(address) {
             self.table.restore_device(stored.device)?;
-            if let Some(pending) = stored.pending_link_key {
-                self.table.install_generated_trust_center_link_key(
+            if stored.pending_link_key.is_some() {
+                self.table.await_replacement_key(
                     *address,
-                    pending.key,
                     stored.device.join_timeout_remaining_secs.max(1),
                 )?;
             }

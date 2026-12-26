@@ -347,8 +347,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             .map_err(TrustCenterRuntimeError::Aps)?;
 
         let join_timeout = device.bdb().attributes().trust_center_node_join_timeout;
-        self.table
-            .install_generated_trust_center_link_key(address, pending.key, join_timeout)?;
+        self.table.await_replacement_key(address, join_timeout)?;
         let state = live_mut(&mut self.state, self.live)?;
         let stored = state
             .device_mut(&address)

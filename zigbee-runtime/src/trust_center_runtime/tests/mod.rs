@@ -246,12 +246,26 @@ fn poll_child(device: &mut ZigbeeDevice<MockMac>, short: ShortAddress) {
     block_on(device.service_parent_commands());
 }
 
+/// The table waits for a Verify-Key only of devices whose record has the key,
+/// a device that is being removed aside.
+fn assert_awaited_keys_are_recorded<S: TrustCenterDeviceStore>(runtime: &TrustCenterRuntime<S>) {
+    let state = runtime.live_state().unwrap();
+    for device in runtime.table().devices() {
+        let address = &device.ieee_address;
+        if runtime.table().has_pending_link_key_for(address) {
+            let stored = state.device(address).expect("a record of the device");
+            assert!(stored.pending_link_key.is_some() || stored.removal_pending);
+        }
+    }
+}
+
 fn complete_pending_submission<S: TrustCenterDeviceStore>(
     runtime: &mut TrustCenterRuntime<S>,
     device: &mut ZigbeeDevice<MockMac>,
 ) {
     assert!(runtime.pending_delivery.is_some());
     block_on(runtime.poll(device)).unwrap();
+    assert_awaited_keys_are_recorded(runtime);
     assert_security_commands_do_not_request_ack(device);
 }
 
@@ -265,6 +279,7 @@ fn run_seconds<S: TrustCenterDeviceStore>(
     for _ in 0..secs {
         block_on(device.mac_mut().delay_micros(1_000_000));
         block_on(runtime.poll(device)).unwrap();
+        assert_awaited_keys_are_recorded(runtime);
     }
 }
 

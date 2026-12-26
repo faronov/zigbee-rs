@@ -1033,3 +1033,130 @@ fn a_verify_key_after_the_deadline_does_not_commit_without_a_poll_between() {
     assert_ne!(entry.key_attributes, TrustCenterKeyAttributes::Verified);
     assert!(!runtime.table().has_pending_link_key_for(&CHILD_A));
 }
+
+fn verify_key(address: IeeeAddress, key: &[u8; 16]) -> ApsmeVerifyKeyIndication {
+    ApsmeVerifyKeyIndication {
+        source_address: address,
+        key_type: 0x04,
+        hash: derive_verify_key_hash(key),
+    }
+}
+
+/// Every device of a full table has to prove a key of its own, over a restart.
+/// The table and the records hold the devices in different orders: a key is
+/// found by the device's address, never by its place.
+#[test]
+fn each_device_proves_the_key_in_its_own_record() {
+    fn address(n: usize) -> IeeeAddress {
+        [0xD0, n as u8, 1, 0, 0, 0, 0, 1]
+    }
+    fn key(n: usize) -> [u8; 16] {
+        let mut key = [0x6B; 16];
+        key[3] = n as u8;
+        key
+    }
+    const COUNT: usize = zigbee_bdb::trust_center::MAX_TRUST_CENTER_DEVICES;
+    let mut device = coordinator();
+    let network = device.aps().nwk().nib().extended_pan_id;
+    let mut state = PersistentTrustCenterState::new(network);
+    for n in 0..COUNT {
+        let entry = zigbee_bdb::trust_center::TrustCenterDevice {
+            ieee_address: address(n),
+            parent_address: TC,
+            short_address: ShortAddress(0x1000 + n as u16),
+            link_key: DEFAULT_TC_LINK_KEY,
+            key_origin: TrustCenterKeyOrigin::DefaultGlobal,
+            key_attributes: TrustCenterKeyAttributes::Provisional,
+            join_timeout_remaining_secs: 10,
+            active: true,
+        };
+        state
+            .upsert(PersistentTrustCenterDevice {
+                device: entry,
+                outgoing_frame_counter: 0,
+                outgoing_frame_counter_limit: APS_COUNTER_RESERVATION,
+                incoming_frame_counter: 0,
+                incoming_frame_counter_valid: false,
+                network_key_pending: false,
+                confirm_key_pending: None,
+                removal_pending: false,
+                new_network_key_delivered: false,
+                is_router: Some(false),
+                pending_link_key: Some(PendingTrustCenterLinkKey {
+                    key: key(n),
+                    outgoing_frame_counter: APS_COUNTER_RESERVATION,
+                    outgoing_frame_counter_limit: 2 * APS_COUNTER_RESERVATION,
+                    transported: true,
+                }),
+            })
+            .unwrap();
+    }
+    let mut store = RamTrustCenterDeviceStore::new();
+    store.store(&state).unwrap();
+    let mut runtime = TrustCenterRuntime::new(store);
+    block_on(runtime.initialize(&mut device)).unwrap();
+    runtime.revoke(&mut device, &address(3)).unwrap();
+    assert_awaited_keys_are_recorded(&runtime);
+    let in_table = runtime.table().devices().map(|entry| entry.ieee_address);
+    let recorded = runtime.live_state().unwrap().devices().iter();
+    assert!(
+        in_table.ne(recorded.map(|stored| stored.device.ieee_address)),
+        "the test needs different orders"
+    );
+
+    for n in (0..COUNT).rev().filter(|n| *n != 3) {
+        // The key of another device proves nothing.
+        let other = verify_key(address(n), &key((n + 1) % COUNT));
+        block_on(runtime.handle_verify_key(&mut device, other)).unwrap();
+        let entry = *runtime.table().device(&address(n)).unwrap();
+        assert_eq!(entry.link_key, DEFAULT_TC_LINK_KEY, "device {n}");
+        assert!(runtime.table().has_pending_link_key_for(&address(n)));
+
+        let own = verify_key(address(n), &key(n));
+        block_on(runtime.handle_verify_key(&mut device, own)).unwrap();
+        let entry = *runtime.table().device(&address(n)).unwrap();
+        assert_eq!(entry.link_key, key(n), "device {n}");
+        assert_eq!(entry.key_attributes, TrustCenterKeyAttributes::Verified);
+        assert!(!runtime.table().has_pending_link_key_for(&address(n)));
+        let stored = runtime.live_state().unwrap().device(&address(n)).unwrap();
+        assert_eq!(stored.device.link_key, key(n));
+        assert_eq!(stored.pending_link_key, None);
+        assert_eq!(stored.confirm_key_pending, Some(0));
+        assert_eq!(live_tc_key(&device, &address(n)), Some(key(n)));
+        assert_awaited_keys_are_recorded(&runtime);
+    }
+}
+
+/// A removal ends the exchange in the device's record. A Verify-Key that
+/// arrives before the device is gone changes nothing.
+#[test]
+fn a_verify_key_during_a_removal_is_refused() {
+    let mut device = coordinator();
+    let short = add_child(&mut device, CHILD_A);
+    let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+    block_on(runtime.initialize(&mut device)).unwrap();
+    join(&mut runtime, &mut device, CHILD_A, short);
+    block_on(runtime.handle_indication(
+        &mut device,
+        ApsmeSecurityIndication::RequestKey(ApsmeRequestKeyIndication {
+            source_address: CHILD_A,
+            key_type: ApsRequestKeyType::TrustCenterLink,
+            partner_address: None,
+        }),
+    ))
+    .unwrap();
+    let record = |runtime: &TrustCenterRuntime<RamTrustCenterDeviceStore>| {
+        *runtime.live_state().unwrap().device(&CHILD_A).unwrap()
+    };
+    let sent = record(&runtime).pending_link_key.unwrap().key;
+    runtime
+        .stage_removal(&mut device, CHILD_A, TC, short)
+        .unwrap();
+    let before = (*runtime.table().device(&CHILD_A).unwrap(), record(&runtime));
+
+    block_on(runtime.handle_verify_key(&mut device, verify_key(CHILD_A, &sent))).unwrap();
+    assert_eq!(
+        (*runtime.table().device(&CHILD_A).unwrap(), record(&runtime)),
+        before
+    );
+}
