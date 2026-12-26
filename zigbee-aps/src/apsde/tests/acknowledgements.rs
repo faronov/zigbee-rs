@@ -298,6 +298,30 @@ fn a_sleepy_child_gets_its_indirect_hold_added_to_the_ack_wait() {
     assert!(due_for(&mut aps, CHILD));
 }
 
+/// The frame queued for a sleepy child goes with the child: the retry leaves
+/// at once, the way the child has now, and waits as for any sleepy device.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn a_frame_for_a_child_that_moved_is_sent_again_at_once() {
+    const CHILD: ShortAddress = ShortAddress(0x3D7A);
+    let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+    assert!(
+        aps.nwk_mut()
+            .restore_child([0x60; 8], CHILD, false, true, false, 8)
+    );
+    aps.register_ack_pending(0x42, CHILD.0, &[0xAA])
+        .expect("a free ACK slot");
+    assert!(aps.age_ack_table().is_empty());
+    aps.nwk_mut().note_child_rejoined_elsewhere(&[0x60; 8]);
+    assert_eq!(aps.age_ack_table().len(), 1);
+    assert!(aps.age_ack_table().is_empty());
+    let wait = crate::APS_ACK_WAIT_DURATION_US + crate::REMOTE_INDIRECT_HOLD_US;
+    advance_aps_clock(&mut aps, wait - 1);
+    assert!(aps.age_ack_table().is_empty());
+    advance_aps_clock(&mut aps, 1);
+    assert_eq!(aps.age_ack_table().len(), 1);
+}
+
 /// `adaptive-indirect`: an extended-timeout send (ZRHP `tx_options` bit5)
 /// to a sleepy device behind another parent waits that parent's default
 /// 7.68 s transaction lifetime longer; the flag covers one transaction.

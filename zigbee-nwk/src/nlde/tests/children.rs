@@ -2353,3 +2353,237 @@ fn a_poll_to_another_parent_is_not_answered() {
     assert!(parent.mac.tx_history().is_empty());
     assert!(!parent.mac.frame_pending(POLLER));
 }
+
+// ── R22 §3.6.2.3: a child that uses another router now ───
+
+/// A data frame of `ORIGIN` as `hop` puts it on air.
+#[cfg(feature = "router")]
+fn child_data(hop: &mut NwkLayer<MockMac>, dst: ShortAddress, seq: u8) -> heapless::Vec<u8, 128> {
+    let mut header = frame(NwkFrameType::Data, ORIGIN, dst);
+    header.seq_number = seq;
+    let mut plain = [0u8; 128];
+    let len = encode(&header, &[seq], &mut plain);
+    secure_as(hop, &plain[..len])
+}
+
+/// The router next to the parent, and the child itself.
+#[cfg(feature = "router")]
+fn other_router_and_child() -> (NwkLayer<MockMac>, NwkLayer<MockMac>) {
+    (
+        secured_node(DeviceType::Router, NEXT_HOP, DEST_IEEE),
+        secured_node(DeviceType::EndDevice, ORIGIN, ORIGIN_IEEE),
+    )
+}
+
+#[cfg(feature = "router")]
+fn receive(parent: &mut NwkLayer<MockMac>, frame: &[u8], hop: ShortAddress) {
+    let _ = block_on(parent.process_incoming_nwk_frame_from(frame, 200, Some(hop)));
+}
+
+/// The child's report arrives through another router: its queued frame does
+/// not wait for a poll that never comes, and the next one is not queued.
+#[test]
+#[cfg(feature = "router")]
+fn a_child_whose_frame_comes_through_another_router_is_given_up() {
+    let mut parent = parent_with_sleepy_child();
+    let (mut other, mut child) = other_router_and_child();
+    receive(&mut parent, &child_data(&mut child, OUR_ADDR, 20), ORIGIN);
+    neighbour_with_cost(&mut parent, NEXT_HOP, 1);
+    parent.routing.update_route(ORIGIN, NEXT_HOP, 2).unwrap();
+    block_on(parent.nlde_data_request(ORIGIN, 5, &[1], true, true)).unwrap();
+    assert!(parent.indirect.has_pending(ORIGIN));
+
+    receive(&mut parent, &child_data(&mut other, OUR_ADDR, 21), NEXT_HOP);
+    assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), None);
+    assert!(!parent.indirect.has_pending(ORIGIN));
+
+    parent.mac.clear_tx_history();
+    block_on(parent.nlde_data_request(ORIGIN, 5, &[2], true, true)).unwrap();
+    let sent = parent.mac.tx_history();
+    assert_eq!(tx_short_dst(sent.last().unwrap()), Some(NEXT_HOP));
+}
+
+/// Which frames through another router count, `silent` seconds after the
+/// child's last frame (sequence number 250) came directly.
+#[test]
+#[cfg(feature = "router")]
+fn a_late_or_repeated_frame_does_not_give_up_a_child() {
+    const EVERYBODY: ShortAddress = ShortAddress(0xFFFF);
+    for (rx_on, dst, seq, silent, gone, what) in [
+        (false, FAR, 251, 0, true, "a newer frame"),
+        (
+            false,
+            FAR,
+            3,
+            0,
+            true,
+            "a newer frame, the number has wrapped",
+        ),
+        (false, EVERYBODY, 251, 0, true, "a newer broadcast"),
+        (false, FAR, 250, 0, false, "our own relay of it, in a loop"),
+        (false, FAR, 240, 0, false, "a frame of its time elsewhere"),
+        (false, FAR, 240, 9, false, "the same, very late"),
+        (false, FAR, 240, 10, true, "nothing is under way that long"),
+        (true, FAR, 251, 0, true, "a newer frame, receiver on"),
+        (true, EVERYBODY, 251, 60, false, "we missed its own copy"),
+    ] {
+        let mut parent = parent_with_sleepy_child();
+        parent
+            .neighbors
+            .find_by_short_mut(ORIGIN)
+            .unwrap()
+            .rx_on_when_idle = rx_on;
+        let (mut other, mut child) = other_router_and_child();
+        receive(&mut parent, &child_data(&mut child, FAR, 250), ORIGIN);
+        parent.tick_router_maintenance(silent);
+        receive(&mut parent, &child_data(&mut other, dst, seq), NEXT_HOP);
+        assert_eq!(
+            parent.known_child_by_ieee(&ORIGIN_IEEE).is_none(),
+            gone,
+            "{what}"
+        );
+    }
+
+    // A Route Record in the child's name has a number of the router that made
+    // it: it says nothing about the child, however long that was silent.
+    let mut parent = parent_with_sleepy_child();
+    let (mut other, _) = other_router_and_child();
+    parent.tick_router_maintenance(60);
+    let mut header = frame(NwkFrameType::Command, ORIGIN, FAR);
+    header.seq_number = 251;
+    let mut plain = [0u8; 128];
+    let record = [NwkCommandId::RouteRecord as u8, 1, 0x02, 0x00];
+    let len = encode(&header, &record, &mut plain);
+    let on_air = secure_as(&mut other, &plain[..len]);
+    receive(&mut parent, &on_air, NEXT_HOP);
+    assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), Some(ORIGIN));
+
+    // A poll is a sign of life as well.
+    let mut parent = parent_with_sleepy_child();
+    let (mut other, mut child) = other_router_and_child();
+    receive(&mut parent, &child_data(&mut child, FAR, 250), ORIGIN);
+    parent.tick_router_maintenance(60);
+    polled(&mut parent, MacAddress::Short(PAN, ORIGIN));
+    receive(&mut parent, &child_data(&mut other, FAR, 240), NEXT_HOP);
+    assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), Some(ORIGIN));
+}
+
+/// Two routers of this stack and a child that goes to the other one and
+/// comes back: at every time one of them, and only one, has it. The late
+/// copy of a frame from its time there changes nothing.
+#[test]
+#[cfg(feature = "router")]
+fn a_child_that_comes_back_is_kept() {
+    let rejoin = |parent: &mut NwkLayer<MockMac>| {
+        let capability = sleepy_end_device_capability().to_byte();
+        assert_eq!(
+            parent.handle_child_rejoin(ORIGIN, ORIGIN_IEEE, capability, true),
+            Ok(ORIGIN)
+        );
+    };
+    let has = |parent: &NwkLayer<MockMac>| parent.known_child_by_ieee(&ORIGIN_IEEE).is_some();
+
+    // A short stay elsewhere that the parent did not notice.
+    let mut parent = parent_with_sleepy_child();
+    let (mut other, mut child) = other_router_and_child();
+    receive(&mut parent, &child_data(&mut child, FAR, 10), ORIGIN);
+    rejoin(&mut parent);
+    receive(&mut parent, &child_data(&mut other, FAR, 13), NEXT_HOP);
+    assert!(has(&parent), "13 is of the time before the rejoin");
+
+    let mut first = parent_with_sleepy_child();
+    let (mut second, mut child) = other_router_and_child();
+    let announce =
+        |child: &mut NwkLayer<MockMac>, seq| child_data(child, ShortAddress(0xFFFD), seq);
+    receive(&mut first, &announce(&mut child, 10), ORIGIN);
+
+    rejoin(&mut second);
+    receive(&mut second, &announce(&mut child, 12), ORIGIN);
+    send_scheduled_relays(&mut second);
+    let relayed = recorded_frame(&second, 0);
+    receive(&mut first, &relayed, NEXT_HOP);
+    assert!(!has(&first) && has(&second));
+    let late = child_data(&mut second, OUR_ADDR, 13);
+
+    rejoin(&mut first);
+    receive(&mut first, &late, NEXT_HOP);
+    assert!(has(&first), "before its first frame here");
+    receive(&mut first, &announce(&mut child, 15), ORIGIN);
+    receive(&mut first, &child_data(&mut second, OUR_ADDR, 14), NEXT_HOP);
+    assert!(has(&first), "after its first frame here");
+    first.mac.clear_tx_history();
+    send_scheduled_relays(&mut first);
+    for index in 0..first.mac.tx_history().len() {
+        receive(&mut second, &recorded_frame(&first, index), OUR_ADDR);
+    }
+    assert!(has(&first) && !has(&second));
+}
+
+/// A child restored from flash has not been heard since: any frame of it
+/// through another router says that it moved while this one was off.
+#[test]
+#[cfg(feature = "router")]
+fn a_restored_child_that_moved_is_given_up() {
+    let mut parent = secured_node(DeviceType::Router, OUR_ADDR, RELAY_IEEE);
+    assert!(parent.restore_child(ORIGIN_IEEE, ORIGIN, false, true, false, 14));
+    let stored = parent.child_table_fingerprint();
+    let (mut other, _) = other_router_and_child();
+    receive(&mut parent, &child_data(&mut other, FAR, 1), NEXT_HOP);
+    assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), None);
+    assert_ne!(parent.child_table_fingerprint(), stored, "to be saved");
+}
+
+/// Device_annce with the address the child got elsewhere, and of a child
+/// whose receiver is on. A frame with the child's address but another
+/// device's identity is an address conflict, no move.
+#[test]
+#[cfg(feature = "router")]
+fn an_announcement_through_another_router_gives_up_the_child() {
+    const NEW: ShortAddress = ShortAddress(0x1357);
+    for (rx_on, address, silent, gone) in [
+        (false, NEW, 0, true),
+        (true, NEW, 10, true),
+        (true, NEW, 0, true),
+        (true, ORIGIN, 10, true),
+        (true, ORIGIN, 0, false),
+    ] {
+        let mut parent = parent_with_sleepy_child();
+        parent
+            .neighbors
+            .find_by_short_mut(ORIGIN)
+            .unwrap()
+            .rx_on_when_idle = rx_on;
+        let (mut other, mut child) = other_router_and_child();
+        receive(&mut parent, &child_data(&mut child, FAR, 20), ORIGIN);
+        parent.tick_router_maintenance(silent);
+        let mut header = frame(NwkFrameType::Data, address, ShortAddress(0xFFFD));
+        header.seq_number = 21;
+        let mut plain = [0u8; 128];
+        let len = encode(&header, &[0], &mut plain);
+        let on_air = secure_as(&mut other, &plain[..len]);
+        receive(&mut parent, &on_air, NEXT_HOP);
+        parent.note_announced_address(address, ORIGIN_IEEE);
+        assert_eq!(
+            parent.known_child_by_ieee(&ORIGIN_IEEE).is_none(),
+            gone,
+            "{rx_on} {address:?} {silent}"
+        );
+    }
+
+    // Also where no address conflicts are looked for.
+    use crate::nib::AddressAssignMethod::{Stochastic, TreeBased};
+    for method in [Stochastic, TreeBased] {
+        let mut parent = parent_with_sleepy_child();
+        parent.nib.address_assign = method;
+        let (mut other, _) = other_router_and_child();
+        parent.tick_router_maintenance(60);
+        let mut header = frame(NwkFrameType::Data, ORIGIN, FAR);
+        header.src_ieee = Some(MOVED_IEEE);
+        header.frame_control.src_ieee_present = true;
+        let mut plain = [0u8; 128];
+        let len = encode(&header, &[0], &mut plain);
+        let on_air = secure_as(&mut other, &plain[..len]);
+        receive(&mut parent, &on_air, NEXT_HOP);
+        assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), Some(ORIGIN));
+    }
+}

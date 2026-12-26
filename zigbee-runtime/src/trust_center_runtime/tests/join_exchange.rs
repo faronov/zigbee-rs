@@ -121,6 +121,63 @@ fn a_device_behind_a_router_is_routed_through_the_reporting_parent() {
     assert_eq!(next_hop(&device, child), Some(parent));
 }
 
+/// A sleepy child of the coordinator rejoins through a router. The secured
+/// rejoin proves the network key, so the coordinator gives the child up and
+/// routes it through the router; a Trust Center rejoin or an association
+/// proves nothing yet, and a report about a child just heard may be late.
+#[test]
+fn a_child_that_rejoined_through_a_router_is_routed_through_it() {
+    for (status, silent, moved) in [
+        (ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin, 10, true),
+        (ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin, 9, false),
+        (
+            ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin,
+            60,
+            false,
+        ),
+    ] {
+        let (mut device, _) = coordinator_with_security_store();
+        lenient(&mut device);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        let mut short = [ShortAddress(0); 2];
+        for (index, (ieee, router)) in [(CHILD_A, true), (CHILD_B, false)].iter().enumerate() {
+            let capability = CapabilityInfo {
+                device_type_ffd: *router,
+                mains_powered: *router,
+                rx_on_when_idle: *router,
+                security_capable: true,
+                allocate_address: true,
+            };
+            let nwk = device.aps_mut().nwk_mut();
+            short[index] = nwk
+                .handle_child_association(*ieee, capability.to_byte())
+                .unwrap();
+            join(&mut runtime, &mut device, *ieee, short[index]);
+        }
+        let [parent, child] = short;
+        let nwk = device.aps_mut().nwk_mut();
+        nwk.tick_router_maintenance(silent);
+        block_on(runtime.handle_indication(
+            &mut device,
+            ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+                source_address: CHILD_A,
+                device_address: CHILD_B,
+                device_short_address: child,
+                status,
+            }),
+        ))
+        .unwrap();
+        let nwk = device.aps().nwk();
+        assert_eq!(nwk.known_child_by_ieee(&CHILD_B).is_none(), moved);
+        assert_eq!(
+            nwk.routing_table().next_hop(child),
+            moved.then_some(parent),
+            "{status:?} after {silent} s"
+        );
+    }
+}
+
 /// The BDB default (`bdbTrustCenterRequireKeyExchange` TRUE) is
 /// unchanged: the same device is removed through its parent.
 #[test]

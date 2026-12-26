@@ -333,6 +333,10 @@ impl<M: MacDriver> NwkLayer<M> {
         // read while this frame is being delivered.
         self.pending_command_outcome = None;
         self.rx_authenticated = false;
+        #[cfg(feature = "router")]
+        {
+            self.rx_relayed = None;
+        }
 
         // Parse NWK header
         let (header, consumed) = NwkHeader::parse(mac_payload)?;
@@ -740,7 +744,8 @@ impl<M: MacDriver> NwkLayer<M> {
         // child's data relayed on to the coordinator still counts.
         #[cfg(feature = "router")]
         if let Some(security_source) = payload.security_source() {
-            self.refresh_child_keepalive_secured(src, security_source);
+            self.refresh_child_keepalive_secured(src, security_source, header.seq_number);
+            self.note_relayed_source(&header, is_data, is_broadcast, security_source);
         }
 
         // ── Broadcast deduplication (BTR) ──
@@ -860,6 +865,41 @@ impl<M: MacDriver> NwkLayer<M> {
                 security_source: Some(security_source),
                 src_ieee: header.src_ieee,
             })),
+        }
+    }
+
+    /// Note whether another router sent an authenticated frame on for its NWK
+    /// source, and give up an end-device child that uses that router now
+    /// (R22 §3.6.2.3).
+    ///
+    /// The router is the one whose key material secured this hop. Broadcasts
+    /// already recorded never get here (step 4). A sleepy child hands its
+    /// broadcasts to its parent only; one whose receiver is on is heard by all
+    /// routers around it, so its own copy may be the one that was missed: only
+    /// its announcement counts ([`NwkLayer::note_announced_address`]). A Route
+    /// Record has a sequence number of the router that made it, and the data
+    /// frame it announces follows.
+    #[cfg(feature = "router")]
+    #[inline(never)]
+    fn note_relayed_source(
+        &mut self,
+        header: &NwkHeader,
+        is_data: bool,
+        is_broadcast: bool,
+        security_source: IeeeAddress,
+    ) {
+        let src = header.src_addr;
+        if !is_data || self.find_ieee_by_short(src) == Some(security_source) {
+            return;
+        }
+        self.rx_relayed = Some(header.seq_number);
+        if self.neighbors.find_by_short(src).is_some_and(|entry| {
+            !(is_broadcast && entry.rx_on_when_idle)
+                && header
+                    .src_ieee
+                    .is_none_or(|ieee| ieee == entry.ieee_address)
+        }) {
+            self.release_moved_child(src, Some(header.seq_number));
         }
     }
 
