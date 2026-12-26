@@ -1176,6 +1176,10 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                         id: capacity::MAX_RESTORE_RECORDS_PER_PUT,
                         value: u32::from(crate::backup::MAX_RECORDS_PER_PUT),
                     },
+                    Capacity {
+                        id: capacity::MAX_RESTORE_LINK_KEYS,
+                        value: crate::backup::MAX_STAGED_KEYS as u32,
+                    },
                     // Table sizes of the linked stack (`ncp-capacity`).
                     Capacity {
                         id: capacity::LINK_KEY_CACHE,
@@ -3143,7 +3147,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             addr_of_mut!((*slot).indication_drops_unreported).write(0);
             addr_of_mut!((*slot).boot_us).write(now_us);
             addr_of_mut!((*slot).retry).write(crate::retry::RetryCache::new());
-            addr_of_mut!((*slot).backup).write(crate::backup::BackupState::new());
+            crate::backup::BackupState::write_into(addr_of_mut!((*slot).backup));
             addr_of_mut!((*slot).coex).write((false, 0));
             addr_of_mut!((*slot).host_caps).write(0);
             addr_of_mut!((*slot).held_credits).write([0; Endpoint::COUNT]);

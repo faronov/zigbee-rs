@@ -972,6 +972,84 @@ macro_rules! staged {
     }};
 }
 
+/// The NCP says how many link keys a restore takes, and takes them: the
+/// whole table. One more is left to the host.
+#[test]
+fn a_restore_takes_as_many_keys_as_announced() {
+    setup!(ncp, host, port, platform, pipe, log, now, exchange);
+    let negotiate = host.request(&SysNegotiateReq {
+        major_min: 1,
+        major_max: 1,
+        host_caps: 0,
+        name: Bytes8(b"surface"),
+    });
+    exchange!();
+    let answer = host.response(negotiate);
+    let answer: SysNegotiateRsp = answer.body();
+    let most = answer.capacity(capacity::MAX_RESTORE_LINK_KEYS).unwrap();
+    assert_eq!(
+        most as usize,
+        zigbee_bdb::trust_center::MAX_TRUST_CENTER_DEVICES
+    );
+    let form = host.request(&form_request(0x5EA7, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let stream = export_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+    );
+    let devices: Vec<Vec<u8>> = (0..=most)
+        .map(|index| {
+            let ieee = (0x5100_0000_0000 + u64::from(index)).to_le_bytes();
+            let mut device = device_push(ieee, [index as u8; 16]);
+            if let Record::Device(DeviceRecord {
+                link: Some(link), ..
+            }) = &mut device
+            {
+                (link.origin, link.attrs) = (2, 2);
+            }
+            tlv(&device)
+        })
+        .collect();
+    let backup = with_records(&stream, &devices);
+    let begin = host.request(&BkpRestoreBegin {
+        flags: 0,
+        nwk_margin: 0,
+        aps_margin: 0,
+        expected_records: 0,
+    });
+    exchange!();
+    let txn = host.response(begin).body::<BkpRestoreBeginRsp>().txn;
+    let records: Vec<&[u8]> = RawRecords::new(&backup).map(|r| r.unwrap().1).collect();
+    let mut notes = 0;
+    for chunk in records.chunks(8) {
+        let mut payload = txn.to_le_bytes().to_vec();
+        payload.extend(chunk.concat());
+        let put = host.request_raw(ids::BKP_RESTORE_PUT, &payload);
+        exchange!();
+        let put = host.response(put);
+        assert_eq!(put.status(), 0);
+        notes += put.body::<BkpRestorePutRsp>().notes.iter().count();
+    }
+    assert_eq!(notes, 1);
+    let commit = host.request(&BkpRestoreCommit { txn });
+    exchange!();
+    let commit = host.response(commit);
+    let commit: BkpRestoreCommitRsp = commit.body();
+    assert_eq!(
+        (
+            u32::from(commit.link_keys_on_ncp),
+            commit.link_keys_host_backed
+        ),
+        (most, 1)
+    );
+}
+
 /// A COMMIT that waits in the queue runs its own restore only: one begun
 /// after an ABORT in the same batch stays staged.
 #[test]

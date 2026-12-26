@@ -437,9 +437,9 @@ where
         hashed_root: Option<[u8; 16]>,
     ) -> Result<(), OpError> {
         let (trust_center, _) = self.trust_center_and_device_mut();
-        let keys = keys.iter_mut().map(|key| {
-            (key.ieee, key.key, &mut key.rx_floor)
-        });
+        let keys = keys
+            .iter_mut()
+            .map(|key| (key.ieee, key.key, &mut key.rx_floor));
         trust_center
             .raise_incoming_floors(hashed_root, keys)
             .map_err(link_key_error)

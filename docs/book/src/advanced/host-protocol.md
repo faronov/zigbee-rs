@@ -1258,7 +1258,7 @@ Capacities (`{u8 id, u32 value}` list):
 | 17 | `max_ncp_requests` (outstanding NCP → host requests, default 8) | 18 | `max_tc_devices` (TC-device cache incl. pinned) |
 | 19 | `host_response_bytes` (response budget per endpoint, 5.10) | 20 | `tx_power_min_dbm` (two's-complement `i32`; only with capability bit 18) |
 | 21 | `tx_power_max_dbm` (as 20) | 22 | `install_key_table` (`SEC_SET_INSTALL_KEY` entries held at once: 8; 0 without capability bit 27) |
-| 23–255 | reserved | | |
+| 23 | `max_restore_link_keys` (devices with a link key a restore takes, 9.4; 64 without this entry) | 24–255 | reserved |
 
 `tx_power_min_dbm` and `tx_power_max_dbm` are the lowest and highest
 `applied_dbm` that `NWK_SET_TX_POWER` can return: the product range
@@ -2694,8 +2694,8 @@ capability bit 24).
 
 **`TBL_PUSH` of link keys.** A DEVICE record with a link block adds the
 device to the Trust Center's table: with a key given before it joins
-(`origin` 3), or one of a backup that a restore did not stage (9.4: a host
-restores more than 64 keys this way). Up to 16 records a request. With
+(`origin` 3), or one of a backup that a restore did not stage (9.4: an NCP up
+to 0.1.13 stages 64). Up to 16 records a request. With
 capability bit 28 `LINK_KEY_BATCH`:
 
 - It only fills in what the table does not have. A known device stays as it
@@ -3143,7 +3143,8 @@ appending fields.
 | `0x0613` | `BKP_RESTORE_COMMIT` | `u16 txn` | `u32 nwk_fc_start, u32 aps_fc_start, u16 link_keys_on_ncp, u16 link_keys_host_backed, u16 children` |
 | `0x0614` | `BKP_RESTORE_ABORT` | `u16 txn` | — |
 
-Notes: 1 `HOST_BACKED` (key not staged, more than 64: the host holds it, and
+Notes: 1 `HOST_BACKED` (key not staged, more than `max_restore_link_keys`,
+which is the whole table, 6.6: the host holds it, and
 writes it with `TBL_PUSH` after the commit where the NCP pages no tables,
 8.5),
 2 `CHILD_DEMOTED` (child table full; kept as a non-child), 3 `IGNORED`
@@ -3209,9 +3210,7 @@ Rules:
    has run on since. Outgoing: both starts are at least what the NCP has used,
    also after `NWK_LEAVE_RESET`, a power cut or several attempts. Incoming: a
    device that is staged with the key it had keeps the higher `rx_floor`, but
-   not after `NWK_LEAVE_RESET`, which erases the keys. For the devices beyond
-   the staged 64 the host raises the `rx_floor` it pushes to the one it read
-   from the NCP before the restore. An NCP that has not run the network knows
+   not after `NWK_LEAVE_RESET`, which erases the keys. An NCP that has not run the network knows
    only the backup's counters: a frame received since the backup was made is
    taken once more, until the device's next APS-secured frame. NCPs up to
    0.1.13 drop every `rx_floor` at a restore.

@@ -52,7 +52,7 @@ fn restore_barrier_blocks_pending_delivery_and_indications() {
     runtime.store_mut().store(&snapshot).unwrap();
     device.mac_mut().clear_tx_history();
 
-    runtime.restore_before_replay(&mut device).unwrap();
+    runtime.restore_before_replay(&mut device, 0).unwrap();
     assert!(!runtime.is_initialized());
     assert_eq!(
         block_on(runtime.poll(&mut device)),
@@ -98,7 +98,7 @@ fn failed_restore_of_a_live_runtime_closes_the_barrier() {
     runtime.store_mut().fail_next_store = true;
     device.mac_mut().clear_tx_history();
     assert_eq!(
-        runtime.restore_before_replay(&mut device),
+        runtime.restore_before_replay(&mut device, 0),
         Err(TrustCenterRuntimeError::Store(
             TrustCenterStoreError::Hardware
         ))
@@ -113,7 +113,7 @@ fn failed_restore_of_a_live_runtime_closes_the_barrier() {
         Err(TrustCenterRuntimeError::NotJoined)
     );
     assert!(device.mac().tx_history().is_empty());
-    runtime.restore_before_replay(&mut device).unwrap();
+    runtime.restore_before_replay(&mut device, 0).unwrap();
     block_on(runtime.resume_after_replay_restore(&mut device)).unwrap();
     assert!(runtime.is_initialized());
 }
@@ -1151,7 +1151,7 @@ fn rejected_unknown_rejoin_survives_reboot_without_becoming_admitted() {
             .restore_child(CHILD_A, parent_short, true, true, true, 8)
     );
     let mut rebooted = TrustCenterRuntime::new(store);
-    rebooted.restore_before_replay(&mut device).unwrap();
+    rebooted.restore_before_replay(&mut device, 0).unwrap();
     device
         .restore_incoming_replay_state(&mut security_store)
         .unwrap();

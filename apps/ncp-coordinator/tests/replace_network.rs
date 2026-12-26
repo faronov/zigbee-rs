@@ -1110,3 +1110,81 @@ fn incoming_counters_belong_to_the_key() {
         });
     });
 }
+
+/// A restore takes the keys of the whole table in one store, before the
+/// network's record: with a power cut there are all of them or no network.
+#[test]
+fn the_whole_table_is_restored_at_once() {
+    const DEVICES: usize = zigbee_bdb::trust_center::MAX_TRUST_CENTER_DEVICES;
+    fn keys() -> Vec<RestoredKey> {
+        (0..DEVICES)
+            .map(|index| RestoredKey {
+                ieee: (0x5100_0000_0000 + index as u64).to_le_bytes(),
+                key: Some([index as u8 ^ 0xA5; 16]),
+                origin: 2,
+                attrs: 2,
+                nwk: None,
+                child: false,
+                rx_floor: 1 + index as u32,
+            })
+            .collect()
+    }
+    on_large_stack(|| {
+        for writes in 0.. {
+            let mut nv = old_network();
+            let result = boot!(nv, |port| {
+                pollster::block_on(port.init(0, 0)).unwrap();
+                arm(writes, Fault::Cut);
+                pollster::block_on(async {
+                    port.clear_for_network(&A.image()).await?;
+                    let trust_center = TrustCenterImage {
+                        hashed_root: None,
+                        keys: &keys(),
+                    };
+                    port.install_network(&A.image(), &[], &trust_center).await
+                })
+            });
+            let done = disarm();
+            boot!(nv, |port| {
+                if port.state() != NetworkState::None && port.info().pan_id == A.pan_id {
+                    pollster::block_on(port.init(0, 0)).unwrap();
+                    let known: Vec<_> = (0..)
+                        .map_while(|index| port.device(index))
+                        .map(|device| (device.ieee, device.link.unwrap()))
+                        .map(|(ieee, link)| (ieee, link.key, link.rx_floor))
+                        .collect();
+                    let expected: Vec<_> = keys()
+                        .iter()
+                        .map(|key| (key.ieee, key.key.unwrap(), key.rx_floor))
+                        .collect();
+                    assert_eq!(known, expected, "{writes} writes");
+                }
+            });
+            if done {
+                let installed = result.unwrap();
+                assert_eq!(
+                    (usize::from(installed.stored), installed.refused),
+                    (DEVICES, 0)
+                );
+                break;
+            }
+        }
+        // A device given twice counts once.
+        let mut nv = old_network();
+        boot!(nv, |port| {
+            let mut keys = keys();
+            keys[DEVICES - 1].ieee = keys[0].ieee;
+            pollster::block_on(port.clear_for_network(&A.image())).unwrap();
+            let trust_center = TrustCenterImage {
+                hashed_root: None,
+                keys: &keys,
+            };
+            let installed =
+                pollster::block_on(port.install_network(&A.image(), &[], &trust_center)).unwrap();
+            assert_eq!(
+                (usize::from(installed.stored), installed.refused),
+                (DEVICES - 1, 1)
+            );
+        });
+    });
+}

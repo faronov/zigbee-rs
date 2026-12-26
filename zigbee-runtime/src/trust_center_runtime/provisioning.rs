@@ -142,7 +142,15 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         let mut unstored = 0u64;
         for index in 0..count {
             let Some(new) = key(index) else { continue };
-            match self.fill_in_once(device, &key, index, &new) {
+            let twice = (0..index)
+                .filter_map(&key)
+                .any(|earlier| earlier.address == new.address);
+            let filled = if twice {
+                Err(TrustCenterError::DuplicateDevice.into())
+            } else {
+                self.fill_in_unstored(device, &new)
+            };
+            match filled {
                 Ok(true) => unstored |= 1 << index,
                 Ok(false) => taken(index, Ok(())),
                 Err(error) => taken(index, Err(error)),
@@ -269,8 +277,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
     }
 
     /// Write the database of a network that is about to be installed (an NCP
-    /// restore), with one store: what `network` says and `count` devices (at
-    /// most [`MAX_RESTORED_TOGETHER`]). The runtime is closed, before and after:
+    /// restore), with one store: what `network` says and `count` devices, as
+    /// many as the table holds. The runtime is closed, before and after:
     /// it takes the database over when it is initialized on that network,
     /// as after a restart. The caller stores the network's own record last.
     ///
@@ -300,7 +308,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         // else uses the state before it is closed again.
         self.live = true;
         let mut derived_all = true;
-        for index in 0..count.min(MAX_RESTORED_TOGETHER) {
+        for index in 0..count {
             let Some(mut new) = key(index) else { continue };
             if new.origin == TrustCenterKeyOrigin::Unknown && network.hashed_root.is_some() {
                 let Some(derived) = self.derive_ezsp_link_key(device, &new.address) else {
@@ -311,7 +319,12 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                 new.origin = TrustCenterKeyOrigin::EzspHashed;
                 new.attributes = TrustCenterKeyAttributes::Verified;
             }
-            let filled = self.fill_in_once(device, &key, index, &new);
+            // The table was empty: a device it has was given before.
+            let filled = if self.table.device(&new.address).is_some() {
+                Err(TrustCenterError::DuplicateDevice.into())
+            } else {
+                self.fill_in_unstored(device, &new)
+            };
             taken(
                 index,
                 filled.map(|_| new.origin != TrustCenterKeyOrigin::Unknown),
@@ -326,23 +339,6 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         self.state.reset([0; 8]);
         self.table.clear();
         stored
-    }
-
-    /// [`Self::fill_in_unstored`] of the key at `index`, once per device.
-    fn fill_in_once<M: MacDriver>(
-        &mut self,
-        device: &mut ZigbeeDevice<M>,
-        key: &impl Fn(usize) -> Option<LinkKeyRestore>,
-        index: usize,
-        new: &LinkKeyRestore,
-    ) -> Result<bool, TrustCenterRuntimeError> {
-        if (0..index)
-            .filter_map(key)
-            .any(|earlier| earlier.address == new.address)
-        {
-            return Err(TrustCenterError::DuplicateDevice.into());
-        }
-        self.fill_in_unstored(device, new)
     }
 
     /// One key of [`Self::restore_link_keys`] in the table and the live
