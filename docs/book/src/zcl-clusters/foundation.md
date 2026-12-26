@@ -162,6 +162,13 @@ value nor later changes produce automatic reports, even after elapsed-time
 saturation. An explicit operator snapshot through `force_all_due()` remains
 available in either mode and bypasses the intervals exactly once.
 
+`min_interval = 0xFFFF` with `max_interval = 0` is no configuration but the
+request to return the attribute to its default one (ZCL r8 §2.5.7.1.6): the
+engine drops the client's configuration and `ZigbeeNode` installs the
+product's default again, for that attribute alone. The same happens to all
+attributes when the device leaves its network, so the next network does not
+inherit what the client of the old one configured.
+
 The standalone `ConfigureReportingRequest::parse()` and
 `ReadReportingConfigRequest::parse()` helpers require non-empty payloads
 containing complete records. A truncated tail rejects the entire parsed

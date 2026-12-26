@@ -28,7 +28,7 @@ fn reporting_persistence_restores_matching_network_and_writes_on_change() {
     let mut unjoined = ZigbeeDevice::builder(MockMac::new(IEEE_ADDRESS)).build();
     let mut persistence = ReportingPersistence::new(RamReportingStore::new());
     assert_eq!(persistence.restore(&mut unjoined), Ok(0));
-    assert_eq!(persistence.sync(&unjoined), Ok(false));
+    assert_eq!(persistence.sync(&mut unjoined), Ok(false));
     assert_eq!(unjoined.joined_extended_pan_id(), None);
 
     let mut security = RamSecurityStateStore::new();
@@ -43,15 +43,15 @@ fn reporting_persistence_restores_matching_network_and_writes_on_change() {
         .configure_for_cluster(1, 0x0402, temperature(300))
         .unwrap();
     assert_eq!(persistence.restore(&mut device), Ok(0));
-    assert_eq!(persistence.sync(&device), Ok(false));
+    assert_eq!(persistence.sync(&mut device), Ok(false));
 
     // A coordinator Configure Reporting is written exactly once.
     device
         .reporting_mut()
         .configure_for_cluster(1, 0x0402, temperature(900))
         .unwrap();
-    assert_eq!(persistence.sync(&device), Ok(true));
-    assert_eq!(persistence.sync(&device), Ok(false));
+    assert_eq!(persistence.sync(&mut device), Ok(true));
+    assert_eq!(persistence.sync(&mut device), Ok(false));
     assert_eq!(persistence.store_mut().writes, 1);
 
     // After a reboot the defaults are replaced by the stored value.
@@ -65,7 +65,7 @@ fn reporting_persistence_restores_matching_network_and_writes_on_change() {
     let mut persistence = ReportingPersistence::new(store);
     assert_eq!(persistence.restore(&mut rebooted), Ok(1));
     assert_eq!(max_interval(&rebooted), 900);
-    assert_eq!(persistence.sync(&rebooted), Ok(false));
+    assert_eq!(persistence.sync(&mut rebooted), Ok(false));
 
     // A snapshot from another network is never applied.
     let store = core::mem::take(persistence.store_mut());
@@ -123,12 +123,21 @@ fn reporting_persistence_carries_poll_control_values() {
         Ok(0)
     );
     // Defaults are not written; a coordinator write is, once.
-    assert_eq!(persistence.sync_with(&device, Some(&poll)), Ok(false));
+    assert_eq!(
+        persistence.sync_with(&mut device, Some(&mut poll)),
+        Ok(false)
+    );
     poll.attributes_mut()
         .set(ATTR_CHECK_IN_INTERVAL, ZclValue::U32(7200))
         .unwrap();
-    assert_eq!(persistence.sync_with(&device, Some(&poll)), Ok(true));
-    assert_eq!(persistence.sync_with(&device, Some(&poll)), Ok(false));
+    assert_eq!(
+        persistence.sync_with(&mut device, Some(&mut poll)),
+        Ok(true)
+    );
+    assert_eq!(
+        persistence.sync_with(&mut device, Some(&mut poll)),
+        Ok(false)
+    );
     let changed = poll.state();
 
     // Reboot on the same network: restored.
@@ -141,7 +150,10 @@ fn reporting_persistence_carries_poll_control_values() {
         Ok(0)
     );
     assert_eq!(fresh.state(), changed);
-    assert_eq!(persistence.sync_with(&rebooted, Some(&fresh)), Ok(false));
+    assert_eq!(
+        persistence.sync_with(&mut rebooted, Some(&mut fresh)),
+        Ok(false)
+    );
 
     // A product with tighter limits refuses the stored state.
     let store = core::mem::take(persistence.store_mut());
@@ -177,6 +189,101 @@ fn reporting_persistence_carries_poll_control_values() {
             fast_poll_timeout: 40,
         }
     );
+}
+
+/// A sensor that boots while its parent is away starts on the product's
+/// defaults, but the rejoin brings back what the hub had configured instead
+/// of storing the defaults over it. A leave gives the stored settings up.
+#[test]
+fn reporting_waits_for_the_rejoin_after_a_boot_without_a_parent() {
+    use crate::reporting_store::{RamReportingStore, ReportingPersistence};
+    use zigbee_zcl::clusters::Cluster;
+    use zigbee_zcl::clusters::poll_control::{ATTR_CHECK_IN_INTERVAL, PollControlCluster};
+    use zigbee_zcl::data_types::{ZclDataType, ZclValue};
+    use zigbee_zcl::foundation::reporting::{ReportDirection, ReportingConfig};
+
+    let configure = |device: &mut ZigbeeDevice<MockMac>, max_interval| {
+        let config = ReportingConfig {
+            direction: ReportDirection::Send,
+            attribute_id: zigbee_zcl::AttributeId(0),
+            data_type: ZclDataType::I16,
+            min_interval: 30,
+            max_interval,
+            reportable_change: Some(ZclValue::I16(50)),
+        };
+        device
+            .reporting_mut()
+            .configure_for_cluster(1, 0x0402, config)
+            .unwrap();
+    };
+    let max_interval = |device: &ZigbeeDevice<MockMac>| {
+        let (_, _, config) = device.reporting().configs().next().unwrap();
+        config.max_interval
+    };
+
+    // The hub's settings are stored while joined.
+    let mut device = resumed_device(DeviceType::EndDevice);
+    let mut poll = PollControlCluster::new();
+    configure(&mut device, 300);
+    let mut persistence = ReportingPersistence::new(RamReportingStore::new());
+    persistence
+        .restore_with(&mut device, Some(&mut poll))
+        .unwrap();
+    configure(&mut device, 900);
+    poll.attributes_mut()
+        .set(ATTR_CHECK_IN_INTERVAL, ZclValue::U32(7_200))
+        .unwrap();
+    assert_eq!(
+        persistence.sync_with(&mut device, Some(&mut poll)),
+        Ok(true)
+    );
+    let configured = poll.state();
+
+    // Boot into a pending rejoin with no parent in range.
+    let mut state = commissioned_state();
+    state.rejoin_pending = true;
+    let boot = |persistence: &mut ReportingPersistence<RamReportingStore>| {
+        let mut security = RamSecurityStateStore::new();
+        security.store(&state).unwrap();
+        let mut device = ZigbeeDevice::builder(MockMac::new(IEEE_ADDRESS)).build();
+        assert!(block_on(device.start_or_resume_with_security_store(&mut security)).is_err());
+        assert!(!device.is_joined());
+        configure(&mut device, 300);
+        let mut poll = PollControlCluster::new();
+        let mut rebooted = ReportingPersistence::new(core::mem::take(persistence.store_mut()));
+        assert_eq!(rebooted.restore_with(&mut device, Some(&mut poll)), Ok(0));
+        assert_eq!(rebooted.sync_with(&mut device, Some(&mut poll)), Ok(false));
+        (device, poll, rebooted)
+    };
+    let (mut device, mut poll, mut persistence) = boot(&mut persistence);
+    assert_eq!(max_interval(&device), 300);
+
+    // The rejoin succeeds.
+    device.bdb.attributes_mut().node_is_on_a_network = true;
+    device.bdb.zdo_mut().nwk_mut().set_joined(true);
+    assert_eq!(
+        persistence.sync_with(&mut device, Some(&mut poll)),
+        Ok(false)
+    );
+    assert_eq!(max_interval(&device), 900);
+    assert_eq!(poll.state(), configured);
+    assert_eq!(persistence.store_mut().writes, 1);
+
+    // Same boot, but the device leaves and is commissioned again.
+    let (mut device, mut poll, mut persistence) = boot(&mut persistence);
+    block_on(device.leave()).unwrap();
+    assert_eq!(
+        persistence.sync_with(&mut device, Some(&mut poll)),
+        Ok(false)
+    );
+    device.bdb.zdo_mut().nwk_mut().nib_mut().extended_pan_id = state.extended_pan_id;
+    device.bdb.attributes_mut().node_is_on_a_network = true;
+    device.bdb.zdo_mut().nwk_mut().set_joined(true);
+    assert_eq!(
+        persistence.sync_with(&mut device, Some(&mut poll)),
+        Ok(true)
+    );
+    assert_eq!(max_interval(&device), 300);
 }
 
 /// `factory_reset(None)` — what `UserAction::FactoryReset` runs from the

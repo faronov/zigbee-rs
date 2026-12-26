@@ -338,7 +338,13 @@ product's `PollControlConfig` limits and refuses an inconsistent state.
 `zigbee_runtime::reporting_store::ReportingPersistence::{restore_with,
 sync_with}` persists them as an optional 13-byte section of the reporting
 snapshot, bound to the joined extended PAN ID; without a persistence
-backend the values revert to the product defaults after a reset.
+backend the values revert to the product defaults after a reset. A device
+that boots without its parent keeps the snapshot and applies it after the
+rejoin. When it leaves the network, `sensor-sed-app` returns the cluster to
+the product's values.
+
+`sensor-sed-app` wakes for a Check-in that is due between two polls, so
+CheckInInterval need not be a multiple of LongPollInterval.
 
 ---
 

@@ -84,6 +84,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         // The interview belongs to the network that was just left; the next
         // coordinator re-runs it from scratch.
         self.remote_reporting.clear();
+        self.reporting.network_left();
         self.secure_rejoin_retry_at = None;
         #[cfg(feature = "green-power")]
         self.green_power.clear();

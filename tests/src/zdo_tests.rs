@@ -140,6 +140,32 @@ fn power_descriptor_default_and_roundtrip() {
 }
 
 #[test]
+fn power_descriptor_battery_level_is_the_nearest_step() {
+    let mut battery = PowerDescriptor {
+        available_power_sources: PowerDescriptor::SOURCE_DISPOSABLE,
+        current_power_source: PowerDescriptor::SOURCE_DISPOSABLE,
+        ..PowerDescriptor::default()
+    };
+    for (half_percent, level) in [
+        (200, 0x0C),
+        (167, 0x0C),
+        (166, 0x08),
+        (100, 0x08),
+        (99, 0x04),
+        (20, 0x04),
+        (19, 0x00),
+        // Unknown keeps the last level.
+        (0xFF, 0x00),
+    ] {
+        battery.set_battery_level(half_percent);
+        assert_eq!(battery.current_power_level, level, "{half_percent}");
+    }
+    let mut mains = PowerDescriptor::default();
+    mains.set_battery_level(20);
+    assert_eq!(mains, PowerDescriptor::default());
+}
+
+#[test]
 fn simple_descriptor_roundtrip() {
     let mut sd = SimpleDescriptor {
         endpoint: 1,

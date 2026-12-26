@@ -309,6 +309,23 @@ where
         profile.configure_default_reporting(device)
     }
 
+    /// Configure the profile's default reporting again where it is due: for
+    /// an attribute a client reverted to its default, and for all of them
+    /// after the device left its network. Every tick and every received
+    /// frame does it first.
+    #[inline(never)]
+    pub fn restore_default_reporting(&mut self) {
+        if !self.device.reporting_mut().begin_defaults() {
+            return;
+        }
+        // A full table (a client took the slot) leaves the attribute without
+        // a configuration.
+        if self.configure_default_reporting().is_err() {
+            log::warn!("[Runtime] Default reporting not restored");
+        }
+        self.device.reporting_mut().end_defaults();
+    }
+
     /// Number of reportable clusters this profile expects a remote client to
     /// configure during its interview.
     ///
@@ -369,6 +386,7 @@ where
     }
 
     pub async fn tick(&mut self, elapsed_secs: u16) -> Result<TickResult, NodeError> {
+        self.restore_default_reporting();
         let Self {
             device,
             security_store,
@@ -384,6 +402,7 @@ where
 
     /// Tick a non-coordinator node with a steering-only pending-action path.
     pub async fn tick_steering(&mut self, elapsed_secs: u16) -> Result<TickResult, NodeError> {
+        self.restore_default_reporting();
         let Self {
             device,
             security_store,
@@ -407,6 +426,7 @@ where
         &mut self,
         elapsed_secs: u16,
     ) -> Result<TickResult, NodeError> {
+        self.restore_default_reporting();
         let Self {
             device,
             security_store,
@@ -428,6 +448,7 @@ where
     where
         R: crate::role::ParentRole,
     {
+        self.restore_default_reporting();
         let Self {
             device,
             security_store,
@@ -455,6 +476,7 @@ where
     where
         R: crate::role::ParentRole,
     {
+        self.restore_default_reporting();
         let Self {
             device,
             security_store,
@@ -482,6 +504,7 @@ where
     where
         R: crate::role::ParentRole,
     {
+        self.restore_default_reporting();
         let Self {
             device,
             security_store,
@@ -503,6 +526,7 @@ where
         &mut self,
         indication: &McpsDataIndication,
     ) -> Result<Option<StackEvent>, NodeError> {
+        self.restore_default_reporting();
         let Self {
             device,
             security_store,
@@ -529,6 +553,7 @@ where
         &mut self,
         indication: &McpsDataIndication,
     ) -> Result<Option<StackEvent>, NodeError> {
+        self.restore_default_reporting();
         let Self {
             device,
             security_store,

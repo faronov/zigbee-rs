@@ -98,6 +98,59 @@ fn reports_go_to_every_bound_destination() {
     );
 }
 
+/// Every binding of the table is a destination, for reports and for
+/// commands such as the Poll Control Check-in.
+#[test]
+fn a_long_list_of_bindings_is_served_to_the_end() {
+    use zigbee_aps::binding::BindingEntry;
+
+    let mut device = resumed_device(DeviceType::EndDevice);
+    let store = wide_report_store(&mut device);
+    let zdo = device.bdb_mut().zdo_mut();
+    for n in 0..7u8 {
+        let peer = [0x40 + n; 8];
+        zdo.nwk_mut()
+            .update_address_map(ShortAddress(0x1000 + u16::from(n)), peer);
+        zdo.aps_mut()
+            .binding_table_mut()
+            .add(BindingEntry::unicast(
+                IEEE_ADDRESS,
+                1,
+                REPORT_TEST_CLUSTER,
+                peer,
+                1,
+            ))
+            .unwrap();
+    }
+    let take_destinations = |device: &mut ZigbeeDevice<MockMac>| -> heapless::Vec<u16, 32> {
+        let destinations = device
+            .mac()
+            .tx_history()
+            .iter()
+            .map(|tx| {
+                let (h, _) = zigbee_nwk::frames::NwkHeader::parse(tx.payload.as_slice()).unwrap();
+                h.dst_addr.0
+            })
+            .collect();
+        device.mac_mut().clear_tx_history();
+        destinations
+    };
+    let bound = [0x1000, 0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006];
+
+    assert!(block_on(device.check_and_send_cluster_reports(
+        1,
+        REPORT_TEST_CLUSTER,
+        &store
+    )));
+    let reports = take_destinations(&mut device);
+    assert_eq!(reports.len(), 14, "two frames per destination");
+    assert_eq!(reports[..7], bound);
+    assert_eq!(reports[7..], bound);
+
+    block_on(device.send_bound_cluster_command(1, REPORT_TEST_CLUSTER, true, 0x00, &[])).unwrap();
+    assert_eq!(take_destinations(&mut device)[..], bound);
+}
+
 /// A command addressed to a node's IEEE address goes unicast to that node
 /// alone, whatever the bindings of its cluster: the Trust Center's address
 /// to the coordinator, another node's to its network address, and an
