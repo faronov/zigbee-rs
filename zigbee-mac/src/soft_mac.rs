@@ -614,6 +614,9 @@ pub struct SoftMacCore<P: RadioPhy, R: MacRole = EndDevice, const RX: usize = DE
     pib: MacPib,
     pending_rx: RxQueue<RX>,
     pending_error: Option<MacError>,
+    /// A scan took the radio off the PIB's channel and address filter, and
+    /// they are not both back yet ([`Self::restore_after_scan`]).
+    off_pib: bool,
     random_state: u32,
     role: R,
 }
@@ -636,6 +639,7 @@ impl<P: RadioPhy, R: MacRole, const RX: usize> SoftMacCore<P, R, RX> {
             pib,
             pending_rx: RxQueue::new(),
             pending_error: None,
+            off_pib: false,
             random_state,
             role: R::new_role(),
         })
@@ -767,6 +771,22 @@ impl<P: RadioPhy, R: MacRole, const RX: usize> SoftMacCore<P, R, RX> {
         }
         self.phy.set_channel(channel).map_err(phy_error)?;
         self.pib.current_channel = channel;
+        Ok(())
+    }
+
+    /// Put the radio back on the PIB's channel and address filter after a
+    /// scan. Without the filter a parent acknowledges nothing, so one step
+    /// that fails does not skip the other, and until both succeeded the next
+    /// receive, data request or poll repeats them first.
+    fn restore_after_scan(&mut self) -> Result<(), MacError> {
+        if self.off_pib {
+            let tuned = self.phy.set_channel(self.pib.current_channel());
+            self.phy
+                .set_address_filter(address_filter(&self.pib))
+                .and(tuned)
+                .map_err(phy_error)?;
+            self.off_pib = false;
+        }
         Ok(())
     }
 
@@ -1082,6 +1102,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
                 Ok((frame, ack_requested)) => (frame, *ack_requested),
                 Err(error) => return Err(*error),
             };
+            self.restore_after_scan()?;
             self.transmit(frame, ack_requested).await?;
             Ok(McpsDataConfirm {
                 msdu_handle,
@@ -1136,6 +1157,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
         if let Some(error) = self.pending_error.take() {
             return Err(error);
         }
+        self.restore_after_scan()?;
 
         let (coordinator, own_short, has_short_source, has_extended_source) =
             self.poll_addresses()?;
@@ -1255,6 +1277,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
         timeout_us: u32,
         end_on_command: bool,
     ) -> Result<McpsDataIndication, MacError> {
+        self.restore_after_scan()?;
         let started_at = self.phy.monotonic_micros();
 
         for _ in 0..MAX_RX_FRAMES {
@@ -1291,7 +1314,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
 
     /// MLME-SCAN (ED, active or passive). The address filter is disabled for
     /// the scan; the original channel and filter are restored afterwards,
-    /// also when the scan fails.
+    /// also when the scan fails or is dropped halfway.
     #[allow(clippy::manual_async_fn)] // avoids a second copy of by-value args
     pub fn scan(
         &mut self,
@@ -1308,19 +1331,21 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
             let duration_us = u32::try_from(scan_duration_us(req.scan_duration))
                 .map_err(|_| MacError::InvalidParameter)?;
 
-            let original_channel = self.pib.current_channel();
-            self.phy.set_address_filter(None).map_err(phy_error)?;
-
+            self.off_pib = true;
             let mut confirm = MlmeScanConfirm {
                 scan_type: req.scan_type,
                 pan_descriptors: heapless::Vec::new(),
                 energy_list: heapless::Vec::new(),
             };
             let scan_result: Result<(), MacError> = 'scan: {
+                if let Err(error) = self.phy.set_address_filter(None) {
+                    break 'scan Err(phy_error(error));
+                }
                 for channel in req.channel_mask.iter() {
                     let channel = channel.number();
-                    if let Err(error) = self.set_channel(channel) {
-                        break 'scan Err(error);
+                    // Not in the PIB: it keeps the channel to come back to.
+                    if let Err(error) = self.phy.set_channel(channel) {
+                        break 'scan Err(phy_error(error));
                     }
 
                     if req.scan_type == ScanType::Ed {
@@ -1358,10 +1383,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
                 Ok(())
             };
 
-            self.set_channel(original_channel)?;
-            self.phy
-                .set_address_filter(address_filter(&self.pib))
-                .map_err(phy_error)?;
+            self.restore_after_scan()?;
             scan_result?;
 
             if req.scan_type != ScanType::Ed && confirm.pan_descriptors.is_empty() {
@@ -1957,6 +1979,10 @@ mod tests {
         tx_power: i8,
         filter: Option<PhyAddressFilter>,
         fail_channel: Option<u8>,
+        /// Fail the next update that switches the address filter on.
+        fail_filter_once: bool,
+        /// `energy_detect` never ends.
+        energy_pends: bool,
         tx_attempts: u8,
         tx_results: heapless::Deque<Result<(), PhyError>, 8>,
         rx_frames: heapless::Deque<Result<Option<PhyRxFrame>, PhyError>, 8>,
@@ -1994,6 +2020,8 @@ mod tests {
                 tx_power: i8::MIN,
                 filter: None,
                 fail_channel: None,
+                fail_filter_once: false,
+                energy_pends: false,
                 tx_attempts: 0,
                 tx_results: heapless::Deque::new(),
                 rx_frames: heapless::Deque::new(),
@@ -2089,10 +2117,16 @@ mod tests {
         }
 
         async fn energy_detect(&mut self, _duration_us: u32) -> Result<u8, PhyError> {
+            if self.energy_pends {
+                core::future::pending::<()>().await;
+            }
             self.energy
         }
 
         fn set_address_filter(&mut self, filter: Option<PhyAddressFilter>) -> Result<(), PhyError> {
+            if filter.is_some() && core::mem::take(&mut self.fail_filter_once) {
+                return Err(PhyError::Hardware);
+            }
             self.filter = filter;
             Ok(())
         }
@@ -2489,6 +2523,91 @@ mod tests {
         assert_eq!(confirm.energy_list[0].channel, 20);
         assert_eq!(confirm.energy_list[0].energy, 177);
         assert_eq!(core.phy().channel, 11);
+    }
+
+    fn ed_scan_request() -> MlmeScanRequest {
+        MlmeScanRequest {
+            scan_type: ScanType::Ed,
+            channel_mask: ChannelMask(1 << 20),
+            scan_duration: 2,
+        }
+    }
+
+    /// Without its filter a parent acknowledges nothing: a failed retune at
+    /// the end of a scan must not leave it off.
+    #[test]
+    fn a_failed_retune_after_a_scan_still_restores_the_filter_and_is_repeated() {
+        let mut core = core();
+        let filter = core.phy().filter;
+        assert!(filter.is_some());
+        core.phy_mut().fail_channel = Some(11);
+        assert_eq!(
+            block_on(core.scan(ed_scan_request())).unwrap_err(),
+            MacError::RadioError
+        );
+        assert_eq!(core.phy().filter, filter);
+        assert_eq!(core.pib().current_channel(), 11);
+        assert_eq!(core.phy().channel, 20);
+
+        // Still not there: no normal traffic on the wrong channel.
+        let data = McpsDataRequest {
+            src_addr_mode: AddressMode::Short,
+            dst_address: MacAddress::Short(PanId(0x1A62), ShortAddress(0x1234)),
+            payload: &[1, 2, 3],
+            msdu_handle: 1,
+            tx_options: TxOptions::default(),
+        };
+        assert!(block_on(core.transmit_data(data)).is_err());
+        assert_eq!(core.phy().tx_attempts, 0);
+        assert_eq!(
+            block_on(core.receive_data(0)).unwrap_err(),
+            MacError::RadioError
+        );
+
+        core.phy_mut().fail_channel = None;
+        assert_eq!(
+            block_on(core.receive_data(0)).unwrap_err(),
+            MacError::NoData
+        );
+        assert_eq!(core.phy().channel, 11);
+    }
+
+    #[test]
+    fn a_failed_filter_restore_after_a_scan_is_repeated() {
+        let mut core = core();
+        let filter = core.phy().filter;
+        core.phy_mut().fail_filter_once = true;
+        assert_eq!(
+            block_on(core.scan(ed_scan_request())).unwrap_err(),
+            MacError::RadioError
+        );
+        assert_eq!(core.phy().channel, 11);
+        assert!(core.phy().filter.is_none());
+        assert_eq!(
+            block_on(core.receive_data(0)).unwrap_err(),
+            MacError::NoData
+        );
+        assert_eq!(core.phy().filter, filter);
+    }
+
+    #[test]
+    fn a_scan_dropped_halfway_is_undone_before_the_next_poll() {
+        let mut core = core();
+        let filter = core.phy().filter;
+        core.phy_mut().energy_pends = true;
+        {
+            let mut scan = core::pin::pin!(core.scan(ed_scan_request()));
+            assert!(
+                scan.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(core.phy().channel, 20);
+        assert!(core.phy().filter.is_none());
+        let _ = block_on(core.poll());
+        assert_eq!(core.phy().channel, 11);
+        assert_eq!(core.phy().filter, filter);
     }
 
     #[test]
