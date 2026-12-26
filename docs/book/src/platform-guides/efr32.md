@@ -519,6 +519,13 @@ priority; all other interrupts keep the default priority, and a step that
 starts late (another handler, a critical section) only delays the steps
 after it. `AckStats::max_isr_us` records the longest `FRC`/`TIMER0` run.
 
+A flash erase stalls these handlers for about 12 ms. `flash.rs` therefore lets
+the ACK in flight end before each page erase and each burst of writes. It
+waits up to 700 µs for `TXDONE`, then switches the transmitter off. A frame
+that ends during the operation is aged from its start: if that is too long ago,
+it gets no ACK and its sender repeats it (host-tested and build-checked; no
+hardware run yet).
+
 Measured on the MG24 lab pair (2026-11-28): BRD4187A ZRHP NCP (20 dBm PA)
 and EK2703A Router (10 dBm PA), a test network, `hubctl`, 300 s of Basic reads
 from the hub to the Router with 16 pipelined reads every 20 s, both

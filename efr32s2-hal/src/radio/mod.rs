@@ -56,6 +56,8 @@ mod chip;
 mod chip;
 #[cfg(feature = "isr-ack")]
 mod isr_ack;
+#[cfg(all(feature = "isr-ack", target_arch = "arm", target_os = "none"))]
+pub(crate) use isr_ack::{flash_begin, flash_end};
 // The `FRC` handler only reaches the vector table through `rt`.
 #[cfg(all(feature = "isr-ack", not(feature = "rt"), target_os = "none"))]
 compile_error!("efr32s2-hal: `isr-ack` firmware needs the `rt` feature");
