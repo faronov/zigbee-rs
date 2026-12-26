@@ -727,7 +727,7 @@ pub(crate) fn emit_gp_events<C: CoordinatorPort>(
     let Some(gp) = port.gp() else {
         return;
     };
-    while queues.queue(Endpoint::Zigbee).free()
+    while crate::ncp::event_room(queues.queue(Endpoint::Zigbee))
         >= (7 + 40 + crate::port::MAX_INDICATION_ASDU).max(crate::gp_remote::MAX_REMOTE_EVENT)
     {
         let Some(event) = gp.take_event() else {

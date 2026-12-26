@@ -261,6 +261,8 @@ pub enum Op {
     /// `flags`: `NWK_LEAVE_RESET` flags (bit1 keep host endpoints).
     LeaveReset {
         flags: u8,
+        /// `SYS_RESET` mode 2: answered as that, then a reboot.
+        factory: bool,
     },
     /// `SYS_SET_IEEE` (`None`: back to the factory IEEE).
     SetIeee {

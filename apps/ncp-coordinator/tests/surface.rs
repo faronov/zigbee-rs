@@ -3155,6 +3155,49 @@ fn group_table_reads_page_by_page() {
     assert_eq!(page!(0, 8), (0xFFFF, vec![]), "a new network has no groups");
 }
 
+/// `SYS_RESET` mode 2: one answer, to the request that was sent, after the
+/// wipe; then the reboot.
+#[test]
+fn a_factory_reset_is_answered_once_and_as_what_it_is() {
+    setup!(ncp, host, port, platform, pipe, log, now, exchange);
+    let form = host.request(&form_request(0x7C03, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let reset = host.request(&SysReset {
+        mode: 2,
+        confirm: zigbee_zrhp::msg::system::FACTORY_RESET_CONFIRM,
+    });
+    let mut requests = Vec::new();
+    for _ in 0..10 {
+        requests.extend(exchange!());
+    }
+    assert_eq!(host.responses(reset), 1);
+    let response = host.response(reset);
+    assert_eq!((response.msg_id, response.status()), (ids::SYS_RESET, 0));
+    assert_ne!(port.state(), ncp_coordinator_app::port::NetworkState::Up);
+    assert!(matches!(
+        requests.first(),
+        Some(PlatformRequest::Reset { mode: 0 })
+    ));
+}
+
+/// Spec 6.5: the RETRY of an active scan that still runs is not a second
+/// scan (it was answered `IN_PROGRESS`, and later once more with the result).
+#[test]
+fn a_retried_active_scan_is_answered_once() {
+    setup!(ncp, host, port, platform, pipe, log, now, exchange);
+    let request = NwkActiveScan {
+        channel_mask: (1 << 15) | (1 << 20),
+        duration_exp: 2,
+    };
+    let scan = host.request(&request);
+    host.retry(scan, &request);
+    exchange!();
+    exchange!();
+    assert_eq!(host.responses(scan), 1);
+    assert_eq!(host.response(scan).status(), 0);
+}
+
 /// `BKP_EXPORT_BEGIN` flags bit3 exports the group table as `APS_GROUP`
 /// records; a restore puts it back on the restored network.
 #[test]

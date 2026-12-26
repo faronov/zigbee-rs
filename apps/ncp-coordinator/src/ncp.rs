@@ -47,7 +47,7 @@ use zigbee_zrhp::msg::system::{
     SysSetConfig, SysSetConfigRsp, SysSetIeee, SysSetUart, capacity, caps, config, host_caps,
 };
 use zigbee_zrhp::msg::{Batch, Kind, RawMessage, home_endpoint, ids};
-use zigbee_zrhp::queue::EndpointQueues;
+use zigbee_zrhp::queue::{EndpointQueues, TxQueue};
 use zigbee_zrhp::types::{Endpoint, Ieee, Status};
 
 use crate::child_poll::{Admit, PollLimiter};
@@ -125,17 +125,24 @@ const MAX_RESPONSE: usize = zigbee_zrhp::frame::MAX_PAYLOAD;
 pub const CREDIT_GATE: usize = QUEUE_BYTES / 2;
 /// `host_response_bytes` (capacity 19): response bytes a host keeps
 /// outstanding per endpoint without ever being answered `BUSY` for space.
-pub const HOST_RESPONSE_BYTES: usize = QUEUE_BYTES - MAX_RESPONSE;
+pub const HOST_RESPONSE_BYTES: usize = QUEUE_BYTES - EVENT_BYTES;
+/// Bytes of an endpoint's queue that events may take, one full frame: the
+/// rest is kept for the answers of a host within [`HOST_RESPONSE_BYTES`], so
+/// a host that reads no events still gets every answer.
+const EVENT_BYTES: usize = MAX_RESPONSE;
 /// Status responses and APS confirms waiting for queue space: every queued
 /// stack operation, every pending counter read and a margin of `BUSY`
 /// answers to requests whose responses did not fit.
 const DEFERRED: usize = MAX_APS_INFLIGHT + 4 + 4 + 32;
 
 /// The NCP link profile. Credits are returned by `release_credits` once the
-/// responses to a frame's requests can be queued (spec 6.2, 5.10).
+/// responses to a frame's requests can be queued (spec 6.2, 5.10). LOG gets
+/// one frame for `LOG_CONFIG`: a credit is returned only for a frame that
+/// came, so without a first one the command could never be sent.
 const fn link_config() -> LinkConfig {
     LinkConfig {
         auto_credit: false,
+        initial_credits: [0, 4, 8, 4, 2, 1],
         ..LinkConfig::ncp()
     }
 }
@@ -146,6 +153,21 @@ const fn link_config() -> LinkConfig {
 enum Deferred {
     Status { id: u16, tid: u16, status: Status },
     Confirm(EvtApsDataConfirm),
+}
+
+impl Deferred {
+    fn endpoint(&self) -> Option<Endpoint> {
+        match self {
+            Self::Status { id, .. } => home_endpoint(*id),
+            Self::Confirm(_) => Some(Endpoint::Zigbee),
+        }
+    }
+}
+
+/// Whether an answer for `endpoint` is waiting for room (later ones must
+/// wait behind it). What another endpoint owes does not matter.
+fn owes(deferred: &Deque<Deferred, DEFERRED>, endpoint: Endpoint) -> bool {
+    deferred.iter().any(|d| d.endpoint() == Some(endpoint))
 }
 
 /// Upper bound of the response bytes `id` produces (spec 6.2: one response
@@ -243,6 +265,8 @@ pub enum PlatformRequest {
 
 #[derive(Debug, Clone, Copy)]
 struct UartSwitch {
+    /// The request: its answer leaves at the old rate.
+    tid: u16,
     apply_at_us: u64,
     baud: u32,
     flow: bool,
@@ -339,7 +363,8 @@ pub struct Ncp<const LOG_N: usize> {
     /// `count`, `first_seq`).
     log_drop_report: Option<(u32, u16)>,
     counters: QueueCounters,
-    pending_diag: Deque<(u16, u8), 4>,
+    /// Counter reads (TID, groups) and resets, in the order they came.
+    pending_diag: Deque<(Option<u16>, u8), 4>,
     reported_nwk_limit: u32,
     reported_aps_limit: u32,
     nwk_checkpoints: u32,
@@ -530,7 +555,6 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         {
             gp.settle_counters();
         }
-        self.service_uart_switch(now_us, transport);
         self.flush_deferred();
         if self.host_ready() {
             self.emit_stack_events(now_us, port);
@@ -539,6 +563,8 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         self.service_route_records(now_us, port);
         self.emit_logs(log);
         self.transmit(now_us, transport);
+        // After it: the answer to `SYS_SET_UART` leaves at the old rate.
+        self.service_uart_switch(now_us, transport);
         self.flush_deferred();
         self.release_credits();
         // Stays armed once due: the platform reboots and never returns, and
@@ -710,7 +736,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 self.respond_status(ids::NWK_PERMIT_JOIN, accepted_tid(accepted_us), status);
                 self.permit_join_report = status == Status::Success;
             }
-            Op::LeaveReset { flags } => {
+            Op::LeaveReset { flags, factory } => {
                 let announce = flags & leave_reset_flags::ANNOUNCE_LEAVE != 0;
                 let result = port.leave_reset(announce).await;
                 if result.is_ok() && flags & leave_reset_flags::KEEP_ENDPOINTS == 0 {
@@ -724,7 +750,12 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 }
                 await_out_of_line!(self.restore_tx_power(port, wiped));
                 let status = op_status(result);
-                self.respond_status(ids::NWK_LEAVE_RESET, accepted_tid(accepted_us), status);
+                let request = if factory {
+                    ids::SYS_RESET
+                } else {
+                    ids::NWK_LEAVE_RESET
+                };
+                self.respond_status(request, accepted_tid(accepted_us), status);
                 if wiped {
                     let event = EvtTblEpochChanged {
                         new_epoch: port.table_epoch(),
@@ -732,9 +763,10 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     };
                     self.event(Endpoint::Tables, &event);
                 }
-                if let Some((2, _)) = self.pending_reset {
-                    // Factory reset: reboot once the wipe completed.
-                    self.pending_reset = Some((0, now_us() + RESET_DELAY_US));
+                if factory {
+                    // Reboot once everything is wiped; a failed wipe is
+                    // answered and the NCP goes on.
+                    self.pending_reset = wiped.then(|| (0, now_us() + RESET_DELAY_US));
                 }
             }
             Op::Data(request) => {
@@ -776,7 +808,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     flags: confirm.flags,
                     elapsed_ms: elapsed_ms.min(u64::from(u16::MAX)) as u16,
                 };
-                if !self.deferred.is_empty() || !self.event(Endpoint::Zigbee, &event) {
+                if owes(&self.deferred, Endpoint::Zigbee) || !self.event(Endpoint::Zigbee, &event) {
                     // Keep it: every accepted request gets its confirm.
                     let _ = self.deferred.push_back(Deferred::Confirm(event));
                 }
@@ -830,6 +862,22 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     self.negotiated = false;
                     self.permit_join_seen = None;
                     self.event_seq = [0; Endpoint::COUNT];
+                    // The events the stack had handed over and the old
+                    // session did not take are lost: counted, and reported
+                    // to the new one.
+                    let mut lost = self
+                        .deferred
+                        .iter()
+                        .filter(|owed| matches!(owed, Deferred::Confirm(_)))
+                        .count() as u32;
+                    for endpoint in [Endpoint::Zigbee, Endpoint::Tables] {
+                        lost += queued_events(self.queues.queue(endpoint).queued()).0;
+                    }
+                    note_lost(
+                        &mut self.indication_drops_unreported,
+                        &mut self.counters,
+                        lost,
+                    );
                     self.queues.clear();
                     // A new session starts with fresh credit edges; owed
                     // responses belong to the old one.
@@ -868,6 +916,8 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                         // 9.4 rule 1).
                         self.retry.clear();
                         self.backup.abort_all();
+                        // Its answer would reach a host that never asked.
+                        self.active_scan = None;
                     }
                 }
                 LinkEvent::LinkDown | LinkEvent::LinkFailed => {
@@ -909,14 +959,16 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                                 // fits; otherwise answer BUSY (deferred if even
                                 // that does not fit). Nothing is dropped.
                                 let reserved = if endpoint == Endpoint::System {
-                                    state.pending_diag.len() * MAX_RESPONSE
+                                    // A reset is answered already.
+                                    let reads = state.pending_diag.iter();
+                                    reads.filter(|(tid, _)| tid.is_some()).count() * MAX_RESPONSE
                                 } else {
                                     0
                                 };
                                 let room =
                                     self.queues.queue(endpoint).free().saturating_sub(reserved);
                                 let busy = header.kind == Kind::Request
-                                    && (!self.deferred.is_empty()
+                                    && (owes(&self.deferred, endpoint)
                                         || room
                                             < response_bound(header.msg_id, message.payload.len()));
                                 if header.kind == Kind::Request && header.retry {
@@ -925,7 +977,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                                     if let Some(cached) =
                                         self.retry.lookup(header.tid, header.msg_id)
                                     {
-                                        if self.deferred.is_empty()
+                                        if !owes(&self.deferred, endpoint)
                                             && room >= zigbee_zrhp::msg::HEADER_LEN + cached.len()
                                         {
                                             let _ = self.queues.queue(endpoint).raw(
@@ -948,6 +1000,14 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                                         continue;
                                     }
                                     // Taken already, and still to be run.
+                                    if header.msg_id == ids::NWK_ACTIVE_SCAN
+                                        && state
+                                            .active_scan
+                                            .as_ref()
+                                            .is_some_and(|scan| scan.tid == header.tid)
+                                    {
+                                        continue;
+                                    }
                                     if state.ops.iter().any(|(op, slot)| {
                                         answered_later(op, *slot)
                                             == Some((header.msg_id, header.tid))
@@ -1000,15 +1060,35 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                         }
                     }
                 }
-                LinkEvent::TxFailed { .. } => {
-                    // Responses and events are not retried: the host times
-                    // out or resyncs (6.5).
+                LinkEvent::TxFailed {
+                    endpoint, payload, ..
+                } => {
+                    // Responses are not retried: the host times out or
+                    // resyncs (6.5). Events are told as lost (the host may
+                    // have them: only their ACK is known to be missing).
+                    if matches!(endpoint, Endpoint::Zigbee | Endpoint::Tables) {
+                        note_lost(
+                            &mut self.indication_drops_unreported,
+                            &mut self.counters,
+                            queued_events(payload).0,
+                        );
+                    }
                 }
             }
         }
         // DIAG_GET_COUNTERS needs the link, free again here.
         while let Some((tid, mask)) = self.pending_diag.pop_front() {
-            self.counters_response(tid, mask, port, platform);
+            if let Some(tid) = tid {
+                self.counters_response(tid, mask, port, platform);
+                continue;
+            }
+            if mask & 0x01 != 0 {
+                self.link.reset_counters();
+            }
+            crate::gp::reset_counters(mask);
+            self.counters.reset(mask);
+            port.reset_counters(mask);
+            platform.reset_counters(mask);
         }
     }
 
@@ -1275,14 +1355,19 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     2 if request.confirm == zigbee_zrhp::msg::system::FACTORY_RESET_CONFIRM => {
                         if state
                             .ops
-                            .push_back((Op::LeaveReset { flags: 0 }, u64::from(tid)))
+                            .push_back((
+                                Op::LeaveReset {
+                                    flags: 0,
+                                    factory: true,
+                                },
+                                u64::from(tid),
+                            ))
                             .is_err()
                         {
                             status_only(queues, Status::Busy);
                             return;
                         }
-                        status_only(queues, Status::Success);
-                        // Rebooted by `drive` once the wipe completed.
+                        // Answered and rebooted by `drive` after the wipe.
                         *state.pending_reset = Some((2, u64::MAX));
                     }
                     _ => status_only(queues, Status::InvalidParameter),
@@ -1476,6 +1561,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                     Ok(()) => {
                         let info = transport.info();
                         *state.uart_switch = Some(UartSwitch {
+                            tid,
                             apply_at_us: now_us + u64::from(request.apply_delay_ms) * 1000,
                             baud: request.baud,
                             flow,
@@ -1496,7 +1582,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 // Answered once the link no longer lends this frame.
                 if state
                     .pending_diag
-                    .push_back((tid, request.group_mask))
+                    .push_back((Some(tid), request.group_mask))
                     .is_err()
                 {
                     status_only(queues, Status::Busy);
@@ -1504,11 +1590,16 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             }
             ids::DIAG_RESET_COUNTERS => {
                 let request = decode!(DiagResetCounters);
-                crate::gp::reset_counters(request.group_mask);
-                state.counters.reset(request.group_mask);
-                port.reset_counters(request.group_mask);
-                platform.reset_counters(request.group_mask);
-                status_only(queues, Status::Success);
+                // With the reads around it, in their order.
+                let kept = state.pending_diag.push_back((None, request.group_mask));
+                status_only(
+                    queues,
+                    if kept.is_ok() {
+                        Status::Success
+                    } else {
+                        Status::Busy
+                    },
+                );
             }
             ids::NWK_INIT => {
                 let request = decode!(NwkInit);
@@ -1573,7 +1664,13 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 let flags = message.decode::<NwkLeaveReset>().map_or(0, |r| r.flags);
                 if state
                     .ops
-                    .push_back((Op::LeaveReset { flags }, u64::from(tid)))
+                    .push_back((
+                        Op::LeaveReset {
+                            flags,
+                            factory: false,
+                        },
+                        u64::from(tid),
+                    ))
                     .is_err()
                 {
                     status_only(queues, Status::Busy);
@@ -2388,7 +2485,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         let Some(endpoint) = home_endpoint(id) else {
             return;
         };
-        if deferred.is_empty()
+        if !owes(deferred, endpoint)
             && queues
                 .queue(endpoint)
                 .push_with(|w| w.response_status(id, tid, status))
@@ -2406,37 +2503,39 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         }
     }
 
-    /// Send owed responses and confirms, oldest first, as far as they fit.
+    /// Send owed responses and confirms as far as they fit, oldest first on
+    /// each endpoint: one that is full does not hold the others up.
     fn flush_deferred(&mut self) {
-        while let Some(front) = self.deferred.front() {
-            let queued = match front {
-                Deferred::Status { id, tid, status } => {
-                    let (id, tid, status) = (*id, *tid, *status);
-                    home_endpoint(id).is_none_or(|endpoint| {
-                        self.queues
-                            .queue(endpoint)
-                            .push_with(|w| w.response_status(id, tid, status))
-                            .is_ok()
-                    })
-                }
-                Deferred::Confirm(event) => {
-                    let event = event.clone();
-                    push_event(&mut self.queues, &mut self.event_seq, &event)
-                }
-            };
-            if !queued {
+        let mut full = [false; Endpoint::COUNT];
+        for _ in 0..self.deferred.len() {
+            let Some(owed) = self.deferred.pop_front() else {
                 return;
+            };
+            let Some(endpoint) = owed.endpoint() else {
+                continue;
+            };
+            let queued = !full[endpoint as usize]
+                && match &owed {
+                    Deferred::Status { id, tid, status } => self
+                        .queues
+                        .queue(endpoint)
+                        .push_with(|w| w.response_status(*id, *tid, *status))
+                        .is_ok(),
+                    Deferred::Confirm(event) => {
+                        push_event(&mut self.queues, &mut self.event_seq, event)
+                    }
+                };
+            if !queued {
+                full[endpoint as usize] = true;
+                // The place it was taken from is free.
+                let _ = self.deferred.push_back(owed);
             }
-            self.deferred.pop_front();
         }
     }
 
     /// Return held frame credits once the endpoint's queue has room for
     /// another frame's responses and nothing is owed (`auto_credit = false`).
     fn release_credits(&mut self) {
-        if !self.deferred.is_empty() {
-            return;
-        }
         for endpoint in [
             Endpoint::System,
             Endpoint::Zigbee,
@@ -2445,7 +2544,10 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             Endpoint::Log,
         ] {
             let held = &mut self.held_credits[endpoint as usize];
-            if *held != 0 && self.queues.queue(endpoint).free() >= CREDIT_GATE {
+            if *held != 0
+                && !owes(&self.deferred, endpoint)
+                && self.queues.queue(endpoint).free() >= CREDIT_GATE
+            {
                 self.link.release_credit(endpoint, core::mem::take(held));
             }
         }
@@ -2477,7 +2579,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         let counters = port.frame_counters();
         let key_seq = port.info().key_seq;
         if counters.nwk_limit != self.reported_nwk_limit
-            && self.queues.queue(Endpoint::Zigbee).free() >= 32
+            && event_room(self.queues.queue(Endpoint::Zigbee)) >= 32
         {
             self.nwk_checkpoints = self.nwk_checkpoints.wrapping_add(1);
             let event = EvtFcCheckpoint {
@@ -2491,7 +2593,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             }
         }
         if counters.aps_limit != self.reported_aps_limit
-            && self.queues.queue(Endpoint::Zigbee).free() >= 32
+            && event_room(self.queues.queue(Endpoint::Zigbee)) >= 32
         {
             let event = EvtFcCheckpoint {
                 domain: 2,
@@ -2503,7 +2605,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 self.reported_aps_limit = counters.aps_limit;
             }
         }
-        while self.queues.queue(Endpoint::Zigbee).free() >= 32 {
+        while event_room(self.queues.queue(Endpoint::Zigbee)) >= 32 {
             let Some(event) = port.take_device_event() else {
                 break;
             };
@@ -2582,7 +2684,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             }
         }
         // Confirms that waited for their APS ACK.
-        while self.queues.queue(Endpoint::Zigbee).free() >= 32 {
+        while event_room(self.queues.queue(Endpoint::Zigbee)) >= 32 {
             let Some(deferred) = port.take_data_confirm() else {
                 break;
             };
@@ -2601,7 +2703,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         }
         // Indications only while the queue can take a full-size one; the
         // stack's bounded queue absorbs (and counts) the rest.
-        while self.queues.queue(Endpoint::Zigbee).free()
+        while event_room(self.queues.queue(Endpoint::Zigbee))
             >= 7 + 32 + crate::port::MAX_INDICATION_ASDU
         {
             let Some(indication) = port.take_indication() else {
@@ -2654,7 +2756,8 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             port,
         );
         let _ = now_us;
-        if self.indication_drops_unreported != 0 && self.queues.queue(Endpoint::System).free() >= 32
+        if self.indication_drops_unreported != 0
+            && event_room(self.queues.queue(Endpoint::System)) >= 32
         {
             let event = EvtIndicationsDropped {
                 endpoint: Endpoint::Zigbee as u8,
@@ -2693,7 +2796,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
                 continue;
             }
             let ack = AckFramePending::from_report(poll.ack_frame_pending);
-            let room = self.queues.queue(Endpoint::Zigbee).free() >= ROOM;
+            let room = event_room(self.queues.queue(Endpoint::Zigbee)) >= ROOM;
             match self.child_polls.admit(poll.nwk, ack, now_ms, room) {
                 Admit::Report { unreported } => {
                     let event = EvtChildPoll::new(poll.nwk, poll.ieee.map(Ieee), ack, unreported);
@@ -2736,7 +2839,7 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         let live = self.host_ready();
         let now_ms = ms_of(now_us);
         while let Some(record) = port.take_route_record() {
-            let room = self.queues.queue(Endpoint::Zigbee).free() >= ROOM;
+            let room = event_room(self.queues.queue(Endpoint::Zigbee)) >= ROOM;
             let sent = live && self.route_records.admit(now_ms, room) && {
                 let event = EvtRouteRecord {
                     src_nwk: record.nwk,
@@ -2756,8 +2859,11 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
 
     /// Record indications the stack dropped (its queue was full).
     pub fn note_indications_dropped(&mut self, count: u32) {
-        self.indication_drops_unreported = self.indication_drops_unreported.saturating_add(count);
-        self.counters.indications_dropped = self.counters.indications_dropped.saturating_add(count);
+        note_lost(
+            &mut self.indication_drops_unreported,
+            &mut self.counters,
+            count,
+        );
     }
 
     fn emit_logs(&mut self, log: &LogRing<LOG_N>) {
@@ -2777,7 +2883,8 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         if let Some((count, first_seq)) = self.log_drop_report.take() {
             self.event(Endpoint::Log, &EvtLogDropped { count, first_seq });
         }
-        while self.queues.queue(Endpoint::Log).free() >= 7 + 8 + crate::log_ring::MAX_LOG_TEXT {
+        while event_room(self.queues.queue(Endpoint::Log)) >= 7 + 8 + crate::log_ring::MAX_LOG_TEXT
+        {
             let Some(record) = log.pop() else {
                 break;
             };
@@ -2800,7 +2907,14 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
         };
         let rx_frames = self.link.counters().rx_frames;
         match switch.applied_rx_frames {
-            None if now_us >= switch.apply_at_us && self.tx_len == 0 => {
+            None if now_us >= switch.apply_at_us
+                && self.tx_len == 0
+                && !answer_queued(
+                    self.queues.queue(Endpoint::System).queued(),
+                    ids::SYS_SET_UART,
+                    switch.tid,
+                ) =>
+            {
                 match transport.apply_uart(switch.baud, switch.flow) {
                     Ok(()) => {
                         switch.applied_rx_frames = Some(rx_frames);
@@ -2932,7 +3046,7 @@ struct DispatchState<'s> {
     coex: &'s mut (bool, u8),
     host_caps: &'s mut u64,
     negotiated: &'s mut bool,
-    pending_diag: &'s mut Deque<(u16, u8), 4>,
+    pending_diag: &'s mut Deque<(Option<u16>, u8), 4>,
     ops: &'s mut Deque<(Op, u64), { MAX_APS_INFLIGHT + 4 }>,
     data_inflight: &'s mut usize,
     key_export_locked: &'s mut bool,
@@ -2965,6 +3079,7 @@ fn next_seq(seqs: &mut [u16; Endpoint::COUNT], endpoint: Endpoint) -> u16 {
 fn answered_later(op: &Op, slot: u64) -> Option<(u16, u16)> {
     match op {
         Op::PermitJoin { .. } => Some((ids::NWK_PERMIT_JOIN, accepted_tid(slot))),
+        Op::LeaveReset { factory: true, .. } => Some((ids::SYS_RESET, accepted_tid(slot))),
         Op::LeaveReset { .. } => Some((ids::NWK_LEAVE_RESET, accepted_tid(slot))),
         Op::ChangeChannel { tid, .. } => Some((ids::NWK_CHANGE_CHANNEL, *tid)),
         Op::SetIeee { tid, .. } => Some((ids::SYS_SET_IEEE, *tid)),
@@ -3048,7 +3163,46 @@ pub(crate) fn push_event<'a, T: zigbee_zrhp::codec::Wire<'a> + zigbee_zrhp::msg:
         return false;
     };
     let seq = next_seq(seqs, endpoint);
-    queues.event(seq, body).is_ok()
+    let queue = queues.queue(endpoint);
+    let room = event_room(queue);
+    queue
+        .push_with(|w| {
+            w.event(seq, body)?;
+            if w.written().len() > room {
+                return Err(zigbee_zrhp::codec::CodecError::BufferFull);
+            }
+            Ok(())
+        })
+        .is_ok()
+}
+
+/// `count` events did not reach the host: counted and to be reported.
+fn note_lost(unreported: &mut u32, counters: &mut QueueCounters, count: u32) {
+    *unreported = unreported.saturating_add(count);
+    counters.indications_dropped = counters.indications_dropped.saturating_add(count);
+}
+
+/// Bytes `queue` still takes in events ([`EVENT_BYTES`]).
+pub(crate) fn event_room(queue: &TxQueue<QUEUE_BYTES>) -> usize {
+    let (_, bytes) = queued_events(queue.queued());
+    EVENT_BYTES.saturating_sub(bytes).min(queue.free())
+}
+
+/// The events among whole encoded `messages`: how many, and their bytes.
+fn queued_events(messages: &[u8]) -> (u32, usize) {
+    let (mut count, mut bytes, mut rest) = (0, 0, messages);
+    while let Ok(header) = zigbee_zrhp::msg::MsgHeader::parse(rest) {
+        let end = zigbee_zrhp::msg::HEADER_LEN + usize::from(header.len);
+        let Some(next) = rest.get(end..) else {
+            break;
+        };
+        if header.kind == Kind::Event {
+            count += 1;
+            bytes += end;
+        }
+        rest = next;
+    }
+    (count, bytes)
 }
 
 impl<const LOG_N: usize> Ncp<LOG_N> {
@@ -3167,6 +3321,22 @@ impl<const LOG_N: usize> Ncp<LOG_N> {
             ncp
         }
     }
+}
+
+/// Whether the response to `(msg_id, tid)` is among the queued `messages`.
+fn answer_queued(messages: &[u8], msg_id: u16, tid: u16) -> bool {
+    let mut rest = messages;
+    while let Ok(header) = zigbee_zrhp::msg::MsgHeader::parse(rest) {
+        if header.kind == Kind::Response && header.msg_id == msg_id && header.tid == tid {
+            return true;
+        }
+        let end = zigbee_zrhp::msg::HEADER_LEN + usize::from(header.len);
+        let Some(next) = rest.get(end..) else {
+            break;
+        };
+        rest = next;
+    }
+    false
 }
 
 /// Cache the response to `(msg_id, tid)` among the messages just queued

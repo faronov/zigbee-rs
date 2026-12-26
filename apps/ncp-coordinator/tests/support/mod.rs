@@ -23,6 +23,8 @@ pub struct Pipe {
     pub uart_busy: u8,
     /// Every applied `(baud, flow)`.
     pub uart_applied: Vec<(u32, bool)>,
+    /// Bytes written before the last one was applied, not yet read.
+    pub unread_at_apply: Vec<u8>,
     /// Reported as the transmit ring's unsent bytes.
     pub tx_pending: usize,
     /// The most bytes one `write` takes (USB-Serial-JTAG: 64), if any.
@@ -72,6 +74,7 @@ impl HostTransport for Pipe {
         }
         self.uart = Some((baud, flow));
         self.uart_applied.push((baud, flow));
+        self.unread_at_apply.clone_from(&self.to_host);
         Ok(())
     }
 }

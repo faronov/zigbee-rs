@@ -925,7 +925,7 @@ SACK. Section 14 lists the remaining conformance cases.
 | 2 | `ZIGBEE` | Network, data, ZDO, security, GP commands and events | 3 | 8 / 8 |
 | 3 | `TABLES` | Hybrid table paging (section 8) | 2 | 4 / 4 |
 | 4 | `BULK` | Backup export/restore, NCP firmware update | 4 | 2 / 4 |
-| 5 | `LOG` | Log records, packet capture (reserved) | 5 (lowest) | 0 / 2 |
+| 5 | `LOG` | Log records, `LOG_CONFIG`, packet capture (reserved) | 5 (lowest) | 1 (0 up to NCP 0.1.14) / 2 |
 | 6–31 | reserved | — | — | — |
 | 32–63 | experimental / vendor | — | — | — |
 
@@ -994,18 +994,22 @@ exceed 1.5 KB). The NCP therefore:
   queue's free space less what is already owed; otherwise it answers
   `BUSY` at once (an 8-byte status response, which always has a reserved
   place) and the host retries;
+- lets events take at most one full frame (640 B) of an endpoint's queue.
+  The rest stays free for responses, also when the host grants no credit for
+  events;
 - keeps status responses and APS confirms that it could not queue in a
-  small ordered backlog and sends them before anything newer;
-- returns frame credits to the host only while its queue is at least half
-  free and nothing is owed (`auto_credit` off), so a host that keeps
-  sending is slowed by credits before it sees `BUSY`.
+  small backlog and sends them before anything newer on their endpoint. An
+  endpoint that is blocked does not hold the others up;
+- returns an endpoint's frame credits to the host only while its queue is at
+  least half free and it owes nothing there (`auto_credit` off), so a host
+  that keeps sending is slowed by credits before it sees `BUSY`.
 
 The capacity `host_response_bytes` (ID 19, 6.6) is the response budget per
-endpoint: the queue size less one largest response (896 B on the ESP32
+endpoint: the queue size less the events' share (896 B on the ESP32
 NCP, 384 B with the compact tier). A host that keeps the total expected
-response size of its outstanding requests per endpoint within it sees
-`BUSY` for this reason only while events queued on the same endpoint
-(indications on `ZIGBEE`) take the room; it retries after the next
+response size of its outstanding requests per endpoint within it gets every
+answer. It sees `BUSY` for this reason only for a request whose largest
+possible response does not fit at that moment; it retries after the next
 confirm or response. Hosts take the smaller of their own budget and this
 capacity.
 
@@ -1022,7 +1026,9 @@ capacity.
   routing, the Trust Center keeps answering joins under its configured
   policy, and inbound indications go into a bounded host-absent queue
   (default 32 messages). Overflow is counted and reported once with
-  `EVT_INDICATIONS_DROPPED` after the next session.
+  `EVT_INDICATIONS_DROPPED` after the next session. The count includes the
+  events on `ZIGBEE` and `TABLES` that were queued or unacknowledged when the
+  old session ended (a few of these may have arrived).
 - On USB-Serial-JTAG with no reader, the NCP must never block. Section 11
   covers this.
 - **Which cookie identifies the NCP.** For resume decisions, hosts identify
@@ -1205,7 +1211,8 @@ same `tid` and the `RETRY` flag. The NCP keeps a result cache of the last
 64 completed host requests for the current cookie pair, holding `(tid,
 msg_id, status, ≤ 16 bytes of result)`. A `RETRY` request whose TID is in the
 cache returns the cached response without executing again. One that is taken
-but still to be run is answered once, when it has run. A `RETRY` request
+but still to be run (an active scan among them) is answered once, when it
+has run. A `RETRY` request
 whose TID is unknown is executed normally.
 
 An NCP up to 0.1.13 does not keep the answers to `BKP_RESTORE_COMMIT`,
@@ -1319,7 +1326,7 @@ fields after it are shown as "→ …". Events list their full payload.
 |---|---|---|---|---|
 | `0x0001` | `SYS_NEGOTIATE` | `u8 major_min, u8 major_max, u64 host_caps, u8 name_len, name[]` | `u8 major, u8 minor, u64 ncp_caps, u8 n, n×{u8 id, u32 value}, u8 fw_len, fw[], [8] build_id, u8 chip` | N |
 | `0x0002` | `SYS_GET_INFO` | — | `[8] ieee_factory, [8] ieee_active, u8 ieee_source (0 factory, 1 override), u16 chip_rev, u32 flash_size, u8 transport (1 USJ, 2 UART), u32 uart_baud (0 for USJ), u8 uart_flow (0 none, 1 RTS/CTS), u8 board_len, board[], u8 product_len, product[]` | N |
-| `0x0003` | `SYS_RESET` | `u8 mode (0 reboot, 1 reboot to bootloader, 2 factory reset: the `NWK_LEAVE_RESET` wipe without flags, local, then a reboot), u32 confirm` (`0x46524553` "FRES" for mode 2) | — (the response is sent before reset) | P (factory reset of stores exists) |
+| `0x0003` | `SYS_RESET` | `u8 mode (0 reboot, 1 reboot to bootloader, 2 factory reset: the `NWK_LEAVE_RESET` wipe without flags, local, then a reboot), u32 confirm` (`0x46524553` "FRES" for mode 2) | — (the response is sent before reset; for mode 2 after the wipe, whose failure it reports, and then without a reboot) | P (factory reset of stores exists) |
 | `0x0004` | `SYS_GET_STATUS` | — | `u8 network_state, u32 uptime_s, u16 free_aps_slots, u16 host_absent_queue, u16 dirty_writebacks, u8 restore_in_progress, u8 flags (bit0 key export locked, bit1 paging active, bit2 PTA coex enabled, bit3 GP sink commissioning open, bit4 permit join open)` | N |
 | `0x0005` | `SYS_SET_CONFIG` | `u8 n, n×{u16 id, u8 len, value[]}` | `u8 n, n×{u16 id, u8 status}` | N |
 | `0x0006` | `SYS_GET_CONFIG` | `u8 n, n×u16 id` | `u8 n, n×{u16 id, u8 status, u8 len, value[]}` | N |
