@@ -142,15 +142,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         let mut unstored = 0u64;
         for index in 0..count {
             let Some(new) = key(index) else { continue };
-            let twice = (0..index)
-                .filter_map(&key)
-                .any(|earlier| earlier.address == new.address);
-            let filled = if twice {
-                Err(TrustCenterError::DuplicateDevice.into())
-            } else {
-                self.fill_in_unstored(device, &new)
-            };
-            match filled {
+            match self.fill_in_once(device, &key, index, &new) {
                 Ok(true) => unstored |= 1 << index,
                 Ok(false) => taken(index, Ok(())),
                 Err(error) => taken(index, Err(error)),
@@ -178,6 +170,83 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             }
         }
         Ok(())
+    }
+
+    /// Write the database of a network that is about to be installed (an NCP
+    /// restore), with one store: what `network` says and `count` devices (at
+    /// most [`MAX_RESTORED_TOGETHER`]). The runtime is closed, before and after:
+    /// it takes the database over when it is initialized on that network,
+    /// as after a restart. The caller stores the network's own record last.
+    ///
+    /// `key` is as for [`Self::restore_link_keys`]. `taken` is called for each
+    /// key with whether the device's key is known, or why it was refused. A
+    /// device without a key gets the one derived from the hashed root. With an
+    /// error nothing was taken.
+    #[cfg(all(feature = "ncp-capacity", feature = "global-aps-counter"))]
+    pub fn install_database<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        network: InstalledNetwork,
+        count: usize,
+        key: impl Fn(usize) -> Option<LinkKeyRestore>,
+        mut taken: impl FnMut(usize, Result<bool, TrustCenterRuntimeError>),
+    ) -> Result<(), TrustCenterRuntimeError> {
+        use zigbee_bdb::trust_center::{TrustCenterKeyAttributes, TrustCenterKeyOrigin};
+        if self.live {
+            return Err(TrustCenterError::RequestNotPermitted.into());
+        }
+        self.table.clear();
+        self.state.reset(network.extended_pan_id);
+        self.state
+            .set_ezsp_hashed_link_key_root(network.hashed_root);
+        self.state.set_global_aps_limit(network.aps_start);
+        // The entries are made as on a running one. No network runs: nothing
+        // else uses the state before it is closed again.
+        self.live = true;
+        let mut derived_all = true;
+        for index in 0..count.min(MAX_RESTORED_TOGETHER) {
+            let Some(mut new) = key(index) else { continue };
+            if new.origin == TrustCenterKeyOrigin::Unknown && network.hashed_root.is_some() {
+                let Some(derived) = self.derive_ezsp_link_key(device, &new.address) else {
+                    derived_all = false;
+                    break;
+                };
+                new.key = derived;
+                new.origin = TrustCenterKeyOrigin::EzspHashed;
+                new.attributes = TrustCenterKeyAttributes::Verified;
+            }
+            let filled = self.fill_in_once(device, &key, index, &new);
+            taken(
+                index,
+                filled.map(|_| new.origin != TrustCenterKeyOrigin::Unknown),
+            );
+        }
+        let stored = if derived_all {
+            self.store.store(&self.state).map_err(Into::into)
+        } else {
+            Err(TrustCenterRuntimeError::KeyDerivationFailed)
+        };
+        self.live = false;
+        self.state.reset([0; 8]);
+        self.table.clear();
+        stored
+    }
+
+    /// [`Self::fill_in_unstored`] of the key at `index`, once per device.
+    fn fill_in_once<M: MacDriver>(
+        &mut self,
+        device: &mut ZigbeeDevice<M>,
+        key: &impl Fn(usize) -> Option<LinkKeyRestore>,
+        index: usize,
+        new: &LinkKeyRestore,
+    ) -> Result<bool, TrustCenterRuntimeError> {
+        if (0..index)
+            .filter_map(key)
+            .any(|earlier| earlier.address == new.address)
+        {
+            return Err(TrustCenterError::DuplicateDevice.into());
+        }
+        self.fill_in_unstored(device, new)
     }
 
     /// One key of [`Self::restore_link_keys`] in the table and the live
@@ -220,7 +289,9 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         });
         self.table
             .restore_link_key(*address, value, key.origin, key.attributes, location)?;
-        let child_type = restored_child_type(device, address, location);
+        let child_type = key
+            .is_router
+            .or_else(|| restored_child_type(device, address, location));
         if let Err(error) = self.upsert_unstored(device, address, false, false, child_type) {
             self.restore_policy_device_from_state(address)?;
             return Err(error);

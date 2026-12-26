@@ -24,7 +24,7 @@
 //! network (the previous one is wiped only at commit), the EmberZNet
 //! hashed-TCLK root (`EZSP_HASHED_TCLK`, spec 7.5), then the link keys.
 //! A `DEVICE` without a link block is registered with the Trust Center
-//! with an unknown key ([`RESTORED_KEY_UNKNOWN`]), replaced by the key
+//! with an unknown key ([`RestoredKey::key`] `None`), replaced by the key
 //! derived from the root when the restore carries one, so a restored
 //! device is known (and its secured rejoin admitted) before it is heard;
 //! keyless devices beyond the staging capacity are registered when they
@@ -71,7 +71,7 @@ use crate::ncp::{FC_STRIDE, QUEUE_BYTES};
 use crate::platform::NcpPlatform;
 use crate::port::{
     CoordinatorPort, GroupView, MAX_GROUP_ENDPOINTS, MAX_GROUPS, NetworkImage, NetworkState,
-    OpError, RESTORED_KEY_UNKNOWN, RestoredChild, RestoredKey, group_member_valid,
+    OpError, RestoredChild, RestoredKey, TrustCenterImage, group_member_valid,
 };
 use crate::tables::{device_record, group_record};
 
@@ -497,7 +497,8 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
 }
 
 /// Run a queued `BKP_RESTORE_COMMIT` and queue its response; `true` when
-/// a network was installed.
+/// a network was installed. That is also so when only its groups could not be
+/// stored, which is answered as a failure.
 pub(crate) async fn commit_staged<C: CoordinatorPort, P: NcpPlatform>(
     queues: &mut EndpointQueues<QUEUE_BYTES>,
     tid: u16,
@@ -507,8 +508,15 @@ pub(crate) async fn commit_staged<C: CoordinatorPort, P: NcpPlatform>(
 ) -> bool {
     // Committed in place: the staged keys (2 KiB) are never moved onto
     // the stack or into the future.
-    let result = match state.restore.as_mut() {
-        Some(restore) => commit(restore, port, platform).await,
+    let mut installed = false;
+    let result = match state.restore.as_ref() {
+        Some(restore) => match commit(restore, port, platform).await {
+            Ok(response) => {
+                installed = true;
+                restore_groups(port, &restore.groups).map(|()| response)
+            }
+            Err(status) => Err(status),
+        },
         None => Err(Status::NotFound),
     };
     state.restore = None;
@@ -516,7 +524,6 @@ pub(crate) async fn commit_staged<C: CoordinatorPort, P: NcpPlatform>(
     match result {
         Ok(response) => {
             let _ = queues.response(tid, Status::Success, Some(&response));
-            true
         }
         Err(status) => {
             if let Some(endpoint) = zigbee_zrhp::msg::home_endpoint(id) {
@@ -524,9 +531,9 @@ pub(crate) async fn commit_staged<C: CoordinatorPort, P: NcpPlatform>(
                     .queue(endpoint)
                     .push_with(|w| w.response_status(id, tid, status));
             }
-            false
         }
     }
+    installed
 }
 
 fn crc_end(crc: &StreamCrc, w: &mut Writer<'_>) -> Result<(), zigbee_zrhp::codec::CodecError> {
@@ -616,7 +623,7 @@ fn stage(restore: &mut Restore, record: &Record<'_>, facts: &StageFacts) -> Resu
                 Some(link) => {
                     let key = RestoredKey {
                         ieee: device.ieee.0,
-                        key: link.key,
+                        key: Some(link.key),
                         origin: link.origin,
                         attrs: link.attrs,
                         nwk,
@@ -631,7 +638,7 @@ fn stage(restore: &mut Restore, record: &Record<'_>, facts: &StageFacts) -> Resu
                             .keys
                             .iter_mut()
                             .rev()
-                            .find(|staged| staged.origin == RESTORED_KEY_UNKNOWN)
+                            .find(|staged| staged.key.is_none())
                         {
                             Some(slot) => {
                                 *slot = key;
@@ -650,8 +657,8 @@ fn stage(restore: &mut Restore, record: &Record<'_>, facts: &StageFacts) -> Resu
                     // staging capacity it is registered when heard.
                     let _ = restore.keys.push(RestoredKey {
                         ieee: device.ieee.0,
-                        key: [0; 16],
-                        origin: RESTORED_KEY_UNKNOWN,
+                        key: None,
+                        origin: 0,
                         attrs: 2,
                         nwk,
                         child,
@@ -725,7 +732,7 @@ fn stage_group(
 const ZIGBEE_ALLIANCE_09: [u8; 16] = *b"ZigBeeAlliance09";
 
 async fn commit<C: CoordinatorPort, P: NcpPlatform>(
-    restore: &mut Restore,
+    restore: &Restore,
     port: &mut C,
     platform: &mut P,
 ) -> Result<BkpRestoreCommitRsp, Status> {
@@ -757,22 +764,6 @@ async fn commit<C: CoordinatorPort, P: NcpPlatform>(
     if new_ieee.is_some() && !platform.ieee_rewritable() {
         return Err(Status::SecurityError);
     }
-    if port.state() == NetworkState::Up {
-        // Rule 1, restore begun with the network up: it served while the
-        // records were staged and stops only now that they are complete
-        // (its outgoing counters are retained by the wipe). Locally: the
-        // restored network is often this one, and its routers must not hear
-        // the coordinator leave.
-        await_out_of_line!(port.leave_reset(false)).map_err(op_status)?;
-    }
-    // Rule 7: the IEEE override first, so the network is stored under the
-    // EUI-64 the radio will use.
-    if let Some(ieee) = new_ieee {
-        platform
-            .set_ieee_override(Some(ieee))
-            .map_err(crate::firmware::status_of)?;
-        port.set_ieee(ieee).await.map_err(op_status)?;
-    }
     let image = NetworkImage {
         pan_id: network.pan_id,
         ext_pan_id: network.ext_pan_id,
@@ -786,77 +777,48 @@ async fn commit<C: CoordinatorPort, P: NcpPlatform>(
         nwk_fc_start,
         aps_fc_start,
     };
-    port.install_network(&image, &restore.children)
+    // Rule 1, restore begun with the network up: it served while the
+    // records were staged and stops only now that they are complete.
+    await_out_of_line!(port.clear_for_network(&image)).map_err(op_status)?;
+    // Rule 7: the IEEE override before the network, so that it is stored
+    // under the EUI-64 the radio will use; after the end of the old one,
+    // which belongs to the EUI-64 it had.
+    if let Some(ieee) = new_ieee {
+        platform
+            .set_ieee_override(Some(ieee))
+            .map_err(crate::firmware::status_of)?;
+        port.set_ieee(ieee).await.map_err(op_status)?;
+    }
+    // The staged keys keep their origin, verification state and incoming
+    // floor: a factory-reset device re-pairing after the restore gets the
+    // global key, and a known device can secure-rejoin.
+    let trust_center = TrustCenterImage {
+        hashed_root: restore.hashed_root,
+        keys: &restore.keys,
+    };
+    let keys = port
+        .install_network(&image, &restore.children, &trust_center)
         .await
         .map_err(op_status)?;
-    if let Some(root) = restore.hashed_root
-        && let Err(error) = port.set_ezsp_hashed_root(Some(root))
-    {
-        // The devices are still admitted on a secured rejoin; their APS
-        // exchanges with the Trust Center need the root.
-        log::warn!("restore: hashed TCLK root not kept: {error:?}");
-    }
-    // The network runs by now: without its devices' keys that is no restore
-    // the host may take for done. It restores again.
-    let (on_ncp, host_backed) =
-        restore_keys(port, &mut restore.keys, restore.host_backed).map_err(op_status)?;
-    restore_groups(port, &restore.groups);
     let counters = port.frame_counters();
     Ok(BkpRestoreCommitRsp {
         nwk_fc_start: counters.nwk_current.max(nwk_fc_start),
         aps_fc_start: counters.aps_current.max(aps_fc_start),
-        link_keys_on_ncp: on_ncp,
-        link_keys_host_backed: host_backed,
+        link_keys_on_ncp: keys.stored,
+        link_keys_host_backed: restore.host_backed.saturating_add(keys.refused),
         children: restore.children.len() as u16,
     })
 }
 
-/// Install the staged link keys; `(on the NCP, host-backed)`. Its own
-/// frame (no await): the loop stays out of the root future's poll frame.
-#[inline(never)]
-fn restore_keys<C: CoordinatorPort>(
-    port: &mut C,
-    keys: &mut [RestoredKey],
-    host_backed: u16,
-) -> Result<(u16, u16), OpError> {
-    for key in keys.iter_mut() {
-        // A device listed without a key: the EmberZNet Trust Center gave it
-        // the key derived from the root (spec 7.5); without a root it is
-        // known with an unknown key.
-        if key.origin == RESTORED_KEY_UNKNOWN
-            && let Some(derived) = port.derive_ezsp_key(key.ieee)
-        {
-            (key.key, key.origin, key.attrs) = (derived, 4, 2);
-        }
-    }
-    let keys = &*keys;
-    let (mut on_ncp, mut refused) = (0u16, 0u16);
-    // Each key keeps its origin, verification state and incoming floor: a
-    // factory-reset device re-pairing after the restore gets the global key,
-    // and a known device can secure-rejoin.
-    port.restore_link_keys(
-        keys.len(),
-        &|index| keys.get(index).copied(),
-        &mut |index, taken| {
-            let keyed = u16::from(keys[index].origin != RESTORED_KEY_UNKNOWN);
-            match taken {
-                Ok(()) => on_ncp += keyed,
-                Err(error) => {
-                    log::warn!("restore: device not registered: {error:?}");
-                    refused += keyed;
-                }
-            }
-        },
-    )?;
-    Ok((on_ncp, host_backed.saturating_add(refused)))
-}
-
 /// Install the staged APS groups on the running network's (empty) group
-/// table through `NWK_GROUP_MEMBERSHIP`'s add, which also persists them.
-/// Staging bounded and validated them for the port, so a refusal here is a
-/// port fault: logged, the group stays out (visible to `TBL_READ`).
+/// table through `NWK_GROUP_MEMBERSHIP`'s add, and store them. Staging bounded
+/// and validated them for the port, so a refusal here is a port fault: logged,
+/// the group stays out (visible to `TBL_READ`).
 #[inline(never)]
-fn restore_groups<C: CoordinatorPort>(port: &mut C, groups: &[GroupView]) {
+fn restore_groups<C: CoordinatorPort>(port: &mut C, groups: &[GroupView]) -> Result<(), Status> {
+    if groups.is_empty() {
+        return Ok(());
+    }
     for view in groups {
         for &endpoint in &view.endpoints {
             if let Err(error) = port.group_membership(1, view.group, endpoint) {
@@ -867,6 +829,7 @@ fn restore_groups<C: CoordinatorPort>(port: &mut C, groups: &[GroupView]) {
             }
         }
     }
+    port.store_groups().map_err(op_status)
 }
 
 fn op_status(error: OpError) -> Status {

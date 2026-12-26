@@ -360,9 +360,7 @@ children beyond 64 on restore (`CHILD_DEMOTED`, they rejoin), an APS ACK
 timeout longer than ~6 s for sleepy destinations that long-poll slower
 (`tx_options` bit5 is accepted but not yet honoured),
 `BKP_RESTORE_BEGIN` while the network runs (the host restores after a reset,
-before `NWK_INIT`), restore commit marker (a power cut during
-`BKP_RESTORE_COMMIT` leaves the previous network wiped or the new one
-partly written; the host repeats the restore), `table_epoch` as a persisted
+before `NWK_INIT`), `table_epoch` as a persisted
 counter (it is a CRC of the stored network identity, so restoring the same
 network keeps the epoch), `src_ep` validation, `EVT_ADDRESS_CHANGED`,
 `NWK_REMOVE_DEVICE` beyond the NCP's own children, `SEC_GET_LINK_KEY`, `SEC_REMOVE_LINK_KEY`,

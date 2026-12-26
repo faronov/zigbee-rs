@@ -89,6 +89,8 @@ pub struct MockMac {
     gp_reply: MockGpReply,
     /// AES keyings through [`zigbee_crypto::ForwardAesProvider`].
     aes_keyings: u32,
+    /// AES operations left to fail.
+    aes_failures: u32,
 }
 
 #[cfg(feature = "timed-tx")]
@@ -188,6 +190,7 @@ impl MockMac {
             #[cfg(feature = "timed-tx")]
             gp_reply: MockGpReply::default(),
             aes_keyings: 0,
+            aes_failures: 0,
         }
     }
 
@@ -353,6 +356,12 @@ impl MockMac {
         self.joined_polls
     }
 
+    /// Fail the next `count` AES keyings: the cipher they return encrypts
+    /// nothing.
+    pub fn set_aes_failures(&mut self, count: u32) {
+        self.aes_failures = count;
+    }
+
     /// Fail the next `count` MLME-POLL requests with `MacError::NoAck`.
     pub fn set_poll_failures(&mut self, count: u32) {
         self.poll_failures = count;
@@ -450,9 +459,31 @@ impl zigbee_crypto::ForwardAesProvider for MockMac {
         key: &zigbee_crypto::AesKey,
     ) -> impl zigbee_crypto::Aes128Forward + '_ {
         self.aes_keyings = self.aes_keyings.wrapping_add(1);
-        zigbee_crypto::SoftwareAes128::new(key)
+        let fails = self.aes_failures > 0;
+        self.aes_failures = self.aes_failures.saturating_sub(1);
+        MockAes {
+            cipher: zigbee_crypto::SoftwareAes128::new(key),
+            fails,
+        }
     }
 }
+
+struct MockAes {
+    cipher: zigbee_crypto::SoftwareAes128,
+    fails: bool,
+}
+
+impl zigbee_crypto::Aes128Forward for MockAes {
+    type Error = ();
+
+    fn encrypt_block(&mut self, block: &mut [u8; 16]) -> Result<(), ()> {
+        if self.fails {
+            return Err(());
+        }
+        self.cipher.encrypt_block(block).map_err(|_| ())
+    }
+}
+
 impl PlatformServices for MockMac {
     fn monotonic_micros(&self) -> u32 {
         self.time_micros

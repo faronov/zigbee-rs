@@ -1920,14 +1920,6 @@ where
         self.complete_pending_factory_reset_and_recommission().await
     }
 
-    /// [`Self::urgent_factory_reset_and_recommission`] without transmitting
-    /// the NWK Leave (the coordinator frontends').
-    #[cfg(feature = "router")]
-    async fn urgent_local_reset_and_recommission(&mut self) -> Result<(), RouterAppError> {
-        self.request_reset(AfterReset::Recommission, true);
-        self.complete_pending_factory_reset_and_recommission().await
-    }
-
     async fn note_secure_rejoin_failure(
         &mut self,
         error: Option<StartError>,
@@ -3424,17 +3416,6 @@ where
         Ok(())
     }
 
-    /// [`Self::urgent_factory_reset_and_recommission`] without transmitting
-    /// the NWK Leave (a host-driven wipe before a restore or a new network).
-    pub async fn urgent_local_reset_and_recommission(&mut self) -> Result<(), RouterAppError> {
-        self.coordinator
-            .urgent_local_reset_and_recommission()
-            .await?;
-        self.trust_center
-            .clear(self.coordinator.node_mut().device_mut())?;
-        Ok(())
-    }
-
     /// See [`CoordinatorApp::request_commissioning`].
     pub fn request_commissioning(&mut self) -> bool {
         self.coordinator.request_commissioning()
@@ -4283,13 +4264,6 @@ where
         self.core.urgent_factory_reset_and_recommission().await
     }
 
-    /// The same reset without transmitting the NWK Leave: a host wipes the
-    /// coordinator before a restore or a new network, and the routers of
-    /// the current network must not drop it.
-    pub async fn urgent_local_reset_and_recommission(&mut self) -> Result<(), RouterAppError> {
-        self.core.urgent_local_reset_and_recommission().await
-    }
-
     /// Explicitly request commissioning, normally from a button press.
     ///
     /// After a Leave without rejoin (or Trust Center Remove-Device) the node
@@ -4417,8 +4391,47 @@ where
         )
     }
 
+    /// End the network and stay without one: the next one is formed or
+    /// installed by a host ([`Self::rearm_initialize`]), never by a step,
+    /// also after a failure. `announce_leave`: transmit a NWK Leave first.
+    ///
+    /// The security record ends the network first, then the child, APS and
+    /// Green Power tables are cleared. The Trust Center's durable table is
+    /// erased last; with `keep_trust_center` it stays, for the caller to
+    /// replace it with that of the next network.
+    pub async fn end_network(
+        &mut self,
+        announce_leave: bool,
+        keep_trust_center: bool,
+    ) -> Result<(), RouterAppError> {
+        let core = &mut self.coordinator.core;
+        core.request_reset(AfterReset::AwaitRequest, !announce_leave);
+        core.after_reset = AfterReset::AwaitRequest;
+        core.complete_pending_factory_reset_and_recommission()
+            .await?;
+        let device = self.coordinator.node_mut().device_mut();
+        if keep_trust_center {
+            self.trust_center.close(device);
+        } else {
+            self.trust_center.clear(device)?;
+        }
+        Ok(())
+    }
+
+    /// Store the APS tables now instead of in the maintenance of a later
+    /// step, before a host is told that they changed.
+    pub fn store_aps_tables(&mut self) -> Result<(), RouterAppError> {
+        let core = &mut self.coordinator.core;
+        if core.aps_tables.persist_if_dirty(&mut core.node)? {
+            core.parts
+                .diagnostics
+                .record(DiagnosticEvent::ApsTablesSaved);
+        }
+        Ok(())
+    }
+
     /// Allow [`Self::initialize`] again after a completed wipe
-    /// ([`Self::urgent_factory_reset_and_recommission`]) without a reboot,
+    /// ([`Self::end_network`]) without a reboot,
     /// so a network co-processor can form or install the next network in
     /// the same session. Refused (`false`) while joined or while a reset is
     /// still pending.

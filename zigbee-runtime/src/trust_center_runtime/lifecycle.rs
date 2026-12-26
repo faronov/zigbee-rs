@@ -173,10 +173,18 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         .await
     }
 
+    /// Forget the network and erase its durable database.
     pub fn clear<M: MacDriver>(
         &mut self,
         device: &mut ZigbeeDevice<M>,
     ) -> Result<(), TrustCenterRuntimeError> {
+        self.close(device);
+        self.store.clear()?;
+        Ok(())
+    }
+
+    /// Forget the network in RAM; its durable database stays.
+    pub fn close<M: MacDriver>(&mut self, device: &mut ZigbeeDevice<M>) {
         if let Some(state) = live_ref(&self.state, self.live) {
             for stored in state.devices() {
                 device
@@ -202,8 +210,6 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         {
             self.host_events = HostEvents::new();
         }
-        self.store.clear()?;
-        Ok(())
     }
 
     /// Execute one authenticated APS security command indication.

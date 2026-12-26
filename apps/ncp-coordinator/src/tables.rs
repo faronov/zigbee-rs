@@ -295,7 +295,7 @@ fn push_devices<C: CoordinatorPort>(
             };
             Some(RestoredKey {
                 ieee: ieee.0,
-                key: link.key,
+                key: Some(link.key),
                 origin,
                 attrs,
                 nwk: None,

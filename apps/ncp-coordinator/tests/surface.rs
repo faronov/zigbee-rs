@@ -472,6 +472,20 @@ fn device(profile: &Profile) -> ZigbeeDevice<MockMac, Router> {
         .build_coordinator()
 }
 
+type App<'a, S, C, T, A> = TrustCenterCoordinatorApp<
+    'a,
+    MockMac,
+    S,
+    Profile,
+    C,
+    T,
+    NoStatus,
+    NoSupervisor,
+    NoDiagnostics,
+    router_app::NoObserver,
+    A,
+>;
+
 fn identity() -> NcpIdentity {
     NcpIdentity {
         fw_version: "test",
@@ -533,14 +547,30 @@ macro_rules! setup {
     };
     ($ncp:ident, $host:ident, $port:ident, $platform:ident, $pipe:ident, $log:ident, $now:ident,
      $exchange:ident, $trust_center:expr) => {
+        setup!(
+            $ncp,
+            $host,
+            $port,
+            $platform,
+            $pipe,
+            $log,
+            $now,
+            $exchange,
+            $trust_center,
+            router_app::NoApsTables
+        );
+    };
+    ($ncp:ident, $host:ident, $port:ident, $platform:ident, $pipe:ident, $log:ident, $now:ident,
+     $exchange:ident, $trust_center:expr, $aps_tables:expr) => {
         let mut security = RamSecurityStateStore::new();
         let mut gp_store = zigbee_runtime::gp_store::RamGpProxyStore::new();
         let mut profile = profile();
         let mut device = device(&profile);
         let node = ZigbeeNode::new(&mut device, &mut security, &mut profile);
-        let mut app = TrustCenterCoordinatorApp::new(
+        let mut app = App::new_observed_with_aps_tables(
             node,
             PersistentChildren::new(RamChildTableStore::new()),
+            $aps_tables,
             $trust_center,
             &POLICY,
             RouterParts::new(NoStatus, NoSupervisor, NoDiagnostics),
@@ -752,8 +782,8 @@ fn a_failed_store_of_pushed_keys_is_told_apart() {
     assert_eq!(pushed!(tid), [Status::InvalidParameter, Status::Success]);
 }
 
-/// A restore whose keys could not be stored fails: they are not the host's
-/// to write later.
+/// A restore whose keys could not be stored fails, and there is no network
+/// then: the keys are not the host's to write later.
 #[test]
 fn a_restore_whose_keys_are_not_stored_fails() {
     let fault = core::cell::Cell::new(Fault::None);
@@ -811,7 +841,115 @@ fn a_restore_whose_keys_are_not_stored_fails() {
         exchange!();
         assert_eq!(host.response(put).status(), 0);
         assert_eq!(host.response(commit).status(), status.to_u8());
+        assert_eq!(
+            port.state() == ncp_coordinator_app::port::NetworkState::Up,
+            status == Status::Success
+        );
     }
+}
+
+/// Whether `tables` have the group 0x0777.
+fn has_group(tables: &zigbee_runtime::aps_table_store::PersistentApsTables) -> bool {
+    format!("{tables:?}").contains(&format!("group_address: {}", 0x0777))
+}
+
+/// An APS table journal the test can look into, and that can fail.
+struct SharedApsTables<'f> {
+    tables: &'f core::cell::RefCell<zigbee_runtime::aps_table_store::RamApsTableStore>,
+    fault: &'f core::cell::Cell<Fault>,
+}
+
+impl zigbee_runtime::aps_table_store::ApsTableStore for SharedApsTables<'_> {
+    fn load(
+        &mut self,
+    ) -> Result<
+        Option<zigbee_runtime::aps_table_store::PersistentApsTables>,
+        zigbee_runtime::aps_table_store::ApsTableStoreError,
+    > {
+        self.tables.borrow_mut().load()
+    }
+
+    fn store(
+        &mut self,
+        tables: &zigbee_runtime::aps_table_store::PersistentApsTables,
+    ) -> Result<(), zigbee_runtime::aps_table_store::ApsTableStoreError> {
+        // The clearing of the old network's tables is not what fails here.
+        if self.fault.get() == Fault::Write && has_group(tables) {
+            self.fault.set(Fault::None);
+            return Err(zigbee_runtime::aps_table_store::ApsTableStoreError::Hardware);
+        }
+        self.tables.borrow_mut().store(tables)
+    }
+}
+
+/// The groups of a restore are in NV when it is answered. When they cannot be
+/// stored the answer says so; the network runs, and the groups are stored
+/// with the next step.
+#[test]
+fn restored_groups_are_stored_before_the_answer() {
+    use zigbee_runtime::aps_table_store::ApsTableStore as _;
+    let tables = core::cell::RefCell::new(zigbee_runtime::aps_table_store::RamApsTableStore::new());
+    let fault = core::cell::Cell::new(Fault::None);
+    setup!(
+        ncp,
+        host,
+        port,
+        platform,
+        pipe,
+        log,
+        now,
+        exchange,
+        RamTrustCenterDeviceStore::new(),
+        router_app::PersistentApsTables::new(SharedApsTables {
+            tables: &tables,
+            fault: &fault,
+        })
+    );
+    let form = host.request(&form_request(0x5EA7, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let stream = export_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+    );
+    let backup = with_records(&stream, &[group_tlv(0x0777, &[1])]);
+    let stored = || {
+        let tables = tables.borrow_mut().load().unwrap();
+        tables.is_some_and(|tables| has_group(&tables))
+    };
+    for (fault_now, status) in [
+        (Fault::None, Status::Success),
+        (Fault::Write, Status::StorageError),
+    ] {
+        let begin = host.request(&BkpRestoreBegin {
+            flags: 0,
+            nwk_margin: 0,
+            aps_margin: 0,
+            expected_records: 0,
+        });
+        exchange!();
+        let txn = host.response(begin).body::<BkpRestoreBeginRsp>().txn;
+        let mut payload = txn.to_le_bytes().to_vec();
+        payload.extend_from_slice(&backup);
+        let put = host.request_raw(ids::BKP_RESTORE_PUT, &payload);
+        exchange!();
+        assert_eq!(host.response(put).status(), 0);
+        fault.set(fault_now);
+        let commit = host.request(&BkpRestoreCommit { txn });
+        exchange!();
+        assert_eq!(host.response(commit).status(), status.to_u8());
+        assert_eq!(stored(), status == Status::Success);
+        assert_eq!(port.state(), ncp_coordinator_app::port::NetworkState::Up);
+        // The host hears of the new network in both cases.
+        assert!(host.event(ids::EVT_TBL_EPOCH_CHANGED).is_some());
+    }
+    pollster::block_on(port.step()).unwrap();
+    assert!(stored());
 }
 
 fn form_request(pan_id: u16, channel_mask: u32) -> NwkForm {
@@ -3820,7 +3958,74 @@ impl zigbee_runtime::child_store::ChildTableStore for SharedChildren<'_> {
         &mut self,
         table: &zigbee_runtime::child_store::PersistentChildTable,
     ) -> Result<(), zigbee_runtime::child_store::ChildStoreError> {
+        if !powered() {
+            return Err(zigbee_runtime::child_store::ChildStoreError::Hardware);
+        }
         self.0.store(table)
+    }
+}
+
+thread_local! {
+    /// Journal writes until the power is cut: none is made after that.
+    static WRITES_LEFT: core::cell::Cell<u32> = const { core::cell::Cell::new(u32::MAX) };
+}
+
+fn powered() -> bool {
+    WRITES_LEFT.with(|left| {
+        let n = left.get();
+        left.set(n.saturating_sub(1));
+        n != 0
+    })
+}
+
+/// The security store of a coordinator whose power can be cut.
+struct PoweredSecurity(RamSecurityStateStore);
+
+impl zigbee_runtime::security_store::SecurityStateStore for PoweredSecurity {
+    fn load(
+        &mut self,
+    ) -> Result<
+        Option<zigbee_runtime::security_store::PersistentSecurityState>,
+        zigbee_runtime::security_store::SecurityStoreError,
+    > {
+        self.0.load()
+    }
+
+    fn store(
+        &mut self,
+        state: &zigbee_runtime::security_store::PersistentSecurityState,
+    ) -> Result<(), zigbee_runtime::security_store::SecurityStoreError> {
+        if !powered() {
+            return Err(zigbee_runtime::security_store::SecurityStoreError::Hardware);
+        }
+        self.0.store(state)
+    }
+
+    fn visit_replay_counters(
+        &mut self,
+        visitor: &mut dyn FnMut(zigbee_runtime::security_store::PersistentReplayCounter),
+    ) -> Result<(), zigbee_runtime::security_store::SecurityStoreError> {
+        self.0.visit_replay_counters(visitor)
+    }
+
+    fn commit_replay_counter(
+        &mut self,
+        replay: zigbee_runtime::security_store::PersistentReplayCounter,
+    ) -> Result<(), zigbee_runtime::security_store::SecurityStoreError> {
+        if !powered() {
+            return Err(zigbee_runtime::security_store::SecurityStoreError::Hardware);
+        }
+        self.0.commit_replay_counter(replay)
+    }
+
+    fn tombstone_replay_counters(
+        &mut self,
+        tombstone: zigbee_runtime::security_store::ReplayCounterTombstone,
+    ) -> Result<(), zigbee_runtime::security_store::SecurityStoreError> {
+        if !powered() {
+            return Err(zigbee_runtime::security_store::SecurityStoreError::Hardware);
+        }
+        self.0.tombstone_replay_counters(tombstone)
     }
 }
 
@@ -3839,10 +4044,16 @@ impl zigbee_runtime::trust_center_store::TrustCenterDeviceStore for SharedTrustC
         &mut self,
         state: &zigbee_runtime::trust_center_store::PersistentTrustCenterState,
     ) -> Result<(), zigbee_runtime::trust_center_store::TrustCenterStoreError> {
+        if !powered() {
+            return Err(zigbee_runtime::trust_center_store::TrustCenterStoreError::Hardware);
+        }
         self.0.store(state)
     }
 
     fn clear(&mut self) -> Result<(), zigbee_runtime::trust_center_store::TrustCenterStoreError> {
+        if !powered() {
+            return Err(zigbee_runtime::trust_center_store::TrustCenterStoreError::Hardware);
+        }
         self.0.clear()
     }
 }
@@ -3995,6 +4206,182 @@ fn a_restored_child_has_its_device_type_on_the_trust_center() {
     assert_eq!(
         stored.device(&DEVICE_IEEE).unwrap().device.key_attributes,
         zigbee_bdb::trust_center::TrustCenterKeyAttributes::Provisional
+    );
+}
+
+/// The power is cut after every single journal write of a restore onto a
+/// running network. The NCP then starts with the network it had, with none,
+/// or with the complete restored one: its devices' keys and incoming
+/// counters, its child, and the outgoing APS counter of the backup, which is
+/// far above the NWK counter here.
+#[test]
+fn a_power_cut_during_a_restore_leaves_no_half_network() {
+    const APS_USED: u32 = 5_000_000;
+    let mut security = PoweredSecurity(RamSecurityStateStore::new());
+    let mut children = RamChildTableStore::new();
+    let mut trust_center = RamTrustCenterDeviceStore::new();
+    let backup;
+    reboot!(
+        security,
+        children,
+        trust_center,
+        |ncp, host, port, platform, pipe, log, now| {
+            macro_rules! exchange {
+                () => {
+                    exchange(
+                        &mut ncp,
+                        &mut host,
+                        &mut port,
+                        &mut platform,
+                        &mut pipe,
+                        &log,
+                        &mut now,
+                    )
+                };
+            }
+            let form = host.request(&form_request(0x5EA7, 1 << 15));
+            exchange!();
+            assert_eq!(host.response(form).status(), 0);
+            let stream = export_stream(
+                &mut ncp,
+                &mut host,
+                &mut port,
+                &mut platform,
+                &mut pipe,
+                &log,
+                &mut now,
+            );
+            let device = |ieee: [u8; 8], child: bool| {
+                tlv(&Record::Device(DeviceRecord {
+                    ieee: Ieee(ieee),
+                    nwk: if child { 0x4C21 } else { 0xFFFF },
+                    flags: 0,
+                    child: child.then_some(zigbee_zrhp::records::ChildInfo {
+                        capability: 0x80,
+                        timeout_exp: 8,
+                    }),
+                    link: Some(LinkBlock {
+                        key: DEVICE_KEY,
+                        key_seq: 0,
+                        attrs: 2,
+                        origin: 2,
+                        tx_counter: APS_USED,
+                        rx_floor: 50_000,
+                    }),
+                }))
+            };
+            backup = with_records(
+                &stream,
+                &[device(DEVICE_IEEE, true), device([0x31; 8], false)],
+            );
+        }
+    );
+
+    let (mut old, mut none, mut restored) = (0, 0, 0);
+    for writes in 0.. {
+        let mut security = PoweredSecurity(RamSecurityStateStore::new());
+        let mut children = RamChildTableStore::new();
+        let mut trust_center = RamTrustCenterDeviceStore::new();
+        let committed;
+        reboot!(
+            security,
+            children,
+            trust_center,
+            |ncp, host, port, platform, pipe, log, now| {
+                macro_rules! exchange {
+                    () => {
+                        exchange(
+                            &mut ncp,
+                            &mut host,
+                            &mut port,
+                            &mut platform,
+                            &mut pipe,
+                            &log,
+                            &mut now,
+                        )
+                    };
+                }
+                let form = host.request(&NwkForm {
+                    ext_pan_id: [0x77; 8],
+                    ..form_request(0x1111, 1 << 20)
+                });
+                exchange!();
+                assert_eq!(host.response(form).status(), 0);
+                let restore = host.request(&BkpRestoreBegin {
+                    flags: 0,
+                    nwk_margin: 0,
+                    aps_margin: 0,
+                    expected_records: 0,
+                });
+                exchange!();
+                let txn = host.response(restore).body::<BkpRestoreBeginRsp>().txn;
+                let mut payload = txn.to_le_bytes().to_vec();
+                payload.extend_from_slice(&backup);
+                let put = host.request_raw(ids::BKP_RESTORE_PUT, &payload);
+                exchange!();
+                assert_eq!(host.response(put).status(), 0);
+                WRITES_LEFT.with(|left| left.set(writes));
+                let commit = host.request(&BkpRestoreCommit { txn });
+                exchange!();
+                committed = host.response(commit).status() == 0;
+            }
+        );
+        WRITES_LEFT.with(|left| left.set(u32::MAX));
+        reboot!(
+            security,
+            children,
+            trust_center,
+            |ncp, host, port, platform, pipe, log, now| {
+                use ncp_coordinator_app::port::NetworkState;
+                if port.state() == NetworkState::None {
+                    assert!(!committed, "{writes} writes");
+                    none += 1;
+                } else {
+                    let init = host.request(&zigbee_zrhp::msg::network::NwkInit {
+                        nwk_fc_floor: 0,
+                        aps_fc_floor: 0,
+                    });
+                    exchange(
+                        &mut ncp,
+                        &mut host,
+                        &mut port,
+                        &mut platform,
+                        &mut pipe,
+                        &log,
+                        &mut now,
+                    );
+                    assert_eq!(host.response(init).status(), 0);
+                    assert_eq!(port.state(), NetworkState::Up, "{writes} writes");
+                    if port.info().pan_id == 0x1111 {
+                        assert!(!committed && none == 0, "{writes} writes");
+                        old += 1;
+                    } else {
+                        restored += 1;
+                        for ieee in [DEVICE_IEEE, [0x31; 8]] {
+                            let view = (0..)
+                                .map_while(|index| port.device(index))
+                                .find(|view| view.ieee == ieee)
+                                .unwrap_or_else(|| panic!("no device after {writes} writes"));
+                            let link = view.link.expect("its key");
+                            assert_eq!((link.key, link.rx_floor), (DEVICE_KEY, 50_000));
+                            assert_eq!(view.child.is_some(), ieee == DEVICE_IEEE);
+                        }
+                        let counters = port.frame_counters();
+                        assert!(
+                            counters.aps_current >= APS_USED,
+                            "{counters:?} after {writes} writes"
+                        );
+                    }
+                }
+            }
+        );
+        if committed {
+            break;
+        }
+    }
+    assert!(
+        old > 0 && none > 0 && restored > 0,
+        "{old} {none} {restored}"
     );
 }
 

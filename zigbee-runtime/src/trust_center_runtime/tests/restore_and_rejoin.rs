@@ -445,6 +445,7 @@ fn restored(address: IeeeAddress, key: u8, origin: TrustCenterKeyOrigin) -> Link
         attributes: TrustCenterKeyAttributes::Verified,
         location: None,
         incoming_floor: 0,
+        is_router: None,
     }
 }
 
