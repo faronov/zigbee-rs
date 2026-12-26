@@ -613,6 +613,129 @@ fn a_start_that_failed_is_tried_again() {
     });
 }
 
+/// [`A`] in NV, joined, and a Trust Center that did not start: calls `then`
+/// for each write of the start that leaves that, and says how often.
+fn with_a_half_start(fault: Fault, mut then: impl FnMut(&mut dyn HalfStart, &str)) -> usize {
+    let mut found = 0;
+    for writes in 1.. {
+        let mut nv = old_network();
+        let done = boot!(nv, |port| {
+            pollster::block_on(port.init(0, 0)).unwrap();
+            arm(writes, fault);
+            let result = A.install(&mut port);
+            let done = disarm();
+            if result.is_err()
+                && port.state() == NetworkState::FormedDown
+                && port.app().device().is_joined()
+                && !port.app().tc_initialized()
+            {
+                found += 1;
+                then(&mut port, &format!("{fault:?} at write {writes}"));
+            }
+            done
+        });
+        if done {
+            return found;
+        }
+    }
+    unreachable!()
+}
+
+/// What the tests do with a port whose type they cannot name.
+trait HalfStart {
+    fn start(&mut self, nwk_fc_floor: u32) -> Result<(), OpError>;
+    fn replace_with(&mut self, network: Network) -> Result<(), OpError>;
+    fn is_up(&self) -> bool;
+    fn network(&mut self) -> Contents;
+    fn steps_on(&mut self) -> bool;
+    /// The live NWK counter, its live limit and the one in NV.
+    fn nwk_counter(&mut self) -> (u32, u32, u32);
+}
+
+impl<P: TcApp<Mac = MockMac>> HalfStart for TcPort<P> {
+    fn start(&mut self, nwk_fc_floor: u32) -> Result<(), OpError> {
+        pollster::block_on(CoordinatorPort::init(self, nwk_fc_floor, 0))
+    }
+    fn replace_with(&mut self, network: Network) -> Result<(), OpError> {
+        network.install(self)
+    }
+    fn is_up(&self) -> bool {
+        self.state() == NetworkState::Up
+    }
+    fn network(&mut self) -> Contents {
+        contents(self)
+    }
+    fn steps_on(&mut self) -> bool {
+        pollster::block_on(TcPort::step(self)).is_ok()
+    }
+    fn nwk_counter(&mut self) -> (u32, u32, u32) {
+        let (device, store) = self.app_mut().device_and_store_mut();
+        let nib = device.aps().nwk().nib();
+        let stored = store.load().unwrap().unwrap().global_counter_limit;
+        (
+            nib.outgoing_frame_counter,
+            nib.outgoing_frame_counter_limit,
+            stored,
+        )
+    }
+}
+
+/// The host's floor reaches a stack that is on the network while the port
+/// does not run yet, and what the stack may use is what NV has reserved, also
+/// after a store that was made and reported as failed.
+#[test]
+fn a_retried_start_takes_the_hosts_floor() {
+    const FLOOR: u32 = 100_000;
+    fn started(port: &mut dyn HalfStart, least: u32, label: &str) {
+        assert!(port.is_up(), "{label}");
+        let (current, limit, stored) = port.nwk_counter();
+        assert!(current >= least && current < limit, "{label}: {current}");
+        assert_eq!(limit, stored, "{label}");
+        assert!((0..3).all(|_| port.steps_on()), "{label}");
+    }
+    on_large_stack(|| {
+        for fault in [Fault::Fail, Fault::Check] {
+            let found = with_a_half_start(fault, |port, label| {
+                assert!(port.nwk_counter().0 < FLOOR);
+                port.start(FLOOR).unwrap();
+                started(port, FLOOR, label);
+            });
+            assert!(found > 0);
+            with_a_half_start(fault, |port, label| {
+                arm(0, Fault::Check);
+                assert_eq!(port.start(FLOOR), Err(OpError::Storage), "{label}");
+                assert!(!disarm() && !port.is_up(), "{label}");
+                port.start(0).unwrap();
+                started(port, 0, label);
+            });
+        }
+    });
+}
+
+/// A start is not completed over a reset that is still to be finished: the
+/// port is up only with a Trust Center that serves the network.
+#[test]
+fn a_pending_reset_is_no_start() {
+    on_large_stack(|| {
+        let mut refused = 0;
+        for writes in 0..3 {
+            with_a_half_start(Fault::Fail, |port, label| {
+                arm(writes, Fault::Fail);
+                let replaced = port.replace_with(B);
+                assert!(!disarm() && replaced.is_err(), "{label}");
+                if port.start(0).is_err() {
+                    refused += 1;
+                    assert!(!port.is_up() && !port.steps_on(), "{label}, then {writes}");
+                } else {
+                    assert_eq!(port.network(), A.contents(), "{label}, then {writes}");
+                    assert!((0..3).all(|_| port.steps_on()), "{label}, then {writes}");
+                }
+            });
+        }
+        assert!(refused > 0);
+    });
+}
+
 /// A port whose stack is not on a network any more stops, instead of letting
 /// a step form one.
 #[test]

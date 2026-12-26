@@ -769,29 +769,33 @@ impl<A: TcApp> TcPort<A> {
     /// Raise the durable NWK reservation to at least `floor` (journal
     /// first, then the live NIB when running).
     fn raise_nwk_floor(&mut self, floor: u32) -> Result<(), OpError> {
-        if floor == 0 {
+        // Also when a start failed after the stack was on the network: its
+        // counter is live, though the port does not run yet.
+        let live = self.app.device().is_joined();
+        if floor == 0 && !live {
             return Ok(());
         }
-        let running = self.running;
         let (device, store) = self.app.device_and_store_mut();
         let Some(mut state) = store.load().map_err(|_| OpError::Storage)? else {
             return Err(OpError::NotFormed);
         };
-        let live = device.aps().nwk().nib().outgoing_frame_counter;
-        if floor <= state.global_counter_limit && (!running || floor <= live) {
-            return Ok(());
+        let nib = device.aps_mut().nwk_mut().nib_mut();
+        if !live {
+            if floor <= state.global_counter_limit {
+                return Ok(());
+            }
+            state.global_counter_limit = floor.checked_add(NWK_STRIDE).ok_or(OpError::Storage)?;
+            return store.store(&state).map_err(|_| OpError::Storage);
         }
-        let start = floor.max(if running { live } else { 0 });
-        let limit = start.checked_add(NWK_STRIDE).ok_or(OpError::Storage)?;
-        state.global_counter_limit = state.global_counter_limit.max(limit);
-        store.store(&state).map_err(|_| OpError::Storage)?;
-        if running
-            && !device
-                .aps_mut()
-                .nwk_mut()
-                .nib_mut()
-                .set_frame_counter_reservation(start, state.global_counter_limit)
-        {
+        let start = nib.outgoing_frame_counter.max(floor);
+        if start != nib.outgoing_frame_counter {
+            let limit = start.checked_add(NWK_STRIDE).ok_or(OpError::Storage)?;
+            state.global_counter_limit = state.global_counter_limit.max(limit);
+            store.store(&state).map_err(|_| OpError::Storage)?;
+        }
+        // The stack may use what NV has reserved, also after a store that was
+        // made and reported as failed.
+        if !nib.set_frame_counter_reservation(start, state.global_counter_limit) {
             return Err(OpError::Storage);
         }
         Ok(())
@@ -1421,6 +1425,7 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
                 .initialize()
                 .await
                 .map_err(|_| OpError::Zigbee(0x01))?;
+            self.check_started()?;
             self.running = true;
         } else {
             self.raise_nwk_floor(nwk_fc_floor)?;
@@ -1452,10 +1457,8 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         let started = self.app.initialize().await;
         self.stored = stored_network(&mut self.app);
         started.map_err(|_| OpError::Zigbee(0x01))?;
-        if !self.app.device().is_joined() {
-            // Formation failed: no stack to step; the host may retry.
-            return Err(OpError::Zigbee(0x01));
-        }
+        // Formation failed: no stack to step; the host may retry.
+        self.check_started()?;
         self.running = true;
         // BDB formation opens permit joining; on an NCP only the host opens
         // it (NWK_PERMIT_JOIN). Closed before the first receive step.
@@ -2004,9 +2007,7 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
             .initialize()
             .await
             .map_err(|_| OpError::Zigbee(0x01))?;
-        if !self.app.device().is_joined() {
-            return Err(OpError::Zigbee(0x01));
-        }
+        self.check_started()?;
         self.running = true;
         let device = self.app.device_mut();
         device.aps_mut().nwk_mut().nib_mut().nwk_manager_addr = ShortAddress(image.nwk_manager);
@@ -2533,6 +2534,16 @@ impl<A: TcApp> TcPort<A> {
         while self.app.take_tc_event().is_some() {}
         self.stopped();
         ended.map_err(|_| OpError::Storage)
+    }
+
+    /// The start is complete: the stack is on the network and the Trust
+    /// Center serves it. Only then the port runs.
+    fn check_started(&self) -> Result<(), OpError> {
+        if self.app.device().is_joined() && self.app.tc_initialized() {
+            Ok(())
+        } else {
+            Err(OpError::Zigbee(0x01))
+        }
     }
 
     /// The stack runs no network any more; NV says whether there is one.
