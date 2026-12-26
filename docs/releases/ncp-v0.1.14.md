@@ -130,6 +130,11 @@ listed above, including the two security faults, come back with 0.1.13.
 
 - **A radio that heard almost nothing for two minutes (#156)**, seen once. The
   cause is not known, and this release does not change it.
+- **After a restore, some devices cannot get a new network key (#165).** This
+  concerns devices that are not direct children of the coordinator. As long as
+  they have the current network key, they work as usual, and the first time they
+  rejoin with it, the limit is gone for them. One that missed a change of the
+  network key before that is refused: pair it again. This is not new in 0.1.14.
 - **Reads that fail for some seconds after a router came back (#159)**, seen
   twice. The radio's log and the code point to the search for a route: one that
   finds nothing blocks a new one for 10 seconds. After that the reads work. This
