@@ -99,7 +99,20 @@ pub fn data_type_size(dt: ZclDataType) -> Option<usize> {
     // 0x08..=0x37 (dataN, bool, bitmapN, uintN, intN, enumN) encode the
     // width in their low three bits; the remaining fixed-size tags are
     // listed explicitly. Every other tag is variable length.
-    let t = dt as u8;
+    tag_size(dt as u8)
+}
+
+/// Size of a value whose type tag this stack has no [`ZclDataType`] for
+/// (dataN, and the bitmap and integer widths it does not use), so that it can
+/// be skipped. `None` for a tag that ZCL r8 Table 2-11 does not define either.
+pub fn unknown_type_size(tag: u8) -> Option<usize> {
+    match tag {
+        0x08..=0x0F | 0x18..=0x2F => tag_size(tag),
+        _ => None,
+    }
+}
+
+fn tag_size(t: u8) -> Option<usize> {
     Some(match t {
         0x00 => 0,
         0x08..=0x37 => (t & 7) as usize + 1,

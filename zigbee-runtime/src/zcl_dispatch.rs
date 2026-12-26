@@ -237,6 +237,33 @@ impl<'a, 'c, const N: usize> LocalZclCtx<'a, 'c, N> {
         Some(table?.handle_endpoint_command(cmd_id, payload, &mut state, &is_member))
     }
 
+    /// Answer a Write Attributes command that cannot be parsed (ZCL r8
+    /// §2.5.12.2), so that its client does not wait for its timeout. A cluster
+    /// this endpoint does not serve stays the application's.
+    #[inline(never)]
+    fn refuse_malformed_write(
+        &mut self,
+        header: &zigbee_zcl::frame::ZclFrameHeader,
+        src_addr: u16,
+        src_endpoint: u8,
+        dst_ep: u8,
+        cluster_id: u16,
+    ) {
+        if self
+            .with_cluster(dst_ep, ClusterId(cluster_id), |_| ())
+            .is_some()
+        {
+            self.queue_default_response_for(
+                header,
+                src_addr,
+                src_endpoint,
+                dst_ep,
+                cluster_id,
+                ZclStatus::MalformedCommand,
+            );
+        }
+    }
+
     /// Queue a Default Response for the received command when ZCL r8
     /// §2.5.12.2 requires one.
     ///
@@ -937,7 +964,13 @@ impl<'a, 'c, const N: usize> LocalZclCtx<'a, 'c, N> {
                 }
                 Err(
                     zigbee_zcl::foundation::write_attributes::WriteAttributesParseError::Malformed,
-                ) => {}
+                ) => self.refuse_malformed_write(
+                    &zcl_frame.header,
+                    src_addr,
+                    src_endpoint,
+                    dst_ep,
+                    cluster_id,
+                ),
             }
             return Some(command_received_event(
                 src_addr,
@@ -996,7 +1029,13 @@ impl<'a, 'c, const N: usize> LocalZclCtx<'a, 'c, N> {
                 }
                 Err(
                     zigbee_zcl::foundation::write_attributes::WriteAttributesParseError::Malformed,
-                ) => {}
+                ) => self.refuse_malformed_write(
+                    &zcl_frame.header,
+                    src_addr,
+                    src_endpoint,
+                    dst_ep,
+                    cluster_id,
+                ),
             }
             return Some(command_received_event(
                 src_addr,
@@ -2362,6 +2401,96 @@ mod tests {
         assert_eq!(resp.header.direction(), ClusterDirection::ServerToClient);
         // Read-only attribute → non-success status in the record.
         assert_ne!(resp.payload[0], ZclStatus::Success as u8);
+    }
+
+    /// A type this stack has no value for (map24, uint40) costs its own record,
+    /// not the whole command: the records around it are applied, and each gets
+    /// its status. A command that cannot be parsed is answered as well.
+    #[test]
+    fn an_unknown_data_type_is_refused_for_its_record_only() {
+        let mut temp = TemperatureCluster::new(-4000, 12500);
+        for undivided in [false, true] {
+            let mut fx = Fixture::new(&[ClusterId::TEMPERATURE]);
+            let command = if undivided { 0x03 } else { 0x02 };
+            let req = global_request(
+                command,
+                true,
+                &[
+                    0x01, 0x40, 0x1A, 1, 2, 3, // map24
+                    0x00, 0x00, 0x29, 0x64, 0x00, // int16, read-only
+                    0x02, 0x40, 0x24, 1, 2, 3, 4, 5, // uint40
+                ],
+            );
+            fx.dispatch(
+                &mut temperature_clusters(&mut temp),
+                ClusterId::TEMPERATURE.0,
+                &req,
+            );
+            let resp = ZclFrame::parse(fx.pending[0].zcl_data.as_slice()).unwrap();
+            assert_eq!(resp.header.command_id.0, 0x04);
+            assert_eq!(
+                resp.payload.as_slice(),
+                [
+                    ZclStatus::InvalidDataType as u8,
+                    0x01,
+                    0x40,
+                    ZclStatus::ReadOnly as u8,
+                    0x00,
+                    0x00,
+                    ZclStatus::InvalidDataType as u8,
+                    0x02,
+                    0x40,
+                ]
+            );
+
+            // Truncated, and a tag ZCL does not define.
+            for malformed in [&[0x01, 0x40, 0x1A, 1, 2][..], &[0x01, 0x40, 0x3F, 1, 2]] {
+                let mut fx = Fixture::new(&[ClusterId::TEMPERATURE]);
+                fx.dispatch(
+                    &mut temperature_clusters(&mut temp),
+                    ClusterId::TEMPERATURE.0,
+                    &global_request(command, true, malformed),
+                );
+                assert_malformed_default_response(&fx, command);
+            }
+        }
+
+        let mut fx = Fixture::new(&[ClusterId::TEMPERATURE]);
+        let mut records = std::vec![0x00, 0x01, 0x40, 0x24, 10, 0, 60, 0, 1, 2, 3, 4, 5];
+        records.extend_from_slice(&[0x00, 0x00, 0x00, 0x1A, 10, 0, 60, 0]);
+        records.extend_from_slice(&configure_reporting_record(0x0000, 0x29));
+        fx.dispatch(
+            &mut temperature_clusters(&mut temp),
+            ClusterId::TEMPERATURE.0,
+            &global_request(0x06, true, &records),
+        );
+        let resp = ZclFrame::parse(fx.pending[0].zcl_data.as_slice()).unwrap();
+        assert_eq!(resp.header.command_id.0, 0x07);
+        // Only the two refused records are listed: an attribute that does not
+        // exist, and one that has another type.
+        assert_eq!(
+            resp.payload.as_slice(),
+            [
+                ZclStatus::UnsupportedAttribute as u8,
+                0x00,
+                0x01,
+                0x40,
+                ZclStatus::InvalidDataType as u8,
+                0x00,
+                0x00,
+                0x00,
+            ]
+        );
+        assert!(
+            fx.reporting
+                .get_config(
+                    EP,
+                    ClusterId::TEMPERATURE.0,
+                    zigbee_zcl::foundation::reporting::ReportDirection::Send,
+                    zigbee_zcl::AttributeId(0x0000),
+                )
+                .is_some()
+        );
     }
 
     #[test]

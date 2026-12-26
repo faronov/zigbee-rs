@@ -1010,9 +1010,11 @@ impl OtaCluster {
                 return OtaAction::None;
             }
         };
-        if resp.manufacturer_code != self.manufacturer_code
-            || resp.image_type != self.image_type
-            || resp.file_version != self.target_version
+        // Each field may be a wildcard: one command for many devices (ZCL r8
+        // §11.13.9.6.2, §11.13.9.8).
+        if ![self.manufacturer_code, 0xFFFF].contains(&resp.manufacturer_code)
+            || ![self.image_type, 0xFFFF].contains(&resp.image_type)
+            || ![self.target_version, 0xFFFF_FFFF].contains(&resp.file_version)
         {
             log::warn!("[OTA] Ignoring End Response for a different image");
             return OtaAction::None;

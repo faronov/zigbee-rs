@@ -85,6 +85,10 @@ use zigbee_zcl::clusters::ota_image::OtaImageHeader;
 use zigbee_zcl::frame::ZclFrame;
 use zigbee_zcl::{ClusterDirection, CommandId};
 
+/// Period of the Upgrade End Request while the server says "wait for my
+/// signal": at most one an hour (ZCL r8 §11.16).
+const OTA_WAIT_FOR_SIGNAL_SECS: u32 = 3600;
+
 /// Silence after which an outstanding OTA request is given up.
 const OTA_RESPONSE_TIMEOUT_SECS: u32 = 120;
 /// Delay before the first retransmission of an unanswered block request.
@@ -476,6 +480,16 @@ impl<F: FirmwareWriter> OtaManager<F> {
                     self.end_session();
                 }
                 return Some(StackEvent::OtaFailed);
+            }
+        } else if self.cluster.state() == OtaState::WaitingUpgradeCommand {
+            // The signal may never reach a sleepy device, and the server may be
+            // another one by now: ask again. Without an answer the session ends
+            // like any other, and a new query is possible.
+            self.response_wait_secs = self.response_wait_secs.saturating_add(elapsed_secs as u32);
+            if self.response_wait_secs >= OTA_WAIT_FOR_SIGNAL_SECS {
+                self.response_wait_secs = 0;
+                let action = self.cluster.mark_verified();
+                return self.process_action(action);
             }
         } else {
             self.response_wait_secs = 0;

@@ -1,7 +1,7 @@
 //! Write Attributes command (0x02) and Write Attributes Response (0x03).
 
 use crate::attribute::AttributeStore;
-use crate::data_types::{ZclDataType, ZclValue, data_type_size};
+use crate::data_types::{ZclDataType, ZclValue, data_type_size, unknown_type_size};
 use crate::{AttributeId, ZclStatus};
 
 /// Maximum number of attributes in a single write request / response.
@@ -143,9 +143,12 @@ impl WriteAttributesRequest {
 
             let id = AttributeId(u16::from_le_bytes([data[i], data[i + 1]]));
             i += 2;
-            let dt = ZclDataType::from_u8(data[i]).ok_or(WriteAttributesParseError::Malformed)?;
+            let tag = data[i];
+            let dt = ZclDataType::from_u8(tag);
             i += 1;
-            if let Some((value, consumed)) = ZclValue::deserialize(dt, &data[i..]) {
+            if let Some(dt) = dt
+                && let Some((value, consumed)) = ZclValue::deserialize(dt, &data[i..])
+            {
                 i += consumed;
                 records
                     .push(WriteAttributeRecord {
@@ -156,11 +159,11 @@ impl WriteAttributesRequest {
                     .map_err(|_| WriteAttributesParseError::Malformed)?;
                 continue;
             }
-            // The value cannot be stored (disabled type, or a string longer
-            // than the inline capacity): if it is still well-delimited, skip
-            // it and fail only this record.
-            let (skip, status) = if matches!(dt, ZclDataType::OctetString | ZclDataType::CharString)
-            {
+            // The value cannot be stored (disabled or unknown type, or a string
+            // longer than the inline capacity): if it is still well-delimited,
+            // skip it and fail only this record.
+            let string = matches!(dt, Some(ZclDataType::OctetString | ZclDataType::CharString));
+            let (skip, status) = if string {
                 // 0xFF denotes an invalid string with no payload.
                 let n = *data.get(i).ok_or(WriteAttributesParseError::Malformed)?;
                 (
@@ -171,7 +174,8 @@ impl WriteAttributesRequest {
                 // Fixed-size value of a disabled type. Long (16-bit) strings
                 // have no fixed size and remain malformed.
                 (
-                    data_type_size(dt).ok_or(WriteAttributesParseError::Malformed)?,
+                    dt.map_or_else(|| unknown_type_size(tag), data_type_size)
+                        .ok_or(WriteAttributesParseError::Malformed)?,
                     ZclStatus::InvalidDataType,
                 )
             };
