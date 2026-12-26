@@ -139,6 +139,7 @@ impl<M: MacDriver> BdbLayer<M> {
         let requested_capabilities = self.attributes.node_commissioning_capability;
         #[cfg(any(
             not(feature = "end-device"),
+            feature = "router",
             feature = "finding-binding",
             feature = "touchlink",
             test
@@ -146,6 +147,7 @@ impl<M: MacDriver> BdbLayer<M> {
         let mut cap = CommissioningMode::STEERING;
         #[cfg(not(any(
             not(feature = "end-device"),
+            feature = "router",
             feature = "finding-binding",
             feature = "touchlink",
             test

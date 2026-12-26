@@ -406,9 +406,11 @@ discover targets.
 There are two roles:
 
 - `finding-binding-target` compiles only the target-side Identify and response
-  plumbing. `apps/sensor-sed` selects this smaller capability.
+  plumbing. `apps/sensor-sed` selects this smaller capability, and
+  `zigbee-runtime/router` implies it.
 - `finding-binding` includes `finding-binding-target` and adds the full
-  initiator state machine described below.
+  initiator state machine described below. No role implies it: an application
+  that starts the initiator enables it itself.
 
 ### Initiator — The Device That Creates Bindings
 

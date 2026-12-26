@@ -202,8 +202,9 @@ console on the board's VCOM (`help`, `status`, `smoke 1`, `remote toggle`,
   joining is an orthogonal capability enabled by the shared sensor app by
   default; products that provision no distributed key may disable it.
 - `finding-binding-target` provides only the target side: Identify mode and
-  normal response handling. Full initiator Finding & Binding is the separate
-  `finding-binding` feature, which includes target support.
+  normal response handling; `router` includes it. Full initiator Finding &
+  Binding is the separate `finding-binding` feature, which includes target
+  support. An application that starts the initiator enables it itself.
 - `application-link-key-installation` is an optional product capability. It is
   enabled only when the composition also owns durable APS-table storage;
   `NoApsTables` rejects installation rather than accepting a volatile key.

@@ -1176,6 +1176,117 @@ fn binding_responses(mac: &MockMac, unbind: bool) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// A unicast APS request of the coordinator without APS security.
+fn coordinator_request(
+    endpoint: u8,
+    profile_id: u16,
+    cluster_id: u16,
+    counter: u32,
+    asdu: &[u8],
+) -> McpsDataIndication {
+    let header = ApsHeader {
+        frame_control: ApsFrameControl {
+            frame_type: ApsFrameType::Data as u8,
+            delivery_mode: ApsDeliveryMode::Unicast as u8,
+            ..Default::default()
+        },
+        dst_endpoint: Some(endpoint),
+        cluster_id: Some(cluster_id),
+        profile_id: Some(profile_id),
+        src_endpoint: Some(endpoint),
+        aps_counter: counter as u8,
+        ..Default::default()
+    };
+    let mut aps = [0; 96];
+    let n = header.serialize(&mut aps);
+    aps[n..n + asdu.len()].copy_from_slice(asdu);
+    McpsDataIndication {
+        src_address: MacAddress::Short(PanId(PAN_ID), ShortAddress::COORDINATOR),
+        dst_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(SHORT_ADDRESS)),
+        lqi: 220,
+        payload: secured_nwk_frame(
+            NwkFrameType::Data,
+            ShortAddress::COORDINATOR,
+            COORDINATOR_IEEE,
+            ShortAddress(SHORT_ADDRESS),
+            counter as u8,
+            counter,
+            &aps[..n + asdu.len()],
+        ),
+        security_use: false,
+    }
+}
+
+fn outbound_asdus(mac: &MockMac, cluster_id: u16) -> Vec<Vec<u8>> {
+    mac.tx_history()
+        .iter()
+        .filter_map(|tx| {
+            let (_, payload) = decrypt_outbound_nwk(&tx.payload)?;
+            let (header, n) = ApsHeader::parse(&payload)?;
+            (header.frame_control.frame_type == ApsFrameType::Data as u8
+                && header.cluster_id == Some(cluster_id))
+            .then(|| payload[n..].to_vec())
+        })
+        .collect()
+}
+
+/// The target half of Finding & Binding (BDB 8.6) as an initiator sees it.
+/// Routers have it without the `finding-binding` initiator.
+#[test]
+fn a_router_is_a_finding_and_binding_target() {
+    const IDENTIFY: u16 = 0x0003;
+    let mut p = profile();
+    let mut device = parent_device(&mut p);
+    let mut security = security_store(false);
+    let mut app = ParentRouterApp::new_with_aps_tables(
+        ZigbeeNode::new(&mut device, &mut security, &mut p),
+        PersistentChildren::new(CountingChildStore::default()),
+        PersistentApsTables::new(binding_store(false)),
+        &POLICY,
+        RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+
+    for (counter, target) in [(100, false), (102, true)] {
+        if target {
+            let device = app.node_mut().device_mut();
+            device.mac_mut().set_rx_delay_us(u32::MAX);
+            block_on(device.bdb_mut().finding_binding_target(1)).unwrap();
+            block_on(app.step()).unwrap();
+            assert!(app.node().device().is_identifying(1));
+        }
+        let mac = app.node_mut().device_mut().mac_mut();
+        mac.clear_tx_history();
+        mac.set_rx_delay_us(0);
+        let request = [0x01, counter as u8, 0x01];
+        mac.enqueue_rx(coordinator_request(
+            1,
+            PROFILE_HOME_AUTOMATION,
+            IDENTIFY,
+            counter,
+            &request,
+        ));
+        block_on(app.step()).unwrap();
+        let query_responses = outbound_asdus(app.node().device().mac(), IDENTIFY)
+            .iter()
+            .filter(|zcl| zcl[0] & 0x03 == 0x01 && zcl[1..3] == [counter as u8, 0x00])
+            .count();
+        assert_eq!(query_responses, usize::from(target), "target: {target}");
+    }
+
+    // The initiator then reads the clusters it binds to.
+    let mac = app.node_mut().device_mut().mac_mut();
+    mac.clear_tx_history();
+    let [low, high] = SHORT_ADDRESS.to_le_bytes();
+    mac.enqueue_rx(coordinator_request(0, 0, 0x0004, 103, &[7, low, high, 1]));
+    block_on(app.step()).unwrap();
+    let descriptors = outbound_asdus(app.node().device().mac(), 0x8004);
+    assert_eq!(descriptors.len(), 1);
+    assert_eq!(descriptors[0][..2], [7, 0x00]);
+}
+
 // A ParentRouterApp has no Trust Center runtime to install the global APS
 // reservation: with `global-aps-counter` its APS-secured sends are refused.
 #[cfg(not(feature = "global-aps-counter"))]

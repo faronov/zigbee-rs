@@ -50,7 +50,10 @@ finding-binding-target = ["zigbee-bdb/finding-binding-target"]
 router = [
     "centralized-tclk",
     "distributed-security",
-    "finding-binding",
+    # A router can be a Finding & Binding target. The initiator is never
+    # started by the runtime or a router app: an application that starts it
+    # enables `finding-binding`.
+    "finding-binding-target",
     "groups",
     "zigbee-aps/router",
     "zigbee-bdb/router",
