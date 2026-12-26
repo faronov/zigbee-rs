@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "esp32-ncp"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "critical-section",
  "embassy-time",
