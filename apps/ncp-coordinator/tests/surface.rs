@@ -1745,6 +1745,81 @@ fn firmware_ieee_pta_and_retry_cache() {
     assert_eq!((info.state, info.pan_id, info.channel), (2, 0x4D95, 25));
 }
 
+/// A command that is answered only when it has run is not run again by a
+/// `RETRY`: its answer is kept, and one still to be run is answered once.
+#[test]
+fn a_repeated_queued_command_runs_once() {
+    setup!(ncp, host, port, platform, pipe, log, now, exchange);
+    let form = host.request(&form_request(0x5EA7, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let stream = export_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+    );
+    macro_rules! again {
+        ($tid:expr, $request:expr) => {{
+            let first = host.response($tid);
+            assert_eq!(first.status(), 0);
+            host.retry($tid, $request);
+            exchange!();
+            assert_eq!(host.responses($tid), 1);
+            assert_eq!(host.response($tid).payload, first.payload);
+        }};
+    }
+
+    let power = NwkSetTxPower { dbm: 4 };
+    let tid = host.request(&power);
+    exchange!();
+    let other = host.request(&NwkSetTxPower { dbm: 8 });
+    exchange!();
+    assert_eq!(host.response(other).status(), 0);
+    again!(tid, &power);
+    assert_eq!(pollster::block_on(port.tx_power()), Some(8), "set once");
+
+    let leave = NwkLeaveReset { flags: 0 };
+    // Twice before it runs.
+    let tid = host.request(&leave);
+    host.retry(tid, &leave);
+    exchange!();
+    assert_eq!(host.responses(tid), 1);
+    // And later, when another network runs: it stays.
+    let form = host.request(&form_request(0x4D95, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    again!(tid, &leave);
+    assert_eq!(port.info().pan_id, 0x4D95);
+    assert_eq!(
+        port.state(),
+        ncp_coordinator_app::port::NetworkState::Up,
+        "left once"
+    );
+
+    let restore = host.request(&BkpRestoreBegin {
+        flags: 0,
+        nwk_margin: 0,
+        aps_margin: 0,
+        expected_records: 0,
+    });
+    exchange!();
+    let txn = host.response(restore).body::<BkpRestoreBeginRsp>().txn;
+    let mut payload = txn.to_le_bytes().to_vec();
+    payload.extend_from_slice(&stream);
+    let put = host.request_raw(ids::BKP_RESTORE_PUT, &payload);
+    exchange!();
+    assert_eq!(host.response(put).status(), 0);
+    let commit = BkpRestoreCommit { txn };
+    let tid = host.request(&commit);
+    exchange!();
+    again!(tid, &commit);
+    assert_eq!(port.info().pan_id, 0x5EA7);
+}
+
 #[test]
 fn restore_keeps_ncp_children_and_their_keys() {
     setup!(ncp, host, port, platform, pipe, log, now, exchange);
