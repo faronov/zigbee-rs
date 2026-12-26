@@ -233,6 +233,21 @@ class GateTest(unittest.TestCase):
         report.resolve_indirect(functions, words.get, "local")
         self.assertEqual(functions["caller"]["calls"], {"handler": "indirect"})
 
+    def test_a_broadcast_address_is_not_a_pointer_to_the_function_there(self):
+        def caller(literal):
+            return {"address": 0x1000, "literals": [literal], "indirect_calls": ["1002"],
+                    "calls": {}}
+        words = {0x4000: 0x0, 0x4004: 0x10, 0x4008: 0x4, 0x400C: 0xFFFD}
+        functions = {
+            "unlucky": {"address": 0xFFFC, "literals": [], "indirect_calls": [], "calls": {}},
+            "constant": caller(0xFFFD),
+            "vtable": caller(0x4000),
+        }
+        unresolved, _ = report.resolve_indirect(functions, words.get, "local")
+        self.assertEqual(functions["constant"]["calls"], {})
+        self.assertEqual(unresolved, {"constant": 1})
+        self.assertEqual(functions["vtable"]["calls"], {"unlucky": "indirect"})
+
     def test_reviewed_indirect_edge_bounds_a_dyn_store_call(self):
         functions = {
             "app::persist": {"calls": {}},

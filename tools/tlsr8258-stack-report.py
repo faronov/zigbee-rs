@@ -273,7 +273,10 @@ def resolve_indirect(functions, read_word, mode):
         return None
 
     def block(value):
-        direct = pointer(value)
+        # 0xFFF8..0xFFFF as a literal is a Zigbee constant (the broadcast
+        # addresses, "invalid"), not the pointer to a function that happens
+        # to be linked there. In a vtable it still is one.
+        direct = None if 0xFFF8 <= value <= 0xFFFF else pointer(value)
         if direct:
             return [direct]
         targets, address = [], value
