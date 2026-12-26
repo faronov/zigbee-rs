@@ -307,18 +307,29 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         }
     }
 
+    /// Keep the failure of one device's transaction to that device: it is
+    /// logged and retried, and the other devices' transactions and every
+    /// deadline go on. Only a journal or network that cannot be worked with
+    /// is an error of the Trust Center.
     pub(super) fn defer_transport_error(
         &mut self,
         result: Result<(), TrustCenterRuntimeError>,
     ) -> Result<(), TrustCenterRuntimeError> {
         match result {
             Ok(()) => Ok(()),
-            Err(error @ (TrustCenterRuntimeError::Aps(_) | TrustCenterRuntimeError::Nwk(_))) => {
+            Err(TrustCenterRuntimeError::Store(error)) if error != TrustCenterStoreError::Full => {
+                Err(error.into())
+            }
+            Err(
+                error @ (TrustCenterRuntimeError::Persistence(_)
+                | TrustCenterRuntimeError::NotCoordinator
+                | TrustCenterRuntimeError::NotJoined),
+            ) => Err(error),
+            Err(error) => {
                 log::warn!("Trust Center transaction deferred: {error:?}");
                 self.last_transport_error = Some(error);
                 Ok(())
             }
-            Err(error) => Err(error),
         }
     }
 

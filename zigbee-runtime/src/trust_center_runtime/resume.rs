@@ -240,12 +240,6 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             .active_key()
             .cloned()
             .ok_or(TrustCenterRuntimeError::MissingNetworkKey)?;
-        let local_ieee = device.aps().nwk().nib().ieee_address;
-        let parent_short = if stored.device.parent_address == local_ieee {
-            ShortAddress::COORDINATOR
-        } else {
-            self.device_short(&stored.device.parent_address)?
-        };
         // Paced before the attempt: a failed send (the child expired, no
         // route) is retried after the same interval as an unanswered one,
         // not on every step.
@@ -268,6 +262,14 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                 .push((address, now))
                 .map_err(|_| TrustCenterRuntimeError::Store(TrustCenterStoreError::Full))?;
         }
+        // The parent's record may be gone (removed, or it left): a delivery
+        // that fails until the deadline ends it, like any other.
+        let local_ieee = device.aps().nwk().nib().ieee_address;
+        let parent_short = if stored.device.parent_address == local_ieee {
+            ShortAddress::COORDINATOR
+        } else {
+            self.device_short(&stored.device.parent_address)?
+        };
         device
             .aps_mut()
             .send_initial_network_key_to(
