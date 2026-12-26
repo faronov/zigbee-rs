@@ -3878,6 +3878,90 @@ fn export_stream<A: TcApp>(
     stream
 }
 
+/// Records are exported by position. A device that comes or goes between two
+/// reads moves the ones behind it, so the export ends with `CONFLICT` instead
+/// of leaving a link key out. Counters do not end it.
+#[test]
+fn an_export_ends_when_the_devices_change_under_it() {
+    setup!(ncp, host, port, platform, pipe, log, now, exchange);
+    let form = host.request(&form_request(0x7C02, 1 << 15));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    let ieee = |n: u8| [n, 2, 3, 4, 5, 6, 7, 8];
+    macro_rules! push {
+        ($n:expr) => {{
+            let push = host.request(&TblPush {
+                table: record_type::DEVICE,
+                flags: 0,
+                records: List::new(&[device_push(ieee($n), [$n; 16])]),
+            });
+            exchange!();
+            assert_eq!(host.response(push).status(), 0);
+        }};
+    }
+    macro_rules! begin {
+        () => {{
+            let begin = host.request(&BkpExportBegin { flags: 0x03 });
+            exchange!();
+            host.response(begin).body::<BkpExportBeginRsp>().txn
+        }};
+    }
+    macro_rules! read {
+        ($txn:expr) => {{
+            let read = host.request(&BkpExportRead {
+                txn: $txn,
+                max_bytes: 64,
+            });
+            exchange!();
+            host.response(read)
+        }};
+    }
+    for n in 1..=4 {
+        push!(n);
+    }
+
+    let txn = begin!();
+    assert_eq!(read!(txn).status(), 0);
+    let key = TcApp::device_mut(port.app_mut())
+        .aps_mut()
+        .security_mut()
+        .find_key_mut(
+            &ieee(2),
+            zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
+        )
+        .expect("link key");
+    key.incoming_frame_counter += 7;
+    key.incoming_frame_counter_valid = true;
+    assert_eq!(read!(txn).status(), 0, "a counter is no change");
+
+    let invalidate = host.request(&TblInvalidate {
+        table: record_type::DEVICE,
+        key: TableKey::Ieee(Ieee(ieee(1))),
+    });
+    exchange!();
+    assert_eq!(host.response(invalidate).status(), 0);
+    assert_eq!(read!(txn).status(), Status::Conflict.to_u8());
+    assert_eq!(read!(txn).status(), Status::NotFound.to_u8());
+
+    let txn = begin!();
+    assert_eq!(read!(txn).status(), 0);
+    push!(5);
+    assert_eq!(read!(txn).status(), Status::Conflict.to_u8());
+
+    let stream = export_stream(
+        &mut ncp,
+        &mut host,
+        &mut port,
+        &mut platform,
+        &mut pipe,
+        &log,
+        &mut now,
+    );
+    for n in 2..=5 {
+        assert!(exported_link(&stream, ieee(n)).is_some(), "device {n}");
+    }
+}
+
 /// Wipe the running network and restore `stream` with `extra` records.
 #[allow(clippy::too_many_arguments)]
 fn restore_stream<A: TcApp>(

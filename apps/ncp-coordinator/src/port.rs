@@ -614,6 +614,13 @@ pub trait CoordinatorPort {
     fn install_codes_only(&self) -> bool {
         false
     }
+    /// A value that changes with the devices [`Self::device`] lists, their
+    /// order or their link keys, and with nothing else (no counter, address
+    /// or signal level): a backup taken in several reads is one table only
+    /// while it stays the same.
+    fn device_fingerprint(&self) -> u32 {
+        0
+    }
     /// The network is up, but the Trust Center lost its table (a journal
     /// that can be neither written nor read) and reads it again at the next
     /// step: what [`Self::device`] says until then is not to be told.

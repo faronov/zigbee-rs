@@ -118,6 +118,8 @@ pub struct Export {
     total: usize,
     crc: StreamCrc,
     table_epoch: u32,
+    /// [`CoordinatorPort::device_fingerprint`] at the beginning.
+    table: u32,
 }
 
 /// A running restore.
@@ -345,6 +347,7 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
                 total,
                 crc: StreamCrc::new(),
                 table_epoch: port.table_epoch(),
+                table: port.device_fingerprint(),
             });
             let records = total - if keys { 0 } else { 2 } - usize::from(!hashed);
             let response = BkpExportBeginRsp {
@@ -361,6 +364,13 @@ pub(crate) fn dispatch_backup<C: CoordinatorPort>(
             };
             if port.devices_unknown() {
                 status(queues, Status::InvalidState);
+                return None;
+            }
+            // Records are read by position: once a device came or went, one
+            // would be left out or told twice, and the CRC would not show it.
+            if export.devices != 0 && export.table != port.device_fingerprint() {
+                state.export = None;
+                status(queues, Status::Conflict);
                 return None;
             }
             let limit = usize::from(request.max_bytes).clamp(32, MAX_EXPORT_CHUNK);
