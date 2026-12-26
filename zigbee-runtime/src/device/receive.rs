@@ -262,7 +262,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 // depended on the caller's tick rate — notably while a secure
                 // rejoin is pending, when the failure counter stops advancing.
                 self.power.record_failed_poll(self.power_now_ms);
-                R::ed_note_forced_poll_result(self, false);
+                R::ed_note_forced_poll_result(self, Err(error));
                 return Err(error);
             }
         };
@@ -270,7 +270,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         R::ed_note_poll(self);
         // An acknowledged poll (empty or not) proves the parent is reachable and
         // clears the consecutive-failure counter.
-        R::ed_note_forced_poll_result(self, true);
+        R::ed_note_forced_poll_result(self, Ok(()));
         match frame {
             Some(frame) => {
                 self.power.record_activity(self.power_now_ms);
@@ -434,6 +434,10 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             // NWK layer falls back to the NWK source address.
             _ => None,
         };
+
+        if previous_hop == Some(self.bdb.zdo().nwk().nib().parent_address) {
+            R::ed_note_parent_heard(self);
+        }
 
         let negotiates_timeout = self.negotiates_end_device_timeout();
         let timeout_before = negotiates_timeout.then(|| self.end_device_timeout_snapshot());

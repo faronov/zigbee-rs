@@ -459,7 +459,15 @@ pub trait DeviceRole: sealed::Sealed + Sized {
     /// Feed the outcome of a forced keepalive poll into the client's bounded
     /// failure counter. Inert on the non-end-device roles.
     #[doc(hidden)]
-    fn ed_note_forced_poll_result<M: MacDriver>(device: &mut ZigbeeDevice<M, Self>, success: bool);
+    fn ed_note_forced_poll_result<M: MacDriver>(
+        device: &mut ZigbeeDevice<M, Self>,
+        result: Result<(), zigbee_mac::MacError>,
+    );
+
+    /// Note a frame received from the parent. Inert on the non-end-device
+    /// roles.
+    #[doc(hidden)]
+    fn ed_note_parent_heard<M: MacDriver>(device: &mut ZigbeeDevice<M, Self>);
 
     /// Note a completed MAC poll for the client keepalive deadline. Inert on the
     /// non-end-device roles.
@@ -643,12 +651,20 @@ impl DeviceRole for EndDevice {
     }
 
     #[inline]
-    fn ed_note_forced_poll_result<M: MacDriver>(device: &mut ZigbeeDevice<M, Self>, success: bool) {
-        if success {
-            device.record_end_device_keepalive_success();
-        } else {
-            device.record_end_device_keepalive_failure();
+    fn ed_note_forced_poll_result<M: MacDriver>(
+        device: &mut ZigbeeDevice<M, Self>,
+        result: Result<(), zigbee_mac::MacError>,
+    ) {
+        match result {
+            Ok(()) => device.record_end_device_keepalive_success(),
+            Err(zigbee_mac::MacError::ChannelAccessFailure) => device.record_busy_poll(),
+            Err(_) => device.record_end_device_keepalive_failure(),
         }
+    }
+
+    #[inline]
+    fn ed_note_parent_heard<M: MacDriver>(device: &mut ZigbeeDevice<M, Self>) {
+        device.ed_timeout_mut().busy_polls = 0;
     }
 
     #[inline]
@@ -805,8 +821,15 @@ impl DeviceRole for RelayRouter {
         false
     }
     #[inline]
-    fn ed_note_forced_poll_result<M: MacDriver>(device: &mut ZigbeeDevice<M, Self>, success: bool) {
-        let _ = (device, success);
+    fn ed_note_forced_poll_result<M: MacDriver>(
+        device: &mut ZigbeeDevice<M, Self>,
+        result: Result<(), zigbee_mac::MacError>,
+    ) {
+        let _ = (device, result);
+    }
+    #[inline]
+    fn ed_note_parent_heard<M: MacDriver>(device: &mut ZigbeeDevice<M, Self>) {
+        let _ = device;
     }
     #[inline]
     fn ed_note_poll<M: MacDriver>(device: &mut ZigbeeDevice<M, Self>) {
@@ -1002,8 +1025,15 @@ impl DeviceRole for Router {
         false
     }
     #[inline]
-    fn ed_note_forced_poll_result<M: MacDriver>(device: &mut ZigbeeDevice<M, Self>, success: bool) {
-        let _ = (device, success);
+    fn ed_note_forced_poll_result<M: MacDriver>(
+        device: &mut ZigbeeDevice<M, Self>,
+        result: Result<(), zigbee_mac::MacError>,
+    ) {
+        let _ = (device, result);
+    }
+    #[inline]
+    fn ed_note_parent_heard<M: MacDriver>(device: &mut ZigbeeDevice<M, Self>) {
+        let _ = device;
     }
     #[inline]
     fn ed_note_poll<M: MacDriver>(device: &mut ZigbeeDevice<M, Self>) {

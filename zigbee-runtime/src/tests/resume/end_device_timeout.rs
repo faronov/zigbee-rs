@@ -632,6 +632,74 @@ fn a_recovered_parent_ack_clears_accumulated_poll_failures() {
 }
 
 #[test]
+fn a_busy_poll_weighs_a_third_of_an_unanswered_one() {
+    // A poll that found the channel busy was never on air: the parent had no
+    // chance to answer. Three of them count as one unanswered poll.
+    let (mut device, _store) = resumed_end_device(negotiated_state(0x01, true, 14));
+    let _ = device.take_forced_poll();
+
+    device.mac_mut().set_busy_polls(9);
+    for _ in 0..8 {
+        let _ = block_on(device.poll());
+        assert!(!device.secure_rejoin_pending());
+    }
+    let _ = block_on(device.poll());
+    assert!(
+        device.secure_rejoin_pending(),
+        "a device that stays shut out of its channel must look for a network"
+    );
+
+    let (mut device, _store) = resumed_end_device(negotiated_state(0x01, true, 14));
+    let _ = device.take_forced_poll();
+    device.mac_mut().set_busy_polls(3);
+    device.mac_mut().set_poll_failures(2);
+    for _ in 0..4 {
+        let _ = block_on(device.poll());
+        assert!(!device.secure_rejoin_pending());
+    }
+    let _ = block_on(device.poll());
+    assert!(
+        device.secure_rejoin_pending(),
+        "three busy and two unanswered polls weigh as much as three unanswered"
+    );
+}
+
+#[test]
+fn contact_with_the_parent_forgets_busy_polls() {
+    let (mut device, _store) = resumed_end_device(negotiated_state(0x01, true, 14));
+    let _ = device.take_forced_poll();
+
+    // An answered poll.
+    device.mac_mut().set_busy_polls(8);
+    for _ in 0..9 {
+        let _ = block_on(device.poll());
+    }
+    assert_eq!(device.ed_timeout().busy_polls, 0);
+
+    // A frame the parent sent by itself. It does not show that the parent
+    // hears this device, so unanswered polls stay counted.
+    device.mac_mut().set_busy_polls(2);
+    device.mac_mut().set_poll_failures(1);
+    for _ in 0..3 {
+        let _ = block_on(device.poll());
+    }
+    let nib = device.bdb.zdo().nwk().nib();
+    let (pan, own, parent) = (nib.pan_id, nib.network_address, nib.parent_address);
+    let from = |source| zigbee_mac::McpsDataIndication {
+        src_address: zigbee_types::MacAddress::Short(pan, source),
+        dst_address: zigbee_types::MacAddress::Short(pan, own),
+        lqi: 200,
+        payload: zigbee_mac::MacFrame::from_slice(&[0u8; 12]).unwrap(),
+        security_use: false,
+    };
+    block_on(device.process_incoming(&from(ShortAddress(parent.0 ^ 0x0101)), &mut []));
+    assert_eq!(device.ed_timeout().busy_polls, 2);
+    block_on(device.process_incoming(&from(parent), &mut []));
+    assert_eq!(device.ed_timeout().busy_polls, 0);
+    assert_eq!(device.ed_timeout().failures, 1);
+}
+
+#[test]
 fn sleepy_tick_polls_also_participate_in_failure_accounting() {
     // The automatic sleepy-poll path (`run_sleepy_poll`) shares the same
     // `poll()` choke point, so a silent parent recovers there too.

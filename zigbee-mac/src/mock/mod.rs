@@ -84,6 +84,7 @@ pub struct MockMac {
     tx_failures: u32,
     busy_channels: u32,
     poll_failures: u32,
+    busy_polls: u32,
     #[cfg(feature = "timed-tx")]
     timed_tx: Option<bool>,
     #[cfg(feature = "timed-tx")]
@@ -190,6 +191,7 @@ impl MockMac {
             tx_failures: 0,
             busy_channels: 0,
             poll_failures: 0,
+            busy_polls: 0,
             #[cfg(feature = "timed-tx")]
             timed_tx: None,
             #[cfg(feature = "timed-tx")]
@@ -384,6 +386,12 @@ impl MockMac {
     /// Fail the next `count` MLME-POLL requests with `MacError::NoAck`.
     pub fn set_poll_failures(&mut self, count: u32) {
         self.poll_failures = count;
+    }
+
+    /// Fail the next `count` MLME-POLL requests with
+    /// `MacError::ChannelAccessFailure`: the Data Request was never on air.
+    pub fn set_busy_polls(&mut self, count: u32) {
+        self.busy_polls = count;
     }
 
     // ── Test assertion methods ──────────────────────────────
@@ -777,6 +785,10 @@ impl MacDriver for MockMac {
 
     async fn mlme_poll(&mut self) -> Result<Option<MacFrame>, MacError> {
         self.poll_count = self.poll_count.wrapping_add(1);
+        if self.busy_polls > 0 {
+            self.busy_polls -= 1;
+            return Err(MacError::ChannelAccessFailure);
+        }
         if self.poll_failures > 0 {
             self.poll_failures -= 1;
             return Err(MacError::NoAck);
