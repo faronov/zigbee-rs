@@ -132,6 +132,11 @@ impl<const EVENTS: usize, const ASSOC: usize, const PENDING: usize> MacRole
     }
 
     #[cfg(feature = "rx-retransmission-filter")]
+    fn expire_repeated(&mut self, now_us: u32) {
+        self.retransmissions.expire(now_us);
+    }
+
+    #[cfg(feature = "rx-retransmission-filter")]
     fn retransmissions_rejected(&self) -> Option<u32> {
         Some(self.retransmissions.rejected)
     }
