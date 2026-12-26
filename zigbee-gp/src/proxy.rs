@@ -1463,7 +1463,13 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         let commissioning_cmd =
             command_id.is_some_and(cmd::is_commissioning) || h.frame_type == FrameType::Maintenance;
 
-        if self.commissioning.is_some() && (!sec_ok || commissioning_cmd || h.auto_commissioning) {
+        // GP 1.1.2 A.3.9.1 step 12.
+        if self.commissioning.is_some()
+            && (!sec_ok
+                || commissioning_cmd
+                || command_id.is_some_and(cmd::is_manufacturer_defined)
+                || h.auto_commissioning)
+        {
             if gpd.is_reserved() && command_id != Some(cmd::CHANNEL_REQUEST) {
                 return GpdfOutcome::Dropped(Invalid);
             }
@@ -1477,7 +1483,13 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             return self.commissioning_notification(frame, &gpd, sec_ok, &clear, link, now_ms);
         }
 
-        if commissioning_cmd {
+        // A paired GPD may say outside commissioning mode that it starts anew
+        // or leaves: its sinks are told (A.3.5.2.3). Everything else waits for
+        // commissioning mode.
+        let for_sinks = h.frame_type != FrameType::Maintenance
+            && entry_idx.is_some()
+            && matches!(command_id, Some(cmd::COMMISSIONING | cmd::DECOMMISSIONING));
+        if commissioning_cmd && !for_sinks {
             return GpdfOutcome::Dropped(NotCommissioning);
         }
         let Some(i) = entry_idx else {
@@ -1503,18 +1515,12 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         if clear.is_empty() {
             return GpdfOutcome::Dropped(Invalid);
         }
-        // Freshness (A.3.6.1.2.1).
+        // Freshness (A.3.6.1.3): without protection every number that passes
+        // the duplicate filter is accepted. The GPD may have been out of reach
+        // for any number of frames.
         {
             let e = &self.table[i];
-            let fresh = if protected {
-                h.frame_counter > e.frame_counter
-            } else if e.mac_seq_cap {
-                let diff = (frame.mac_seq as u32).wrapping_sub(e.frame_counter) & 0xFF;
-                (1..128).contains(&diff)
-            } else {
-                true
-            };
-            if !fresh {
+            if protected && h.frame_counter <= e.frame_counter {
                 return GpdfOutcome::Dropped(Stale);
             }
             // Before the frame counts as seen: a repeat may find room.
@@ -1536,11 +1542,8 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
                 self.dirty = true;
             }
         } else if e.mac_seq_cap {
+            // Nothing is checked against it, so it is not worth a write.
             e.frame_counter = counter;
-            if counter.wrapping_sub(e.persisted.counter) >= policy.stride {
-                e.persisted.write(counter);
-                self.dirty = true;
-            }
         }
         match self.notification(i, frame, &clear, link, now_ms) {
             Ok(()) => GpdfOutcome::Notification,
@@ -1557,6 +1560,8 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         now_ms: u32,
     ) -> Result<()> {
         let h = &frame.header;
+        // A commissioning command gets no reply in operational mode (A.3.5.2.3).
+        let rx_after_tx = h.rx_after_tx && !cmd::is_commissioning(clear[0]);
         let e = &self.table[i];
         let light_unicast = e.unicast_sinks.iter().any(|s| !s.full);
         let full_unicast = e.unicast_sinks.iter().any(|s| s.full);
@@ -1571,8 +1576,8 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             } else {
                 KeyType::NoKey
             },
-            rx_after_tx: h.rx_after_tx,
-            tx_queue_full: h.rx_after_tx && self.tx_queue_full_for(&e.gpd_id, now_ms),
+            rx_after_tx,
+            tx_queue_full: rx_after_tx && self.tx_queue_full_for(&e.gpd_id, now_ms),
             bidirectional_cap: self.bidirectional(),
             frame_counter: if h.security_level.is_protected() {
                 h.frame_counter
@@ -1581,7 +1586,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
             },
             command_id: clear[0],
             payload: Some(&clear[1..]),
-            proxy_info: if h.rx_after_tx {
+            proxy_info: if rx_after_tx {
                 ProxyInfo::Link {
                     gpp_short: self.own_nwk,
                     link,
@@ -1639,10 +1644,10 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         }
         // FirstToForward only counts for full unicast (A.3.6.3.1); a
         // TempMaster always uses the shortest delay (A.3.9.1 step 12).
-        let delay = if full_unicast || h.rx_after_tx {
+        let delay = if full_unicast || rx_after_tx {
             let shortest =
                 (full_unicast && e.first_to_forward) || self.is_temp_master_for(&e.gpd_id);
-            tunneling_delay_ms(h.rx_after_tx, shortest, false, link)
+            tunneling_delay_ms(rx_after_tx, shortest, false, link)
         } else {
             D_MIN_U_MS
         };
@@ -1650,7 +1655,7 @@ impl<const N: usize, const Q: usize> Proxy<N, Q> {
         self.schedule(Pending {
             due_ms: now_ms.wrapping_add(delay),
             origin,
-            rx_after_tx: h.rx_after_tx,
+            rx_after_tx,
             link,
             frame: TxFrame::GpCommand {
                 command_id: server_cmd::NOTIFICATION,
@@ -2791,6 +2796,105 @@ mod tests {
             p.on_gpdf(&mut aes, &f, GppGpdLink(0), 10_000),
             GpdfOutcome::Dropped(DropReason::Stale)
         );
+    }
+
+    /// An unprotected GPD that was out of reach for half its number range, or
+    /// that counts at random, is not shut out: only repeats are (A.3.6.1.3).
+    #[test]
+    fn unprotected_gpd_is_heard_again_after_any_gap() {
+        let mut pr = Pairing::decode(&zha_pairing(7)).unwrap();
+        pr.security_level = SecurityLevel::None;
+        pr.key_type = KeyType::NoKey;
+        pr.key = None;
+        let mut b = [0u8; 64];
+        let n = pr.encode(&mut b).unwrap();
+        let mut p = P::new(ProxyConfig::default());
+        p.set_own_nwk(0x1234);
+        pair(&mut p, &b[..n]);
+        p.take_dirty();
+        let mut msdu = [0x0C, 0, 0, 0, 0, cmd::TOGGLE];
+        msdu[1..5].copy_from_slice(&SRC.to_le_bytes());
+        let mut now = 0;
+        for seq in [8, 8 + 200, 100, 7] {
+            now += 10_000;
+            let f = parse(&msdu, seq, None).unwrap();
+            for repeat in [false, true] {
+                let expected = if repeat {
+                    GpdfOutcome::Dropped(DropReason::Duplicate)
+                } else {
+                    GpdfOutcome::Notification
+                };
+                let outcome = p.on_gpdf(&mut SoftwareAesProvider, &f, GppGpdLink(0), now);
+                assert_eq!(outcome, expected, "{seq}");
+            }
+            drain(&mut p, now + 100);
+        }
+        assert!(!p.take_dirty(), "nothing to keep");
+    }
+
+    /// Outside commissioning mode the sinks of a paired GPD hear that it
+    /// starts anew or leaves, as a GP Notification without a reply; the other
+    /// commissioning commands, and those of strangers, wait (A.3.5.2.3).
+    #[test]
+    fn paired_gpd_may_commission_and_leave_in_operational_mode() {
+        let send = |p: &mut P, fc: u32, command: u8| {
+            let raw = secure_command(fc, true, command, &[0x02, 0x00]);
+            let f = parse(&raw, fc as u8, None).unwrap();
+            p.on_gpdf(&mut SoftwareAesProvider, &f, GppGpdLink(0), fc * 1_000)
+        };
+        let mut p = paired_proxy(1);
+        for (fc, command) in [(2, cmd::COMMISSIONING), (3, cmd::DECOMMISSIONING)] {
+            assert_eq!(send(&mut p, fc, command), GpdfOutcome::Notification);
+            let tx = p.poll(fc * 1_000 + D_MIN_U_MS).unwrap();
+            let TxFrame::GpCommand {
+                command_id,
+                payload,
+            } = tx.frame
+            else {
+                panic!()
+            };
+            assert_eq!(command_id, server_cmd::NOTIFICATION);
+            let n = Notification::decode(&payload).unwrap();
+            assert_eq!((n.command_id, n.rx_after_tx), (command, false));
+            assert_eq!(n.payload, Some(&[0x02, 0x00][..]));
+        }
+        let waits = GpdfOutcome::Dropped(DropReason::NotCommissioning);
+        for command in [cmd::SUCCESS, cmd::CHANNEL_REQUEST, 0xE4, 0xEF] {
+            assert_eq!(send(&mut p, 4, command), waits);
+        }
+        p.table[0].key = Some([0; 16]);
+        assert_eq!(
+            send(&mut p, 5, cmd::DECOMMISSIONING),
+            GpdfOutcome::Dropped(DropReason::AuthFailed)
+        );
+        let mut stranger = P::new(ProxyConfig::default());
+        assert_eq!(
+            send(&mut stranger, 5, cmd::DECOMMISSIONING),
+            GpdfOutcome::Dropped(DropReason::NoEntry)
+        );
+
+        // In commissioning mode the sink gets the whole commissioning range
+        // and the manufacturer's commands (A.3.9.1 step 12).
+        let mut p = paired_proxy(1);
+        let mut reply = None;
+        p.on_client_command(
+            0,
+            client_cmd::PROXY_COMMISSIONING_MODE,
+            &zha_pcm(true),
+            0,
+            &mut reply,
+        )
+        .unwrap();
+        for (fc, command, outcome) in [
+            (2, 0xE4, GpdfOutcome::CommissioningNotification),
+            (3, 0xEF, GpdfOutcome::CommissioningNotification),
+            (4, 0xB0, GpdfOutcome::CommissioningNotification),
+            (5, 0xBF, GpdfOutcome::CommissioningNotification),
+            (6, 0xC0, GpdfOutcome::Notification),
+        ] {
+            assert_eq!(send(&mut p, fc, command), outcome, "{command:#x}");
+            drain(&mut p, fc * 1_000 + 500);
+        }
     }
 
     #[test]

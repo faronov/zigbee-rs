@@ -248,13 +248,14 @@ pub mod cmd {
     /// ZCL tunnelling to the GPD.
     pub const ZCL_TUNNELING_TO_GPD: u8 = 0xF6;
 
-    /// Whether `id` is a commissioning-related command handled only in
-    /// commissioning mode (0xE0-0xE3).
+    /// Whether `id` is a commissioning command (0xE0-0xEF).
     pub fn is_commissioning(id: u8) -> bool {
-        matches!(
-            id,
-            COMMISSIONING | DECOMMISSIONING | SUCCESS | CHANNEL_REQUEST
-        )
+        (0xE0..=0xEF).contains(&id)
+    }
+
+    /// Whether `id` is a manufacturer-defined command (0xB0-0xBF).
+    pub fn is_manufacturer_defined(id: u8) -> bool {
+        (0xB0..=0xBF).contains(&id)
     }
 
     /// Whether `id` belongs to the GPP → GPD range (0xF0-0xFF).
