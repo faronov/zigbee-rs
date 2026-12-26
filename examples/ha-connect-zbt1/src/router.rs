@@ -70,6 +70,13 @@ const SUMMARY_PERIOD: Duration = Duration::from_secs(60);
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let started = platform::start(product::ROUTER_MODEL);
+    // After a fault: rest before the radio starts. On mains, so awake.
+    if efr32s2_hal::fault::take_restart_mark() {
+        log::error!("[ZBT1] restart after a fault: resting 30 s");
+        embassy_time::block_for(embassy_time::Duration::from_millis(u64::from(
+            efr32s2_hal::fault::RESTART_PAUSE_MS,
+        )));
+    }
     #[cfg(feature = "zrs-boot")]
     let (flash, mut trial) = loader_trial(started.flash);
     #[cfg(not(feature = "zrs-boot"))]

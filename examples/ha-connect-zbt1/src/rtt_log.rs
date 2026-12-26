@@ -154,15 +154,19 @@ fn emergency(args: core::fmt::Arguments<'_>) {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     emergency(format_args!("PANIC: {info}"));
-    crate::halt()
+    efr32s2_hal::fault::restart()
 }
 
-#[cortex_m_rt::exception]
-unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
-    emergency(format_args!(
-        "HARDFAULT pc={:08X} lr={:08X}",
-        frame.pc(),
-        frame.lr()
-    ));
-    crate::halt()
+efr32s2_hal::stack_limit_and_hard_fault!(hard_fault);
+
+/// Report and restart: a node that stops is lost until someone resets it. The
+/// next boot rests before it starts the radio.
+extern "C" fn hard_fault(pc: u32, lr: u32) -> ! {
+    let cause = if efr32s2_hal::fault::is_stack_overflow() {
+        " STACK OVERFLOW"
+    } else {
+        ""
+    };
+    emergency(format_args!("HARDFAULT{cause} pc={pc:08X} lr={lr:08X}"));
+    efr32s2_hal::fault::restart()
 }

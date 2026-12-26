@@ -37,7 +37,7 @@ router-app = { path = "../../apps/router", default-features = false }
 sensor-sed-app = { path = "../../apps/sensor-sed", optional = true }
 zigbee-mac = { path = "../../zigbee-mac", features = ["efr32mg22"] }
 zigbee-nwk = { path = "../../zigbee-nwk" }
-zigbee-runtime = { path = "../../zigbee-runtime", default-features = false, features = ["constrained-memory"] }
+zigbee-runtime = { path = "../../zigbee-runtime", default-features = false, features = ["constrained-memory", "in-place-futures"] }
 zigbee-types = { path = "../../zigbee-types" }
 zigbee-zcl = { path = "../../zigbee-zcl", default-features = false }
 

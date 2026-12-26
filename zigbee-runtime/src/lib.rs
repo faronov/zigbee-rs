@@ -88,11 +88,12 @@ pub(crate) use await_out_of_line;
 /// where a non-inlined constructor would otherwise return the whole sub-future
 /// into a caller poll-frame temporary (HW-04).
 ///
-/// Only the TLSR8258 tc32 backend emits that construct-then-move copy on the
-/// steering/rejoin chain; on every other target the per-site constructors
-/// cost flash (10-13 KB on ESP32/CC2340) without a stack gain, so they keep a
-/// plain `.await`.
-#[cfg(target_arch = "tc32")]
+/// The TLSR8258 tc32 backend emits that construct-then-move copy on the
+/// steering/rejoin chain. So does the EFR32MG22 sleepy sensor's build, whose
+/// product enables `in-place-futures` (3.5 KB less stack for 0.3 KB flash).
+/// On other targets the per-site constructors cost flash (10-13 KB on
+/// ESP32/CC2340) without a stack gain, so they keep a plain `.await`.
+#[cfg(any(target_arch = "tc32", feature = "in-place-futures"))]
 macro_rules! await_in_place {
     ($future:expr) => {{
         let slot = core::pin::pin!(core::option::Option::None);
@@ -100,7 +101,7 @@ macro_rules! await_in_place {
     }};
 }
 
-#[cfg(not(target_arch = "tc32"))]
+#[cfg(not(any(target_arch = "tc32", feature = "in-place-futures")))]
 macro_rules! await_in_place {
     ($future:expr) => {
         $future.await

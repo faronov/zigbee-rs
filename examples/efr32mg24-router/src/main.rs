@@ -110,8 +110,9 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     product::fatal::reset(Fatal::Panic)
 }
 
-#[cortex_m_rt::exception]
-unsafe fn HardFault(_frame: &cortex_m_rt::ExceptionFrame) -> ! {
+efr32s2_hal::stack_limit_and_hard_fault!(hard_fault);
+
+extern "C" fn hard_fault(_pc: u32, _lr: u32) -> ! {
     product::fatal::reset(Fatal::HardFault)
 }
 

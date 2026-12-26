@@ -88,6 +88,11 @@ async fn main(_spawner: Spawner) {
     // Representative EM2 current: do not keep the debug domain powered.
     // Re-enable (or attach before reset) for SWD access while asleep.
     power::set_em2_debug(cfg!(feature = "em2-debug"));
+    // After a fault: rest before anything else runs.
+    efr32s2_hal::fault::sleep_after_fault(|| {
+        log::error!("[MG22] restart after a fault: resting 30 s");
+        vcom_log::flush();
+    });
 
     let mut led = led0.into_led();
     let button = button0.into_button();
@@ -117,6 +122,51 @@ fn compose(
     button: efr32mg22_devkit::Button0,
     led: efr32mg22_devkit::Led0,
 ) -> &'static mut SharedSensorApp {
+    // Each step builds its value into a static in a frame of its own, so no
+    // two of the large temporaries are on the stack at the same time.
+    let (flash, profile, ota) = init_profile(flash);
+    let (device, ieee) = init_device(radio, crypto, profile);
+    let security_store = init_security(flash);
+    // Before ZigbeeNode construction: persisted keys/counters may never be
+    // resumed under a different EUI-64.
+    match device.reset_security_state_if_identity_changed(security_store, ieee) {
+        Ok(true) => log::warn!("[MG22] cleared journal after IEEE identity change"),
+        Ok(false) => {}
+        Err(error) => {
+            log::error!("[MG22] identity guard failed: {error:?}");
+            platform::halt()
+        }
+    }
+    init_app(device, security_store, profile, button, led, ota)
+}
+
+#[inline(never)]
+fn init_profile(
+    flash: efr32s2_hal::flash::Efr32s2Flash,
+) -> (efr32s2_hal::flash::Efr32s2Flash, &'static mut Profile, Ota) {
+    static PROFILE: StaticCell<Profile> = StaticCell::new();
+    #[cfg(not(feature = "zrs-boot"))]
+    {
+        (
+            flash,
+            PROFILE.init(product::profile::sensor_profile()),
+            sensor_sed_app::NoOta,
+        )
+    }
+    #[cfg(feature = "zrs-boot")]
+    {
+        let (flash, profile, ota) = loader_ota(flash);
+        (flash, PROFILE.init(profile), ota)
+    }
+}
+
+#[inline(never)]
+fn init_device(
+    radio: efr32s2_hal::radio::RadioToken,
+    crypto: efr32s2_hal::crypto::Crypto,
+    profile: &mut Profile,
+) -> (&'static mut ZigbeeDevice<Efr32s2SoftMac>, [u8; 8]) {
+    static DEVICE: StaticCell<ZigbeeDevice<Efr32s2SoftMac>> = StaticCell::new();
     let mac = Efr32s2RadioPhy::new(radio)
         .map_err(|error| log::error!("[MG22] radio init failed: {error:?}"))
         .and_then(|mut phy| {
@@ -137,22 +187,6 @@ fn compose(
         platform::halt()
     }
     log::info!("[MG22] EUI-64 {:02X?}", ieee);
-
-    static SECURITY: StaticCell<product::storage::SecurityStore> = StaticCell::new();
-    static PROFILE: StaticCell<Profile> = StaticCell::new();
-    static DEVICE: StaticCell<ZigbeeDevice<Efr32s2SoftMac>> = StaticCell::new();
-    static APP: StaticCell<SharedSensorApp> = StaticCell::new();
-
-    #[cfg(not(feature = "zrs-boot"))]
-    let (profile, ota) = (
-        PROFILE.init(product::profile::sensor_profile()),
-        sensor_sed_app::NoOta,
-    );
-    #[cfg(feature = "zrs-boot")]
-    let (flash, profile, ota) = {
-        let (flash, profile, ota) = loader_ota(flash);
-        (flash, PROFILE.init(profile), ota)
-    };
     let device = ZigbeeDevice::builder(mac)
         .power_mode(product::policy::SENSOR_POLICY.power_mode())
         .automatic_polling(false)
@@ -170,7 +204,14 @@ fn compose(
             |endpoint| profile.configure_endpoint(endpoint),
         )
         .build_into(DEVICE.uninit());
+    (device, ieee)
+}
 
+#[inline(never)]
+fn init_security(
+    flash: efr32s2_hal::flash::Efr32s2Flash,
+) -> &'static mut product::storage::SecurityStore {
+    static SECURITY: StaticCell<product::storage::SecurityStore> = StaticCell::new();
     let (security_store, migration) =
         product::storage::security_store(flash).unwrap_or_else(|error| {
             log::error!("[MG22] security journal open failed: {error:?}");
@@ -185,18 +226,19 @@ fn compose(
             log::warn!("[MG22] blank/corrupt persistence reset; fresh join required")
         }
     }
+    security_store
+}
 
-    // Before ZigbeeNode construction: persisted keys/counters may never be
-    // resumed under a different EUI-64.
-    match device.reset_security_state_if_identity_changed(security_store, ieee) {
-        Ok(true) => log::warn!("[MG22] cleared journal after IEEE identity change"),
-        Ok(false) => {}
-        Err(error) => {
-            log::error!("[MG22] identity guard failed: {error:?}");
-            platform::halt()
-        }
-    }
-
+#[inline(never)]
+fn init_app(
+    device: &'static mut ZigbeeDevice<Efr32s2SoftMac>,
+    security_store: &'static mut product::storage::SecurityStore,
+    profile: &'static mut Profile,
+    button: efr32mg22_devkit::Button0,
+    led: efr32mg22_devkit::Led0,
+    ota: Ota,
+) -> &'static mut SharedSensorApp {
+    static APP: StaticCell<SharedSensorApp> = StaticCell::new();
     let node = ZigbeeNode::new(device, security_store, profile);
     let app = SensorApp::new(
         node,

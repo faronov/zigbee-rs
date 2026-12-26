@@ -198,6 +198,11 @@ constrained-memory = [
     "zigbee-zcl/constrained-memory",
     "zigbee-zdo/constrained-memory",
 ]
+# Build the sub-futures of the steering/rejoin chain in place instead of
+# moving them through the caller's poll frame (`await_in_place!`; always on
+# for tc32). For images whose stack is tight; costs flash. Off by default:
+# images without it are unchanged.
+in-place-futures = []
 # Endpoint tables for two endpoints (one application endpoint plus the Green
 # Power endpoint or a spare) with the full reporting capacity: a metering plug
 # has two endpoints but needs more than four report configurations.

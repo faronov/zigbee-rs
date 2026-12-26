@@ -81,6 +81,11 @@ async fn main(_spawner: Spawner) {
     // Representative EM2 current: do not keep the debug domain powered.
     // Re-enable (or attach before reset) for SWD access while asleep.
     power::set_em2_debug(cfg!(feature = "em2-debug"));
+    // After a fault: rest before anything else runs.
+    efr32s2_hal::fault::sleep_after_fault(|| {
+        log::error!("[MG21] restart after a fault: resting 30 s");
+        vcom_log::flush();
+    });
 
     let mut led = led0.into_led();
     let button = button0.into_button();

@@ -16,9 +16,6 @@
 mod roles;
 mod vcom_log;
 
-// `vcom_log`'s panic/HardFault handlers stop through `crate::platform::halt`.
-use roles as platform;
-
 use efr32mg22_sensor_product as product;
 use embassy_executor::Spawner;
 use product::end_device::EndDeviceProfile;
