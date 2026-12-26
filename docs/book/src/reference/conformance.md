@@ -72,7 +72,7 @@ Crash-safe receive ordering is:
 | initialization and attributes | implemented with role-correct capabilities and BDB 3.0.1 defaults |
 | Network Steering | implemented for End Devices and Routers, including post-join TCLK authentication and Permit Joining behavior |
 | Network Formation | implemented for typed Coordinator and distributed-router frontends; host-tested |
-| Finding & Binding target | `finding-binding-target` provides Identify target behavior and normal Identify Query/Simple Descriptor/Groups responses; host-tested and selected by the sleepy-sensor app |
+| Finding & Binding target | `finding-binding-target` provides Identify target behavior and normal Identify Query/Simple Descriptor/Groups responses; host-tested and selected by the sleepy-sensor app and by every router |
 | Finding & Binding initiator | the separate `finding-binding` feature includes target support plus event-driven initiator behavior, unicast binding, and group mode; host-tested |
 | application link-key installation | optional product capability; accepted only with durable APS-table storage and cross-journal commit ordering |
 | install-code joining | CRC validation and AES-MMO link-key derivation are implemented and host-tested |

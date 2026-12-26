@@ -16,7 +16,9 @@ sensor-sed-app = { path = "../../apps/sensor-sed", features = ["ota"], optional 
 zigbee-aps = { path = "../../zigbee-aps" }
 zigbee-bdb = { path = "../../zigbee-bdb" }
 zigbee-mac = { path = "../../zigbee-mac" }
-zigbee-runtime = { path = "../../zigbee-runtime" }
+# No default features: the ESP32 NCPs depend on this crate for its executor and
+# select what they need themselves (as the sensor and router images do).
+zigbee-runtime = { path = "../../zigbee-runtime", default-features = false }
 zigbee-zcl = { path = "../../zigbee-zcl" }
 esp32-zigbee-devkit = { path = "../../boards/esp32-zigbee-devkit" }
 # App-side envelope verification (feature `signed-ota`).
