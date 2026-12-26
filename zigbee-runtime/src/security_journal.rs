@@ -1141,15 +1141,7 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> SecurityStateStore
 }
 
 pub(crate) fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for byte in data {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    !zigbee_types::crc32_update(u32::MAX, data)
 }
 
 /// Replay domains a full snapshot of the default 4 KiB sector can hold.

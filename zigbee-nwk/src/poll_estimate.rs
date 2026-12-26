@@ -33,7 +33,7 @@ use zigbee_types::ShortAddress;
 pub const DEFAULT_HOLD_SECS: u8 = 8;
 /// Upper bound of an adaptive hold (one queue slot per frame, at most this
 /// long; the host's confirm timeout is derived from it, ZRHP 7.3).
-pub const MAX_HOLD_SECS: u8 = 64;
+pub const MAX_HOLD_SECS: u8 = crate::indirect::MAX_HOLD_SECS;
 
 /// How long the largest observed interval stays authoritative (10 min).
 pub const WINDOW_US: u32 = 600_000_000;

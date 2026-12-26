@@ -113,6 +113,9 @@ struct ReassemblyEntry {
     /// short address never joins this session.
     src_ieee: Option<IeeeAddress>,
     aps_counter: u8,
+    /// Fingerprint of the first block with its header, set with
+    /// `total_blocks`: another one is another message.
+    fingerprint: u32,
     /// Total block count from the first block, 0 until block 0 arrives.
     total_blocks: u8,
     /// Bit *n* = block *n* stored.
@@ -139,6 +142,7 @@ impl ReassemblyEntry {
             src_addr: 0,
             src_ieee: None,
             aps_counter: 0,
+            fingerprint: 0,
             total_blocks: 0,
             received: 0,
             window_start: 0,
@@ -249,11 +253,13 @@ impl FragmentReassembly {
     ///   for [`FRAG_FIRST`] the block field is the *total block count* and the
     ///   block is block 0; for [`FRAG_SUBSEQUENT`] it is the block number.
     /// * `window_size` — `apsMaxWindowSize` (clamped to 1..=8).
+    /// * `fingerprint` — of a first block with its header; not read for a
+    ///   subsequent one. The same block again never resets or rewrites the
+    ///   session; another first block is a new message of a sender that uses
+    ///   its APS counters again, and starts anew.
     /// * `now_us` — platform monotonic time.
     ///
-    /// Each block is stored by block number, so arrival order is irrelevant;
-    /// a repeated block (including a repeated block 0) never resets or
-    /// rewrites the session.
+    /// Each block is stored by block number, so arrival order is irrelevant.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_block(
         &mut self,
@@ -264,6 +270,7 @@ impl FragmentReassembly {
         aps_counter: u8,
         fragmentation: u8,
         block_field: u8,
+        fingerprint: u32,
         payload: &[u8],
     ) -> FragmentOutcome {
         let outcome = self.insert_block_inner(
@@ -274,6 +281,7 @@ impl FragmentReassembly {
             aps_counter,
             fragmentation,
             block_field,
+            fingerprint,
             payload,
         );
         if outcome == FragmentOutcome::Rejected {
@@ -297,6 +305,7 @@ impl FragmentReassembly {
         aps_counter: u8,
         fragmentation: u8,
         block_field: u8,
+        fingerprint: u32,
         payload: &[u8],
     ) -> FragmentOutcome {
         if self.entries.is_empty() {
@@ -327,6 +336,10 @@ impl FragmentReassembly {
         {
             Some(idx) => idx,
             None => {
+                if block >= window_size {
+                    // Outside the first window: it could not be stored.
+                    return FragmentOutcome::Rejected;
+                }
                 let Some(idx) = self.entries.iter().position(|entry| !entry.active) else {
                     // R22 §2.2.8.4.5.2 permits rejecting a further concurrent
                     // transaction; never evict one that is still progressing.
@@ -355,6 +368,12 @@ impl FragmentReassembly {
         }
 
         if let Some(total) = total {
+            if entry.total_blocks != 0 && entry.fingerprint != fingerprint {
+                entry.reset();
+                entry.active = true;
+                entry.src_ieee = src_ieee;
+                entry.last_progress_us = now_us;
+            }
             if entry.total_blocks == 0 {
                 // Every block already stored must fit the announced total.
                 if u32::from(entry.received) >> total != 0 {
@@ -362,8 +381,7 @@ impl FragmentReassembly {
                     return FragmentOutcome::Rejected;
                 }
                 entry.total_blocks = total;
-            } else if entry.total_blocks != total {
-                return FragmentOutcome::Rejected;
+                entry.fingerprint = fingerprint;
             }
         }
         if entry.total_blocks != 0 && block >= entry.total_blocks {
@@ -461,6 +479,15 @@ impl FragmentReassembly {
         Some(written)
     }
 
+    /// Fingerprint of the message [`Self::take_reassembled`] has handed out.
+    #[cfg(feature = "fragmentation")]
+    pub(crate) fn delivered_fingerprint(&self) -> u32 {
+        self.entries
+            .iter()
+            .find(|entry| entry.active && entry.delivered)
+            .map_or(0, |entry| entry.fingerprint)
+    }
+
     /// Free every session whose ASDU has been delivered and committed.
     pub fn finalize_delivered(&mut self) {
         for entry in self.entries.iter_mut() {
@@ -549,7 +576,8 @@ mod tests {
         field: u8,
         payload: &[u8],
     ) -> FragmentOutcome {
-        rx.insert_block(now, window, SRC, Some(IEEE), 7, frag, field, payload)
+        let first = zigbee_types::crc32_update(field.into(), payload);
+        rx.insert_block(now, window, SRC, Some(IEEE), 7, frag, field, first, payload)
     }
 
     #[test]
@@ -582,15 +610,11 @@ mod tests {
         let mut rx = FragmentReassembly::new();
         insert(&mut rx, 0, 8, FRAG_FIRST, 3, b"A");
         insert(&mut rx, 0, 8, FRAG_SUBSEQUENT, 1, b"B");
-        // A retransmitted block 0 (lost ACK) and a conflicting total.
+        // A retransmitted block 0 (lost ACK).
         assert!(matches!(
             insert(&mut rx, 0, 8, FRAG_FIRST, 3, b"A"),
             FragmentOutcome::Pending { stored: false, .. }
         ));
-        assert_eq!(
-            insert(&mut rx, 0, 8, FRAG_FIRST, 4, b"A"),
-            FragmentOutcome::Rejected
-        );
         assert!(matches!(
             insert(&mut rx, 0, 8, FRAG_SUBSEQUENT, 2, b"C"),
             FragmentOutcome::Complete { .. }
@@ -712,7 +736,7 @@ mod tests {
     fn a_different_device_reusing_the_short_address_gets_its_own_session() {
         let mut rx = FragmentReassembly::new();
         insert(&mut rx, 0, 8, FRAG_FIRST, 2, b"A");
-        let other = rx.insert_block(0, 8, SRC, Some([0xCD; 8]), 7, FRAG_SUBSEQUENT, 1, b"Z");
+        let other = rx.insert_block(0, 8, SRC, Some([0xCD; 8]), 7, FRAG_SUBSEQUENT, 1, 0, b"Z");
         // Single-slot ED builds reject it; router builds open a second session.
         if MAX_ENTRIES == 1 {
             assert_eq!(other, FragmentOutcome::Rejected);

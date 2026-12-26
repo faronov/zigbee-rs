@@ -479,7 +479,7 @@ fn gp_alias_replaces_nwk_source_and_sequence_for_one_frame() {
             ..ApsTxOptions::default()
         },
     );
-    let aps_counter_before = aps.aps_counter;
+    let own_counter = aps.next_aps_counter().wrapping_add(1);
     let confirm = block_on(aps.apsde_data_request(&request)).unwrap();
     let frame = aps.nwk().mac().tx_history()[0].payload.as_slice();
     assert_eq!(u16::from_le_bytes([frame[4], frame[5]]), 0x5AA5);
@@ -489,7 +489,7 @@ fn gp_alias_replaces_nwk_source_and_sequence_for_one_frame() {
     // GP 1.1.2 A.3.6.3.3.2: the APS counter equals the alias sequence
     // number and this device's own APS counter is not consumed.
     assert_eq!(confirm.aps_counter, 0x37);
-    assert_eq!(aps.aps_counter, aps_counter_before);
+    assert_eq!(aps.aps_counter, Some(own_counter));
 
     // The next ordinary frame uses this device's own identity again.
     let mut plain = gp_alias_request(
@@ -503,7 +503,7 @@ fn gp_alias_replaces_nwk_source_and_sequence_for_one_frame() {
     plain.alias_src_addr = None;
     plain.alias_seq = None;
     let plain_confirm = block_on(aps.apsde_data_request(&plain)).unwrap();
-    assert_eq!(plain_confirm.aps_counter, aps_counter_before);
+    assert_eq!(plain_confirm.aps_counter, own_counter);
     let frame = aps.nwk().mac().tx_history()[1].payload.as_slice();
     assert_eq!(u16::from_le_bytes([frame[4], frame[5]]), LOCAL_SHORT.0);
     assert_eq!(frame[7], 0x10);
@@ -837,22 +837,19 @@ fn an_aborted_final_fragment_is_accepted_on_retry() {
 fn duplicate_rejection_expires_by_elapsed_time_not_call_count() {
     let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
     let timeout_ms = u32::from(aps.aib().aps_duplicate_rejection_timeout);
-    assert!(!aps.is_aps_duplicate(0x1234, 1, 6, b"toggle"));
+    assert!(aps.admit_frame(0x1234, 1, 6).is_some());
     for _ in 0..10_000 {
         aps.age_dup_table();
     }
-    assert!(aps.is_aps_duplicate(0x1234, 1, 6, b"toggle"));
+    assert!(aps.admit_frame(0x1234, 1, 6).is_none());
     advance_aps_clock(&mut aps, timeout_ms * 1000 - 1);
-    assert!(aps.is_aps_duplicate(0x1234, 1, 6, b"toggle"));
+    assert!(aps.admit_frame(0x1234, 1, 6).is_none());
     // That copy may be followed by another one.
     advance_aps_clock(&mut aps, 1);
-    assert!(aps.is_aps_duplicate(0x1234, 1, 6, b"toggle"));
-    // The counter has come round: the content is another one.
-    assert!(!aps.is_aps_duplicate(0x1234, 1, 6, b"off"));
-    assert!(!aps.is_aps_duplicate(0x1234, 1, 8, b"toggle"));
+    assert!(aps.admit_frame(0x1234, 1, 6).is_none());
     advance_aps_clock(&mut aps, timeout_ms * 1000);
     assert!(
-        !aps.is_aps_duplicate(0x1234, 1, 6, b"toggle"),
+        aps.admit_frame(0x1234, 1, 6).is_some(),
         "expired without age_dup_table"
     );
 }
@@ -1025,4 +1022,121 @@ fn last_ack_handle_tracks_the_ack_outcome_of_the_last_request() {
     }
     assert_eq!(aps.ack_status(handle), None, "retries exhausted");
     assert_eq!(aps.last_ack_handle(), None);
+}
+
+/// A sender that restarted uses its APS counters again. Another message with
+/// the counter of a completed one is no repeat of it: another first block or
+/// block count starts a new reassembly, also in the middle of one.
+#[test]
+#[cfg(feature = "router")]
+fn another_fragmented_message_with_the_same_counter_is_delivered() {
+    let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+    let mut send = |fragment, payload: &[u8]| {
+        aps.pending_aps_ack = None;
+        let delivered = deliver(&mut aps, &data_frame(7, Some(fragment), true, payload));
+        aps.complete_data_persistence();
+        (delivered, aps.pending_aps_ack.is_some())
+    };
+    assert_eq!(send((FRAG_FIRST, 2), b"A"), (None, true));
+    assert_eq!(send((FRAG_SUBSEQUENT, 1), b"B").0.unwrap(), b"AB");
+    for (fragment, payload) in [((FRAG_FIRST, 2), b"A"), ((FRAG_SUBSEQUENT, 1), b"B")] {
+        assert_eq!(send(fragment, payload), (None, true), "a repeat");
+    }
+    assert_eq!(send((FRAG_FIRST, 2), b"C"), (None, true));
+    assert_eq!(send((FRAG_SUBSEQUENT, 1), b"B").0.unwrap(), b"CB");
+    assert_eq!(send((FRAG_FIRST, 3), b"C"), (None, true));
+    assert_eq!(send((FRAG_SUBSEQUENT, 1), b"D"), (None, true));
+    // The sender restarts before the last block.
+    assert_eq!(send((FRAG_FIRST, 3), b"E"), (None, true));
+    assert_eq!(send((FRAG_SUBSEQUENT, 2), b"G"), (None, false));
+    assert_eq!(send((FRAG_SUBSEQUENT, 1), b"F"), (None, true));
+    assert_eq!(send((FRAG_SUBSEQUENT, 2), b"G").0.unwrap(), b"EFG");
+}
+
+/// The same for single frames: a repeat is the same frame. Two values of one
+/// command that a weak checksum takes for equal, and the same content for
+/// another endpoint, cluster, profile or from another endpoint are delivered.
+#[test]
+#[cfg(feature = "router")]
+fn another_frame_with_the_same_counter_is_delivered() {
+    let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+    let first = data_frame(7, None, true, &[0x01, 0x00, 0x00, 0x64, 0x00, 0x00]);
+    let mut frames = std::vec![
+        first.clone(),
+        data_frame(7, None, true, &[0x01, 0x00, 0x00, 0x65, 0x20, 0x00]),
+    ];
+    // Destination endpoint, cluster, profile, source endpoint.
+    for index in [1, 2, 4, 6] {
+        let mut other = first.clone();
+        other[index] += 1;
+        frames.push(other);
+    }
+    for (index, frame) in frames.iter().enumerate() {
+        assert!(deliver(&mut aps, frame).is_some(), "{index}");
+        aps.complete_data_persistence();
+    }
+    for frame in &frames {
+        assert!(deliver(&mut aps, frame).is_none());
+    }
+}
+
+/// The parent of a sleepy device keeps a frame for it until it polls, and the
+/// sender adds that time to its acknowledgement wait: the repeat of a frame
+/// whose acknowledgement was lost comes 12 s after it.
+#[test]
+#[cfg(feature = "router")]
+fn a_sleepy_device_recognises_a_repeat_that_waited_at_its_parent() {
+    for (rx_on, delivered) in [(false, false), (true, true)] {
+        let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+        aps.nwk_mut().set_rx_on_when_idle(rx_on);
+        let toggle = data_frame(7, None, true, &[0x01, 0x05, 0x02]);
+        assert!(deliver(&mut aps, &toggle).is_some());
+        advance_aps_clock(&mut aps, 12_000_000);
+        assert_eq!(deliver(&mut aps, &toggle).is_some(), delivered);
+    }
+}
+
+/// With window 1 a block before block 0 cannot be kept: it takes no
+/// reassembly session either.
+#[test]
+#[cfg(feature = "router")]
+fn a_block_that_is_not_stored_opens_no_session() {
+    let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+    for counter in 0..8 {
+        let block = data_frame(counter, Some((FRAG_SUBSEQUENT, 1)), true, b"B");
+        assert!(deliver(&mut aps, &block).is_none());
+    }
+    assert_eq!(aps.fragment_rx().active_sessions(), 0);
+}
+
+/// Undoing the reception of one frame leaves that of another one with the
+/// same counter alone.
+#[test]
+#[cfg(feature = "router")]
+fn an_aborted_frame_does_not_undo_another_one_with_its_counter() {
+    let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+    let committed = data_frame(7, None, true, b"A");
+    let aborted = data_frame(7, None, true, b"B");
+    assert!(deliver(&mut aps, &committed).is_some());
+    aps.complete_data_persistence();
+    assert!(deliver(&mut aps, &aborted).is_some());
+    aps.abort_data_persistence();
+    assert!(deliver(&mut aps, &committed).is_none());
+    assert!(deliver(&mut aps, &aborted).is_some());
+}
+
+/// A restart does not bring the same APS counters again: the first one depends
+/// on the time of the first frame.
+#[test]
+#[cfg(feature = "router")]
+fn the_aps_counter_starts_at_another_value_after_a_restart() {
+    let mut seen = [false; 256];
+    for start_us in 0..64 {
+        let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+        advance_aps_clock(&mut aps, 3_000_000 + start_us);
+        let first = aps.next_aps_counter();
+        assert_eq!(aps.next_aps_counter(), first.wrapping_add(1));
+        seen[usize::from(first)] = true;
+    }
+    assert!(seen.iter().filter(|seen| **seen).count() > 32);
 }

@@ -67,6 +67,7 @@
 //! delta records (spec 8.9 "appends") are not implemented.
 
 use embedded_storage::nor_flash::NorFlash;
+use zigbee_types::crc32_update;
 
 use crate::trust_center_store::{
     MAX_ENCODED_TRUST_CENTER_STATE_LEN, NCP_COUNT_HIGH_RECORD_VERSION, PersistentTrustCenterState,
@@ -790,20 +791,9 @@ fn word(slot: &[u8; SLOT], offset: usize) -> [u8; 4] {
     ]
 }
 
-/// Incremental form of `security_journal::crc32` (same polynomial):
-/// `!crc32_update(CRC_INIT, data) == crc32(data)`.
+/// Start value of `zigbee_types::crc32_update`:
+/// `!crc32_update(CRC_INIT, data) == security_journal::crc32(data)`.
 const CRC_INIT: u32 = 0xFFFF_FFFF;
-
-fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for byte in data {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    crc
-}
 
 struct CrcSink(u32);
 

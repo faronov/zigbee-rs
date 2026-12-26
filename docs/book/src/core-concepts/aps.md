@@ -419,17 +419,24 @@ fragmentation directly — it works behind the scenes:
 
 1. **Sender side**: When `ApsTxOptions::fragmentation_permitted` is `true` and
    the payload exceeds `APS_MAX_PAYLOAD` (80 bytes), the APS layer sends it as
-   numbered blocks in windows of `apsMaxWindowSize` (1..=8). Both sides need
-   the same value, and no frame carries it: the default is 1, as in the Home
-   Automation profile and other makers' devices. A peer with a larger window
-   (this stack used 8 before) does not answer a single block; when the first
-   one stays unanswered, the blocks after it are sent once, and such a peer
-   then acknowledges its window.
+   numbered blocks, one at a time: the next one follows the acknowledgement of
+   the one before, and a block without one is repeated after 1.5 s, at most
+   three times. This is window 1, as in the Home Automation profile and other
+   makers' devices; both sides need the same window, and no frame carries it.
+   A receiver with a larger window (this stack had 8 up to NCP 0.1.14) does not
+   answer a single block. So when block 0 and all its repeats have stayed
+   unanswered, the sender changes over once and sends the whole message, again
+   with at most three repeats of what is missing. Only blocks an acknowledgement
+   names count. A transaction ends after at most 6 s per block: 24 s for the
+   4 blocks of the longest message, 36 s for the 6 blocks of one with APS
+   security.
 
 2. **Receiver side**: `FragmentReassembly` stores each block by block number
    for the session `(src_addr, aps_counter)`, answers with the R22 windowed
-   acknowledgement (block number + ACK bitfield), and delivers the ASDU once
-   every block is present.
+   acknowledgement (block number + ACK bitfield) for its window
+   `apsMaxWindowSize` (1..=8, default 1), and delivers the ASDU once every
+   block is present. Another first block (content, block count or addressing)
+   with the same counter starts anew: its sender has restarted.
 
 3. **Timeout**: Expiry runs on the platform monotonic clock from
    `aps.age_dup_table()`: a transaction whose receive window has not moved for
@@ -458,6 +465,7 @@ match frag.insert_block(
     aps_counter,     // APS counter
     fragmentation,   // FRAG_FIRST / FRAG_SUBSEQUENT sub-field
     block_field,     // block count (first) or block number (subsequent)
+    fingerprint,     // of the first block with its header, else 0
     &fragment_data,
 ) {
     FragmentOutcome::Complete { ack } => {
@@ -686,15 +694,21 @@ Every APS operation returns an `ApsStatus` code:
 
 The APS layer maintains a **duplicate rejection table** (16 entries with the
 `router` feature, 4 otherwise) that remembers recently seen
-`(src_addr, aps_counter)` pairs, a checksum of the content and the monotonic
-time of the last copy. This prevents delivering the same frame twice when its
-sender missed the acknowledgement and repeats it, or when NWK-level
-retransmission is active.
+`(src_addr, aps_counter)` pairs, a CRC-32 over the APS header and the content
+(of a fragmented message: over its first block) and the monotonic time of the
+last copy. This prevents delivering the same frame twice when its sender missed
+the acknowledgement and repeats it, or when NWK-level retransmission is active.
+Another frame with the same counter is delivered. The own counter starts at
+another value after every restart, so that receivers do not take new frames for
+repeats.
 
 Entries expire `aib.aps_duplicate_rejection_timeout` (default: 10000 ms) after
 the last copy on the platform monotonic clock: longer than the pause between
 two copies of one frame, also when the copies in between are lost (4.5 s from
-this stack, up to 9 s from others). This is independent of how often you call
+this stack, up to 9 s from others). On a sleepy device they live 129.5 s: its
+parent may hold a frame for up to 64 s, the sender waits that long and 1.5 s
+before it repeats it, and the repeat waits for the next poll. This is
+independent of how often you call
 `aps.age_dup_table()`; calling it periodically only reclaims slots early.
 
 ## ACK Tracking and Retransmission
