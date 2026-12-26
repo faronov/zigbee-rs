@@ -1,8 +1,7 @@
 //! ZRHP host transport: UART0 through the board's UART bridge (a dongle's
 //! USB-UART bridge, or a gateway's ESP32) (spec 4.1), interrupt-driven
-//! receive into an 8 KiB ring (at least the
-//! 8-frame `compact` window x 656 bytes) and an interrupt-fed 2 KiB
-//! transmit ring (`cc26x2-hal` `uart-host-rings`).
+//! receive into a ring of the 8-frame `compact` window x 656 bytes and an
+//! interrupt-fed 2 KiB transmit ring (`cc26x2-hal` `uart-host-rings`).
 //!
 //! No RTS/CTS: the ZBDongle-P's optional flow-control DIP switch shares the
 //! bridge's RTS with the RESET circuit and is not verified, so ZRHP credits
@@ -17,6 +16,9 @@
 
 use cc26x2_hal::uart::{Uart0, UartError};
 use ncp_coordinator_app::transport::{HostTransport, LineFaults, TransportInfo, UartChangeError};
+
+// Without flow control the ring takes a whole window of frames (spec 4.1).
+const _: () = assert!(cc26x2_hal::uart::RX_RING_LEN >= ncp_coordinator_app::ncp::WINDOW * 656);
 
 /// Product default line rate (volatile `SYS_SET_UART` changes revert to it
 /// on reboot).
