@@ -128,6 +128,8 @@ pub struct LinkKeyRestore {
     /// The highest APS frame counter already received under this key: no
     /// frame at or below it is accepted. 0: none was received.
     pub incoming_floor: u32,
+    /// Whether it is a router, where the backup says so (a child's).
+    pub is_router: Option<bool>,
 }
 
 /// Owns the authoritative per-device Trust Center state for one Coordinator.

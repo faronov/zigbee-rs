@@ -71,7 +71,8 @@ use crate::ncp::{FC_STRIDE, QUEUE_BYTES};
 use crate::platform::NcpPlatform;
 use crate::port::{
     CoordinatorPort, GroupView, MAX_GROUP_ENDPOINTS, MAX_GROUPS, NetworkImage, NetworkState,
-    OpError, RESTORED_KEY_UNKNOWN, RestoredChild, RestoredKey, group_member_valid,
+    OpError, RESTORED_KEY_UNKNOWN, RestoredChild, RestoredKey, TrustCenterImage,
+    group_member_valid,
 };
 use crate::tables::{device_record, group_record};
 
@@ -507,7 +508,7 @@ pub(crate) async fn commit_staged<C: CoordinatorPort, P: NcpPlatform>(
 ) -> bool {
     // Committed in place: the staged keys (2 KiB) are never moved onto
     // the stack or into the future.
-    let result = match state.restore.as_mut() {
+    let result = match state.restore.as_ref() {
         Some(restore) => commit(restore, port, platform).await,
         None => Err(Status::NotFound),
     };
@@ -725,7 +726,7 @@ fn stage_group(
 const ZIGBEE_ALLIANCE_09: [u8; 16] = *b"ZigBeeAlliance09";
 
 async fn commit<C: CoordinatorPort, P: NcpPlatform>(
-    restore: &mut Restore,
+    restore: &Restore,
     port: &mut C,
     platform: &mut P,
 ) -> Result<BkpRestoreCommitRsp, Status> {
@@ -786,69 +787,26 @@ async fn commit<C: CoordinatorPort, P: NcpPlatform>(
         nwk_fc_start,
         aps_fc_start,
     };
-    port.install_network(&image, &restore.children)
+    // The staged keys keep their origin, verification state and incoming
+    // floor: a factory-reset device re-pairing after the restore gets the
+    // global key, and a known device can secure-rejoin.
+    let trust_center = TrustCenterImage {
+        hashed_root: restore.hashed_root,
+        keys: &restore.keys,
+    };
+    let keys = port
+        .install_network(&image, &restore.children, &trust_center)
         .await
         .map_err(op_status)?;
-    if let Some(root) = restore.hashed_root
-        && let Err(error) = port.set_ezsp_hashed_root(Some(root))
-    {
-        // The devices are still admitted on a secured rejoin; their APS
-        // exchanges with the Trust Center need the root.
-        log::warn!("restore: hashed TCLK root not kept: {error:?}");
-    }
-    // The network runs by now: without its devices' keys that is no restore
-    // the host may take for done. It restores again.
-    let (on_ncp, host_backed) =
-        restore_keys(port, &mut restore.keys, restore.host_backed).map_err(op_status)?;
     restore_groups(port, &restore.groups);
     let counters = port.frame_counters();
     Ok(BkpRestoreCommitRsp {
         nwk_fc_start: counters.nwk_current.max(nwk_fc_start),
         aps_fc_start: counters.aps_current.max(aps_fc_start),
-        link_keys_on_ncp: on_ncp,
-        link_keys_host_backed: host_backed,
+        link_keys_on_ncp: keys.stored,
+        link_keys_host_backed: restore.host_backed.saturating_add(keys.refused),
         children: restore.children.len() as u16,
     })
-}
-
-/// Install the staged link keys; `(on the NCP, host-backed)`. Its own
-/// frame (no await): the loop stays out of the root future's poll frame.
-#[inline(never)]
-fn restore_keys<C: CoordinatorPort>(
-    port: &mut C,
-    keys: &mut [RestoredKey],
-    host_backed: u16,
-) -> Result<(u16, u16), OpError> {
-    for key in keys.iter_mut() {
-        // A device listed without a key: the EmberZNet Trust Center gave it
-        // the key derived from the root (spec 7.5); without a root it is
-        // known with an unknown key.
-        if key.origin == RESTORED_KEY_UNKNOWN
-            && let Some(derived) = port.derive_ezsp_key(key.ieee)
-        {
-            (key.key, key.origin, key.attrs) = (derived, 4, 2);
-        }
-    }
-    let keys = &*keys;
-    let (mut on_ncp, mut refused) = (0u16, 0u16);
-    // Each key keeps its origin, verification state and incoming floor: a
-    // factory-reset device re-pairing after the restore gets the global key,
-    // and a known device can secure-rejoin.
-    port.restore_link_keys(
-        keys.len(),
-        &|index| keys.get(index).copied(),
-        &mut |index, taken| {
-            let keyed = u16::from(keys[index].origin != RESTORED_KEY_UNKNOWN);
-            match taken {
-                Ok(()) => on_ncp += keyed,
-                Err(error) => {
-                    log::warn!("restore: device not registered: {error:?}");
-                    refused += keyed;
-                }
-            }
-        },
-    )?;
-    Ok((on_ncp, host_backed.saturating_add(refused)))
 }
 
 /// Install the staged APS groups on the running network's (empty) group

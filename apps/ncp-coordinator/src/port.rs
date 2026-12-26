@@ -495,13 +495,15 @@ pub trait CoordinatorPort {
 
     /// Replace the network in NV with `image` (and the NCP's `children`)
     /// and start it (host formation parameters, `BKP_RESTORE_COMMIT`). Only
-    /// while the stack is stopped.
+    /// while the stack is stopped. An error before the network is in NV
+    /// leaves none there.
     async fn install_network(
         &mut self,
         image: &NetworkImage,
         children: &[RestoredChild],
-    ) -> Result<(), OpError> {
-        let _ = (image, children);
+        trust_center: &TrustCenterImage<'_>,
+    ) -> Result<InstalledKeys, OpError> {
+        let _ = (image, children, trust_center);
         Err(OpError::Unsupported)
     }
     /// The global Trust Center link key in use.
@@ -622,11 +624,6 @@ pub trait CoordinatorPort {
     /// one (or while the network is down).
     fn ezsp_hashed_root(&self) -> Option<[u8; 16]> {
         None
-    }
-    /// Durably keep (`Some`) or forget the root on the running network.
-    fn set_ezsp_hashed_root(&mut self, root: Option<[u8; 16]>) -> Result<(), OpError> {
-        let _ = root;
-        Err(OpError::Unsupported)
     }
     /// The unique TCLK the EmberZNet Trust Center gave `ieee` (HMAC-AES-MMO
     /// of the EUI-64, on-air order, keyed with the root); `None` without a
@@ -793,6 +790,25 @@ pub struct NetworkImage {
     pub nwk_fc_start: u32,
     /// Floor of the global outgoing APS counter (0 = none).
     pub aps_fc_start: u32,
+}
+
+/// What the Trust Center of an installed network knows from the start.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrustCenterImage<'a> {
+    /// The EmberZNet hashed-TCLK root; a device without a key gets the one
+    /// derived from it.
+    pub hashed_root: Option<[u8; 16]>,
+    /// At most 64 devices.
+    pub keys: &'a [RestoredKey],
+}
+
+/// What became of the keys of a [`TrustCenterImage`] (devices known without
+/// a key are not counted).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstalledKeys {
+    pub stored: u16,
+    /// Malformed, or a device given twice.
+    pub refused: u16,
 }
 
 /// The tables `DIAG_GET_NEIGHBORS` / `_ROUTES` / `_CHILDREN` /

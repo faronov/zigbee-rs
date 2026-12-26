@@ -62,6 +62,7 @@ use crate::port::{
     ConcentratorSetting, DeviceView, LinkView, NetworkImage, RestoredChild, RestoredKey,
     RouteRecord, RouteRecordCounts, SourceRouteView,
 };
+use crate::port::{InstalledKeys, TrustCenterImage};
 use zigbee_mac::{MacDriver as _, PlatformServices as _};
 
 /// NWK reservation size (`FRAME_COUNTER_RESERVATION_SIZE`).
@@ -127,8 +128,18 @@ pub trait TcApp {
     ) -> Result<(), OpError>;
     /// The EmberZNet hashed-TCLK root of a restored network.
     fn ezsp_hashed_root(&self) -> Option<[u8; 16]>;
-    /// Durably keep or forget the root.
-    fn set_ezsp_hashed_root(&mut self, root: Option<[u8; 16]>) -> Result<(), OpError>;
+    /// Write the Trust Center database of a network that is about to be
+    /// installed
+    /// ([`zigbee_runtime::trust_center_runtime::TrustCenterRuntime::install_database`]).
+    fn install_tc_database(
+        &mut self,
+        ext_pan_id: [u8; 8],
+        aps_start: u32,
+        root: Option<[u8; 16]>,
+        count: usize,
+        key: &dyn Fn(usize) -> Option<LinkKeyRestore>,
+        taken: &mut dyn FnMut(usize, Result<(), OpError>),
+    ) -> Result<(), OpError>;
     /// The key derived from the root for `ieee`; `None` without a root.
     fn derive_ezsp_key(&mut self, ieee: [u8; 8]) -> Option<[u8; 16]>;
     /// Replace the durable child table (restored at the next `initialize`).
@@ -401,11 +412,27 @@ where
         self.trust_center().ezsp_hashed_link_key_root()
     }
 
-    fn set_ezsp_hashed_root(&mut self, root: Option<[u8; 16]>) -> Result<(), OpError> {
+    fn install_tc_database(
+        &mut self,
+        ext_pan_id: [u8; 8],
+        aps_start: u32,
+        root: Option<[u8; 16]>,
+        count: usize,
+        key: &dyn Fn(usize) -> Option<LinkKeyRestore>,
+        taken: &mut dyn FnMut(usize, Result<(), OpError>),
+    ) -> Result<(), OpError> {
         let (trust_center, device) = self.trust_center_and_device_mut();
         trust_center
-            .set_ezsp_hashed_link_key_root(device, root)
-            .map_err(|_| OpError::Storage)
+            .install_database(
+                device,
+                ext_pan_id,
+                aps_start,
+                root,
+                count,
+                key,
+                |index, result| taken(index, result.map_err(link_key_error)),
+            )
+            .map_err(link_key_error)
     }
 
     fn derive_ezsp_key(&mut self, ieee: [u8; 8]) -> Option<[u8; 16]> {
@@ -463,6 +490,7 @@ fn link_key_restore(key: &RestoredKey, global: &[u8; 16], own: [u8; 8]) -> Optio
             .filter(|_| key.child)
             .map(|nwk| (own, ShortAddress(nwk))),
         incoming_floor: key.rx_floor,
+        is_router: None,
     })
 }
 
@@ -1899,7 +1927,8 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         &mut self,
         image: &NetworkImage,
         children: &[RestoredChild],
-    ) -> Result<(), OpError> {
+        trust_center: &TrustCenterImage<'_>,
+    ) -> Result<InstalledKeys, OpError> {
         if self.running {
             return Err(OpError::InvalidState);
         }
@@ -1940,16 +1969,18 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         // commissioned record never holds 0).
         state.global_counter_limit = image.nwk_fc_start.max(self.retained_nwk_bound).max(1);
         state.validate().map_err(|_| OpError::InvalidParameter)?;
+        // The network's record comes last: it makes the network exist. A
+        // power cut or a failure before it leaves none, one after it the
+        // complete one, which the start below takes over as after a reboot.
+        let keys = self.store_trust_center(image, children, trust_center)?;
+        if !children.is_empty() {
+            store_child_table(&mut self.app, image.ext_pan_id, children)?;
+        }
         {
             let (_, store) = self.app.device_and_store_mut();
             store.store(&state).map_err(|_| OpError::Storage)?;
         }
         self.stored = stored_network(&mut self.app);
-        if !children.is_empty() {
-            // Written before the resume, which restores them like after a
-            // reboot (same short address, no rejoin).
-            store_child_table(&mut self.app, image.ext_pan_id, children)?;
-        }
         let attributes = self.app.device_mut().bdb_mut().attributes_mut();
         if image.channel_mask != 0 {
             attributes.primary_channel_set = zigbee_types::ChannelMask(image.channel_mask);
@@ -1963,10 +1994,6 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
             return Err(OpError::Zigbee(0x01));
         }
         self.running = true;
-        let aps_floor = image.aps_fc_start.max(self.retained_aps_bound);
-        if aps_floor != 0 {
-            self.app.raise_aps_floor(aps_floor)?;
-        }
         let device = self.app.device_mut();
         device.aps_mut().nwk_mut().nib_mut().nwk_manager_addr = ShortAddress(image.nwk_manager);
         if let Some(dbm) = image.tx_power {
@@ -1984,7 +2011,7 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
             .permit_joining(0)
             .await
             .map_err(|status| OpError::Zigbee(status as u8))?;
-        Ok(())
+        Ok(keys)
     }
 
     fn tc_link_key(&self) -> Option<[u8; 16]> {
@@ -2166,13 +2193,6 @@ impl<A: TcApp> CoordinatorPort for TcPort<A> {
         self.app.ezsp_hashed_root()
     }
 
-    fn set_ezsp_hashed_root(&mut self, root: Option<[u8; 16]>) -> Result<(), OpError> {
-        if !self.running {
-            return Err(OpError::InvalidState);
-        }
-        self.app.set_ezsp_hashed_root(root)
-    }
-
     fn derive_ezsp_key(&mut self, ieee: [u8; 8]) -> Option<[u8; 16]> {
         self.app.derive_ezsp_key(ieee)
     }
@@ -2282,7 +2302,9 @@ impl<A: TcApp> TcPort<A> {
             nwk_fc_start: 0,
             aps_fc_start: 0,
         };
-        self.install_network(&image, &[]).await
+        self.install_network(&image, &[], &TrustCenterImage::default())
+            .await
+            .map(|_| ())
     }
 
     /// The channel of `mask` with the lowest energy (a single channel is
@@ -2440,8 +2462,16 @@ impl<T: TcApp + ?Sized> TcApp for &mut T {
         (**self).ezsp_hashed_root()
     }
 
-    fn set_ezsp_hashed_root(&mut self, root: Option<[u8; 16]>) -> Result<(), OpError> {
-        (**self).set_ezsp_hashed_root(root)
+    fn install_tc_database(
+        &mut self,
+        ext_pan_id: [u8; 8],
+        aps_start: u32,
+        root: Option<[u8; 16]>,
+        count: usize,
+        key: &dyn Fn(usize) -> Option<LinkKeyRestore>,
+        taken: &mut dyn FnMut(usize, Result<(), OpError>),
+    ) -> Result<(), OpError> {
+        (**self).install_tc_database(ext_pan_id, aps_start, root, count, key, taken)
     }
 
     fn derive_ezsp_key(&mut self, ieee: [u8; 8]) -> Option<[u8; 16]> {
@@ -2471,6 +2501,50 @@ impl<A: TcApp> TcPort<A> {
         self.retained_nwk_bound = self.retained_nwk_bound.max(nwk);
         self.retained_aps_bound = self.retained_aps_bound.max(aps);
         Ok(())
+    }
+
+    /// The Trust Center database of the network `image`. Its own frame: the
+    /// journal's stays out of the async callers' poll frames.
+    #[inline(never)]
+    fn store_trust_center(
+        &mut self,
+        image: &NetworkImage,
+        children: &[RestoredChild],
+        trust_center: &TrustCenterImage<'_>,
+    ) -> Result<InstalledKeys, OpError> {
+        let TrustCenterImage { hashed_root, keys } = *trust_center;
+        let global = *self.app.device().aps().security().default_tc_link_key();
+        let own = self.ieee;
+        let key = |index: usize| {
+            let key = keys.get(index)?;
+            let mut new = link_key_restore(key, &global, own)?;
+            new.is_router = children
+                .iter()
+                .find(|child| child.ieee == key.ieee)
+                .map(|child| child.capability & 0x02 != 0);
+            Some(new)
+        };
+        let keyed = |index: usize| {
+            keys[index].origin != crate::port::RESTORED_KEY_UNKNOWN || hashed_root.is_some()
+        };
+        let mut stored = 0;
+        let aps_start = image.aps_fc_start.max(self.retained_aps_bound);
+        self.app.install_tc_database(
+            image.ext_pan_id,
+            aps_start,
+            hashed_root,
+            keys.len(),
+            &key,
+            &mut |index, taken| match taken {
+                Ok(()) => stored += u16::from(keyed(index)),
+                Err(error) => log::warn!("restore: device not registered: {error:?}"),
+            },
+        )?;
+        let all = (0..keys.len()).filter(|&index| keyed(index)).count() as u16;
+        Ok(InstalledKeys {
+            stored,
+            refused: all - stored,
+        })
     }
 }
 
