@@ -1520,13 +1520,11 @@ mod tests {
             for child in children.clone() {
                 interrupt_keeps(&mut q, &poll_short(child), &f, &table);
             }
-        }
-        for _ in 0..2 {
             for child in children.clone() {
                 assert_eq!(next_poll(&mut q), Some((child, true)));
             }
         }
-        // Data queued for the last eight children fills the table.
+        // Data queued for the last children fills the table.
         for child in children.clone().skip(2 * FP_TABLE_LEN) {
             table.set(FpAddress::Short(child), true).unwrap();
         }
@@ -1537,10 +1535,11 @@ mod tests {
             let armed = child >= 0x1000 + 2 * FP_TABLE_LEN as u16;
             assert_eq!(next_poll(&mut q), Some((child, !armed)));
         }
-        // Child 0x1003 rejoined as 0x7A01 and child 0x1010 left with its
-        // data dropped: the new address's polls carry their own decisions,
+        // Child 0x1003 rejoined as 0x7A01 and the first armed child left with
+        // its data dropped: the new address's polls carry their own decisions,
         // and nothing of the old addresses is left to release.
-        table.set(FpAddress::Short(0x1010), false).unwrap();
+        let left = 0x1000 + 2 * FP_TABLE_LEN as u16;
+        table.set(FpAddress::Short(left), false).unwrap();
         interrupt_keeps(&mut q, &poll_short(0x7A01), &f, &table);
         table.set(FpAddress::Short(0x7A01), true).unwrap();
         interrupt_keeps(&mut q, &poll_short(0x7A01), &f, &table);

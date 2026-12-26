@@ -147,6 +147,7 @@ pan-coordinator = []
 # Coordinator network co-processor capacity (ZRHP spec 8.9): the ESP parent
 # Frame Pending source table grows 16 -> 64 (one entry per sleepy child with
 # a queued indirect frame). Off by default: images without it are unchanged.
+# An EFR32 Series 2 image selects `efr32s2-hal/fp-table-16` with it.
 ncp-capacity = []
 # ESP32-C6/H2 hardware energy-detect scan (local esp-radio patch
 # `ieee802154-energy-detect`): NWK formation channel selection and

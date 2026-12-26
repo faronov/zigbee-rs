@@ -377,8 +377,10 @@ pub struct AckFilter {
 /// (`isr-ack` feature) and supports the Frame Pending source-match table.
 pub const ISR_ACK: bool = cfg!(feature = "isr-ack");
 
-/// Capacity of each Frame Pending source-match table (short and extended).
-pub const FP_TABLE_LEN: usize = 8;
+/// Capacity of each Frame Pending source-match table (short and extended):
+/// one entry per child with a frame waiting, so at least the NWK layer's
+/// indirect queue (8; 16 in a network co-processor, `fp-table-16`).
+pub const FP_TABLE_LEN: usize = if cfg!(feature = "fp-table-16") { 16 } else { 8 };
 
 /// A child address in the Frame Pending source-match table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
