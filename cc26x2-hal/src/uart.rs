@@ -42,17 +42,18 @@ const INT_TX: u32 = 1 << 5;
 /// `DR` framing, parity and break error bits.
 const DR_ERRORS: u32 = 0x7 << 8;
 
-/// Receive ring capacity (power of two). The `uart-host-rings` feature
-/// sizes it for a host link (ZRHP NCP); logging-only images keep 1 KiB.
+/// Receive ring capacity. The `uart-host-rings` feature sizes it for a host
+/// link without flow control (ZRHP NCP): a full window of 8 frames of 656
+/// encoded bytes. Logging-only images keep 1 KiB.
 #[cfg(feature = "uart-host-rings")]
-pub const RX_RING_LEN: usize = 8192;
-/// Receive ring capacity (power of two).
+pub const RX_RING_LEN: usize = 8 * 656;
+/// Receive ring capacity.
 #[cfg(not(feature = "uart-host-rings"))]
 pub const RX_RING_LEN: usize = 1024;
-/// Transmit ring capacity for [`Uart0::try_write`] (power of two).
+/// Transmit ring capacity for [`Uart0::try_write`].
 #[cfg(feature = "uart-host-rings")]
 pub const TX_RING_LEN: usize = 2048;
-/// Transmit ring capacity for [`Uart0::try_write`] (power of two).
+/// Transmit ring capacity for [`Uart0::try_write`].
 #[cfg(not(feature = "uart-host-rings"))]
 pub const TX_RING_LEN: usize = 64;
 
@@ -261,7 +262,10 @@ fn fill_fifo() {
     }
 }
 
-/// Single-producer/single-consumer byte ring.
+/// Single-producer/single-consumer byte ring of any capacity.
+///
+/// `head` and `tail` count modulo `2 * N`: equal indices are an empty ring,
+/// indices `N` apart a full one, and all `N` bytes are usable.
 struct Ring<const N: usize> {
     buf: [AtomicU8; N],
     head: AtomicU16,
@@ -269,7 +273,7 @@ struct Ring<const N: usize> {
 }
 
 impl<const N: usize> Ring<N> {
-    const VALID: () = assert!(N.is_power_of_two() && N <= 32768);
+    const VALID: () = assert!(N > 0 && N <= 32768);
 
     const fn new() -> Self {
         let () = Self::VALID;
@@ -280,24 +284,49 @@ impl<const N: usize> Ring<N> {
         }
     }
 
+    /// The index after `index`.
+    fn next(index: u16) -> u16 {
+        if usize::from(index) == 2 * N - 1 {
+            0
+        } else {
+            index + 1
+        }
+    }
+
+    /// The buffer slot of `index`.
+    fn slot(index: u16) -> usize {
+        let index = usize::from(index);
+        if index < N { index } else { index - N }
+    }
+
+    /// Bytes between `tail` and `head`.
+    fn distance(head: u16, tail: u16) -> usize {
+        let (head, tail) = (usize::from(head), usize::from(tail));
+        if head >= tail {
+            head - tail
+        } else {
+            head + 2 * N - tail
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
     }
 
     fn len(&self) -> usize {
         let head = self.head.load(Ordering::Acquire);
-        head.wrapping_sub(self.tail.load(Ordering::Acquire)) as usize
+        Self::distance(head, self.tail.load(Ordering::Acquire))
     }
 
     /// Producer.
     fn push(&self, byte: u8) -> bool {
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
-        if head.wrapping_sub(tail) as usize >= N {
+        if Self::distance(head, tail) >= N {
             return false;
         }
-        self.buf[head as usize % N].store(byte, Ordering::Relaxed);
-        self.head.store(head.wrapping_add(1), Ordering::Release);
+        self.buf[Self::slot(head)].store(byte, Ordering::Relaxed);
+        self.head.store(Self::next(head), Ordering::Release);
         true
     }
 
@@ -307,8 +336,8 @@ impl<const N: usize> Ring<N> {
         let mut tail = self.tail.load(Ordering::Relaxed);
         let mut n = 0;
         while tail != head && n < out.len() {
-            out[n] = self.buf[tail as usize % N].load(Ordering::Relaxed);
-            tail = tail.wrapping_add(1);
+            out[n] = self.buf[Self::slot(tail)].load(Ordering::Relaxed);
+            tail = Self::next(tail);
             n += 1;
         }
         self.tail.store(tail, Ordering::Release);
@@ -346,6 +375,8 @@ extern "C" fn UART0_COMB() {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     #[test]
@@ -371,5 +402,125 @@ mod tests {
         assert_eq!(ring.pop(&mut out), 4);
         assert_eq!(out, [0, 1, 2, 3]);
         assert!(ring.push(0xAA));
+    }
+
+    /// Fill to `level` with the indices at `start`, check every state on the
+    /// way, and drain in reads of `chunk` bytes.
+    fn fill_and_drain<const N: usize>(start: usize, level: usize, chunk: usize) {
+        let ring = Ring::<N>::new();
+        ring.head.store(start as u16, Ordering::Relaxed);
+        ring.tail.store(start as u16, Ordering::Relaxed);
+        let value = |i: usize| (start + i * 7) as u8;
+        assert!(ring.is_empty());
+        for i in 0..level {
+            assert_eq!(ring.len(), i);
+            assert!(ring.push(value(i)), "start {start}, byte {i} of {N}");
+            assert!(!ring.is_empty());
+        }
+        assert_eq!(ring.len(), level);
+        if level == N {
+            assert!(!ring.push(0xEE), "a full ring takes no byte");
+            assert_eq!(ring.len(), N);
+        }
+        let mut out = [0u8; 97];
+        let mut read = 0;
+        while read < level {
+            let n = ring.pop(&mut out[..chunk]);
+            assert_eq!(n, chunk.min(level - read));
+            for (i, &byte) in out[..n].iter().enumerate() {
+                assert_eq!(byte, value(read + i), "start {start}, level {level}");
+            }
+            read += n;
+            assert_eq!(ring.len(), level - read);
+        }
+        assert!(ring.is_empty());
+        assert_eq!(ring.pop(&mut out), 0);
+        let end = (start + level) % (2 * N);
+        assert_eq!(usize::from(ring.head.load(Ordering::Relaxed)), end);
+        assert_eq!(usize::from(ring.tail.load(Ordering::Relaxed)), end);
+    }
+
+    #[test]
+    fn small_rings_work_at_every_index_and_fill_level() {
+        fn every<const N: usize>() {
+            for start in 0..2 * N {
+                for level in 0..=N {
+                    for chunk in 1..=N + 1 {
+                        fill_and_drain::<N>(start, level, chunk);
+                    }
+                }
+            }
+        }
+        every::<1>();
+        every::<2>();
+        every::<7>();
+        every::<16>();
+        every::<41>();
+    }
+
+    #[test]
+    fn the_receive_ring_works_at_every_fill_level_and_across_both_wraps() {
+        const N: usize = RX_RING_LEN;
+        for level in 0..=N {
+            fill_and_drain::<N>((level * 13) % (2 * N), level, 97);
+        }
+        for start in [0, 1, N - 1, N, N + 1, 2 * N - 1] {
+            for level in [0, 1, N - 1, N] {
+                fill_and_drain::<N>(start, level, 97);
+            }
+        }
+    }
+
+    /// The largest ring: its last index is the last `u16`.
+    #[test]
+    fn the_index_arithmetic_holds_for_the_largest_ring() {
+        const N: usize = 32768;
+        type Largest = Ring<N>;
+        assert_eq!(Largest::next(u16::MAX), 0);
+        assert_eq!(Largest::slot(u16::MAX), N - 1);
+        assert_eq!(Largest::distance(0, u16::MAX), 1);
+        assert_eq!(Largest::distance(u16::MAX, u16::MAX - N as u16), N);
+        assert_eq!(Largest::distance(0, N as u16), N);
+    }
+
+    /// The interrupt fills while the main loop drains.
+    #[test]
+    fn producer_and_consumer_run_at_the_same_time() {
+        const TOTAL: usize = 200_000;
+        static SHARED: Ring<41> = Ring::new();
+        static STOP: AtomicU8 = AtomicU8::new(0);
+        /// Ends the producer when a failed check ends the consumer.
+        struct StopProducer;
+        impl Drop for StopProducer {
+            fn drop(&mut self) {
+                STOP.store(1, Ordering::Relaxed);
+            }
+        }
+        std::thread::scope(|scope| {
+            let _stop = StopProducer;
+            scope.spawn(|| {
+                for i in 0..TOTAL {
+                    while !SHARED.push((i % 251) as u8) {
+                        if STOP.load(Ordering::Relaxed) != 0 {
+                            return;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            let mut out = [0u8; 16];
+            let mut read = 0;
+            while read < TOTAL {
+                let n = SHARED.pop(&mut out);
+                for &byte in &out[..n] {
+                    assert_eq!(byte, (read % 251) as u8);
+                    read += 1;
+                }
+                if n == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        assert!(SHARED.is_empty());
     }
 }

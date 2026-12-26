@@ -632,10 +632,10 @@ workspace = "cc26x2-hal"
 features = "cc2652p"
 
 [[include]]
-name = "CC26x2 HAL (CC2652P7)"
+name = "CC26x2 HAL (CC2652P7, NCP rings)"
 manifest = "cc26x2-hal/Cargo.toml"
 workspace = "cc26x2-hal"
-features = "cc2652p7"
+features = "cc2652p7,uart-host-rings"
 
 [[include]]
 name = "CC26x2 HAL (CC2652R)"
