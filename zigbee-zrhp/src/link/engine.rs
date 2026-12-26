@@ -272,6 +272,8 @@ struct Core<const TXW: usize, const RXW: usize, TS, RS> {
     rx_credit_edge: [u8; NEP],
     last_rx_ep_seq: [Option<u8>; NEP],
     credit_dirty: u8,
+    /// When the peer was last sent every credit edge.
+    credits_sent_at: Instant,
     nbad: u8,
     nbad_reported: u8,
     frames_since_ack: u8,
@@ -602,6 +604,7 @@ impl<const TXW: usize, const RXW: usize, TS: FrameStore, RS: FrameStore> Core<TX
             rx_credit_edge: [0; NEP],
             last_rx_ep_seq: [None; NEP],
             credit_dirty: 0,
+            credits_sent_at: 0,
             nbad: 0,
             nbad_reported: 0,
             frames_since_ack: 0,
@@ -824,6 +827,7 @@ impl<const TXW: usize, const RXW: usize, TS: FrameStore, RS: FrameStore> Core<TX
         self.rx_credit_edge[0] = 0;
         self.last_rx_ep_seq = [None; NEP];
         self.credit_dirty = 0;
+        self.credits_sent_at = now;
         self.nbad = 0;
         self.nbad_reported = 0;
         self.frames_since_ack = 0;
@@ -1650,6 +1654,15 @@ impl<const TXW: usize, const RXW: usize, TS: FrameStore, RS: FrameStore> Core<TX
         now: Instant,
         out: &mut [u8; TX_BUFFER_LEN],
     ) -> usize {
+        // An edge goes out with one ACK only, and that ACK can be lost. A
+        // blocked peer either polls or, with other traffic of its own, keeps
+        // us acknowledging: both must bring it the edge again, since our own
+        // keepalive waits for a quiet line.
+        let all_credits =
+            all_credits || self.poll_reply || now >= self.credits_sent_at + self.keepalive_us;
+        if all_credits {
+            self.credits_sent_at = now;
+        }
         let mut credits = [CreditEntry {
             endpoint: 0,
             value: 0,

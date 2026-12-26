@@ -1,5 +1,5 @@
 [English](host-protocol.md) | **Русский**
-<!-- source: host-protocol.md sha256:2ddb072fafe0 -->
+<!-- source: host-protocol.md sha256:af77bf33fa16 -->
 
 > Сокращённый перевод; нормативный текст — английская версия: [host-protocol.md](host-protocol.md).
 
@@ -350,7 +350,9 @@ R1 — по порядку: отложенный ACK; R2 — впереди: б�
 дыра заполнена: ACK; R4 — дубликат: отбросить, ACK; R5 — вне окна: REJECT
 `WINDOW_VIOLATION`; R6 — ошибка: NAK; R7 — `POLL`: ACK; R8 — освобождение
 буфера сдвигает кредит; R9 — таймер ACK. Кадр endpoint’а доставляется по
-своему `ep_seq`, не дожидаясь других endpoint’ов.
+своему `ep_seq`, не дожидаясь других endpoint’ов. Все границы кредитов несут
+keepalive, ответ на `POLL` и не реже раза в `keepalive_ms` один из прочих ACK,
+поэтому потерянное обновление кредита восстанавливается и под нагрузкой.
 [Подробнее](host-protocol.md#57-arq-receiver).
 
 ### 5.8 Таймеры и значения по умолчанию

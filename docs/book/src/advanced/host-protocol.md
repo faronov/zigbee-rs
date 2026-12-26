@@ -866,10 +866,17 @@ On a valid DATA frame with seq `s` (`d = (s − ack) mod 256`):
 - A frame that would exceed the advertised credit is answered with REJECT
   `NO_CREDIT`. This can only be caused by a peer bug.
 
-**Credit re-advertisement.** Every ACK sent by keepalive (5.11) carries the
-credit edges of all endpoints. Other ACKs carry only the edges that changed
-since the last ACK. A lost credit update is therefore repaired within one
-keepalive.
+**Credit re-advertisement.** These ACKs carry the credit edges of all
+endpoints:
+
+- one sent by keepalive (5.11);
+- the answer to a `POLL` (R7);
+- the first one after `keepalive_ms` without such an ACK.
+
+Other ACKs carry only the edges that changed since the last ACK. A lost
+credit update is therefore repaired within about one keepalive, also while
+other traffic keeps the keepalive itself from being sent: a blocked sender
+either polls (S5) or sends on other endpoints and is acknowledged.
 
 ### 5.8 Timers and defaults
 

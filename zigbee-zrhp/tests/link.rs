@@ -122,6 +122,8 @@ struct Channel {
     faults: Faults,
     latency: u64,
     blackhole: bool,
+    /// Lose the next ACK that carries a new credit edge of this endpoint.
+    lose_credit_of: Option<Endpoint>,
 }
 
 impl Channel {
@@ -131,11 +133,25 @@ impl Channel {
             faults,
             latency: 300,
             blackhole: false,
+            lose_credit_of: None,
         }
     }
 
     fn send(&mut self, now: u64, chunk: &[u8], rng: &mut Rng) {
         if self.blackhole {
+            return;
+        }
+        if let Some(ep) = self.lose_credit_of
+            && decode_wire(chunk).iter().any(|(h, p)| {
+                h.ftype == FrameType::Ack
+                    && frame::AckBody::parse(p)
+                        .unwrap()
+                        .credits
+                        .clone()
+                        .any(|c| c.endpoint == ep as u8)
+            })
+        {
+            self.lose_credit_of = None;
             return;
         }
         let f = self.faults;
@@ -791,6 +807,78 @@ fn credits_block_sender_and_keepalive_repairs_lost_update() {
     rig.feed(&ka);
     rig.drain_tx(&mut src);
     assert_eq!(data(&rig), 5);
+}
+
+/// The host fills BULK's credit. The NCP acknowledges the frames at once and
+/// returns the credit later; exactly the ACK with the new edge is lost, and
+/// nothing is left to retransmit. Meanwhile a message on ZIGBEE every 100 ms,
+/// from the NCP or from the host, keeps the keepalives from being sent.
+fn lost_credit_under_traffic(traffic_from_host: bool) {
+    let ncp = LinkConfig {
+        auto_credit: false,
+        ..LinkConfig::ncp()
+    };
+    let mut sim = Embedded::new(LinkConfig::embedded_host(), ncp, quiet(), 7);
+    sim.settle(1_000_000);
+    assert!(sim.established());
+    let start = sim.now;
+    sim.host.events.clear();
+    for tag in 0..6 {
+        sim.host.src.push(Endpoint::Bulk, tag);
+    }
+    sim.n2h.lose_credit_of = Some(Endpoint::Bulk);
+    let mut returned = [0; Endpoint::COUNT];
+    let mut tag = 1000;
+    let mut next = start;
+    let mut next_return = start;
+    while sim.now < start + 3_000_000 {
+        if sim.now >= next {
+            next += 100_000;
+            tag += 1;
+            let side = if traffic_from_host {
+                &mut sim.host.src
+            } else {
+                &mut sim.ncp.src
+            };
+            side.push(Endpoint::Zigbee, tag);
+        }
+        sim.step(500);
+        if sim.now < next_return {
+            continue;
+        }
+        // Later than the delayed ACK.
+        next_return = sim.now + 20_000;
+        for ep in Endpoint::DATA {
+            let e = ep as usize;
+            let taken = sim.ncp.delivered.get(&(ep as u8)).map_or(0, Vec::len);
+            sim.ncp.link.release_credit(ep, (taken - returned[e]) as u8);
+            returned[e] = taken;
+        }
+    }
+    assert_eq!(sim.n2h.lose_credit_of, None, "the credit update was lost");
+    assert_eq!(
+        sim.ncp.delivered.get(&(Endpoint::Bulk as u8)),
+        Some(&(0..6).collect()),
+        "BULK goes on"
+    );
+    assert_eq!(sim.host.link.counters().tx_retransmissions, 0);
+    assert!(sim.host.events.is_empty(), "{:?}", sim.host.events);
+    let other = if traffic_from_host {
+        &sim.ncp.delivered
+    } else {
+        &sim.host.delivered
+    };
+    assert!(other[&(Endpoint::Zigbee as u8)].len() >= 29);
+}
+
+#[test]
+fn lost_credit_is_repaired_while_the_peer_keeps_sending() {
+    lost_credit_under_traffic(false);
+}
+
+#[test]
+fn lost_credit_is_repaired_while_the_blocked_side_keeps_sending() {
+    lost_credit_under_traffic(true);
 }
 
 #[test]
