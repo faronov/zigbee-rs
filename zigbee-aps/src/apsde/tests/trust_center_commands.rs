@@ -703,6 +703,197 @@ fn nwk_only_update_device_source_is_the_nwk_originator_not_the_last_hop() {
     );
 }
 
+/// Deliver one command from `CHILD_IEEE` to the Trust Center, APS-secured with
+/// the default link key or with NWK security only.
+#[cfg(feature = "router")]
+fn command_to_trust_center(
+    aps: &mut ApsLayer<MockMac>,
+    counter: u32,
+    command: &[u8],
+    aps_secured: bool,
+) -> Option<crate::apsme::ApsmeSecurityIndication> {
+    let mut buf = [0u8; 100];
+    let frame: &[u8] = if aps_secured {
+        let len = build_tc_secured_command_frame(
+            aps.security(),
+            aps.security().default_tc_link_key(),
+            &CHILD_IEEE,
+            counter as u8,
+            counter,
+            crate::security::KEY_ID_DATA_KEY,
+            false,
+            command,
+            &mut buf,
+        )
+        .unwrap();
+        &buf[..len]
+    } else {
+        &unsecured_command_frame(command, counter as u8)
+    };
+    aps.process_incoming_aps_frame(
+        frame,
+        CHILD_SHORT,
+        ShortAddress::COORDINATOR,
+        200,
+        IncomingNwkSecurity::new(true, Some(CHILD_IEEE)).with_originator(CHILD_IEEE),
+        &mut ApsFrameBuffer::new(),
+    );
+    let indication = aps.take_pending_security_indication();
+    aps.complete_security_indication_persistence();
+    indication
+}
+
+/// Joiner Encapsulation TLV with a Fragmentation Parameters TLV.
+#[cfg(feature = "router")]
+const JOINER_TLVS: [u8; 9] = [72, 6, 71, 4, 0x34, 0x12, 0x01, 0x80, 0x00];
+
+/// R23 §4.4.11.2.5: an R23 parent appends the TLVs of an R23 joiner to
+/// Update-Device. The 11 octets of R22 are taken as before, and so is the
+/// longer command if the rest is well-formed TLVs (Annex I.2). It says nothing
+/// about who may send the command.
+#[test]
+#[cfg(feature = "router")]
+fn update_device_may_carry_well_formed_joiner_tlvs() {
+    use crate::apsme::{
+        ApsUpdateDeviceStatus, ApsmeSecurityIndication, ApsmeUpdateDeviceIndication,
+    };
+
+    let mut aps = aps_node(DeviceType::Coordinator, ShortAddress::COORDINATOR);
+    aps.aib_mut().aps_trust_center_address = LOCAL_IEEE;
+    let joiner = [0x4A; 8];
+    let mut legacy = std::vec![crate::frames::ApsCommandId::UpdateDevice as u8];
+    legacy.extend_from_slice(&joiner);
+    legacy.extend_from_slice(&[0x78, 0x56, 0x01]);
+    let expected = ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+        source_address: CHILD_IEEE,
+        device_address: joiner,
+        device_short_address: ShortAddress(0x5678),
+        status: ApsUpdateDeviceStatus::StandardDeviceUnsecuredJoin,
+    });
+    let with = |tlvs: &[u8]| [&legacy[..], tlvs].concat();
+
+    let mut counter = 0;
+    let mut deliver = |aps: &mut ApsLayer<MockMac>, command: &[u8], aps_secured| {
+        counter += 1;
+        command_to_trust_center(aps, counter, command, aps_secured)
+    };
+    for aps_secured in [false, true] {
+        for tlvs in [
+            &[][..],
+            &JOINER_TLVS,
+            // Unknown tags, and Manufacturer Specific TLVs, which may repeat.
+            &[200, 0, 1, 64, 1, 0x34, 0x12, 64, 1, 0x34, 0x12],
+        ] {
+            let indication = deliver(&mut aps, &with(tlvs), aps_secured);
+            assert_eq!(indication.as_ref(), Some(&expected), "{tlvs:?}");
+        }
+
+        let truncated = (1..JOINER_TLVS.len()).map(|length| &JOINER_TLVS[..length]);
+        let malformed = [
+            // One octet too many.
+            &[72, 6, 71, 4, 0x34, 0x12, 0x01, 0x80, 0x00, 0x00][..],
+            // The TLV inside ends beyond the one around it.
+            &[72, 5, 71, 4, 0x34, 0x12, 0x01, 0x80],
+            // The same tag twice, outside and inside.
+            &[200, 0, 1, 200, 0, 1],
+            &[72, 5, 200, 0, 1, 200, 0, 1],
+            // An encapsulation TLV in another one.
+            &[72, 4, 73, 2, 200, 0, 1],
+        ];
+        for tlvs in truncated.chain(malformed) {
+            let ignored = aps.security_handshake_stats().security_commands_ignored;
+            assert!(
+                deliver(&mut aps, &with(tlvs), aps_secured).is_none(),
+                "{tlvs:?}"
+            );
+            assert_eq!(
+                aps.security_handshake_stats().security_commands_ignored,
+                ignored + 1
+            );
+        }
+        let short = &legacy[..legacy.len() - 1];
+        assert!(deliver(&mut aps, short, aps_secured).is_none());
+    }
+
+    // A device with its own link key has to use it, with TLVs or without.
+    aps.security_mut()
+        .add_key(crate::security::ApsLinkKeyEntry {
+            partner_address: CHILD_IEEE,
+            key: [0x5A; 16],
+            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
+            outgoing_frame_counter: 0,
+            outgoing_frame_counter_limit: 0x400,
+            incoming_frame_counter: 0,
+            incoming_frame_counter_valid: false,
+        })
+        .unwrap();
+    for tlvs in [&[][..], &JOINER_TLVS] {
+        assert!(deliver(&mut aps, &with(tlvs), false).is_none());
+    }
+}
+
+/// No other command has an extension: each keeps its one length.
+#[test]
+#[cfg(feature = "router")]
+fn other_security_commands_keep_their_fixed_length() {
+    use crate::frames::ApsCommandId;
+
+    let mut trust_center = aps_node(DeviceType::Coordinator, ShortAddress::COORDINATOR);
+    trust_center.aib_mut().aps_trust_center_address = LOCAL_IEEE;
+    let mut request = std::vec![ApsCommandId::RequestKey as u8, 0x02];
+    request.extend_from_slice(&[0x4A; 8]);
+    let verify = build_verify_key_command(&CHILD_IEEE, WIRE_KEY_TYPE_TC_LINK, &[0xA5; 16]);
+    let mut counter = 0;
+    let mut deliver = |command: &[u8], aps_secured| {
+        counter += 1;
+        command_to_trust_center(&mut trust_center, counter, command, aps_secured).is_some()
+    };
+    for (command, aps_secured) in [
+        (&[ApsCommandId::RequestKey as u8, 0x04][..], true),
+        (&request, true),
+        (&verify, false),
+    ] {
+        assert!(deliver(command, aps_secured));
+        assert!(!deliver(&command[..command.len() - 1], aps_secured));
+        assert!(!deliver(&[command, &JOINER_TLVS].concat(), aps_secured));
+    }
+
+    // Remove-Device goes from the Trust Center to a router.
+    let mut router = aps_node(DeviceType::Router, ShortAddress(0x1234));
+    router.aib_mut().aps_trust_center_address = CHILD_IEEE;
+    let mut remove = std::vec![ApsCommandId::RemoveDevice as u8];
+    remove.extend_from_slice(&LOCAL_IEEE);
+    let mut counter = 0;
+    let mut removed = |command: &[u8]| {
+        counter += 1;
+        let mut buf = [0u8; 100];
+        let len = build_tc_secured_command_frame(
+            router.security(),
+            router.security().default_tc_link_key(),
+            &CHILD_IEEE,
+            counter as u8,
+            counter,
+            crate::security::KEY_ID_DATA_KEY,
+            false,
+            command,
+            &mut buf,
+        )
+        .unwrap();
+        router.process_incoming_aps_frame(
+            &buf[..len],
+            ShortAddress::COORDINATOR,
+            ShortAddress(0x1234),
+            200,
+            IncomingNwkSecurity::new(true, Some(CHILD_IEEE)).with_originator(CHILD_IEEE),
+            &mut ApsFrameBuffer::new(),
+        );
+        core::mem::take(&mut router.pending_local_remove_device)
+    };
+    assert!(!removed(&remove[..remove.len() - 1]));
+    assert!(!removed(&[&remove[..], &JOINER_TLVS].concat()));
+    assert!(removed(&remove));
+}
+
 #[test]
 #[cfg(feature = "router")]
 fn update_device_indication_rejects_reserved_status_and_own_identity() {
