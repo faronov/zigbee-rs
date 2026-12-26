@@ -185,26 +185,26 @@ the power: a restore was interrupted by resets only.
 
 ## Images
 
-Local builds of this version, against those of 0.1.13. "RAM" is what is left for
-the stack and, on the ESP32, the heap.
+CI's builds of this version, against those of 0.1.13. "RAM" is what is left for
+the stack and, on the ESP32, the heap (the ESP32 values are from local builds).
 
 | Image | Flash 0.1.13 | Flash 0.1.14 | Change | Flash left | RAM |
 |---|---:|---:|---:|---:|---:|
-| ESP32-C6 USJ | 811,232 B | 819,840 B | +8,608 B | 1,146,240 B | -8,304 B |
-| ESP32-H2 USJ | 794,720 B | 803,328 B | +8,608 B | 1,162,752 B | -8,304 B |
-| ESP32-H2 Thread BR, 4 MB | 804,288 B | 813,168 B | +8,880 B | 1,152,912 B | -8,304 B |
-| ESP32-H2 Thread BR, 2 MB | 804,288 B | 813,168 B | +8,880 B | 104,336 B | -8,304 B |
+| ESP32-C6 USJ | 811,264 B | 819,872 B | +8,608 B | 1,146,208 B | -8,304 B |
+| ESP32-H2 USJ | 794,736 B | 803,344 B | +8,608 B | 1,162,736 B | -8,304 B |
+| ESP32-H2 Thread BR, 4 MB | 804,304 B | 813,168 B | +8,864 B | 1,152,912 B | -8,304 B |
+| ESP32-H2 Thread BR, 2 MB | 804,304 B | 813,168 B | +8,864 B | 104,336 B | -8,304 B |
 | ESP32-H2 ZBBridge-PR2 | 804,288 B | 813,168 B | +8,880 B | 104,336 B | -8,304 B |
-| EFR32MG24 Dongle-M | 493,176 B | 500,200 B | +7,024 B | 884,248 B | -8,192 B |
-| CC2652P7 | 483,080 B | 490,452 B | +7,372 B | 58,412 B | -3,072 B |
-| nRF52840 DK, UART | 490,960 B | 498,560 B | +7,600 B | 386,176 B | -8,192 B |
-| nRF52840 DK, USB | 497,768 B | 505,320 B | +7,552 B | 379,416 B | -8,192 B |
-| nRF52840 PCA10059 | 498,496 B | 505,992 B | +7,496 B | 243,576 B | -8,192 B |
-| nRF52840 MDK dongle | 497,704 B | 505,256 B | +7,552 B | 326,232 B | -8,192 B |
-| nRF52840 MDK dongle, Open Bootloader | 497,776 B | 505,328 B | +7,552 B | 244,240 B | -8,192 B |
-| nRF52840 ProMicro | 497,712 B | 505,264 B | +7,552 B | 158,288 B | -8,192 B |
-| GTW360 | 490,920 B | 498,528 B | +7,608 B | 386,208 B | -8,192 B |
-| GTW360 behind MCUboot | 433,596 B | 440,468 B | +6,872 B | 29,548 B | -8,192 B |
+| EFR32MG24 Dongle-M | 493,152 B | 500,208 B | +7,056 B | 884,240 B | -8,192 B |
+| CC2652P7 | 483,036 B | 490,432 B | +7,396 B | 58,432 B | -3,072 B |
+| nRF52840 DK, UART | 487,260 B | 494,808 B | +7,548 B | 389,928 B | -8,192 B |
+| nRF52840 DK, USB | 497,748 B | 505,296 B | +7,548 B | 379,440 B | -8,192 B |
+| nRF52840 PCA10059 | 498,468 B | 505,960 B | +7,492 B | 243,608 B | -8,192 B |
+| nRF52840 MDK dongle | 497,684 B | 505,232 B | +7,548 B | 326,256 B | -8,192 B |
+| nRF52840 MDK dongle, Open Bootloader | 497,756 B | 505,304 B | +7,548 B | 244,264 B | -8,192 B |
+| nRF52840 ProMicro | 497,692 B | 505,240 B | +7,548 B | 158,312 B | -8,192 B |
+| GTW360 | 490,872 B | 498,468 B | +7,596 B | 386,268 B | -8,192 B |
+| GTW360 behind MCUboot | 433,620 B | 440,492 B | +6,872 B | 29,524 B | -8,192 B |
 
 The RAM holds the keys of a whole restore until they are stored. All layout and
 stack checks pass.
