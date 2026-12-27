@@ -2,7 +2,7 @@
 
 use sensor_sed_app::{DiagnosticEvent, Diagnostics, Supervisor};
 
-/// No watchdog: an unrecoverable lifecycle error parks the CPU.
+/// No watchdog; a reset is the chip's software reset.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TelinkSupervisor;
 
@@ -14,9 +14,8 @@ impl Supervisor for TelinkSupervisor {
     }
 
     fn reset(&mut self) -> ! {
-        loop {
-            tlsr8258_hal::timer::sleep_ticks(tlsr8258_hal::timer::ms(1_000));
-        }
+        tlsr8258_hal::mmio::disable_all_irqs();
+        tlsr8258_hal::reset::reboot()
     }
 }
 

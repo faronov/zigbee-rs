@@ -85,7 +85,8 @@ mod policy;
 #[cfg(feature = "trust-center")]
 pub use app::TrustCenterCoordinatorApp;
 pub use app::{
-    AlwaysOnEndDeviceApp, MaintenanceCounters, NoApsTables, PersistentApsTables, StepEvents,
+    AlwaysOnEndDeviceApp, FAULT_RESET_PAUSE_US, MaintenanceCounters, NoApsTables,
+    PersistentApsTables, StepEvents,
 };
 #[doc(hidden)]
 pub use app::{ApsRestore, ApsTableLifecycle};

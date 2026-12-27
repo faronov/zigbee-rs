@@ -38,6 +38,8 @@ impl ResetCause {
     /// reset (watchdog, brownout, clock glitch); payload is the chip's raw
     /// reset-reason code.
     pub const KIND_HARDWARE: u8 = 4;
+    /// The security journal could not be read or written.
+    pub const KIND_STORAGE: u8 = 5;
 
     const PAYLOAD_MASK: u32 = (1 << 28) - 1;
 
@@ -61,6 +63,10 @@ impl ResetCause {
 
     pub const fn profile() -> Self {
         Self::new(Self::KIND_PROFILE, 0)
+    }
+
+    pub const fn storage() -> Self {
+        Self::new(Self::KIND_STORAGE, 0)
     }
 
     pub const fn hardware(reset_reason: u32) -> Self {

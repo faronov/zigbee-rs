@@ -17,8 +17,8 @@ use embassy_nrf::{bind_interrupts, interrupt, peripherals, rng, uarte};
 use embassy_time::Instant;
 use nrf52840_router_product as product;
 use router_app::{
-    DiagnosticEvent, Diagnostics, NodeArchetype, RouterAppError, RouterParts, RouterStatus,
-    StackEventSummary, StatusSink, Supervisor,
+    DiagnosticEvent, Diagnostics, RouterParts, RouterStatus, StackEventSummary, StatusSink,
+    Supervisor,
 };
 use zigbee_mac::nrf::{NrfEcbToken, NrfIsrRadioPhy, NrfRadioIrq};
 
@@ -275,7 +275,7 @@ impl Diagnostics for LogDiagnostics {
             #[cfg(feature = "green-power")]
             DiagnosticEvent::GpProxyTableCleared => log::info!("[NRF] GP proxy table cleared"),
             DiagnosticEvent::FactoryReset => log::info!("[NRF] security journal reset"),
-            DiagnosticEvent::Fatal(error) => log::error!("[NRF] fatal: {error:?}"),
+            DiagnosticEvent::Fatal(error) => log::error!("[NRF] fatal: {error:?}; reset in 30 s"),
             _ => {}
         }
     }
@@ -301,13 +301,6 @@ pub type Parts = RouterParts<LedStatus, ResetSupervisor, LogDiagnostics>;
 
 pub fn parts(led: Output<'static>) -> Parts {
     RouterParts::new(LedStatus::new(led), ResetSupervisor, LogDiagnostics)
-}
-
-/// Record, show and reset on an unrecoverable lifecycle error.
-pub fn fatal(parts: &mut Parts, archetype: NodeArchetype, error: RouterAppError) -> ! {
-    parts.diagnostics.record(DiagnosticEvent::Fatal(error));
-    parts.status.set(RouterStatus::Fault { archetype });
-    parts.supervisor.reset()
 }
 
 /// Stop with LED1 lit; the VCOM log keeps the reason.

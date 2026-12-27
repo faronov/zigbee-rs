@@ -26,7 +26,7 @@ use ha_connect_zbt1_product as product;
 use platform::halt;
 use product::sed::SedProfile;
 use sensor_sed_app::{
-    DiagnosticEvent, Diagnostics, NoBattery, NoMeasurement, NoOta, NoStatus, SensorApp,
+    DiagnosticEvent, Diagnostics, NoBattery, NoMeasurement, NoOta, NoStatus, ResetCause, SensorApp,
     SensorSedParts, SleepDepth, Supervisor, WaitRequest, WakeController, WakeReason,
 };
 use static_cell::StaticCell;
@@ -203,6 +203,8 @@ impl WakeController<Mac> for Zbt1Wake {
 pub struct ResetSupervisor;
 
 impl Supervisor for ResetSupervisor {
+    const RESTS_AFTER_FAULT: bool = true;
+
     fn heartbeat(&mut self) {}
 
     fn max_wait_ms(&self) -> Option<u32> {
@@ -211,6 +213,10 @@ impl Supervisor for ResetSupervisor {
 
     fn reset(&mut self) -> ! {
         cortex_m::peripheral::SCB::sys_reset()
+    }
+
+    fn reset_with_cause(&mut self, _cause: ResetCause) -> ! {
+        efr32s2_hal::fault::restart()
     }
 }
 

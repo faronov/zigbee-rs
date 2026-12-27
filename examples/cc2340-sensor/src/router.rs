@@ -39,9 +39,7 @@ use embassy_executor::Spawner;
 use lp_em_cc2340r5::flash::InternalFlash;
 use product::router::{ApsTableStore, ChildStore, RouterProfile, RouterSecurityStore};
 use roles::{CommissioningTrigger, LedStatus, LogDiagnostics, ResetSupervisor, halt};
-use router_app::{
-    NoObserver, NodeArchetype, ParentRouterApp, PersistentApsTables, PersistentChildren,
-};
+use router_app::{NoObserver, ParentRouterApp, PersistentApsTables, PersistentChildren};
 use static_cell::StaticCell;
 use zigbee_mac::cc2340::{CC2340_PENDING_RX, Cc2340RadioPhy, Cc2340RouterMac};
 use zigbee_runtime::{
@@ -64,8 +62,6 @@ type App = ParentRouterApp<
     PersistentApsTables<ApsTableStore<'static, InternalFlash>>,
 >;
 
-const ARCHETYPE: NodeArchetype = NodeArchetype::ParentRouter;
-
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     halt()
@@ -83,7 +79,7 @@ async fn main(_spawner: Spawner) {
         started.reset,
     );
     if let Err(error) = app.initialize().await {
-        roles::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
     loop {
         if trigger.poll(app.awaiting_commissioning_request()) {
@@ -91,7 +87,7 @@ async fn main(_spawner: Spawner) {
         }
         // Bounded by the product's 20 ms receive slice.
         if let Err(error) = app.step().await {
-            roles::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
     }
 }

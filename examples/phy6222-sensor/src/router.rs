@@ -37,9 +37,7 @@ use phy62x2_evk::{InternalFlash, StatusLed};
 use phy62x2_evk_product as product;
 use product::router::{ApsTableStore, ChildStore, RouterProfile, RouterSecurityStore};
 use roles::{CommissioningTrigger, LedStatus, NoDiagnostics, ResetSupervisor};
-use router_app::{
-    NoObserver, NodeArchetype, ParentRouterApp, PersistentApsTables, PersistentChildren,
-};
+use router_app::{NoObserver, ParentRouterApp, PersistentApsTables, PersistentChildren};
 use static_cell::StaticCell;
 use zigbee_mac::phy6222::{PHY6222_ROUTER_PENDING_RX, Phy6222RadioPhy, Phy6222RouterMac};
 use zigbee_runtime::{
@@ -61,8 +59,6 @@ type App = ParentRouterApp<
     PersistentApsTables<ApsTableStore<'static, InternalFlash>>,
 >;
 
-const ARCHETYPE: NodeArchetype = NodeArchetype::ParentRouter;
-
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let roles::Started {
@@ -75,7 +71,7 @@ async fn main(_spawner: Spawner) {
     let mut trigger = CommissioningTrigger::new(button);
     let app = compose(ieee, radio, flash, led);
     if let Err(error) = app.initialize().await {
-        roles::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
     loop {
         if trigger.poll(app.awaiting_commissioning_request()) {
@@ -83,7 +79,7 @@ async fn main(_spawner: Spawner) {
         }
         // Bounded by the product's 20 ms receive slice.
         if let Err(error) = app.step().await {
-            roles::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
     }
 }

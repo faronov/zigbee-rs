@@ -39,9 +39,7 @@ use panic_halt as _;
 use product::router::{ApsTableStore, ChildStore, RouterProfile, RouterSecurityStore};
 use product::storage::MainFlash;
 use roles::{CommissioningTrigger, LogDiagnostics, LogStatus, ResetSupervisor};
-use router_app::{
-    NoObserver, NodeArchetype, ParentRouterApp, PersistentApsTables, PersistentChildren,
-};
+use router_app::{NoObserver, ParentRouterApp, PersistentApsTables, PersistentChildren};
 use static_cell::StaticCell;
 use zigbee_mac::bl702::parent_phy::{BL702_ROUTER_PENDING_RX, Bl702RouterMac, Bl702RouterRole};
 use zigbee_runtime::{
@@ -63,8 +61,6 @@ type App = ParentRouterApp<
     PersistentApsTables<ApsTableStore<'static, MainFlash>>,
 >;
 
-const ARCHETYPE: NodeArchetype = NodeArchetype::ParentRouter;
-
 #[riscv_rt::entry]
 fn main() -> ! {
     let resources = roles::boot(product::ROUTER_MODEL);
@@ -80,7 +76,7 @@ async fn run(resources: hal::ApplicationResources) {
     let mut trigger = CommissioningTrigger::default();
     let app = compose(started);
     if let Err(error) = app.initialize().await {
-        roles::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
     loop {
         product::stack_guard::check();
@@ -89,7 +85,7 @@ async fn run(resources: hal::ApplicationResources) {
         }
         // Bounded by the product's 20 ms receive slice.
         if let Err(error) = app.step().await {
-            roles::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
     }
 }

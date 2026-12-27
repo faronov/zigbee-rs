@@ -39,8 +39,7 @@ use product::router::{RECOMMISSION_AFTER_LEAVE_MS, ROUTER_POLICY, RouterProfile}
 use product::stores::{self, Opened};
 use router_app::{
     DiagnosticEvent, Diagnostics, NodeArchetype, ParentRouterApp, PersistentApsTables,
-    PersistentChildren, RouterAppError, RouterParts, RouterStatus, StackEventSummary, StatusSink,
-    Supervisor,
+    PersistentChildren, RouterParts, RouterStatus, StackEventSummary, StatusSink, Supervisor,
 };
 use static_cell::StaticCell;
 use zigbee_mac::efr32s2::{EFR32S2_ROUTER_PENDING_RX, Efr32s2RadioPhy, Efr32s2RouterMac};
@@ -177,7 +176,7 @@ async fn main(_spawner: Spawner) {
 
     let app = compose(radio, flash);
     if let Err(error) = app.initialize().await {
-        fatal(app.parts_mut(), error);
+        app.fatal(error).await;
     }
     let mut awaiting_since: Option<Instant> = None;
     let mut next_summary = Instant::now() + SUMMARY_PERIOD;
@@ -193,7 +192,7 @@ async fn main(_spawner: Spawner) {
             awaiting_since = None;
         }
         if let Err(error) = app.step().await {
-            fatal(app.parts_mut(), error);
+            app.fatal(error).await;
         }
         if let Err(fault) = product::fatal::check_platform() {
             platform_fatal(app.parts_mut(), fault);
@@ -364,7 +363,7 @@ impl Diagnostics for LogDiagnostics {
                 short_address,
                 ..
             }) => log::info!("[MG24] device announce 0x{short_address:04X}"),
-            DiagnosticEvent::Fatal(error) => log::error!("[MG24] fatal: {error:?}"),
+            DiagnosticEvent::Fatal(error) => log::error!("[MG24] fatal: {error:?}; reset in 30 s"),
             other => log::info!("[MG24] {other:?}"),
         }
     }
@@ -383,14 +382,6 @@ impl Supervisor for ResetSupervisor {
     fn reset(&mut self) -> ! {
         product::fatal::reset(Fatal::Application)
     }
-}
-
-fn fatal(parts: &mut Parts, error: RouterAppError) -> ! {
-    parts.diagnostics.record(DiagnosticEvent::Fatal(error));
-    parts.status.set(RouterStatus::Fault {
-        archetype: ARCHETYPE,
-    });
-    parts.supervisor.reset()
 }
 
 /// A product fatal fault: log it, let the UART finish the line, then reset

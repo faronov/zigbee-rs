@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 
 #[cfg(feature = "router")]
 use zigbee_mac::ParentMacDriver;
-use zigbee_mac::{MacDriver, MacError};
+use zigbee_mac::{MacDriver, MacError, PibAttribute, PibValue};
 use zigbee_nwk::DeviceType;
 use zigbee_runtime::aps_table_store::{ApsTableStore, ApsTableStoreError};
 #[cfg(feature = "router")]
@@ -971,6 +971,14 @@ where
 /// [`RouterAppError::Mac`]: a radio that does not come back needs a reset, one
 /// failed start does not.
 const MAX_RECEIVE_FAILURES: u8 = 8;
+
+/// Pause between an unrecoverable error and the reset.
+///
+/// A fault that is still there after the reset comes back at every boot, and
+/// a boot costs flash (at least one security journal record, for the frame
+/// counter reservation) and air time. With the 64 records of a pair of 4 KiB
+/// sectors, the 2 880 boots a day this allows are 45 erases of a sector a day.
+pub const FAULT_RESET_PAUSE_US: u32 = 30_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EventControl {
@@ -2536,26 +2544,43 @@ where
         Ok(events)
     }
 
-    fn fatal(&mut self, error: RouterAppError) -> ! {
+    async fn fatal(&mut self, error: RouterAppError) -> ! {
         O::on_fault(self.node.device(), error);
         self.parts.diagnostics.record(DiagnosticEvent::Fatal(error));
         self.set_status(RouterStatus::Fault { archetype: K::ID });
+        let slice_us = self.max_wait_us().min(1_000_000);
+        let mac = self.node.device_mut().mac_mut();
+        // A deaf receiver acknowledges nothing: children see that their
+        // parent is gone.
+        let _ = mac
+            .mlme_set(PibAttribute::MacRxOnWhenIdle, PibValue::Bool(false))
+            .await;
+        let mut left_us = FAULT_RESET_PAUSE_US;
+        while left_us != 0 {
+            self.parts.supervisor.heartbeat();
+            let wait_us = left_us.min(slice_us);
+            self.node.device_mut().mac_mut().delay_micros(wait_us).await;
+            left_us -= wait_us;
+        }
         self.parts.supervisor.reset()
     }
 
     async fn run(&mut self) -> ! {
-        if let Err(error) = self.initialize().await {
-            self.fatal(error);
-        }
-        loop {
-            // `step` and its `step_deferred_factory_reset*` forwarders are thin
-            // enough that LLVM inlines the whole `step_joined` body here. The
-            // loop's resume dispatch then re-emits that body on every resume
-            // edge, so it must be awaited behind a vtable.
-            if let Err(error) = await_out_of_line!(self.step()) {
-                self.fatal(error);
+        let error = 'run: {
+            if let Err(error) = self.initialize().await {
+                break 'run error;
             }
-        }
+            loop {
+                // `step` and its `step_deferred_factory_reset*` forwarders are
+                // thin enough that LLVM inlines the whole `step_joined` body
+                // here. The loop's resume dispatch then re-emits that body on
+                // every resume edge, so it must be awaited behind a vtable.
+                if let Err(error) = await_out_of_line!(self.step()) {
+                    break 'run error;
+                }
+            }
+        };
+        self.fatal(error).await
     }
 }
 
@@ -2634,6 +2659,12 @@ where
 
     pub fn parts_mut(&mut self) -> &mut RouterParts<St, Sv, D> {
         &mut self.core.parts
+    }
+
+    /// End after an error of [`Self::initialize`] or [`Self::step`]: report
+    /// it, wait [`FAULT_RESET_PAUSE_US`], reset.
+    pub async fn fatal(&mut self, error: RouterAppError) -> ! {
+        self.core.fatal(error).await
     }
 
     pub async fn initialize(&mut self) -> Result<(), RouterAppError> {
@@ -2814,6 +2845,12 @@ where
 
     pub fn parts_mut(&mut self) -> &mut RouterParts<St, Sv, D> {
         &mut self.core.parts
+    }
+
+    /// End after an error of [`Self::initialize`] or [`Self::step`]: report
+    /// it, wait [`FAULT_RESET_PAUSE_US`], reset.
+    pub async fn fatal(&mut self, error: RouterAppError) -> ! {
+        self.core.fatal(error).await
     }
 
     pub async fn initialize(&mut self) -> Result<(), RouterAppError> {
@@ -3015,6 +3052,12 @@ where
 
     pub fn parts_mut(&mut self) -> &mut RouterParts<St, Sv, D> {
         &mut self.core.parts
+    }
+
+    /// End after an error of [`Self::initialize`] or [`Self::step`]: report
+    /// it, wait [`FAULT_RESET_PAUSE_US`], reset.
+    pub async fn fatal(&mut self, error: RouterAppError) -> ! {
+        self.core.fatal(error).await
     }
 
     pub async fn initialize(&mut self) -> Result<(), RouterAppError> {
@@ -3778,17 +3821,20 @@ where
     }
 
     pub async fn run(&mut self) -> ! {
-        if let Err(error) = self.initialize().await {
-            self.coordinator.core.fatal(error);
-        }
-        loop {
-            // Same outlining boundary as `RouterCore::run`: the inlined
-            // `step_joined` body would otherwise be re-emitted at every
-            // resume edge of this loop.
-            if let Err(error) = await_out_of_line!(self.step()) {
-                self.coordinator.core.fatal(error);
+        let error = 'run: {
+            if let Err(error) = self.initialize().await {
+                break 'run error;
             }
-        }
+            loop {
+                // Same outlining boundary as `RouterCore::run`: the inlined
+                // `step_joined` body would otherwise be re-emitted at every
+                // resume edge of this loop.
+                if let Err(error) = await_out_of_line!(self.step()) {
+                    break 'run error;
+                }
+            }
+        };
+        self.coordinator.core.fatal(error).await
     }
 }
 
@@ -3993,6 +4039,12 @@ where
 
     pub fn parts_mut(&mut self) -> &mut RouterParts<St, Sv, D> {
         &mut self.core.parts
+    }
+
+    /// End after an error of [`Self::initialize`] or [`Self::step`]: report
+    /// it, wait [`FAULT_RESET_PAUSE_US`], reset.
+    pub async fn fatal(&mut self, error: RouterAppError) -> ! {
+        self.core.fatal(error).await
     }
 
     pub async fn initialize(&mut self) -> Result<(), RouterAppError> {
@@ -4236,6 +4288,12 @@ where
 
     pub fn parts_mut(&mut self) -> &mut RouterParts<St, Sv, D> {
         &mut self.core.parts
+    }
+
+    /// End after an error of [`Self::initialize`] or [`Self::step`]: report
+    /// it, wait [`FAULT_RESET_PAUSE_US`], reset.
+    pub async fn fatal(&mut self, error: RouterAppError) -> ! {
+        self.core.fatal(error).await
     }
 
     pub async fn initialize(&mut self) -> Result<(), RouterAppError> {

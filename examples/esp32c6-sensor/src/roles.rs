@@ -26,8 +26,8 @@ use embassy_time::Instant;
 use esp32_zigbee_devkit_product as product;
 use esp_hal::gpio::{Input, InputConfig, Pull};
 use router_app::{
-    DiagnosticEvent, Diagnostics, NodeArchetype, RouterAppError, RouterParts, RouterStatus,
-    StackEventSummary, StatusSink, Supervisor,
+    DiagnosticEvent, Diagnostics, RouterParts, RouterStatus, StackEventSummary, StatusSink,
+    Supervisor,
 };
 
 /// `log` → USB Serial/JTAG console.
@@ -319,7 +319,9 @@ impl Diagnostics for LogDiagnostics {
                 log::info!("[ESP32-C6] GP proxy table cleared")
             }
             DiagnosticEvent::FactoryReset => log::info!("[ESP32-C6] security journal reset"),
-            DiagnosticEvent::Fatal(error) => log::error!("[ESP32-C6] fatal: {:?}", error),
+            DiagnosticEvent::Fatal(error) => {
+                log::error!("[ESP32-C6] fatal: {:?}; reset in 30 s", error)
+            }
             _ => {}
         }
     }
@@ -344,13 +346,6 @@ pub type Parts = RouterParts<Status, ResetSupervisor, LogDiagnostics>;
 
 pub fn parts(status_pins: StatusPins) -> Parts {
     RouterParts::new(status(status_pins), ResetSupervisor, LogDiagnostics)
-}
-
-/// Record, show and reset on an unrecoverable lifecycle error.
-pub fn fatal(parts: &mut Parts, archetype: NodeArchetype, error: RouterAppError) -> ! {
-    parts.diagnostics.record(DiagnosticEvent::Fatal(error));
-    parts.status.set(RouterStatus::Fault { archetype });
-    parts.supervisor.reset()
 }
 
 /// Stop; the console keeps the reason.

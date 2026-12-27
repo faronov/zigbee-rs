@@ -17,8 +17,8 @@ use efr32mg21_devkit::{Button0, Led0, resources::BoardResources};
 use efr32mg21_sensor_product as product;
 use embassy_time::Instant;
 use router_app::{
-    DiagnosticEvent, Diagnostics, NodeArchetype, RouterAppError, RouterParts, RouterStatus,
-    StackEventSummary, StatusSink, Supervisor,
+    DiagnosticEvent, Diagnostics, RouterParts, RouterStatus, StackEventSummary, StatusSink,
+    Supervisor,
 };
 
 /// Resources a role composition needs after clocks and time are running.
@@ -266,7 +266,7 @@ impl Diagnostics for LogDiagnostics {
                 log::warn!("[MG21] secure rejoin limit reached at {failures}")
             }
             DiagnosticEvent::FactoryReset => log::info!("[MG21] security journal reset"),
-            DiagnosticEvent::Fatal(error) => log::error!("[MG21] fatal: {error:?}"),
+            DiagnosticEvent::Fatal(error) => log::error!("[MG21] fatal: {error:?}; reset in 30 s"),
             _ => {}
         }
     }
@@ -292,13 +292,6 @@ pub type Parts = RouterParts<LedStatus, ResetSupervisor, LogDiagnostics>;
 
 pub fn parts(led: Led0) -> Parts {
     RouterParts::new(LedStatus::new(led), ResetSupervisor, LogDiagnostics)
-}
-
-/// Record, show and reset on an unrecoverable lifecycle error.
-pub fn fatal(parts: &mut Parts, archetype: NodeArchetype, error: RouterAppError) -> ! {
-    parts.diagnostics.record(DiagnosticEvent::Fatal(error));
-    parts.status.set(RouterStatus::Fault { archetype });
-    parts.supervisor.reset()
 }
 
 /// Stop with LED0 lit; the VCOM log keeps the reason.

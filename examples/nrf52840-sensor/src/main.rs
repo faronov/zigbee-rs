@@ -268,7 +268,7 @@ async fn main(_spawner: Spawner) {
     match device.reset_security_state_if_identity_changed(&mut security_store, ieee) {
         Ok(true) => warn!("Cleared persisted network state after IEEE address change"),
         Ok(false) => {}
-        Err(error) => nrf_sensor_app::persistence_failure(error),
+        Err(error) => nrf_sensor_app::persistence_failure(error).await,
     }
 
     let node = ZigbeeNode::new(device, &mut security_store, profile);

@@ -24,9 +24,7 @@ use embassy_time::{Duration, Instant};
 use nrf52833_sensor_product as product;
 use product::router::{ApsTableStore, ChildStore, RouterProfile};
 use roles::{halt, CommissioningTrigger, LedStatus, LogDiagnostics, ResetSupervisor};
-use router_app::{
-    NoObserver, NodeArchetype, ParentRouterApp, PersistentApsTables, PersistentChildren,
-};
+use router_app::{NoObserver, ParentRouterApp, PersistentApsTables, PersistentChildren};
 use static_cell::StaticCell;
 use zigbee_mac::nrf::{NrfRouterMac, NRF_ROUTER_PENDING_RX};
 use zigbee_runtime::{
@@ -49,7 +47,6 @@ type App = ParentRouterApp<
     PersistentApsTables<ApsTableStore>,
 >;
 
-const ARCHETYPE: NodeArchetype = NodeArchetype::ParentRouter;
 /// Period of the neighbour/child/PHY summary on VCOM.
 const SUMMARY_PERIOD: Duration = Duration::from_secs(60);
 
@@ -59,7 +56,7 @@ async fn main(spawner: Spawner) {
     let mut trigger = CommissioningTrigger::new(started.button);
     let app = compose(started.phy, started.nvmc, started.led);
     if let Err(error) = app.initialize().await {
-        roles::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
 
     let mut next_summary = Instant::now() + SUMMARY_PERIOD;
@@ -71,7 +68,7 @@ async fn main(spawner: Spawner) {
         // runtime deadline); the receiver stays on between slices and the
         // RADIO interrupt keeps acknowledging and buffering frames.
         if let Err(error) = app.step().await {
-            roles::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
         if Instant::now() >= next_summary {
             next_summary += SUMMARY_PERIOD;

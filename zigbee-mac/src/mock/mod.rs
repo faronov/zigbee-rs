@@ -73,6 +73,9 @@ pub struct MockMac {
     poll_count: u32,
     poll_delay_us: u32,
     time_micros: u32,
+    /// See [`Self::set_clock_step_us`].
+    clock_step_us: u32,
+    clock_moved_us: core::cell::Cell<u32>,
     rx_delay_us: u32,
     /// Receives with a timeout that end early, as `NoData`, before
     /// anything else ([`Self::end_receives_early`]).
@@ -179,6 +182,8 @@ impl MockMac {
             poll_count: 0,
             poll_delay_us: 0,
             time_micros: 0,
+            clock_step_us: 0,
+            clock_moved_us: core::cell::Cell::new(0),
             rx_delay_us: 0,
             early_receive_ends: 0,
             random_state: random_state.max(1),
@@ -271,6 +276,12 @@ impl MockMac {
     /// Set the mock clock.
     pub fn set_time_micros(&mut self, now_us: u32) {
         self.time_micros = now_us;
+    }
+
+    /// Let every read of the clock move it on by `step_us`, for code that
+    /// polls it. By default it only moves with the MAC's waits.
+    pub fn set_clock_step_us(&mut self, step_us: u32) {
+        self.clock_step_us = step_us;
     }
 
     // ── Test setup methods ──────────────────────────────────
@@ -494,7 +505,9 @@ impl zigbee_crypto::Aes128Forward for MockAes {
 
 impl PlatformServices for MockMac {
     fn monotonic_micros(&self) -> u32 {
-        self.time_micros
+        let moved = self.clock_moved_us.get().wrapping_add(self.clock_step_us);
+        self.clock_moved_us.set(moved);
+        self.time_micros.wrapping_add(moved)
     }
 
     async fn delay_micros(&mut self, duration_us: u32) {

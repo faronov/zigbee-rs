@@ -20,7 +20,7 @@ use efr32mg22_sensor_product as product;
 use embassy_executor::Spawner;
 use product::end_device::EndDeviceProfile;
 use roles::{CommissioningTrigger, LedStatus, LogDiagnostics, ResetSupervisor, halt};
-use router_app::{AlwaysOnEndDeviceApp, NodeArchetype};
+use router_app::AlwaysOnEndDeviceApp;
 use static_cell::StaticCell;
 use zigbee_mac::efr32s2::Efr32s2SoftMac;
 use zigbee_nwk::DeviceType;
@@ -44,15 +44,13 @@ type App = AlwaysOnEndDeviceApp<
     LogDiagnostics,
 >;
 
-const ARCHETYPE: NodeArchetype = NodeArchetype::AlwaysOnEndDevice;
-
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let started = roles::start(product::END_DEVICE_MODEL);
     let mut trigger = CommissioningTrigger::new(started.button);
     let app = compose(started.radio, started.crypto, started.flash, started.led);
     if let Err(error) = app.initialize().await {
-        roles::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
     loop {
         if trigger.poll(app.awaiting_commissioning_request()) {
@@ -60,7 +58,7 @@ async fn main(_spawner: Spawner) {
         }
         // Bounded by the product's 20 ms receive slice.
         if let Err(error) = app.step().await {
-            roles::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
     }
 }

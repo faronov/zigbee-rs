@@ -38,9 +38,7 @@ use efr32mg1_tradfri_product as product;
 use embassy_executor::Spawner;
 use product::router::{ApsTableStore, ChildStore, RouterProfile};
 use roles::{CommissioningTrigger, LedStatus, LogDiagnostics, ResetSupervisor, halt};
-use router_app::{
-    NoObserver, NodeArchetype, ParentRouterApp, PersistentApsTables, PersistentChildren,
-};
+use router_app::{NoObserver, ParentRouterApp, PersistentApsTables, PersistentChildren};
 use static_cell::StaticCell;
 #[allow(unused_imports)]
 use vectors::__INTERRUPTS;
@@ -65,8 +63,6 @@ type App = ParentRouterApp<
     PersistentApsTables<ApsTableStore>,
 >;
 
-const ARCHETYPE: NodeArchetype = NodeArchetype::ParentRouter;
-
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     halt()
@@ -78,7 +74,7 @@ async fn main(_spawner: Spawner) {
     let mut trigger = CommissioningTrigger::new(started.button);
     let app = compose(started.crypto, started.flash, started.led);
     if let Err(error) = app.initialize().await {
-        roles::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
     loop {
         if trigger.poll(app.awaiting_commissioning_request()) {
@@ -86,7 +82,7 @@ async fn main(_spawner: Spawner) {
         }
         // Bounded by the product's 20 ms receive slice.
         if let Err(error) = app.step().await {
-            roles::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
     }
 }

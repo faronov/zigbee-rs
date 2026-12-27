@@ -38,7 +38,7 @@ use embassy_executor::Spawner;
 use embassy_time::Duration;
 use embassy_time::Instant;
 use stm32wb_router_app::platform as wb_platform;
-use stm32wb_router_app::router::{self, ARCHETYPE, Identity, RouterCells, SUMMARY_PERIOD};
+use stm32wb_router_app::router::{self, Identity, RouterCells, SUMMARY_PERIOD};
 use stm32wb5mm_dk_router_product::{
     self as product,
     actions::{self, Action, Input},
@@ -115,7 +115,7 @@ async fn main(spawner: Spawner) {
     #[cfg(not(feature = "sensors"))]
     let _ = settings;
     if let Err(error) = app.initialize().await {
-        wb_platform::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
 
     let (b1, b2) = (started.button_b1, started.button_b2);
@@ -157,7 +157,7 @@ async fn main(spawner: Spawner) {
         // Bounded by the product's 20 ms receive slice (or an earlier
         // runtime deadline).
         if let Err(error) = app.step().await {
-            wb_platform::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
         router::reset_if_mailbox_faulted(app).await;
         if Instant::now() >= next_summary {

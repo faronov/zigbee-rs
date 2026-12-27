@@ -23,9 +23,8 @@ use embassy_time::{Duration, Instant};
 use platform::halt;
 use product::router::{ApsTableStore, ChildStore, RouterProfile};
 use router_app::{
-    DiagnosticEvent, Diagnostics, NodeArchetype, ParentRouterApp, PersistentApsTables,
-    PersistentChildren, RouterAppError, RouterParts, RouterStatus, StackEventSummary, StatusSink,
-    Supervisor,
+    DiagnosticEvent, Diagnostics, ParentRouterApp, PersistentApsTables, PersistentChildren,
+    RouterParts, RouterStatus, StackEventSummary, StatusSink, Supervisor,
 };
 use static_cell::StaticCell;
 use zigbee_mac::cc26x2::{CC26X2_ROUTER_PENDING_RX, Cc26x2RadioPhy, Cc26x2RouterMac};
@@ -39,7 +38,6 @@ use zigbee_zcl::clusters::basic::PowerSource;
 use cc26x2_hal::vectors::__INTERRUPTS;
 
 type Mac = Cc26x2RouterMac<{ product::TX_POWER_DBM }>;
-type Parts = RouterParts<LogStatus, ResetSupervisor, LogDiagnostics>;
 type App = ParentRouterApp<
     'static,
     Mac,
@@ -53,7 +51,6 @@ type App = ParentRouterApp<
     PersistentApsTables<ApsTableStore>,
 >;
 
-const ARCHETYPE: NodeArchetype = NodeArchetype::ParentRouter;
 /// Channels network steering scans: all 2.4 GHz channels, or the single
 /// channel given at build time in `CC26X2_ROUTER_CHANNEL` (TEST-ONLY lab
 /// images: keeps a bench router off every other network, e.g. an isolated
@@ -89,7 +86,7 @@ async fn main(_spawner: Spawner) {
     }
     let app = compose(started);
     if let Err(error) = app.initialize().await {
-        fatal(app.parts_mut(), error);
+        app.fatal(error).await;
     }
 
     let mut awaiting_since: Option<Instant> = None;
@@ -110,7 +107,7 @@ async fn main(_spawner: Spawner) {
         // Bounded by the product's 20 ms receive slice (or an earlier
         // runtime deadline); the receiver stays on between slices.
         if let Err(error) = app.step().await {
-            fatal(app.parts_mut(), error);
+            app.fatal(error).await;
         }
 
         if Instant::now() >= next_summary {
@@ -404,7 +401,7 @@ impl Diagnostics for LogDiagnostics {
                 log::warn!("secure rejoin limit reached at {failures}")
             }
             DiagnosticEvent::FactoryReset => log::info!("security journal reset"),
-            DiagnosticEvent::Fatal(error) => log::error!("fatal: {error:?}"),
+            DiagnosticEvent::Fatal(error) => log::error!("fatal: {error:?}; reset in 30 s"),
             _ => {}
         }
     }
@@ -423,14 +420,6 @@ impl Supervisor for ResetSupervisor {
     fn reset(&mut self) -> ! {
         cortex_m::peripheral::SCB::sys_reset()
     }
-}
-
-fn fatal(parts: &mut Parts, error: RouterAppError) -> ! {
-    parts.diagnostics.record(DiagnosticEvent::Fatal(error));
-    parts.status.set(RouterStatus::Fault {
-        archetype: ARCHETYPE,
-    });
-    parts.supervisor.reset()
 }
 
 // The router PHY retains this many received frames between runtime calls.

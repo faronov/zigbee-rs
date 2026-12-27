@@ -414,7 +414,7 @@ cargo +nightly-2026-08-01 build --release --locked -Z build-std=core,alloc \
   payload = flash-code offset from `0x4200_0000` of the first return
   address on the stack (the panicking function's caller; 0 if none),
   resolve with `addr2line -f -e <elf> 0x4200_0000+offset` against the exact
-  ELF; kind 3 profile failure;
+  ELF; kind 3 profile failure; kind 5 security journal failure;
   kind 4 hardware reset without a software cause, payload = the raw ROM
   SoC reset reason (e.g. 0x0F brownout, 0x07-0x12 watchdogs). Software,
   USB and debugger resets (0x03, 0x05, 0x0C, 0x15, 0x16, 0x18 CPU0_JTAG)

@@ -126,8 +126,7 @@ impl Supervisor for RouterLedSupervisor {
 
     fn reset(&mut self) -> ! {
         self.blue.write(false);
-        loop {
-            tlsr8258_hal::timer::sleep_ticks(tlsr8258_hal::timer::ms(1_000));
-        }
+        tlsr8258_hal::mmio::disable_all_irqs();
+        tlsr8258_hal::reset::reboot()
     }
 }

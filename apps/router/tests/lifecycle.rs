@@ -1720,6 +1720,53 @@ fn a_lost_binding_ack_leaves_the_response_its_attempts() {
     );
 }
 
+/// An error that is still there after the reset comes back at every boot: the
+/// pause bounds the flash writes and network resumes that costs.
+#[test]
+fn a_fatal_error_resets_after_a_pause_without_acknowledging_children() {
+    let mut p = profile();
+    let mut device = parent_device(&mut p);
+    let mut security = security_store(false);
+    let supervisor = TestSupervisor {
+        max_wait_ms: Some(500),
+        ..Default::default()
+    };
+    let mut app = ParentRouterApp::new(
+        ZigbeeNode::new(&mut device, &mut security, &mut p),
+        PersistentChildren::new(CountingChildStore::default()),
+        &POLICY,
+        RouterParts::new(RecordingStatus::default(), supervisor, NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+    let receiver_on = |mac: &MockMac| {
+        block_on(mac.mlme_get(zigbee_mac::PibAttribute::MacRxOnWhenIdle)).unwrap()
+            == zigbee_mac::PibValue::Bool(true)
+    };
+    assert!(receiver_on(app.node().device().mac()));
+    let before = app.node().device().mac().monotonic_micros();
+    let heartbeats = app.parts_mut().supervisor.heartbeats;
+
+    let reset = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_on(app.fatal(RouterAppError::NotInitialized));
+    }));
+    assert_eq!(
+        reset.unwrap_err().downcast_ref::<&str>(),
+        Some(&"unexpected supervisor reset")
+    );
+    let mac = app.node().device().mac();
+    assert_eq!(mac.monotonic_micros().wrapping_sub(before), 30_000_000);
+    assert!(!receiver_on(mac));
+    let parts = app.parts_mut();
+    // At least one per interval the watchdog allows.
+    assert!(parts.supervisor.heartbeats - heartbeats >= 60);
+    assert!(matches!(
+        parts.status.events.last(),
+        Some(RouterStatus::Fault { .. })
+    ));
+}
+
 /// A receiver that does not start once is started again by the next step; it
 /// used to reset the router. One that never starts still ends in an error.
 #[test]

@@ -99,6 +99,9 @@ const SAMPLE_EARLY_MS: u32 = 1_000;
 
 type SensorNode<'a, M, S, P> = ZigbeeNode<'a, M, S, P, EndDevice>;
 
+/// Pause between an unrecoverable error and the reset.
+const FAULT_RESET_PAUSE_US: u32 = 30_000_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SensorAppError {
     AutomaticPollingEnabled,
@@ -722,9 +725,7 @@ where
     #[inline(never)]
     fn wake_failure(&mut self, code: u32) -> ! {
         self.resources.status.set(SensorStatus::Fault);
-        self.resources
-            .supervisor
-            .reset_with_cause(ResetCause::wake(code))
+        self.fault_reset(ResetCause::wake(code))
     }
 
     /// A low-power wait failed. A recoverable failure finishes this
@@ -767,6 +768,9 @@ where
         }
     }
 
+    /// Restart: a boot continues at the durable limit of the frame counters,
+    /// above every value used so far, so this never reuses one. Halting here
+    /// ended the sensor for one failed flash write.
     #[inline(never)]
     fn persistence_failure(
         &mut self,
@@ -776,7 +780,30 @@ where
             .diagnostics
             .record(DiagnosticEvent::SecurityFailure(error));
         self.resources.status.set(SensorStatus::Fault);
-        core::panic!("security persistence failure");
+        self.fault_reset(ResetCause::storage())
+    }
+
+    /// Reset [`FAULT_RESET_PAUSE_US`] later: a fault that is still there comes
+    /// back at every boot, and the pause keeps the flash from being written,
+    /// and the network from being resumed, in quick succession.
+    ///
+    /// The CPU stays awake. Sleeping here as between two polls costs 2.7 KiB
+    /// of flash and more stack, because every caller has to await it.
+    #[inline(never)]
+    fn fault_reset(&mut self, cause: ResetCause) -> ! {
+        let mac = self.node.device().mac();
+        let started = mac.monotonic_micros();
+        // Bounded by its polls too, should the clock stand still.
+        for _ in 0..400_000_000u32 {
+            if Sv::RESTS_AFTER_FAULT
+                || mac.monotonic_micros().wrapping_sub(started) >= FAULT_RESET_PAUSE_US
+            {
+                break;
+            }
+            self.resources.supervisor.heartbeat();
+            core::hint::spin_loop();
+        }
+        self.resources.supervisor.reset_with_cause(cause)
     }
 
     #[inline(never)]
@@ -784,16 +811,11 @@ where
         match error {
             NodeError::Persistence(error) => self.persistence_failure(error),
             NodeError::Profile(error) => {
-                // A profile/cluster configuration error does not risk
-                // security-counter reuse, so restart through the product
-                // supervisor instead of halting forever without a watchdog.
                 self.resources
                     .diagnostics
                     .record(DiagnosticEvent::ProfileFailure(error));
                 self.resources.status.set(SensorStatus::Fault);
-                self.resources
-                    .supervisor
-                    .reset_with_cause(ResetCause::profile())
+                self.fault_reset(ResetCause::profile())
             }
         }
     }
