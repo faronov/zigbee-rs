@@ -1,6 +1,5 @@
 //! nRF52833/nRF52840 [`RadioPhy`] backend for the shared [`SoftMacCore`].
 
-use crate::frames::build_ack;
 use crate::pib::MacPib;
 use crate::{
     EndDevice, MAX_PHY_FRAME_LEN, MacError, PhyAddressFilter, PhyCapabilities, PhyError,
@@ -144,19 +143,10 @@ impl<T: RadioInstance, R: RngInstance> RadioPhy for NrfRadioPhy<'_, T, R> {
 
     /// Software Imm-Ack from task context.
     ///
-    /// Embassy-nrf 0.3 exposes only a CCA-gated transmit, so the ACK goes out
-    /// as `CCASTART → TXEN` (~128 µs CCA + ramp-up) after the frame was
-    /// handed to the MAC. That stays inside the sender's macAckWaitDuration
-    /// (864 µs) in practice but exceeds the nominal 192 µs aTurnaroundTime;
-    /// a busy CCA reports [`PhyError::ChannelBusy`] and the sender retries.
-    /// Same behaviour as the legacy `NrfMac`; ACK timing remains a
-    /// hardware-in-the-loop gate.
+    /// Sent without CCA, by registers: see the module documentation of
+    /// [`crate::nrf`].
     async fn send_ack(&mut self, sequence: u8, frame_pending: bool) -> Result<(), PhyError> {
-        let mut packet = Packet::new();
-        packet.copy_from_slice(&build_ack(sequence, frame_pending));
-        super::send_packet_cancel_safe(&mut self.radio, &mut packet)
-            .await
-            .map_err(Self::map_radio_error)
+        super::send_imm_ack(&mut self.radio, sequence, frame_pending).await
     }
 
     async fn receive(&mut self, timeout_us: u32, frame: &mut PhyRxFrame) -> Result<bool, PhyError> {

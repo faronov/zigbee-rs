@@ -24,16 +24,17 @@
 //! # Software acknowledgement
 //! Received data/command frames are acknowledged only when the AR bit is set
 //! and the destination names this node exactly; broadcasts and frames for
-//! other nodes are never acknowledged on their behalf. Embassy-nrf 0.3
-//! exposes only a CCA-gated transmit, so a software ACK is sent from RX_IDLE
-//! as `CCASTART → TXEN` (~128 µs CCA + TX ramp-up). That keeps it inside the
-//! sender's macAckWaitDuration (864 µs) in practice but exceeds the nominal
-//! 192 µs aTurnaroundTime, and a busy CCA drops the ACK (the sender retries).
-//! ACK timing remains a hardware-in-the-loop gate.
+//! other nodes are never acknowledged on their behalf. An Imm-Ack is sent
+//! without CCA (IEEE 802.15.4-2006 §7.5.1.4), which embassy-nrf 0.3 has no
+//! call for: [`send_imm_ack`] starts it by registers, `RX_IDLE → TXEN`. Its
+//! first bit leaves 205 to 211 µs after the frame (nRF52840 DK, 150 ACKs, by
+//! sniffer): 23 µs END event latency, 130 µs TX ramp-up and the time the
+//! executor and the MAC take. That is just above the 192 µs aTurnaroundTime
+//! the sender needs to turn to receive, so a shorter path needs a delay.
 //!
 //! # Cancellation safety
 //! `Radio::try_send` in embassy-nrf 0.3.1 leaves `PACKETPTR` pointing at the
-//! caller's buffer with no drop guard. Every transmit here goes through
+//! caller's buffer with no drop guard. Every such transmit goes through
 //! [`send_packet_cancel_safe`], which forces the radio to DISABLED if the
 //! future is dropped mid-transmission, before the buffer can be reused.
 //!
@@ -54,8 +55,10 @@ pub use isr_phy::{
 };
 pub use radio_phy::{NRF_PENDING_RX, NrfRadioPhy, NrfSoftMac};
 
+use crate::PhyError;
+use crate::frames::build_ack;
 use crate::nrf_aes::{EcbDataBlock, EcbRegisters, NrfAesDriver};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 // Re-export embassy-nrf from the correct renamed dependency.
 #[cfg(all(feature = "nrf52833", not(feature = "nrf52840")))]
@@ -67,6 +70,7 @@ use embassy_nrf::radio::Error as RadioError;
 use embassy_nrf::radio::Instance as RadioInstance;
 use embassy_nrf::radio::ieee802154::{Packet, Radio};
 use embassy_nrf::rng::{Instance as RngInstance, Rng};
+use embassy_time::Timer;
 
 pub use crate::nrf_aes::NrfAesError;
 
@@ -80,12 +84,18 @@ const ECB_ECBDATAPTR: usize = 0x504;
 const ECB_WAIT_LIMIT: u32 = 100_000;
 
 const RADIO_BASE: usize = 0x4000_1000;
+const RADIO_TASKS_TXEN: usize = RADIO_BASE;
 const RADIO_TASKS_STOP: usize = RADIO_BASE + 0x00C;
 const RADIO_TASKS_DISABLE: usize = RADIO_BASE + 0x010;
 const RADIO_TASKS_CCASTOP: usize = RADIO_BASE + 0x030;
 const RADIO_SHORTS: usize = RADIO_BASE + 0x200;
 const RADIO_INTENCLR: usize = RADIO_BASE + 0x308;
+const RADIO_PACKETPTR: usize = RADIO_BASE + 0x504;
 const RADIO_STATE: usize = RADIO_BASE + 0x550;
+const RADIO_STATE_DISABLED: u32 = 0;
+const RADIO_STATE_RX_IDLE: u32 = 2;
+/// `TXREADY` → `START`, `PHYEND` → `DISABLE`.
+const RADIO_SHORTS_TX: u32 = 1 << 18 | 1 << 20;
 const RADIO_DISABLE_SPIN_LIMIT: u32 = 10_000;
 
 /// Force the RADIO peripheral to DISABLED from any state.
@@ -166,6 +176,57 @@ async fn send_packet_cancel_safe<T: RadioInstance>(
     let result = radio.try_send(packet).await;
     guard.disarm();
     result
+}
+
+/// EasyDMA image of the Imm-Ack on air: PHR, then the PSDU without FCS.
+static ACK_IMAGE: AtomicU32 = AtomicU32::new(0);
+
+/// TXEN to the end of an Imm-Ack: 130 µs ramp-up, SHR and PHR (6 octets) and
+/// 5 octets PSDU at 32 µs each.
+const ACK_TX_US: u64 = 130 + 11 * 32;
+
+/// Send an Imm-Ack now, without CCA.
+///
+/// `radio` is borrowed because the RADIO must not run an Embassy operation
+/// meanwhile. After a receive it is in RX_IDLE, from where TXEN is allowed;
+/// it ends in DISABLED, from where Embassy starts the next operation.
+/// Dropping the future stops the transmission.
+async fn send_imm_ack<T: RadioInstance>(
+    radio: &mut Radio<'_, T>,
+    sequence: u8,
+    frame_pending: bool,
+) -> Result<(), PhyError> {
+    let psdu = build_ack(sequence, frame_pending);
+    let image = [psdu.len() as u8 + 2, psdu[0], psdu[1], psdu[2]];
+    // SAFETY: read-only access to the fixed RADIO STATE register.
+    let state = || unsafe { core::ptr::read_volatile(RADIO_STATE as *const u32) };
+
+    radio.clear_all_interrupts();
+    if !matches!(state(), RADIO_STATE_DISABLED | RADIO_STATE_RX_IDLE) && !force_radio_disabled() {
+        return Err(PhyError::Hardware);
+    }
+    let guard = TxCancelGuard { armed: true };
+    ACK_IMAGE.store(u32::from_ne_bytes(image), Ordering::Relaxed);
+    // SAFETY: fixed RADIO registers; `radio` is borrowed, so nothing else
+    // drives the peripheral. The image is a static in RAM, as EasyDMA needs.
+    unsafe {
+        core::ptr::write_volatile(RADIO_SHORTS as *mut u32, RADIO_SHORTS_TX);
+        core::ptr::write_volatile(RADIO_PACKETPTR as *mut u32, ACK_IMAGE.as_ptr() as u32);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        #[cfg(feature = "nrf-fem")]
+        fem::pa_on();
+        core::ptr::write_volatile(RADIO_TASKS_TXEN as *mut u32, 1);
+    }
+    // Embassy's interrupt handler wakes only its own futures.
+    Timer::after_micros(ACK_TX_US).await;
+    for _ in 0..RADIO_DISABLE_SPIN_LIMIT {
+        if state() == RADIO_STATE_DISABLED {
+            guard.disarm();
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(PhyError::Hardware)
 }
 
 static ECB_TAKEN: AtomicBool = AtomicBool::new(false);

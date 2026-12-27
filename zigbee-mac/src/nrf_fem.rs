@@ -11,6 +11,9 @@
 //! RADIO DISABLED─PPI d─▶ GPIOTE LNA off                  (any path to DISABLED)
 //! ```
 //!
+//! The Embassy PHY starts its Imm-Ack from the CPU, without CCA, and switches
+//! LNA off and PA on right before it (`fem::pa_on`).
+//!
 //! The PA is enabled when TX ramp-up *starts* (CCAIDLE → TXEN short, or
 //! the TIMER0 compare that triggers TXEN for an Imm-Ack), so it settles for
 //! the whole TX ramp-up — 40 µs with the ISR PHY's fast ramp-up, 130 µs with
