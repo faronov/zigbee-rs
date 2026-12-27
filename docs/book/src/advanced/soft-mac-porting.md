@@ -40,7 +40,7 @@ Production status:
 | TLSR8258 router | yes, `TelinkRouterMac` = `SoftMacCore<TelinkRadioPhy, Parent<8, 8, 0>>` | ZHA join, interview (Router, mains), reset resume and >18 min stable with the SVC stack guard intact hardware-tested; listed as a neighbour by other routers; 0 ACK timeouts and 0 channel-access failures; the HAL RX queue (16 slots) dropped frames during join/resume bursts; no child has joined through it yet |
 | CC2340R5 | yes, via `Cc2340SoftMac` (PBE CCA + TX + Imm-Ack wait, `type Tx = AckWaitTx`; RX decoded from the FIFO into the retained-RX slot) | build-, layout- and host-tested only; no hardware run since the migration; `cc2340-ed` build/symbol only; router rejected at link (36 KiB SRAM) |
 | ESP32-C6/H2 | yes, `EspSoftMac` = `SoftMacCore<EspRadioPhy, EndDevice>` (hardware auto-ACK; raw TX + software Imm-Ack window, `type Tx = AckWaitTx`; retained light sleep through `RadioPhy::sleep`/`wake`); router `EspRouterMac` = `SoftMacCore<EspRadioPhy, Parent<8, 8, 0>>` with Frame Pending set by the hardware auto-ACK | C6: router (ZHA join, interview, neighbours/LQI, >16 min stable), always-on ED (join, interview, reset resume) and SED (join, interview, reporting, reset resume) hardware-tested; no child has joined through the C6 router yet; light-sleep power not measured; H2 build-, layout- and symbol-checked only |
-| EFR32MG1 | yes, `Efr32Mac` = `SoftMacCore<Efr32RadioPhy, EndDevice, 1>` (FRC-IRQ software Imm-Ack, `type Tx = AckWaitTx`, in-place `receive`, extended-source fallback poll) | build-, layout-, symbol- and host-tested only; no hardware run since the migration; `efr32mg1-ed` build/layout/symbol only; router rejected at link (flash and SRAM) |
+| EFR32MG1 | yes, `Efr32Mac` = `SoftMacCore<Efr32RadioPhy, EndDevice, 3>` (FRC-IRQ software Imm-Ack, `type Tx = AckWaitTx`, in-place `receive`, extended-source fallback poll) | build-, layout-, symbol- and host-tested only; no hardware run since the migration; `efr32mg1-ed` build/layout/symbol only; router rejected at link (flash and SRAM) |
 | CC26x2/CC13x2 | yes, `Cc26x2SoftMac`; router `Cc26x2RouterMac` = `SoftMacCore<Cc26x2RadioPhy, Parent<8, 8, 0>, 8>` (RF core auto-ACK, Frame Pending from the RF core source-match tables, `type Tx = FullTx`: CSMA-CA, TX and ACK wait in the RF core) | ZBDongle-P (CC2652P): lab gates, router joined and interviewed by ZHA, resume after reset, unicast auto-ACK verified; children pending; CC2652P7 build/layout only |
 | EFR32MG22/MG21 | yes, `Efr32s2SoftMac` = `SoftMacCore<Efr32s2RadioPhy>` (HAL software Imm-Ack while the receive window is polled, single-attempt CCA + TX + ACK wait, `type Tx = AckWaitTx`; in-place `receive`; extended-source fallback poll; radio resume after EM2 through `RadioPhy::wake`) | MG22 (BRD4183A): ZHA join, interview, reporting, journal resume and EM2 polling hardware-tested; MG21 on the ZBT-1: ZHA join, interview, Identify and journal resume lab-tested as an always-on End Device; BRD4181A image build-only |
 | ESP-IDF (`esp-idf-radio`) | yes, `IdfSoftMac`; parent `IdfParentMac` = `SoftMacCore<IdfRadioPhy, Parent<8, 8, 0>>` (ESP-IDF driver: CCA + TX + hardware ACK wait, `type Tx = AckWaitTx`; hardware auto-ACK with Frame Pending from the driver's source-match table) | host-tested only (fake ESP-IDF C API); target `cargo check`/clippy and an IRAM placement check in CI |
@@ -138,7 +138,7 @@ The unused methods keep their `Unsupported` defaults.
 | `set_ack_frame_pending(src, on)` / `clear_ack_frame_pending()` | `Unsupported` / no-op | A parent with `hardware_auto_ack` must arm FP in the hardware or ISR source-match table. |
 | `const POLL_ACK_REPORT` | `PollAckReport::Unknown` | How exactly a `hardware_auto_ack` parent's `PhyRxFrame::acked_without_frame_pending` marks report each poll's ACK decision to the host (`MlmeDataRequestIndication::ack_frame_pending`, ZRHP `EVT_CHILD_POLL`): `Exact` (marked FP = 0, unmarked FP = 1, a poll whose decision was lost is dropped), `MarkedClear` (only a mark is a value) or `Unknown`. A mark that can be wrong, even in a race, means `Unknown`. The marks drive the NWK hold whatever the level; the software ACK path always knows its decision. Per parent: the table below. |
 | `sleep()` / `wake()` | `Ok(())` | Radio power-down between polls. `SoftMacCore::wake` re-applies channel, power and filter. |
-| `take_received(frame)` | `false` | Hands over a received frame the PHY still holds, without waiting. Needed by a PHY that acknowledges by itself and can hear a frame outside `receive`: the sender will not repeat it. The core empties the PHY with it when a transmission begins, after each attempt and before `sleep`. A sleepy end device then keeps only what was acknowledged and drops broadcasts. |
+| `take_received(frame)` | `false` | Hands over a received frame the PHY still holds, without waiting. Needed by a PHY that acknowledges by itself and can hear a frame outside `receive`: the sender will not repeat it. The core empties the PHY with it when a transmission begins, before and after each attempt and before `sleep`. A PHY with a single receive buffer (PHY62x2, EFR32MG1) acknowledges a frame only while that buffer is free, and after `false` nothing until the next operation. A sleepy end device then keeps only what was acknowledged and drops broadcasts. |
 | `queues_received()` | `false` | The frames of `take_received` wait in a queue that outlasts every operation (ESP32). The core leaves them there while pending RX is full of acknowledged ones. |
 | `set_rx_on_when_idle(on)` | no-op | The radio keeps its receiver (or receive IRQ path) armed between operations. Called on `macRxOnWhenIdle` changes and on full reconfiguration after wake. Telink uses it to switch its IRQ-driven RX/ACK path. |
 
@@ -201,7 +201,8 @@ classified synchronously by `accept` the moment it is received:
   retain: the oldest one without an ACK request leaves first, because an
   acknowledged frame does not come again. When all were acknowledged, a radio
   with a queue of its own (`queues_received`, ESP32) keeps the rest there and
-  stays awake; with other radios the oldest frame is lost. That limit is
+  stays awake; with other radios (PHY62x2 after four frames, EFR32MG1 after
+  two) the oldest frame is lost. That limit is
   accepted: a sleepy device meets it only when it does not fetch its frames.
   Taking a retained Association Response leaves the other frames in order.
 - One window handles at most 256 frames, so a PHY whose clock stalls cannot
@@ -442,8 +443,8 @@ To find growth:
   (CSMA-CA, ACK wait, retries) is not cancelled, so a poll can overrun the
   deadline by at most one bounded transmit. EFR32MG1 relies on this
   (its legacy timer-cancelled poll is gone): a late frame its FRC IRQ has
-  already acknowledged stays in the driver's RX buffer for the next
-  `receive`. The TLSR8258 PHY's operations are bounded busy-waits.
+  already acknowledged stays in the driver's RX buffer until the core takes it
+  (`receive` or `take_received`). The TLSR8258 PHY's operations are bounded busy-waits.
 - **Per-backend diagnostics counters.** EFR32 Series 2 only logs the last
   hardware error with the RAC state and synth diagnostics
   (`Efr32s2RadioPhy`); EFR32MG1

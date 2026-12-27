@@ -250,6 +250,10 @@ impl RadioPhy for Phy6222RadioPhy {
         }
     }
 
+    fn take_received(&mut self, frame: &mut PhyRxFrame) -> bool {
+        self.driver.take_received(frame)
+    }
+
     fn set_channel(&mut self, channel: u8) -> Result<(), PhyError> {
         if !(11..=26).contains(&channel) {
             return Err(PhyError::InvalidChannel);
@@ -278,8 +282,8 @@ impl RadioPhy for Phy6222RadioPhy {
         Ok(energy_from_rssi(rssi))
     }
 
-    /// Feeds the `LL_IRQ` ACK filter; `None` (scan) keeps the last
-    /// addresses, so frames naming this node are still acknowledged.
+    /// Feeds the `LL_IRQ` ACK filter; `None` (scan, which keeps no data
+    /// frame) acknowledges nothing.
     fn set_address_filter(&mut self, filter: Option<PhyAddressFilter>) -> Result<(), PhyError> {
         let config = self.driver.config();
         let unchanged = match &filter {

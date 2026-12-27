@@ -426,10 +426,12 @@ pub trait RadioPhy {
     ///
     /// For PHYs that acknowledge by themselves and may hear a frame outside
     /// [`Self::receive`]: its sender will not repeat it. The software MAC
-    /// empties the PHY with this when a transmission begins, after each of
-    /// its attempts and before [`Self::sleep`], and keeps the frames in its
-    /// own queue. A PHY of an always-on device whose own queue outlasts a
-    /// transmission may leave its frames to `receive` and return `false`.
+    /// empties the PHY with this when a transmission begins, before and after
+    /// each of its attempts and before [`Self::sleep`], and keeps the frames
+    /// in its own queue. After `false` the PHY acknowledges nothing until the
+    /// next operation starts, unless that leaves its frames alone. A PHY of
+    /// an always-on device whose own queue outlasts a transmission may leave
+    /// its frames to `receive` and return `false`.
     fn take_received(&mut self, _frame: &mut PhyRxFrame) -> bool {
         false
     }

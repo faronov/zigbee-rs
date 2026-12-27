@@ -616,6 +616,16 @@ impl<T> SyncUnsafeCell<T> {
 const MAX_FRAME_LEN: usize = 127;
 
 static RX_BUF: SyncUnsafeCell<[u8; MAX_FRAME_LEN]> = SyncUnsafeCell::new([0u8; MAX_FRAME_LEN]);
+/// State of [`RX_BUF`]. A frame is acknowledged only if the FRC IRQ can store
+/// it, and a stored frame waits until the task has read it: its sender does
+/// not repeat it.
+static RX_SLOT: AtomicU8 = AtomicU8::new(RX_SLOT_CLOSED);
+/// The FRC IRQ may store a frame.
+const RX_SLOT_FREE: u8 = 0;
+/// A frame waits for the task.
+const RX_SLOT_FULL: u8 = 1;
+/// The task is about to stop the receiver: a frame stored now would be lost.
+const RX_SLOT_CLOSED: u8 = 2;
 static RX_LEN: AtomicU8 = AtomicU8::new(0);
 static RX_CRC_OK: AtomicBool = AtomicBool::new(false);
 static RX_RSSI: AtomicI8 = AtomicI8::new(-127);
@@ -1694,6 +1704,7 @@ impl Efr32Driver {
         reg_write(BUFC_IFC, 0xFFFF_FFFF);
         TX_DONE.reset();
         RX_DONE.reset();
+        let _ = rx_slot_change(RX_SLOT_FULL, RX_SLOT_CLOSED);
         idle && self.rac_state() == RAC_STATE_OFF
     }
 
@@ -1854,6 +1865,7 @@ impl Efr32Driver {
                     // IMMEDIATELY enable RX for ACK reception.
                     // ACK arrives ~192μs after TX end. RX warm-up ~50-100μs.
                     // We must get here within ~90μs of TX_DONE.
+                    RX_SLOT.store(RX_SLOT_FREE, Ordering::Release);
                     self.start_rx();
                     self.debug_snapshot("tx-done-rx");
 
@@ -1902,6 +1914,38 @@ impl Efr32Driver {
         RX_DONE.try_take().is_some()
     }
 
+    /// The frame of the last reception is left to a later
+    /// [`Self::take_rx_done`].
+    pub fn leave_rx_done(&self) {
+        RX_DONE.signal(());
+    }
+
+    /// Let the FRC IRQ store, and acknowledge, the next frame again.
+    pub fn open_rx_slot(&self) {
+        // Not over a frame that is still waiting.
+        let _ = rx_slot_change(RX_SLOT_CLOSED, RX_SLOT_FREE);
+    }
+
+    /// Stop the FRC IRQ from storing and acknowledging frames; `false` if
+    /// one waits already.
+    pub fn close_rx_slot(&self) -> bool {
+        if rx_slot_change(RX_SLOT_FREE, RX_SLOT_CLOSED) == Err(RX_SLOT_FULL) {
+            return false;
+        }
+        // The IRQ has decided on the ACK of a frame still on air: let that
+        // frame in (at most 4.3 ms).
+        let deadline = embassy_time::Instant::now() + embassy_time::Duration::from_millis(5);
+        while SOFTWARE_ACK_PREARMED.load(Ordering::Acquire) {
+            let _ = rx_slot_change(RX_SLOT_CLOSED, RX_SLOT_FREE);
+            if embassy_time::Instant::now() >= deadline {
+                // That frame never ended: its number is not for the next one.
+                SOFTWARE_ACK_PREARMED.store(false, Ordering::Release);
+                break;
+            }
+        }
+        rx_slot_change(RX_SLOT_FREE, RX_SLOT_CLOSED) != Err(RX_SLOT_FULL)
+    }
+
     /// Wait for the FRC IRQ to complete the next reception.
     ///
     /// Leaves the receiver and BUFC untouched: `transmit()` and
@@ -1932,6 +1976,8 @@ impl Efr32Driver {
         reg_write(FRC_IFC, 0xFFFF_FFFF); // clear FRC flags
         reg_write(RAC_IFPGACTRL, 0x0000_87E6);
         self.start_rx();
+        // Last: `start_rx` clears the buffers and flags.
+        self.open_rx_slot();
         Ok(())
     }
 
@@ -1941,12 +1987,19 @@ impl Efr32Driver {
         self.start_rx();
     }
 
+    /// The frame of the last reception has been read.
+    pub fn free_rx_slot(&self) {
+        RX_SLOT.store(RX_SLOT_FREE, Ordering::Release);
+    }
+
     /// Hand the MAC bytes (PHR, FCS and trailer stripped) and RSSI of the
     /// reception signalled by the last `RX_DONE` to `read`.
     ///
     /// A CRC failure, RX overflow or frame error is reported as
     /// [`RadioError::CrcError`] / [`RadioError::RxTimeout`] like the former
     /// `receive()`.
+    ///
+    /// The frame stays in the slot: [`Self::free_rx_slot`] releases it.
     pub fn read_rx_frame<T>(&self, read: impl FnOnce(&[u8], i8) -> T) -> Result<T, RadioError> {
         if !RX_CRC_OK.load(Ordering::Acquire) {
             return Err(RadioError::CrcError);
@@ -2069,6 +2122,7 @@ impl Efr32Driver {
         reg_write(RAC_IFC, 0xFFFF_FFFF);
         // Start RX via RXENSRCEN (RAC_CMD has no RXEN bit)
         self.start_rx();
+        self.open_rx_slot();
     }
 
     /// Disable the receiver.
@@ -2101,7 +2155,7 @@ impl Efr32Driver {
 
 #[inline(always)]
 fn software_ack_destination_matches(raw: &[u8]) -> Option<u8> {
-    if !SOFTWARE_ACK_ENABLED.load(Ordering::Acquire) || raw.len() < 6 {
+    if !software_ack_allowed() || raw.len() < 6 {
         return None;
     }
 
@@ -2153,44 +2207,22 @@ fn software_ack_destination_matches(raw: &[u8]) -> Option<u8> {
     Some(raw[3])
 }
 
+fn rx_slot_change(from: u8, to: u8) -> Result<u8, u8> {
+    RX_SLOT.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+}
+
+/// A frame is acknowledged only while [`RX_BUF`] can keep it.
+#[inline(always)]
+fn software_ack_allowed() -> bool {
+    SOFTWARE_ACK_ENABLED.load(Ordering::Acquire) && RX_SLOT.load(Ordering::Acquire) == RX_SLOT_FREE
+}
+
 #[inline(always)]
 fn early_software_ack_destination_matches(raw: &[u8]) -> Option<u8> {
-    if !SOFTWARE_ACK_ENABLED.load(Ordering::Acquire) || raw.len() < 14 {
+    if raw.len() < 14 || !matches!(raw[1] & 0x07, 0x01 | 0x03) {
         return None;
     }
-
-    let frame_control = u16::from_le_bytes([raw[1], raw[2]]);
-    let frame_type = frame_control & 0x07;
-    let destination_mode = (frame_control >> 10) & 0x03;
-
-    if !matches!(frame_type, 0x01 | 0x03)
-        || frame_control & (1 << 5) == 0
-        || frame_control & (1 << 8) != 0
-    {
-        return None;
-    }
-
-    match destination_mode {
-        0x02 => {
-            let destination = u16::from_le_bytes([raw[6], raw[7]]);
-            let configured = SOFTWARE_ACK_SHORT_ADDRESS.load(Ordering::Acquire) as u16;
-            if destination == 0xFFFF || configured == 0xFFFF || destination != configured {
-                return None;
-            }
-        }
-        0x03 => {
-            if u32::from_le_bytes([raw[6], raw[7], raw[8], raw[9]])
-                != SOFTWARE_ACK_EXTENDED_ADDRESS_LOW.load(Ordering::Acquire)
-                || u32::from_le_bytes([raw[10], raw[11], raw[12], raw[13]])
-                    != SOFTWARE_ACK_EXTENDED_ADDRESS_HIGH.load(Ordering::Acquire)
-            {
-                return None;
-            }
-        }
-        _ => return None,
-    }
-
-    Some(raw[3])
+    software_ack_destination_matches(raw)
 }
 
 #[inline(always)]
@@ -2221,6 +2253,16 @@ fn prepare_software_ack_from_isr(sequence: u8, issue_txen: bool) {
         reg_write(SEQ_RXFRAME_TX_TIME, TX_WARM_TICKS | (TX_PRE_TICKS << 16));
         reg_write(RAC_CMD, RAC_CMD_TXEN);
     }
+}
+
+/// Drop the frame in the BUFC and search for the next one.
+#[inline(always)]
+fn discard_rx_frame_from_isr() {
+    reg_write(BUFC_BUF1_CMD, 1);
+    reg_write(BUFC_BUF2_CMD, 1);
+    reg_write(SEQ_CONTROL_REG, reg_read(SEQ_CONTROL_REG) & !0x20);
+    reg_write(FRC_CMD, FRC_CMD_FRAMEDETRESUME);
+    reg_write(_RAC_RXENSRCEN, reg_read(_RAC_RXENSRCEN) | 0x02);
 }
 
 /// RAC/FRC interrupt handler for EFR32MG1P radio.
@@ -2286,6 +2328,14 @@ pub extern "C" fn FRC_PRI() {
     let frc_rx_done = frc_flags & FRC_IF_RXDONE != 0;
     let rac_rx_done = false; // RAC has no RXDONE flag
 
+    if (frc_rx_done || rac_rx_done)
+        && RX_SLOT.load(Ordering::Acquire) != RX_SLOT_FREE
+        && !SOFTWARE_ACK_PREARMED.load(Ordering::Acquire)
+    {
+        // No room: not acknowledged, so the sender repeats it.
+        discard_rx_frame_from_isr();
+        return;
+    }
     if frc_rx_done || rac_rx_done {
         // FRC_IF_RXDONE signals good CRC
         let crc_ok = frc_rx_done;
@@ -2330,11 +2380,7 @@ pub extern "C" fn FRC_PRI() {
                     for _ in header_len..len {
                         let _ = reg_read(BUFC_BUF1_READDATA);
                     }
-                    reg_write(BUFC_BUF1_CMD, 1);
-                    reg_write(BUFC_BUF2_CMD, 1);
-                    reg_write(SEQ_CONTROL_REG, reg_read(SEQ_CONTROL_REG) & !0x20);
-                    reg_write(FRC_CMD, FRC_CMD_FRAMEDETRESUME);
-                    reg_write(_RAC_RXENSRCEN, reg_read(_RAC_RXENSRCEN) | 0x02);
+                    discard_rx_frame_from_isr();
                     return;
                 }
 
@@ -2353,6 +2399,8 @@ pub extern "C" fn FRC_PRI() {
                 }
             }
 
+            RX_SLOT.store(RX_SLOT_FULL, Ordering::Release);
+
             if !SOFTWARE_ACK_TX_PENDING.load(Ordering::Acquire) {
                 reg_write(BUFC_BUF1_CMD, 1);
                 reg_write(BUFC_BUF2_CMD, 1);
@@ -2370,9 +2418,11 @@ pub extern "C" fn FRC_PRI() {
         if SOFTWARE_ACK_TX_PENDING.swap(false, Ordering::AcqRel) {
             SOFTWARE_ACK_FAILED.fetch_add(1, Ordering::Relaxed);
         }
-        RX_CRC_OK.store(false, Ordering::Release);
-        RX_LEN.store(0, Ordering::Release);
-        RX_DONE.signal(());
+        if RX_SLOT.load(Ordering::Acquire) != RX_SLOT_FULL {
+            RX_CRC_OK.store(false, Ordering::Release);
+            RX_LEN.store(0, Ordering::Release);
+            RX_DONE.signal(());
+        }
     }
 }
 
@@ -2409,6 +2459,36 @@ pub extern "C" fn BUFC() {
 mod tests {
     use super::*;
     use core::mem::{align_of, size_of};
+
+    /// The interrupt acknowledges a frame only while its one buffer is free,
+    /// and a stored frame survives until the task takes it.
+    #[test]
+    fn a_frame_is_acknowledged_only_with_a_free_buffer() {
+        // PHR, data frame with ACK request, short addresses.
+        let frame = [
+            20, 0x61, 0x88, 0x2A, 0x34, 0x12, 0x78, 0x56, 0x00, 0x00, 0, 0, 0, 0,
+        ];
+        SOFTWARE_ACK_PAN_ID.store(0x1234, Ordering::Release);
+        SOFTWARE_ACK_SHORT_ADDRESS.store(0x5678, Ordering::Release);
+        SOFTWARE_ACK_ENABLED.store(true, Ordering::Release);
+        for (slot, sequence) in [
+            (RX_SLOT_FREE, Some(0x2A)),
+            (RX_SLOT_FULL, None),
+            (RX_SLOT_CLOSED, None),
+        ] {
+            RX_SLOT.store(slot, Ordering::Release);
+            assert_eq!(software_ack_destination_matches(&frame), sequence);
+            assert_eq!(early_software_ack_destination_matches(&frame), sequence);
+        }
+
+        // The same short address in another PAN is another device.
+        let mut foreign = frame;
+        foreign[4] = 0x35;
+        RX_SLOT.store(RX_SLOT_FREE, Ordering::Release);
+        assert_eq!(software_ack_destination_matches(&foreign), None);
+        assert_eq!(early_software_ack_destination_matches(&foreign), None);
+        SOFTWARE_ACK_ENABLED.store(false, Ordering::Release);
+    }
 
     #[test]
     fn bufc_backing_rings_match_hardware_geometry() {

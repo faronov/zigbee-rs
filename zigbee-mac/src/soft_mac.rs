@@ -1524,6 +1524,8 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
                         .await;
                 }
 
+                // The attempt may reuse the buffer of a frame the radio holds.
+                self.take_over_received(false);
                 let result = if <P::Tx as TxOffload>::ACK_WAIT && ack_wait {
                     self.phy.try_transmit_acknowledged(frame).await
                 } else {
@@ -2114,6 +2116,8 @@ mod tests {
         /// that the next operation reuses.
         queues_received: bool,
         heard_after_tx: heapless::Deque<Option<PhyRxFrame>, 8>,
+        /// Arrives during the next CSMA backoff.
+        heard_in_backoff: Option<PhyRxFrame>,
         /// Mock time until `receive` hands a frame over.
         rx_duration_us: u32,
         /// `timeout_us` of every `receive` call.
@@ -2162,6 +2166,7 @@ mod tests {
                 held: heapless::Deque::new(),
                 queues_received: false,
                 heard_after_tx: heapless::Deque::new(),
+                heard_in_backoff: None,
                 rx_timeouts: heapless::Vec::new(),
                 poll_wait_us: None,
                 clock_step_us: 0,
@@ -2193,6 +2198,9 @@ mod tests {
         async fn try_transmit(&mut self, frame: &[u8]) -> Result<(), PhyError> {
             self.tx_attempts = self.tx_attempts.saturating_add(1);
             self.now_us = self.now_us.wrapping_add(self.tx_duration_us);
+            if !self.queues_received {
+                self.held.clear();
+            }
             self.last_tx.clear();
             self.last_tx
                 .extend_from_slice(frame)
@@ -2339,6 +2347,9 @@ mod tests {
 
         async fn delay_micros(&mut self, duration_us: u32) {
             self.delayed_us = self.delayed_us.saturating_add(duration_us);
+            if let Some(frame) = self.heard_in_backoff.take() {
+                self.held.push_back(frame).unwrap();
+            }
         }
 
         fn fill_random(&mut self, output: &mut [u8]) -> Result<(), MacError> {
@@ -5338,6 +5349,23 @@ mod tests {
             assert_eq!(frame.as_slice(), expected);
         }
         assert_eq!(core.phy().tx_attempts, 3);
+    }
+
+    /// A command that arrives while a report waits for its turn on the air is
+    /// taken out of the one receive buffer before the report reuses it.
+    #[test]
+    fn a_command_heard_in_the_backoff_survives_the_transmission() {
+        let mut core = sleepy_core();
+        let phy = core.phy_mut();
+        phy.heard_in_backoff = Some(heard(0x40, 0x0000, 0x5678, 0x0A));
+        phy.tx_results
+            .push_back(Err(PhyError::ChannelBusy))
+            .unwrap();
+        phy.offload_results.push_back(ACKED).unwrap();
+
+        block_on(core.transmit_acknowledged(&[0x61, 0x88, 0x2A])).unwrap();
+        assert!(core.phy().heard_in_backoff.is_none());
+        assert_eq!(core.take_pending_data().unwrap().as_slice(), [0x0A]);
     }
 
     /// Between two operations a sleepy device keeps what the radio has

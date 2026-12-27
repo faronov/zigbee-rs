@@ -478,6 +478,8 @@ const ACK_TX_TIMEOUT: Duration = Duration::from_millis(2);
 /// Addressing snapshot `LL_IRQ` uses to acknowledge received frames.
 #[derive(Clone, Copy)]
 struct AckFilter {
+    /// `false` during a scan: the MAC keeps no data frame then.
+    enabled: bool,
     pan_id: u16,
     short_address: u16,
     extended_address: [u8; 8],
@@ -504,6 +506,7 @@ static RX_WORDS: SyncUnsafeCell<[u32; FIFO_WORDS]> =
 /// directly (not through a `critical-section` call) so `LL_IRQ` stays in
 /// RAM up to the ACK trigger; see the `SyncUnsafeCell` safety note.
 static ACK_FILTER: SyncUnsafeCell<AckFilter> = SyncUnsafeCell(UnsafeCell::new(AckFilter {
+    enabled: false,
     pan_id: 0xFFFF,
     short_address: 0xFFFF,
     extended_address: [0; 8],
@@ -818,19 +821,12 @@ impl Phy6222Driver {
     /// transmit (hardware: data requests never on air, 10 ms deadline), so
     /// `BBLL_RST` is only the bounded fallback.
     fn abort_if_busy(&self) {
-        if LL_OP.load(Ordering::Acquire) == OP_ACK {
+        let mut op = stop_rx_op();
+        if op == OP_ACK {
             wait_while_op(OP_ACK, ACK_TX_TIMEOUT);
+            op = stop_rx_op();
         }
-        // thumbv6m has no CAS: take the RX→STOP transition with LL_IRQ
-        // masked so a completion in between is not overwritten.
-        let stopping = CS.lock(|()| {
-            let rx = LL_OP.load(Ordering::Acquire) == OP_RX;
-            if rx {
-                LL_OP.store(OP_STOP, Ordering::Release);
-            }
-            rx
-        });
-        if stopping {
+        if op == OP_RX {
             reg_write(LL + 0x24, STOP_RX_TIMEOUT_US);
             reg_write(LL + 0x28, STOP_RX_TIMEOUT_US);
             wait_while_op(OP_STOP, STOP_TIMEOUT);
@@ -868,6 +864,7 @@ impl Phy6222Driver {
         self.set_channel(self.config.channel);
         self.set_tx_power(self.config.tx_power);
         let filter = AckFilter {
+            enabled: !self.config.promiscuous,
             pan_id: self.config.pan_id,
             short_address: self.config.short_address,
             extended_address: self.config.extended_address,
@@ -983,8 +980,13 @@ impl Phy6222Driver {
     /// Returns `Ok(Some(frame_pending))` for an ACK carrying `frame[2]` as
     /// its sequence number and `Ok(None)` otherwise. Spins like
     /// [`Self::transmit_blocking`].
+    ///
+    /// A frame for this node that ends the window instead (the parent's
+    /// answer to a poll whose ACK was lost) has been acknowledged by `LL_IRQ`
+    /// and waits for [`Self::take_received`].
     pub fn transmit_wait_ack(&mut self, frame: &[u8]) -> Result<Option<bool>, RadioError> {
         RX_OUTCOME.store(RxOutcome::Pending as u8, Ordering::Release);
+        RX_DONE.reset();
         reg_write(LL + 0x24, ACK_WAIT_US);
         reg_write(LL + 0x28, ACK_WAIT_US);
         reg_write(LL + 0x58, 0x0100); // rst rfifo
@@ -1004,6 +1006,9 @@ impl Phy6222Driver {
         // FIFO byte 0 = PSDU length, then FCF (2 bytes) and sequence number.
         let [_, fcf0, _, seq] = w0.to_le_bytes();
         let is_ack = RX_LEN.load(Ordering::Acquire) == 3 && fcf0 & 0x07 == 0x02;
+        if is_ack {
+            RX_DONE.reset();
+        }
         Ok((is_ack && seq == frame[2]).then_some(fcf0 & 0x10 != 0))
     }
 
@@ -1056,8 +1061,12 @@ impl Phy6222Driver {
     /// `RX_TIMEOUT_US` window, it is not re-armed); every later operation,
     /// including [`Self::radio_sleep`], first aborts it in hardware. This
     /// avoids a `Drop` guard, whose drop glue would propagate into every
-    /// stack future that awaits the radio and cost ~1 KiB of XIP.
+    /// stack future that awaits the radio and cost ~1 KiB of XIP. A frame
+    /// that window still brought is returned first.
     pub async fn receive(&mut self, frame: &mut PhyRxFrame) -> Result<(), RadioError> {
+        if self.take_received(frame) {
+            return Ok(());
+        }
         self.rx_begin()?;
         loop {
             RX_DONE.wait().await;
@@ -1065,6 +1074,20 @@ impl Phy6222Driver {
                 return result;
             }
         }
+    }
+
+    /// Stop a running receive and hand over the frame a finished one left
+    /// unread; `false` when there is none.
+    ///
+    /// `LL_IRQ` acknowledges the frame it stores, and the next receive, CCA
+    /// or ACK wait reuses that one buffer: call this before each of them. The
+    /// engine is stopped afterwards, so nothing is acknowledged in between.
+    #[inline(never)]
+    pub fn take_received(&mut self, frame: &mut PhyRxFrame) -> bool {
+        self.abort_if_busy();
+        RX_DONE.try_take().is_some()
+            && RxOutcome::from_u8(RX_OUTCOME.load(Ordering::Acquire)) == RxOutcome::FrameOk
+            && copy_rx_frame(frame).is_ok()
     }
 
     /// Synchronous head of [`Self::receive`]: abort any running operation
@@ -1102,28 +1125,7 @@ impl Phy6222Driver {
             }
         }
 
-        RX_OK_CNT.inc();
-        let len = usize::from(RX_LEN.load(Ordering::Acquire));
-        let rssi = rssi_from_foot1(RX_FOOT1.load(Ordering::Acquire));
-        // SAFETY: LL_IRQ finished writing RX_WORDS before signalling RX_DONE
-        // and only writes them again in a later OP_RX (an OP_ACK in flight
-        // touches the TX FIFO only), so no concurrent writer exists. The words are
-        // little-endian (asserted above), so the byte view is the FIFO byte
-        // order: byte 0 is the length byte and the MPDU starts at byte 1.
-        let bytes = unsafe { &*(RX_WORDS.0.get() as *const [u8; FIFO_BYTES]) };
-        let mpdu = &bytes[1..=len];
-        // Cross-check the hardware CRC verdict in software (diagnostic).
-        if cfg!(feature = "phy6222-diag") && zigbee_crc16(mpdu) != [bytes[len + 1], bytes[len + 2]]
-        {
-            RX_SW_FCS_MISMATCH_CNT.inc();
-        }
-        log::trace!("phy6222: rx {} bytes rssi={}dBm", len, rssi);
-        // `LL_IRQ` bounds `len` to 3..=125, so `set` cannot fail.
-        Some(
-            frame
-                .set(mpdu, rssi_to_lqi(rssi))
-                .map_err(|_| RadioError::InvalidFrame),
-        )
+        Some(copy_rx_frame(frame))
     }
 
     /// RSSI in dBm of the last received frame (`-(foot1 >> 24)`).
@@ -1409,7 +1411,7 @@ fn ack_sequence_for_rx() -> Option<u8> {
 /// the SRAM interrupt handler; a host test pins it to the shared policy.
 #[inline(always)]
 fn ack_sequence_for(mpdu: &[u8], filter: &AckFilter) -> Option<u8> {
-    if mpdu.len() < 5 {
+    if !filter.enabled || mpdu.len() < 5 {
         return None;
     }
     let fc = u16::from(mpdu[0]) | (u16::from(mpdu[1]) << 8);
@@ -1471,6 +1473,44 @@ fn start_ack_tx(seq: u8, entry: u32) -> u32 {
     } else {
         IRQ_ACK_SW_FCS | u32::from(seq)
     }
+}
+
+/// Copy the frame of the last completed receive (`RxOutcome::FrameOk`, no
+/// later one started) into `frame`.
+#[inline(never)]
+fn copy_rx_frame(frame: &mut PhyRxFrame) -> Result<(), RadioError> {
+    RX_OK_CNT.inc();
+    let len = usize::from(RX_LEN.load(Ordering::Acquire));
+    let rssi = rssi_from_foot1(RX_FOOT1.load(Ordering::Acquire));
+    // SAFETY: LL_IRQ finished writing RX_WORDS before signalling RX_DONE
+    // and only writes them again in a later OP_RX (an OP_ACK in flight
+    // touches the TX FIFO only), so no concurrent writer exists. The words are
+    // little-endian (asserted above), so the byte view is the FIFO byte
+    // order: byte 0 is the length byte and the MPDU starts at byte 1.
+    let bytes = unsafe { &*(RX_WORDS.0.get() as *const [u8; FIFO_BYTES]) };
+    let mpdu = &bytes[1..=len];
+    // Cross-check the hardware CRC verdict in software (diagnostic).
+    if cfg!(feature = "phy6222-diag") && zigbee_crc16(mpdu) != [bytes[len + 1], bytes[len + 2]] {
+        RX_SW_FCS_MISMATCH_CNT.inc();
+    }
+    log::trace!("phy6222: rx {} bytes rssi={}dBm", len, rssi);
+    // `LL_IRQ` bounds `len` to 3..=125, so `set` cannot fail.
+    frame
+        .set(mpdu, rssi_to_lqi(rssi))
+        .map_err(|_| RadioError::InvalidFrame)
+}
+
+/// Take a running receive from `LL_IRQ` (RX→STOP) and return the operation
+/// found. One critical section (thumbv6m has no CAS): the receive may complete
+/// at any time, and its acknowledgement must not be taken for a hung engine.
+fn stop_rx_op() -> u8 {
+    CS.lock(|()| {
+        let op = LL_OP.load(Ordering::Acquire);
+        if op == OP_RX {
+            LL_OP.store(OP_STOP, Ordering::Release);
+        }
+        op
+    })
 }
 
 /// Spin while `LL_OP == op`, for at most `timeout`.
@@ -1760,10 +1800,15 @@ mod tests {
         let mut acked = 0;
         for (pan_id, short_address) in filters {
             let filter = AckFilter {
+                enabled: true,
                 pan_id,
                 short_address,
                 extended_address: OURS,
                 hw_fcs: true,
+            };
+            let scanning = AckFilter {
+                enabled: false,
+                ..filter
             };
             for frame_type in 0..8u16 {
                 for ar in [false, true] {
@@ -1786,6 +1831,7 @@ mod tests {
                                     3 => frame[5..13].copy_from_slice(&OURS),
                                     _ => frame[5..13].copy_from_slice(&OTHER),
                                 }
+                                assert_eq!(ack_sequence_for(&frame, &scanning), None);
                                 for len in 0..=frame.len() {
                                     let mpdu = &frame[..len];
                                     let shared = crate::frames::software_ack_sequence(
