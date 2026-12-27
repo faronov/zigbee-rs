@@ -477,7 +477,8 @@ an exactly-once guarantee for a later rejoin with the same parent and address.
 A successful Verify-Key promotes the TC's replacement key before Confirm-Key
 is sent (R22 section 4.4.7.2.3). Losing Confirm-Key does not roll that promotion
 back. The journal commits the verified key and response intent together;
-failure restores the prior policy state. A failed completion write retains
+after a failed write the policy table and the live APS key follow what the
+journal has. A failed completion write retains
 the volatile submission marker, avoiding another Confirm-Key request and
 another incoming-counter reset within that boot. After reboot an uncommitted
 send intent is conservatively resumed, without claiming exactly-once delivery.

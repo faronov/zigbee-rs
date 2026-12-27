@@ -882,7 +882,7 @@ impl TrustCenterTable {
     /// Check a Verify-Key hash with the platform AES provider `aes`
     /// (normally the MAC) and commit a pending replacement key on success.
     ///
-    /// `replacement` is the key last sent to `indication.source_address`, from
+    /// `replacement` is the key generated for `indication.source_address`, from
     /// the caller's record of that device. It counts only while the table waits
     /// for it ([`Self::await_replacement_key`]); without it such a request is
     /// refused and changes nothing.
