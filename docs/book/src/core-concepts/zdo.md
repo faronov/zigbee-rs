@@ -120,6 +120,24 @@ least 5 s, so that nobody can keep the device deaf. A request during the scan
 or the pause gets `TABLE_FULL`, a broadcast one is dropped. A scan ends without
 a report when the device leaves or loses its network.
 
+**Who may change the channel or the manager (duration 0xFE, 0xFF).** Only the
+network manager (`nwkManagerAddr`) and, in a network with a Trust Center, the
+coordinator. Others get `NOT_AUTHORIZED`. In a network with a Trust Center only
+the coordinator can become manager; a command that names another one is dropped
+without an answer. A channel change names exactly one channel. Broadcasts are
+never answered. On a coordinator that is its own manager nobody can change
+either over the air. On a router the check stops a device that sends such a
+command by mistake, not one that forges the sender: any device with the network
+key can do that.
+
+**A network without a Trust Center.** Its manager is usually the router that
+founded it, with an address of its own, and nothing tells a joining device which
+one that is. As long as `nwkManagerAddr` is `0x0000`, an address nobody has
+there, it means "not known", and a change is taken from anybody. Otherwise the
+device would stay behind when the network moves to another channel. Once a
+command has named a manager, only that one is followed. The manager is not kept
+over a restart.
+
 **New network manager (duration 0xFF).** The channel mask of the command is
 stored with the manager (`apsChannelMask`), under the same update identifier.
 A mask without a 2.4 GHz channel leaves the present one. The stack only stores
