@@ -42,6 +42,8 @@ mod hal;
 mod modem_reset;
 mod pib;
 mod raw;
+#[cfg(feature = "ieee802154-energy-detect")]
+mod energy;
 mod rx_queue;
 #[cfg(feature = "ieee802154-triggered-tx")]
 mod stall;

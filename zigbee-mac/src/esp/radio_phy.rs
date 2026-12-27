@@ -1460,8 +1460,8 @@ fn read_efuse_ieee() -> IeeeAddress {
 }
 
 /// Hardware ED scan on the current channel (local esp-radio patch
-/// `ieee802154-energy-detect`). The radio reports the average RSS in dBm,
-/// mapped linearly from -100..=+5 dBm onto 0..=255 (`crate::lqi::ed_from_dbm`).
+/// `ieee802154-energy-detect`). The driver reports the highest average over
+/// 8 symbols in dBm, mapped linearly from -100..=+5 dBm onto 0..=255 (`crate::lqi::ed_from_dbm`).
 /// Reception pauses for the measurement and resumes afterwards.
 #[cfg(feature = "energy-detect")]
 async fn energy_detect(phy: &mut EspRadioPhy<'_>, duration_us: u32) -> Result<u8, PhyError> {

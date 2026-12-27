@@ -310,19 +310,27 @@ existing lines, so panic locations do not move).
 - **Patch:** `Ieee802154::start_energy_detect(symbols)` refuses while a
   transmission, ACK or reception is active, then (ESP-IDF **v5.5.1**
   `ieee802154_energy_detect` / `start_ed`) stops the current operation,
-  updates the PIB, writes `ED_SCAN_DURATION` (16 µs symbols) and issues
-  `EdStart`. The ZB_MAC handler latches `ED_SCAN_CFG.ED_RSS` (dBm,
-  `EdSampleMode::Avg` from MAC init) on `EdDone` and restarts reception as
+  updates the PIB and measures windows of 8 symbols (`ED_SCAN_DURATION`,
+  `EdStart`), one after the other, until the duration is over. The ZB_MAC
+  handler reads each window's average, `ED_SCAN_CFG.ED_RSS` in dBm, on
+  `EdDone`. The highest one is the result (`energy.rs`, host-tested through
+  `products/esp32-zigbee-devkit`). Then it restarts reception as
   `isr_handle_ed_done` → `next_operation` does. `take_energy_detect` returns
   the result once; `cancel_energy_detect` abandons a scan that did not
   finish (the caller bounds the wait).
+- **Averages:** upstream's `set_ed_sample_mode(Avg)` writes the PAC field
+  `ed_sample_mode`, which is the sampling rate (bits 11 and 12); averaging is
+  bit 13. So a scan reported the highest single sample of its whole time,
+  which a disturbance of a few microseconds decides.
 - **Interlocks:** the owner holds the driver exclusively during the scan;
   no thread transmission starts meanwhile. ED abort reasons (`EdAbort`,
   `EdStop`, `EdCoexReject`) are not enabled as interrupts, so a coexistence
   abort surfaces as the caller's timeout.
 - **Hardware:** ESP32-C6 DevKit (2026-11-18): a 16-channel scan at
   `scan_duration` 3 completed and formation picked the quietest channel. ED values
-  were not compared against a reference instrument.
+  were not compared against a reference instrument. ESP32-H2, 2026-12-27, in
+  windows: -84 to -92 dBm on empty channels, -7 to -9 dBm on the four channels
+  under the Wi-Fi of the ESP32-S3 beside it.
 
 ## External (PTA) coexistence hooks and priorities (`ieee802154-extcoex`)
 

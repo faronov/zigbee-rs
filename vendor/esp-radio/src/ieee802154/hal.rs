@@ -226,11 +226,19 @@ pub(crate) fn enable_rx_abort_events(events: u32) {
         });
 }
 
+/// Whether an ED scan or a clear channel assessment reports the highest or the
+/// average sample. This is bit 13 on every chip (ESP-IDF
+/// `ieee802154_struct.h`); the PAC's `ed_sample_mode` is bits 11 and 12, the
+/// sampling rate.
 #[inline(always)]
 pub(crate) fn set_ed_sample_mode(ed_sample_mode: EdSampleMode) {
-    IEEE802154::regs()
-        .ed_scan_cfg()
-        .modify(|_, w| unsafe { w.ed_sample_mode().bits(ed_sample_mode as u8) });
+    const AVERAGE: u32 = 1 << 13;
+    IEEE802154::regs().ed_scan_cfg().modify(|r, w| unsafe {
+        w.bits(match ed_sample_mode {
+            EdSampleMode::Max => r.bits() & !AVERAGE,
+            EdSampleMode::Avg => r.bits() | AVERAGE,
+        })
+    });
 }
 
 #[inline(always)]

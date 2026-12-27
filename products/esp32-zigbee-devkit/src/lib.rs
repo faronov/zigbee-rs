@@ -133,6 +133,10 @@ mod radio_rx_queue_tests;
 #[path = "../../../vendor/esp-radio/src/ieee802154/stall.rs"]
 mod radio_stall_tests;
 
+#[cfg(test)]
+#[path = "../../../vendor/esp-radio/src/ieee802154/energy.rs"]
+mod radio_energy_tests;
+
 #[cfg(any(
     feature = "esp32c6",
     feature = "esp32h2",
