@@ -1199,6 +1199,7 @@ fn rejected_unknown_rejoin_survives_reboot_without_becoming_admitted() {
 mod global_aps {
     use super::*;
     use crate::trust_center_store::PersistentTrustCenterDevice;
+    use crate::trust_center_store::tests::per_key::state_read_from_version_4;
     use zigbee_bdb::trust_center::TrustCenterDevice;
 
     fn initialized<S: TrustCenterDeviceStore>(
@@ -1271,9 +1272,9 @@ mod global_aps {
     fn version_4_state_migrates_above_every_per_key_reservation() {
         let mut device = coordinator();
         let extended_pan_id = device.aps().nwk().nib().extended_pan_id;
-        let mut state = PersistentTrustCenterState::new(extended_pan_id);
-        state
-            .upsert(PersistentTrustCenterDevice {
+        let state = state_read_from_version_4(
+            extended_pan_id,
+            PersistentTrustCenterDevice {
                 device: TrustCenterDevice {
                     ieee_address: CHILD_A,
                     parent_address: TC,
@@ -1284,8 +1285,6 @@ mod global_aps {
                     join_timeout_remaining_secs: 0,
                     active: true,
                 },
-                outgoing_frame_counter: 0x7_0000,
-                outgoing_frame_counter_limit: 0x7_0400,
                 incoming_frame_counter: 3,
                 incoming_frame_counter_valid: true,
                 pending_link_key: None,
@@ -1294,17 +1293,18 @@ mod global_aps {
                 removal_pending: false,
                 new_network_key_delivered: false,
                 is_router: Some(false),
-            })
-            .unwrap();
-        assert_eq!(state.global_aps_limit(), 0);
+            },
+            0x7_0400,
+        );
         let mut store = RamTrustCenterDeviceStore::new();
         store.store(&state).unwrap();
 
-        let runtime = initialized(store, &mut device);
+        // What a restore onto this node goes by, also before a start.
+        let mut runtime = TrustCenterRuntime::new(store);
+        assert!(runtime.outgoing_aps_bound(&device).unwrap() >= 0x7_0400);
+        block_on(runtime.initialize(&mut device)).unwrap();
         let checkpoint = runtime.global_aps_counter(&device).unwrap();
-        // The restore reserved a fresh per-key range above 0x70400; the
-        // global counter starts above that too.
-        assert!(checkpoint.current >= 0x7_0400 + APS_COUNTER_RESERVATION);
+        assert!(checkpoint.current >= 0x7_0400);
         let next = device
             .aps_mut()
             .security_mut()

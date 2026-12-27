@@ -519,11 +519,15 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                 .mac_mut()
                 .fill_random(&mut key)
                 .map_err(|_| TrustCenterRuntimeError::EntropyUnavailable)?;
+            #[cfg(not(feature = "global-aps-counter"))]
             let start = stored.outgoing_frame_counter_limit;
+            #[cfg(not(feature = "global-aps-counter"))]
             let end = reserve_end(start)?;
             stored.pending_link_key = Some(PendingTrustCenterLinkKey {
                 key,
+                #[cfg(not(feature = "global-aps-counter"))]
                 outgoing_frame_counter: start,
+                #[cfg(not(feature = "global-aps-counter"))]
                 outgoing_frame_counter_limit: end,
                 transported: false,
             });

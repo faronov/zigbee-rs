@@ -97,11 +97,14 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         let state = live_mut(&mut self.state, self.live)?;
         if let Some(stored) = state.device_mut(address) {
             if stored.device.link_key != table_device.link_key {
-                // Fallible part first: nothing is changed on an error.
-                let start = stored.outgoing_frame_counter_limit;
-                let limit = reserve_end(start)?;
-                stored.outgoing_frame_counter = start;
-                stored.outgoing_frame_counter_limit = limit;
+                #[cfg(not(feature = "global-aps-counter"))]
+                {
+                    // Fallible part first: nothing is changed on an error.
+                    let start = stored.outgoing_frame_counter_limit;
+                    let limit = reserve_end(start)?;
+                    stored.outgoing_frame_counter = start;
+                    stored.outgoing_frame_counter_limit = limit;
+                }
                 stored.incoming_frame_counter = 0;
                 stored.incoming_frame_counter_valid = false;
                 stored.pending_link_key = None;
@@ -122,7 +125,9 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             }
         } else if let Err(error) = state.upsert(PersistentTrustCenterDevice {
             device: table_device,
+            #[cfg(not(feature = "global-aps-counter"))]
             outgoing_frame_counter: 0,
+            #[cfg(not(feature = "global-aps-counter"))]
             outgoing_frame_counter_limit: APS_COUNTER_RESERVATION,
             incoming_frame_counter: 0,
             incoming_frame_counter_valid: false,

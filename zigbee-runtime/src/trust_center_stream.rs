@@ -1088,7 +1088,9 @@ mod tests {
                 join_timeout_remaining_secs: 0,
                 active: true,
             },
+            #[cfg(not(feature = "global-aps-counter"))]
             outgoing_frame_counter: 0x10,
+            #[cfg(not(feature = "global-aps-counter"))]
             outgoing_frame_counter_limit: 0x410,
             incoming_frame_counter: u32::from(tag) << 8 | index as u32,
             incoming_frame_counter_valid: true,
@@ -1101,7 +1103,9 @@ mod tests {
                 .is_multiple_of(11)
                 .then_some(PendingTrustCenterLinkKey {
                     key: [0xC0 | tag; 16],
+                    #[cfg(not(feature = "global-aps-counter"))]
                     outgoing_frame_counter: 1,
+                    #[cfg(not(feature = "global-aps-counter"))]
                     outgoing_frame_counter_limit: 0x401,
                     transported: index.is_multiple_of(2),
                 }),
@@ -1597,6 +1601,68 @@ mod tests {
         let data: Vec<u8> = (0..5000u32).map(|value| value as u8).collect();
         let crc = crc32_update(crc32_update(CRC_INIT, &data[..1234]), &data[1234..]);
         assert_eq!(!crc, crate::security_journal::crc32(&data));
+    }
+
+    /// A full table as firmware with a counter per key wrote it, in several
+    /// chunks, with another limit for every key: the highest one counts, also
+    /// from the last chunk, and it is in the snapshot written next.
+    #[test]
+    fn the_highest_of_unequal_limits_in_any_chunk_is_the_shared_one() {
+        use crate::trust_center_store::tests::per_key::{record, start_of_earlier_firmware};
+        const HIGH: u32 = 0x7_0400;
+        const VERSION: u8 = crate::trust_center_store::NCP_COUNT_HIGH_RECORD_VERSION;
+        let state = state(MAX_TRUST_CENTER_DEVICES, 1, false);
+        let with_pending_key = (0..MAX_TRUST_CENTER_DEVICES)
+            .rev()
+            .find(|index| state.devices()[*index].pending_link_key.is_some())
+            .unwrap();
+        for (index, pending) in [
+            (0, false),
+            (MAX_TRUST_CENTER_DEVICES / 2, false),
+            (MAX_TRUST_CENTER_DEVICES - 1, false),
+            (with_pending_key, true),
+        ] {
+            let mut limits: Vec<(u32, u32)> = (0..MAX_TRUST_CENTER_DEVICES as u32)
+                .map(|index| (0x400 + index * 0x10, 0x408 + index * 0x10))
+                .collect();
+            if pending {
+                limits[index].1 = HIGH;
+            } else {
+                limits[index].0 = HIGH;
+            }
+            let payload = record(&state, VERSION, &limits, 0x1000);
+            assert!(start_of_earlier_firmware(VERSION, &payload) >= HIGH);
+            let chunks = payload.chunks(TRUST_CENTER_STREAM_PAYLOAD_PER_CHUNK);
+            let count = chunks.len();
+            assert!(count > 2);
+            let stream_crc = crate::security_journal::crc32(&payload);
+            let mut flash = MockFlash::new();
+            for (chunk, bytes) in chunks.enumerate() {
+                let mut slot = [0xFFu8; SLOT];
+                slot[0..4].copy_from_slice(&CHUNK_MAGIC);
+                slot[4..8].copy_from_slice(&[VERSION, chunk as u8, count as u8, 0]);
+                slot[8..12].copy_from_slice(&7u32.to_le_bytes());
+                slot[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+                slot[16..18].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+                slot[18..20].fill(0);
+                slot[HEADER_LEN..HEADER_LEN + bytes.len()].copy_from_slice(bytes);
+                slot[STREAM_CRC_OFFSET..STREAM_CRC_OFFSET + 4]
+                    .copy_from_slice(&stream_crc.to_le_bytes());
+                let chunk_crc = crate::security_journal::crc32(&slot[..CHUNK_CRC_OFFSET]);
+                slot[CHUNK_CRC_OFFSET..CHUNK_CRC_OFFSET + 4]
+                    .copy_from_slice(&chunk_crc.to_le_bytes());
+                if chunk + 1 == count {
+                    slot[COMMIT_OFFSET..COMMIT_OFFSET + 4].copy_from_slice(&COMMIT);
+                }
+                flash.bytes[chunk * SLOT..(chunk + 1) * SLOT].copy_from_slice(&slot);
+            }
+            let mut journal = journal(flash);
+            let loaded = journal.load().unwrap().unwrap();
+            assert_eq!(loaded.global_aps_limit(), HIGH, "device {index}");
+            assert_eq!(loaded.devices(), state.devices());
+            journal.store(&loaded).unwrap();
+            assert_eq!(reopen(journal).load(), Ok(Some(loaded)));
+        }
     }
 
     /// Firmware before the hashed link-key root wrote version-6 chunks: an

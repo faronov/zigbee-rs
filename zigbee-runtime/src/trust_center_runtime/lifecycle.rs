@@ -50,10 +50,11 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             }
             rearm_network_key_delivery(&mut self.table, stored, join_timeout);
         }
+        #[cfg(not(feature = "global-aps-counter"))]
         reserve_restored_ranges(state)?;
         // Global APS counter: resume at (or migrate to) the highest value any
-        // key could have used, also in a network before this one, reserved in the same atomic journal write as
-        // the restored per-key ranges.
+        // key could have used, also in a network before this one. The device
+        // table is in the same atomic journal write.
         #[cfg(feature = "global-aps-counter")]
         let global_start = {
             let start = global_aps_start(state, device).max(ended_networks_aps_limit);
