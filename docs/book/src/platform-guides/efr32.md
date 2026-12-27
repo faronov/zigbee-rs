@@ -640,6 +640,13 @@ the APS figures from the NCP's diagnostics counters.
   code (xG21 with its own PA ramp split, xG22 without PA steps) and are
   host-tested and build-checked only.
 
+**Energy scan and CCA (Series 2).** Both use the average power over 8 symbols,
+as IEEE 802.15.4 defines it; a scan reports the highest average of its time
+(`efr32s2-hal/src/radio/energy.rs`). The register `AGC.RSSI` is no such average
+on every chip: on an EFR32MG24 (BRD4187) it changed every 4 us. Before, one
+such reading decided: a quiet channel with a median of -99 to -106 dBm was
+reported as -33 to -90 dBm.
+
 **RREQ relay and RX overflow.** A router relays Route Requests three times,
 254 ms apart, after a 4–256 ms jitter. The core does not receive while these
 NWK delays run (`SoftMacCore::delay_micros`), and a storm of relayed RREQs
