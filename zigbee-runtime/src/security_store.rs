@@ -397,6 +397,8 @@ impl PersistentSecurityState {
     /// coordinator used in the networks it ended, for the next one: its
     /// link keys can be the same. The Trust Center's journal, which holds
     /// the counter of the network that runs, is replaced or erased with it.
+    /// A coordinator that counts per key keeps the highest limit of the
+    /// devices it removed here.
     ///
     /// It is kept in `tclk_counter_limit`, which a coordinator has no use
     /// for and every reset preserves, so the record has no new format.

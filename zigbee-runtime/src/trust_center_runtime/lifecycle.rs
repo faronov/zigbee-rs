@@ -16,7 +16,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         ended_networks_aps_limit: u32,
     ) -> Result<(), TrustCenterRuntimeError> {
         #[cfg(not(feature = "global-aps-counter"))]
-        let _ = ended_networks_aps_limit;
+        self.restore_removed_keys_limit(ended_networks_aps_limit);
         // Close the barrier before the first fallible operation, including a
         // re-initialization of a previously live runtime. A partial key-table
         // restore must never be mistaken for a completed restore.
@@ -131,9 +131,9 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
     ) -> Result<(), TrustCenterRuntimeError> {
         #[cfg(feature = "global-aps-counter")]
         let ended_networks = ended_networks_aps_limit(replay_store)?;
-        // Each key has its own counter there.
+        // Each key has its own counter there: where new ones start.
         #[cfg(not(feature = "global-aps-counter"))]
-        let ended_networks = 0;
+        let ended_networks = removed_keys::stored_limit(replay_store)?;
         self.restore_before_replay(device, ended_networks)?;
         device.restore_incoming_replay_state(replay_store)?;
         if live_ref(&self.state, self.live)

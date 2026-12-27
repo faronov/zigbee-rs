@@ -3470,10 +3470,10 @@ where
         if !self.coordinator.factory_reset_pending() {
             return Ok(());
         }
-        // Commit the factory-new security record first. If power fails before
-        // that commit, every auxiliary journal is still intact and the old
-        // network can resume. Once it commits, startup clears stale
-        // Trust-Center/child/APS state before any fresh formation.
+        self.keep_key_counter_limits()?;
+        // Commit the factory-new security record first: after a power cut the
+        // old network resumes from intact journals. Once it commits, startup
+        // clears stale Trust-Center/child/APS state before a fresh formation.
         self.coordinator
             .complete_pending_factory_reset_and_recommission()
             .await?;
@@ -3483,9 +3483,9 @@ where
     }
 
     pub async fn urgent_factory_reset_and_recommission(&mut self) -> Result<(), RouterAppError> {
-        self.coordinator
-            .urgent_factory_reset_and_recommission()
-            .await?;
+        self.keep_key_counter_limits()?;
+        let reset = self.coordinator.urgent_factory_reset_and_recommission();
+        reset.await?;
         self.trust_center
             .clear(self.coordinator.node_mut().device_mut())?;
         Ok(())
@@ -3705,10 +3705,10 @@ where
             self.coordinator
                 .node_mut()
                 .tombstone_replay_counters(ReplayCounterTombstone::Device(address))?;
-            self.trust_center.complete_pending_device_revocation(
-                self.coordinator.node_mut().device_mut(),
-                address,
-            )?;
+            // A power cut from here on repeats the removal: its intent is
+            // in the device's record until the record goes, and what is kept
+            // of the record is stored before that.
+            self.complete_device_revocation(address)?;
         }
         self.coordinator
             .node_mut()
@@ -4528,6 +4528,7 @@ where
         announce_leave: bool,
         keep_trust_center: bool,
     ) -> Result<(), RouterAppError> {
+        self.keep_key_counter_limits()?;
         let core = &mut self.coordinator.core;
         core.request_reset(AfterReset::AwaitRequest, !announce_leave);
         core.after_reset = AfterReset::AwaitRequest;
@@ -4539,6 +4540,36 @@ where
         } else {
             self.trust_center.clear(device)?;
         }
+        Ok(())
+    }
+
+    /// Before the network ends: without the shared counter of
+    /// `global-aps-counter`, the counter limits of its devices are kept. A
+    /// device can join the next network with the same key.
+    fn keep_key_counter_limits(&mut self) -> Result<(), RouterAppError> {
+        #[cfg(not(feature = "global-aps-counter"))]
+        {
+            let node = self.coordinator.node_mut();
+            let (_, security_store) = node.device_and_security_store_mut();
+            self.trust_center.retain_all_key_limits(security_store)?;
+        }
+        Ok(())
+    }
+
+    /// Remove a device whose replay floors are gone. Without the shared
+    /// counter of `global-aps-counter` its counter limit is kept first.
+    fn complete_device_revocation(&mut self, address: [u8; 8]) -> Result<(), RouterAppError> {
+        #[cfg(not(feature = "global-aps-counter"))]
+        {
+            let node = self.coordinator.node_mut();
+            let (_, security_store) = node.device_and_security_store_mut();
+            self.trust_center
+                .retain_removed_key_limit(security_store, &address)?;
+        }
+        self.trust_center.complete_pending_device_revocation(
+            self.coordinator.node_mut().device_mut(),
+            address,
+        )?;
         Ok(())
     }
 
