@@ -540,8 +540,8 @@ pub struct ApsLinkKeyEntry {
     pub partner_address: IeeeAddress,
     pub key: AesKey,                        // [u8; 16]
     pub key_type: ApsKeyType,
-    pub outgoing_frame_counter: u32,
-    pub outgoing_frame_counter_limit: u32,  // durably reserved upper bound
+    outgoing_frame_counter: u32,
+    outgoing_frame_counter_limit: u32,      // durably reserved upper bound
     pub incoming_frame_counter: u32,
     pub incoming_frame_counter_valid: bool,
 }
@@ -550,6 +550,8 @@ pub struct ApsLinkKeyEntry {
 Each entry pairs a partner's IEEE address with a 128-bit AES key and
 independent frame counters for replay protection.  Outgoing counters are
 handed out only below the durably reserved `outgoing_frame_counter_limit`.
+`ApsLinkKeyEntry::new` builds an entry. A coordinator NCP
+(`global-aps-counter`) has one shared outgoing counter for all keys instead.
 
 #### Replay windows belong to the key, not to the peer
 

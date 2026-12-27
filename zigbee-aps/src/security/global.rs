@@ -4,8 +4,8 @@
 //! With the feature, every APS-secured frame takes its counter from one
 //! reservation that the owner (the coordinator's Trust Center runtime)
 //! installs after a durable commit: [`ApsSecurity::next_frame_counter`]
-//! still requires the key-pair entry to exist, but the entry's own counter
-//! is unused, and the preconfigured global keys stop sharing the NWK
+//! still requires the key-pair entry to exist, but the entry has no
+//! counter of its own, and the preconfigured global keys stop sharing the NWK
 //! counter. Until a reservation is installed, at its limit, and after
 //! [`ApsSecurity::clear_keys`], every APS-secured send is refused.
 
@@ -52,6 +52,26 @@ impl ApsSecurity {
         self.global_outgoing = None;
     }
 
+    /// A key was used with outgoing counters below `limit`, by firmware that
+    /// counted per key: the global counter starts at or above the highest one
+    /// noted ([`Self::noted_outgoing_limit`]).
+    pub fn note_outgoing_limit(&mut self, limit: u32) {
+        self.noted_outgoing_limit = self.noted_outgoing_limit.max(limit);
+    }
+
+    /// The highest limit noted since the keys were last cleared.
+    pub const fn noted_outgoing_limit(&self) -> u32 {
+        self.noted_outgoing_limit
+    }
+
+    /// No key was used with an outgoing counter at or above this one. A
+    /// journal with a limit per key gets it for each of them.
+    pub fn outgoing_limit(&self) -> u32 {
+        self.global_outgoing
+            .map_or(0, |counter| counter.limit)
+            .max(self.noted_outgoing_limit)
+    }
+
     /// Next value of the global outgoing counter; `None` (send refused) when
     /// none is installed or the reservation is exhausted.
     pub fn next_global_frame_counter(&mut self) -> Option<u32> {
@@ -90,6 +110,7 @@ impl ApsSecurity {
         self.global_replay_table.clear();
         self.stale_incoming_floors = super::StaleFloors::NONE;
         self.global_outgoing = None;
+        self.noted_outgoing_limit = 0;
     }
 }
 

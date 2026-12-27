@@ -368,16 +368,19 @@ fn sync_live_counters<M: MacDriver>(
         else {
             continue;
         };
-        let outgoing_frame_counter = entry
-            .outgoing_frame_counter
-            .min(entry.outgoing_frame_counter_limit.saturating_sub(1));
-        if stored.outgoing_frame_counter != outgoing_frame_counter {
-            stored.outgoing_frame_counter = outgoing_frame_counter;
-            changed = true;
-        }
-        if stored.outgoing_frame_counter_limit != entry.outgoing_frame_counter_limit {
-            stored.outgoing_frame_counter_limit = entry.outgoing_frame_counter_limit;
-            changed = true;
+        #[cfg(not(feature = "global-aps-counter"))]
+        {
+            let limit = entry.outgoing_frame_counter_limit();
+            let outgoing_frame_counter =
+                entry.outgoing_frame_counter().min(limit.saturating_sub(1));
+            if stored.outgoing_frame_counter != outgoing_frame_counter {
+                stored.outgoing_frame_counter = outgoing_frame_counter;
+                changed = true;
+            }
+            if stored.outgoing_frame_counter_limit != limit {
+                stored.outgoing_frame_counter_limit = limit;
+                changed = true;
+            }
         }
         if stored.incoming_frame_counter != entry.incoming_frame_counter {
             stored.incoming_frame_counter = entry.incoming_frame_counter;
@@ -440,9 +443,7 @@ fn global_aps_start<M: MacDriver>(
             start = start.max(pending.outgoing_frame_counter_limit);
         }
     }
-    for entry in device.aps().security().key_table() {
-        start = start.max(entry.outgoing_frame_counter_limit);
-    }
+    start = start.max(device.aps().security().noted_outgoing_limit());
     if let Some(live) = device.aps().security().global_outgoing_counter() {
         start = start.max(live.current);
     }
@@ -567,7 +568,7 @@ fn install_key<M: MacDriver>(
         .filter(|live| live.key == key)
     {
         let last = stored.outgoing_frame_counter_limit.saturating_sub(1);
-        outgoing = outgoing.max(live.outgoing_frame_counter.min(last));
+        outgoing = outgoing.max(live.outgoing_frame_counter().min(last));
         incoming = incoming.max(
             live.incoming_frame_counter_valid
                 .then_some(live.incoming_frame_counter),
@@ -576,15 +577,15 @@ fn install_key<M: MacDriver>(
     let reservation =
         ApsFrameCounterReservation::new(outgoing, stored.outgoing_frame_counter_limit)
             .ok_or(TrustCenterRuntimeError::CounterExhausted)?;
-    let entry = ApsLinkKeyEntry {
-        partner_address: stored.device.ieee_address,
+    let entry = ApsLinkKeyEntry::new(
+        stored.device.ieee_address,
         key,
-        key_type: ApsKeyType::TrustCenterLinkKey,
-        outgoing_frame_counter: reservation.current(),
-        outgoing_frame_counter_limit: reservation.limit(),
-        incoming_frame_counter: incoming.unwrap_or(0),
-        incoming_frame_counter_valid: incoming.is_some(),
-    };
+        ApsKeyType::TrustCenterLinkKey,
+        reservation.current(),
+        reservation.limit(),
+        incoming.unwrap_or(0),
+        incoming.is_some(),
+    );
     device
         .aps_mut()
         .security_mut()

@@ -378,15 +378,15 @@ impl<M: MacDriver> ApsLayer<M> {
                     log::error!("APSME-TRANSPORT-KEY: link key has no durable counter reservation");
                     return ApsStatus::InvalidParameter;
                 };
-                Some(ApsLinkKeyEntry {
-                    partner_address: req.dst_address,
-                    key: req.key,
-                    key_type: req.key_type,
-                    outgoing_frame_counter: reservation.current(),
-                    outgoing_frame_counter_limit: reservation.limit(),
-                    incoming_frame_counter: 0,
-                    incoming_frame_counter_valid: false,
-                })
+                Some(ApsLinkKeyEntry::new(
+                    req.dst_address,
+                    req.key,
+                    req.key_type,
+                    reservation.current(),
+                    reservation.limit(),
+                    0,
+                    false,
+                ))
             }
             ApsKeyType::NetworkKey => None,
             _ => None,

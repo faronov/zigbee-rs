@@ -26,26 +26,26 @@ fn confirm_key_success_uses_the_candidate_key_and_resets_only_a_stale_floor() {
     let candidate_key = [0x6B; 16];
     // The previous key's committed floor is carried into the candidate.
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: CHILD_IEEE,
-            key: [0x6A; 16],
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0x1000,
-            outgoing_frame_counter_limit: 0x2400,
-            incoming_frame_counter: 77,
-            incoming_frame_counter_valid: true,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            CHILD_IEEE,
+            [0x6A; 16],
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0x1000,
+            0x2400,
+            77,
+            true,
+        ))
         .unwrap();
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: CHILD_IEEE,
-            key: candidate_key,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0x2000,
-            outgoing_frame_counter_limit: 0x2400,
-            incoming_frame_counter: 77,
-            incoming_frame_counter_valid: true,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            CHILD_IEEE,
+            candidate_key,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0x2000,
+            0x2400,
+            77,
+            true,
+        ))
         .unwrap();
 
     block_on(aps.send_confirm_key(&CHILD_IEEE, ApsStatus::Success as u8, WIRE_KEY_TYPE_TC_LINK))
@@ -76,7 +76,7 @@ fn confirm_key_success_uses_the_candidate_key_and_resets_only_a_stale_floor() {
         .security()
         .find_key(&CHILD_IEEE, crate::security::ApsKeyType::TrustCenterLinkKey)
         .unwrap();
-    assert_eq!(entry.outgoing_frame_counter, 0x2001);
+    assert_eq!(entry.outgoing_frame_counter(), per_key(0x2001));
     assert_eq!(entry.incoming_frame_counter, 0);
     assert!(!entry.incoming_frame_counter_valid);
 
@@ -108,15 +108,15 @@ fn confirm_key_for_an_unchanged_key_keeps_the_replay_floor() {
     aps.nwk_mut()
         .update_neighbor_address(CHILD_SHORT, CHILD_IEEE);
     let key = [0x6B; 16];
-    let entry = crate::security::ApsLinkKeyEntry {
-        partner_address: CHILD_IEEE,
+    let entry = crate::security::ApsLinkKeyEntry::new(
+        CHILD_IEEE,
         key,
-        key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-        outgoing_frame_counter: 0x2000,
-        outgoing_frame_counter_limit: 0x2400,
-        incoming_frame_counter: 77,
-        incoming_frame_counter_valid: true,
-    };
+        crate::security::ApsKeyType::TrustCenterLinkKey,
+        0x2000,
+        0x2400,
+        77,
+        true,
+    );
     aps.security_mut().add_key(entry.clone()).unwrap();
     // Re-installing the same key value does not make the floor stale.
     aps.security_mut().add_key(entry).unwrap();
@@ -205,15 +205,15 @@ fn initial_network_key_is_tunneled_through_a_remote_parent() {
         .unwrap();
     let child_key = [0x6C; 16];
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: CHILD_IEEE,
-            key: child_key,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0x3000,
-            outgoing_frame_counter_limit: 0x3400,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            CHILD_IEEE,
+            child_key,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0x3000,
+            0x3400,
+            0,
+            false,
+        ))
         .unwrap();
     let network_key = [0xA6; 16];
 
@@ -305,8 +305,8 @@ fn apsme_link_key_transport_requires_a_durable_counter_reservation() {
         .find_key(&CHILD_IEEE, crate::security::ApsKeyType::TrustCenterLinkKey)
         .unwrap();
     assert_eq!(entry.key, key);
-    assert_eq!(entry.outgoing_frame_counter, 0x2000);
-    assert_eq!(entry.outgoing_frame_counter_limit, 0x2400);
+    assert_eq!(entry.outgoing_frame_counter(), per_key(0x2000));
+    assert_eq!(entry.outgoing_frame_counter_limit(), per_key(0x2400));
 }
 
 #[test]
@@ -373,15 +373,15 @@ fn unicast_switch_key_neither_requests_ack_nor_retransmits() {
         .update_neighbor_address(CHILD_SHORT, CHILD_IEEE);
     let key = [0x77; 16];
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: CHILD_IEEE,
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            CHILD_IEEE,
             key,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x400,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x400,
+            0,
+            false,
+        ))
         .unwrap();
 
     block_on(aps.send_switch_key(CHILD_SHORT, &CHILD_IEEE, 7)).unwrap();
@@ -448,15 +448,15 @@ fn global_and_unique_update_device_variants_follow_security_policy() {
     unique.aib_mut().aps_trust_center_address = TC_IEEE;
     unique
         .security
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: TC_IEEE,
-            key: unique_key,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x400,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            TC_IEEE,
+            unique_key,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x400,
+            0,
+            false,
+        ))
         .unwrap();
     block_on(unique.send_update_device(
         &CHILD_IEEE,
@@ -536,15 +536,15 @@ fn replayed_secured_ack_cannot_confirm_reused_counter_after_wrap() {
     let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
     let link_key = [0x6C; 16];
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: CHILD_IEEE,
-            key: link_key,
-            key_type: crate::security::ApsKeyType::ApplicationLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x1000,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            CHILD_IEEE,
+            link_key,
+            crate::security::ApsKeyType::ApplicationLinkKey,
+            0,
+            0x1000,
+            0,
+            false,
+        ))
         .unwrap();
 
     let aps_counter = 0xFE;
@@ -817,15 +817,15 @@ fn update_device_may_carry_well_formed_joiner_tlvs() {
 
     // A device with its own link key has to use it, with TLVs or without.
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: CHILD_IEEE,
-            key: [0x5A; 16],
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x400,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            CHILD_IEEE,
+            [0x5A; 16],
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x400,
+            0,
+            false,
+        ))
         .unwrap();
     for tlvs in [&[][..], &JOINER_TLVS] {
         assert!(deliver(&mut aps, &with(tlvs), false).is_none());

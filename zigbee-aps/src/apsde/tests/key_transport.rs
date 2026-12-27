@@ -373,15 +373,15 @@ fn public_default_key_cannot_override_an_installed_unique_tc_key() {
     aps.aib_mut().aps_trust_center_address = TC_IEEE;
     let public_key = *aps.security.default_tc_link_key();
     aps.security
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: TC_IEEE,
-            key: [0x77; 16],
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x400,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            TC_IEEE,
+            [0x77; 16],
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x400,
+            0,
+            false,
+        ))
         .unwrap();
 
     let command = network_key_command([0xE8; 16], 9, LOCAL_IEEE);
@@ -493,15 +493,15 @@ fn switch_key_secured_with_the_global_key_is_rejected_after_unique_key() {
         let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
         aps.aib_mut().aps_trust_center_address = TC_IEEE;
         aps.security_mut()
-            .add_key(crate::security::ApsLinkKeyEntry {
-                partner_address: TC_IEEE,
-                key: [0x5A; 16],
-                key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-                outgoing_frame_counter: 0,
-                outgoing_frame_counter_limit: 0x400,
-                incoming_frame_counter: 0,
-                incoming_frame_counter_valid: false,
-            })
+            .add_key(crate::security::ApsLinkKeyEntry::new(
+                TC_IEEE,
+                [0x5A; 16],
+                crate::security::ApsKeyType::TrustCenterLinkKey,
+                0,
+                0x400,
+                0,
+                false,
+            ))
             .unwrap();
         assert!(
             aps.nwk_mut()
@@ -731,15 +731,15 @@ fn confirm_key_secured_with_the_global_key_is_ignored() {
     // (for example by a pre-R21 compatibility path), it is not unique and
     // must never authenticate Confirm-Key.
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: TC_IEEE,
-            key: global_key,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x1000,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            TC_IEEE,
+            global_key,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x1000,
+            0,
+            false,
+        ))
         .unwrap();
 
     let tc_security = crate::security::ApsSecurity::new();
@@ -800,15 +800,15 @@ fn an_unauthenticated_confirm_key_cannot_move_the_exchange_counters() {
     let mut aps = aps_node(DeviceType::EndDevice, LOCAL_SHORT);
     aps.aib_mut().aps_trust_center_address = TC_IEEE;
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: TC_IEEE,
-            key: UNIQUE_TCLK,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x1000,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            TC_IEEE,
+            UNIQUE_TCLK,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x1000,
+            0,
+            false,
+        ))
         .unwrap();
 
     let mut command = [0u8; 11];
@@ -845,15 +845,15 @@ fn a_malformed_or_foreign_confirm_key_is_ignored() {
     let mut aps = aps_node(DeviceType::EndDevice, LOCAL_SHORT);
     aps.aib_mut().aps_trust_center_address = TC_IEEE;
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: TC_IEEE,
-            key: UNIQUE_TCLK,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x1000,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            TC_IEEE,
+            UNIQUE_TCLK,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x1000,
+            0,
+            false,
+        ))
         .unwrap();
     let tc_security = crate::security::ApsSecurity::new();
 
@@ -931,15 +931,15 @@ fn an_authenticated_unique_key_confirm_key_rejection_is_counted() {
     let mut aps = aps_node(DeviceType::EndDevice, LOCAL_SHORT);
     aps.aib_mut().aps_trust_center_address = TC_IEEE;
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: TC_IEEE,
-            key: UNIQUE_TCLK,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x1000,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            TC_IEEE,
+            UNIQUE_TCLK,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x1000,
+            0,
+            false,
+        ))
         .unwrap();
 
     let tc_security = crate::security::ApsSecurity::new();

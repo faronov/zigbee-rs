@@ -336,14 +336,88 @@ pub struct ApsLinkKeyEntry {
     pub key: AesKey,
     /// Key type (TC link key or application link key)
     pub key_type: ApsKeyType,
-    /// Outgoing frame counter for this key
-    pub outgoing_frame_counter: u32,
+    /// Outgoing frame counter for this key. With `global-aps-counter` one
+    /// counter serves every key and the entry has none.
+    #[cfg(not(feature = "global-aps-counter"))]
+    outgoing_frame_counter: u32,
     /// Exclusive upper bound of the durably reserved outgoing-counter range.
-    pub outgoing_frame_counter_limit: u32,
+    #[cfg(not(feature = "global-aps-counter"))]
+    outgoing_frame_counter_limit: u32,
     /// Incoming frame counter for replay protection
     pub incoming_frame_counter: u32,
     /// Whether an authenticated incoming frame counter has been committed.
     pub incoming_frame_counter_valid: bool,
+}
+
+impl ApsLinkKeyEntry {
+    /// `outgoing_frame_counter` and its limit are dropped with
+    /// `global-aps-counter`.
+    pub const fn new(
+        partner_address: IeeeAddress,
+        key: AesKey,
+        key_type: ApsKeyType,
+        outgoing_frame_counter: u32,
+        outgoing_frame_counter_limit: u32,
+        incoming_frame_counter: u32,
+        incoming_frame_counter_valid: bool,
+    ) -> Self {
+        #[cfg(feature = "global-aps-counter")]
+        let _ = (outgoing_frame_counter, outgoing_frame_counter_limit);
+        Self {
+            partner_address,
+            key,
+            key_type,
+            #[cfg(not(feature = "global-aps-counter"))]
+            outgoing_frame_counter,
+            #[cfg(not(feature = "global-aps-counter"))]
+            outgoing_frame_counter_limit,
+            incoming_frame_counter,
+            incoming_frame_counter_valid,
+        }
+    }
+
+    /// The next outgoing counter of this key; 0 with `global-aps-counter`.
+    pub const fn outgoing_frame_counter(&self) -> u32 {
+        #[cfg(not(feature = "global-aps-counter"))]
+        return self.outgoing_frame_counter;
+        #[cfg(feature = "global-aps-counter")]
+        0
+    }
+
+    /// The end of the reserved outgoing range of this key (exclusive); 0 with
+    /// `global-aps-counter`.
+    pub const fn outgoing_frame_counter_limit(&self) -> u32 {
+        #[cfg(not(feature = "global-aps-counter"))]
+        return self.outgoing_frame_counter_limit;
+        #[cfg(feature = "global-aps-counter")]
+        0
+    }
+
+    /// Set the outgoing range of this key; nothing with `global-aps-counter`.
+    pub fn set_outgoing_range(&mut self, counter: u32, limit: u32) {
+        self.set_outgoing_frame_counter(counter);
+        self.set_outgoing_frame_counter_limit(limit);
+    }
+
+    /// The first half of [`Self::set_outgoing_range`].
+    pub fn set_outgoing_frame_counter(&mut self, counter: u32) {
+        #[cfg(not(feature = "global-aps-counter"))]
+        {
+            self.outgoing_frame_counter = counter;
+        }
+        #[cfg(feature = "global-aps-counter")]
+        let _ = counter;
+    }
+
+    /// The second half of [`Self::set_outgoing_range`].
+    pub fn set_outgoing_frame_counter_limit(&mut self, limit: u32) {
+        #[cfg(not(feature = "global-aps-counter"))]
+        {
+            self.outgoing_frame_counter_limit = limit;
+        }
+        #[cfg(feature = "global-aps-counter")]
+        let _ = limit;
+    }
 }
 
 /// One bit per key-table slot.
@@ -393,6 +467,10 @@ pub struct ApsSecurity {
     stale_incoming_floors: StaleFloors,
     #[cfg(feature = "global-aps-counter")]
     global_outgoing: Option<GlobalApsCounter>,
+    /// The highest outgoing limit of a key read from a journal that has one
+    /// per key ([`Self::note_outgoing_limit`]).
+    #[cfg(feature = "global-aps-counter")]
+    noted_outgoing_limit: u32,
 }
 
 impl ApsSecurity {
@@ -405,6 +483,8 @@ impl ApsSecurity {
             stale_incoming_floors: StaleFloors::NONE,
             #[cfg(feature = "global-aps-counter")]
             global_outgoing: None,
+            #[cfg(feature = "global-aps-counter")]
+            noted_outgoing_limit: 0,
         }
     }
 
@@ -519,8 +599,11 @@ impl ApsSecurity {
         if let Some(existing) = self.find_key_mut(&entry.partner_address, entry.key_type) {
             let key_changed = existing.key != entry.key;
             existing.key = entry.key;
-            existing.outgoing_frame_counter = entry.outgoing_frame_counter;
-            existing.outgoing_frame_counter_limit = entry.outgoing_frame_counter_limit;
+            #[cfg(not(feature = "global-aps-counter"))]
+            {
+                existing.outgoing_frame_counter = entry.outgoing_frame_counter;
+                existing.outgoing_frame_counter_limit = entry.outgoing_frame_counter_limit;
+            }
             existing.incoming_frame_counter = entry.incoming_frame_counter;
             existing.incoming_frame_counter_valid = entry.incoming_frame_counter_valid;
             if key_changed {
@@ -947,15 +1030,7 @@ mod ccm_tests {
     use super::*;
 
     fn link_key_entry(partner: u8, key: u8, key_type: ApsKeyType) -> ApsLinkKeyEntry {
-        ApsLinkKeyEntry {
-            partner_address: [partner; 8],
-            key: [key; 16],
-            key_type,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x100,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        }
+        ApsLinkKeyEntry::new([partner; 8], [key; 16], key_type, 0, 0x100, 0, false)
     }
 
     /// Key bytes of the first `slots` (previously initialised) table slots,
@@ -1217,15 +1292,15 @@ mod ccm_tests {
         let established = [0xA5; 8];
         let established_key = [0x5A; 16];
         security
-            .add_key(ApsLinkKeyEntry {
-                partner_address: established,
-                key: established_key,
-                key_type: ApsKeyType::ApplicationLinkKey,
-                outgoing_frame_counter: 0,
-                outgoing_frame_counter_limit: 0x1000,
-                incoming_frame_counter: 77,
-                incoming_frame_counter_valid: true,
-            })
+            .add_key(ApsLinkKeyEntry::new(
+                established,
+                established_key,
+                ApsKeyType::ApplicationLinkKey,
+                0,
+                0x1000,
+                77,
+                true,
+            ))
             .unwrap();
 
         // More distinct authenticated source addresses than the old table
@@ -1548,15 +1623,15 @@ mod ncp_capacity_tests {
 
     fn entry(index: u16) -> ApsLinkKeyEntry {
         let [lo, hi] = index.to_le_bytes();
-        ApsLinkKeyEntry {
-            partner_address: [lo, hi, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A],
-            key: [lo; 16],
-            key_type: ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x400,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        }
+        ApsLinkKeyEntry::new(
+            [lo, hi, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A],
+            [lo; 16],
+            ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x400,
+            0,
+            false,
+        )
     }
 
     #[test]
@@ -1586,15 +1661,15 @@ mod ncp_capacity_compact_tests {
 
     fn entry(index: u16) -> ApsLinkKeyEntry {
         let [lo, hi] = index.to_le_bytes();
-        ApsLinkKeyEntry {
-            partner_address: [lo, hi, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A],
-            key: [lo; 16],
-            key_type: ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x400,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        }
+        ApsLinkKeyEntry::new(
+            [lo, hi, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A],
+            [lo; 16],
+            ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x400,
+            0,
+            false,
+        )
     }
 
     #[test]

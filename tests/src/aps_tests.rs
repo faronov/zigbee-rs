@@ -511,15 +511,15 @@ fn test_security_add_find_remove_key() {
     let partner = [0xAA; 8];
     let key = [0x11; 16];
 
-    let entry = ApsLinkKeyEntry {
-        partner_address: partner,
+    let entry = ApsLinkKeyEntry::new(
+        partner,
         key,
-        key_type: ApsKeyType::TrustCenterLinkKey,
-        outgoing_frame_counter: 0,
-        outgoing_frame_counter_limit: 0x400,
-        incoming_frame_counter: 0,
-        incoming_frame_counter_valid: false,
-    };
+        ApsKeyType::TrustCenterLinkKey,
+        0,
+        0x400,
+        0,
+        false,
+    );
     assert!(sec.add_key(entry).is_ok());
     assert_eq!(sec.key_count(), 1);
 
@@ -537,15 +537,15 @@ fn test_security_frame_counter_replay_protection() {
     let mut sec = ApsSecurity::new();
     let partner = [0xBB; 8];
 
-    let entry = ApsLinkKeyEntry {
-        partner_address: partner,
-        key: [0x22; 16],
-        key_type: ApsKeyType::ApplicationLinkKey,
-        outgoing_frame_counter: 0,
-        outgoing_frame_counter_limit: 0x400,
-        incoming_frame_counter: 0,
-        incoming_frame_counter_valid: false,
-    };
+    let entry = ApsLinkKeyEntry::new(
+        partner,
+        [0x22; 16],
+        ApsKeyType::ApplicationLinkKey,
+        0,
+        0x400,
+        0,
+        false,
+    );
     sec.add_key(entry).unwrap();
 
     // Two-phase pattern: check (read-only) then commit after MIC verify
@@ -571,15 +571,15 @@ fn test_security_outgoing_frame_counter() {
     let mut sec = ApsSecurity::new();
     let partner = [0xCC; 8];
 
-    let entry = ApsLinkKeyEntry {
-        partner_address: partner,
-        key: [0x33; 16],
-        key_type: ApsKeyType::TrustCenterLinkKey,
-        outgoing_frame_counter: 0,
-        outgoing_frame_counter_limit: 2,
-        incoming_frame_counter: 0,
-        incoming_frame_counter_valid: false,
-    };
+    let entry = ApsLinkKeyEntry::new(
+        partner,
+        [0x33; 16],
+        ApsKeyType::TrustCenterLinkKey,
+        0,
+        2,
+        0,
+        false,
+    );
     sec.add_key(entry).unwrap();
 
     assert_eq!(

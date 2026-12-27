@@ -1,5 +1,5 @@
 [English](aps.md) | **Русский**
-<!-- source: aps.md sha256:3e7099d99274 -->
+<!-- source: aps.md sha256:df8a64b13ba0 -->
 
 # Уровень APS
 
@@ -548,8 +548,8 @@ pub struct ApsLinkKeyEntry {
     pub partner_address: IeeeAddress,
     pub key: AesKey,                        // [u8; 16]
     pub key_type: ApsKeyType,
-    pub outgoing_frame_counter: u32,
-    pub outgoing_frame_counter_limit: u32,  // durably reserved upper bound
+    outgoing_frame_counter: u32,
+    outgoing_frame_counter_limit: u32,      // durably reserved upper bound
     pub incoming_frame_counter: u32,
     pub incoming_frame_counter_valid: bool,
 }
@@ -558,7 +558,9 @@ pub struct ApsLinkKeyEntry {
 Каждая запись связывает IEEE-адрес партнёра со 128-битным ключом AES и
 независимыми счётчиками кадров для защиты от повторов (replay). Исходящие
 значения счётчика выдаются только ниже надёжно зарезервированной границы
-`outgoing_frame_counter_limit`.
+`outgoing_frame_counter_limit`. Запись создаёт `ApsLinkKeyEntry::new`. У
+NCP-координатора (`global-aps-counter`) вместо этого один общий исходящий
+счётчик на все ключи.
 
 #### Окна защиты от повторов принадлежат ключу, а не партнёру
 

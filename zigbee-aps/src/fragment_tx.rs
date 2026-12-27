@@ -1138,15 +1138,15 @@ mod tests {
         aps.aib_mut().aps_trust_center_address = PEER_IEEE;
         aps.nwk_mut().update_neighbor_address(PEER, PEER_IEEE);
         aps.security_mut()
-            .add_key(crate::security::ApsLinkKeyEntry {
-                partner_address: PEER_IEEE,
+            .add_key(crate::security::ApsLinkKeyEntry::new(
+                PEER_IEEE,
                 key,
-                key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-                outgoing_frame_counter: 10,
-                outgoing_frame_counter_limit: 1000,
-                incoming_frame_counter: 0,
-                incoming_frame_counter_valid: false,
-            })
+                crate::security::ApsKeyType::TrustCenterLinkKey,
+                10,
+                1000,
+                0,
+                false,
+            ))
             .unwrap();
         let data = payload();
         let confirm = block_on(aps.apsde_data_request(&request(

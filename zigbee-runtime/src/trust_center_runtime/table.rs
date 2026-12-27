@@ -246,7 +246,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             .security()
             .find_key(address, ApsKeyType::TrustCenterLinkKey)
             .is_none_or(|entry| {
-                entry.outgoing_frame_counter.saturating_add(1) >= entry.outgoing_frame_counter_limit
+                entry.outgoing_frame_counter().saturating_add(1)
+                    >= entry.outgoing_frame_counter_limit()
             });
         if exhausted {
             let state = live_mut(&mut self.state, self.live)?;

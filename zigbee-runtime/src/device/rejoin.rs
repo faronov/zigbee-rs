@@ -539,7 +539,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 )
                 .ok_or(SecurityStoreError::Corrupt)?;
             if tclk.key != state.trust_center_link_key
-                || tclk.outgoing_frame_counter > state.tclk_counter_limit
+                || tclk.outgoing_frame_counter() > state.tclk_counter_limit
             {
                 return Err(SecurityStoreError::Corrupt);
             }
@@ -579,15 +579,15 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             state.tclk_counter_limit = tclk_limit;
             state.tclk_incoming_counter = replay.counter;
             state.tclk_incoming_counter_valid = true;
-            legacy_tclk_install = Some(zigbee_aps::security::ApsLinkKeyEntry {
-                partner_address: trust_center_address,
-                key: zigbee_aps::security::DEFAULT_TC_LINK_KEY,
-                key_type: zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
-                outgoing_frame_counter: current,
-                outgoing_frame_counter_limit: tclk_limit,
-                incoming_frame_counter: replay.counter,
-                incoming_frame_counter_valid: true,
-            });
+            legacy_tclk_install = Some(zigbee_aps::security::ApsLinkKeyEntry::new(
+                trust_center_address,
+                zigbee_aps::security::DEFAULT_TC_LINK_KEY,
+                zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
+                current,
+                tclk_limit,
+                replay.counter,
+                true,
+            ));
         }
 
         state.validate()?;

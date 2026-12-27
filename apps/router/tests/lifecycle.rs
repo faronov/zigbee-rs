@@ -4780,15 +4780,15 @@ fn application_key_replacement_tombstone_failure_retries_after_reboot() {
     let mut aps_security = ApsSecurity::new();
     for (partner_address, key) in [(partner, old_key), (unrelated_partner, unrelated_key)] {
         aps_security
-            .add_key(ApsLinkKeyEntry {
+            .add_key(ApsLinkKeyEntry::new(
                 partner_address,
                 key,
-                key_type: ApsKeyType::ApplicationLinkKey,
-                outgoing_frame_counter: 0,
-                outgoing_frame_counter_limit: 0,
-                incoming_frame_counter: 0,
-                incoming_frame_counter_valid: false,
-            })
+                ApsKeyType::ApplicationLinkKey,
+                0,
+                0,
+                0,
+                false,
+            ))
             .unwrap();
     }
     let snapshot = ApsTableSnapshot::capture_with_security(
@@ -5151,6 +5151,66 @@ fn trust_center_coordinator_constructed_in_place_initializes_and_persists() {
     assert!(app.trust_center().is_initialized());
     // The app owns stores and borrows the device: drop it in place.
     unsafe { storage.assume_init_drop() };
+}
+
+/// The limits of application keys, from firmware that counted per key, are in
+/// the APS table journal alone. A start reads it before it takes the first
+/// value of the shared counter.
+#[cfg(feature = "global-aps-counter")]
+#[test]
+fn a_start_takes_the_shared_counter_above_the_application_keys_of_an_earlier_record() {
+    const LIMIT: u32 = 0x9_0000;
+    let mut security = RamSecurityStateStore::new();
+    let mut start = |tables: RamApsTableStore| {
+        let mut profile = profile();
+        let mut device = coordinator_device(&mut profile);
+        let node = ZigbeeNode::new(&mut device, &mut security, &mut profile);
+        let mut app = TrustCenterCoordinatorApp::new_with_aps_tables(
+            node,
+            PersistentChildren::new(CountingChildStore::default()),
+            PersistentApsTables::new(tables),
+            RamTrustCenterDeviceStore::new(),
+            &POLICY,
+            RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+        )
+        .unwrap()
+        .with_test_gp_store();
+        block_on(app.initialize()).unwrap();
+        let device = app.node().device();
+        let counter = app.trust_center().global_aps_counter(device).unwrap();
+        let network = device.bdb().zdo().nwk().nib().extended_pan_id;
+        (network, counter.current)
+    };
+    let (network, before) = start(RamApsTableStore::new());
+    assert!(before < LIMIT);
+
+    let mut keys = ApsSecurity::new();
+    keys.add_key(ApsLinkKeyEntry::new(
+        [0x76; 8],
+        [0xB1; 16],
+        ApsKeyType::ApplicationLinkKey,
+        0,
+        0,
+        0,
+        false,
+    ))
+    .unwrap();
+    keys.note_outgoing_limit(LIMIT);
+    let mut tables = RamApsTableStore::new();
+    tables
+        .store(
+            &ApsTableSnapshot::capture_with_security(
+                network,
+                &BindingTable::new(),
+                &GroupTable::new(),
+                &keys,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let (again, current) = start(tables);
+    assert_eq!(again, network);
+    assert!(current >= LIMIT, "{current:#x}");
 }
 
 #[cfg(feature = "trust-center")]

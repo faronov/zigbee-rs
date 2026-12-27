@@ -29,15 +29,15 @@ fn trust_center_key_replacement_retries_an_exact_shared_key_tombstone() {
         device
             .aps_mut()
             .security_mut()
-            .add_key(zigbee_aps::security::ApsLinkKeyEntry {
+            .add_key(zigbee_aps::security::ApsLinkKeyEntry::new(
                 partner_address,
                 key,
                 key_type,
-                outgoing_frame_counter: 0,
-                outgoing_frame_counter_limit: 0,
-                incoming_frame_counter: 0,
-                incoming_frame_counter_valid: false,
-            })
+                0,
+                0,
+                0,
+                false,
+            ))
             .unwrap();
     }
 
@@ -76,15 +76,15 @@ fn trust_center_key_replacement_retries_an_exact_shared_key_tombstone() {
     device
         .aps_mut()
         .security_mut()
-        .add_key(zigbee_aps::security::ApsLinkKeyEntry {
-            partner_address: PARTNER,
-            key: NEW_KEY,
-            key_type: zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(zigbee_aps::security::ApsLinkKeyEntry::new(
+            PARTNER,
+            NEW_KEY,
+            zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0,
+            0,
+            false,
+        ))
         .unwrap();
 
     store.fail_tombstone = true;
@@ -1068,15 +1068,15 @@ fn a_runtime_trust_center_key_is_adopted_into_the_durable_store() {
         .zdo_mut()
         .aps_mut()
         .security_mut()
-        .add_key(zigbee_aps::security::ApsLinkKeyEntry {
-            partner_address: TC_ADDRESS,
-            key: [0xDD; 16],
-            key_type: zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0,
-            incoming_frame_counter: 7,
-            incoming_frame_counter_valid: true,
-        })
+        .add_key(zigbee_aps::security::ApsLinkKeyEntry::new(
+            TC_ADDRESS,
+            [0xDD; 16],
+            zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0,
+            7,
+            true,
+        ))
         .unwrap();
 
     assert!(device.refresh_security_state(&mut store).unwrap());
@@ -1107,10 +1107,14 @@ fn a_runtime_trust_center_key_is_adopted_into_the_durable_store() {
             zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
         )
         .expect("adopted key stays installed");
-    assert_eq!(entry.outgoing_frame_counter, FLOOR + RESERVATION);
+    assert_eq!(entry.key, [0xDD; 16]);
+    #[cfg(not(feature = "global-aps-counter"))]
     assert_eq!(
-        entry.outgoing_frame_counter_limit,
-        adopted.tclk_counter_limit
+        (
+            entry.outgoing_frame_counter(),
+            entry.outgoing_frame_counter_limit()
+        ),
+        (FLOOR + RESERVATION, adopted.tclk_counter_limit)
     );
 
     // Steady state afterwards: nothing left to persist, and the record now
@@ -1123,15 +1127,15 @@ fn a_runtime_trust_center_key_is_adopted_into_the_durable_store() {
         .zdo_mut()
         .aps_mut()
         .security_mut()
-        .add_key(zigbee_aps::security::ApsLinkKeyEntry {
-            partner_address: TC_ADDRESS,
-            key: [0xEE; 16],
-            key_type: zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(zigbee_aps::security::ApsLinkKeyEntry::new(
+            TC_ADDRESS,
+            [0xEE; 16],
+            zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0,
+            0,
+            false,
+        ))
         .unwrap();
     assert!(device.refresh_security_state(&mut store).unwrap());
     let replaced = store.load().unwrap().unwrap();
@@ -1150,10 +1154,14 @@ fn a_runtime_trust_center_key_is_adopted_into_the_durable_store() {
             zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
         )
         .unwrap();
-    assert_eq!(live.outgoing_frame_counter, adopted.tclk_counter_limit);
+    assert_eq!(live.key, [0xEE; 16]);
+    #[cfg(not(feature = "global-aps-counter"))]
     assert_eq!(
-        live.outgoing_frame_counter_limit,
-        replaced.tclk_counter_limit
+        (
+            live.outgoing_frame_counter(),
+            live.outgoing_frame_counter_limit()
+        ),
+        (adopted.tclk_counter_limit, replaced.tclk_counter_limit)
     );
 }
 
