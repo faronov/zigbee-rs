@@ -35,7 +35,7 @@ use zigbee_mac::{CapabilityInfo, MacCommandEvent, PlatformServices};
 use zigbee_nwk::frames::{NwkCommandId, NwkFrameControl, NwkFrameType, NwkHeader};
 use zigbee_nwk::security::{NwkSecurity, NwkSecurityHeader};
 use zigbee_runtime::ZigbeeDevice;
-use zigbee_runtime::child_store::RamChildTableStore;
+use zigbee_runtime::child_store::{ChildTableStore, MAX_PERSISTED_CHILDREN, RamChildTableStore};
 use zigbee_runtime::node::ZigbeeNode;
 use zigbee_runtime::power::PowerMode;
 use zigbee_runtime::profile::{ApplicationProfile, DeviceProfile, RangeExtender};
@@ -4044,4 +4044,34 @@ fn pushed_link_keys_keep_what_they_were() {
         push(&mut port, &records),
         [Status::Success, Status::NoSpace]
     );
+}
+
+/// The coordinator has more places for neighbors than its child journal has
+/// records: what does not fit is given up in the live table too, a departure
+/// first, instead of being taken for saved.
+#[test]
+fn a_departure_the_child_journal_cannot_hold_is_given_up() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let device = port.app_mut().device_mut();
+    let nwk = device.aps_mut().nwk_mut();
+    for index in 1..=2u8 {
+        let short = ShortAddress(0x2000 + u16::from(index));
+        assert!(nwk.neighbor_table_mut().note_departed([index; 8], short));
+    }
+    for index in 1..MAX_PERSISTED_CHILDREN as u8 {
+        let short = ShortAddress(0x3000 + u16::from(index));
+        assert!(nwk.restore_child([0x80 | index; 8], short, true, true, false, 8));
+    }
+    let mut store = RamChildTableStore::new();
+    assert_eq!(device.save_child_table_if_dirty(&mut store), Ok(true));
+    let stored = store.load().unwrap().unwrap();
+    let unreported = stored.children().filter(|child| child.departure_pending);
+    assert_eq!(
+        (stored.len(), unreported.count()),
+        (MAX_PERSISTED_CHILDREN, 1)
+    );
+    let live = device.aps().nwk().neighbor_table();
+    assert_eq!(live.children().count(), MAX_PERSISTED_CHILDREN - 1);
+    assert_eq!(live.departed().count(), 1);
 }

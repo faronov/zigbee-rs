@@ -571,6 +571,24 @@ impl<M: MacDriver> NwkLayer<M> {
             return Err(NwkStatus::InvalidRequest);
         }
 
+        // A device that polls from an address another one has, or is about to
+        // get, cannot be told apart there: it gets its response at once.
+        let indirect = !rx_on_when_idle
+            && status == 0x00
+            && !self.child_address_claimed(request_address, &child_ieee);
+        let stale = [
+            IndirectFrameKind::RejoinResponse,
+            IndirectFrameKind::AddressChange,
+        ];
+        if indirect
+            && self.indirect.is_full()
+            && !stale
+                .iter()
+                .any(|&kind| self.indirect.has_pending_kind(request_address, kind))
+        {
+            return Err(NwkStatus::FrameNotBuffered);
+        }
+
         let header = self.one_hop_command_header(request_address, Some(child_ieee), secured);
         let sequence = header.seq_number;
         let command = [
@@ -582,21 +600,20 @@ impl<M: MacDriver> NwkLayer<M> {
         let mut frame = [0u8; MAX_NWK_FRAME];
         let frame_len = self.build_nwk_frame(&header, &command, &mut frame)?;
 
-        let request_address_conflicts = self
-            .neighbors
-            .find_by_short(request_address)
-            .is_some_and(|entry| entry.ieee_address != child_ieee);
-        if !rx_on_when_idle && status == 0x00 && !request_address_conflicts {
+        if indirect {
+            let kind = match self.neighbors.find_by_ieee(&child_ieee).map(|e| e.txn()) {
+                Some(crate::neighbor::ChildTxn::Move { new }) if new == assigned_address => {
+                    IndirectFrameKind::AddressChange
+                }
+                _ => IndirectFrameKind::RejoinResponse,
+            };
             // A rejoining child may still poll with its previous address.
             // Replace only a stale Rejoin Response and preserve unrelated
             // application or lifecycle data already queued for the child.
-            self.indirect
-                .remove_kind(request_address, IndirectFrameKind::RejoinResponse);
-            self.queue_indirect(
-                request_address,
-                &frame[..frame_len],
-                IndirectFrameKind::RejoinResponse,
-            )?;
+            for kind in stale {
+                self.indirect.remove_kind(request_address, kind);
+            }
+            self.queue_indirect(request_address, &frame[..frame_len], kind)?;
             // Frame Pending is the queued response's from here on.
             #[cfg(feature = "router")]
             self.stray_polls.forget(request_address);

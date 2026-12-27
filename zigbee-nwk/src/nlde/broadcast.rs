@@ -149,7 +149,6 @@ impl<M: MacDriver> NwkLayer<M> {
     fn all_router_neighbors_heard(&self, heard: &crate::routing::HeardNeighbors) -> bool {
         self.neighbors.slots().all(|(slot, n)| {
             !n.is_router()
-                || n.relationship == crate::neighbor::Relationship::PreviousChild
                 || n.link_status_age > crate::neighbor::ROUTER_AGE_LIMIT
                 || heard.contains(slot)
         })

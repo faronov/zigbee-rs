@@ -47,7 +47,6 @@
 //! [`ParentMacDriver`]: zigbee_mac::ParentMacDriver
 
 use zigbee_mac::MacDriver;
-use zigbee_types::{IeeeAddress, ShortAddress};
 
 use crate::ZigbeeDevice;
 
@@ -160,35 +159,12 @@ pub struct ParentState {
     /// table dirty without instrumenting each call site.
     pub(crate) persisted_child_fingerprint: u32,
     pub(crate) child_table_persisted: bool,
-    /// At least one crash-safe Trust Center Remove-Device transaction is
-    /// present in the durable child snapshot.
-    pub(crate) pending_child_removal: bool,
-    /// Child whose queued Leave request was acknowledged by the MAC but whose
-    /// durable removal record has not yet been cleared.
-    pub(crate) delivered_child_leave: Option<IeeeAddress>,
-    /// Address-conflict intent selected by the NWK receive path but not yet
-    /// committed to the child journal.
-    pub(crate) pending_child_reassignment: Option<crate::PendingChildReassignment>,
-    /// At least one committed child-address reassignment is waiting for its
-    /// unsolicited Rejoin Response.
-    pub(crate) child_reassignment_pending: bool,
-    /// Old child address whose indirect Rejoin Response reached the MAC.
-    pub(crate) delivered_child_reassignment: Option<ShortAddress>,
-    /// Child removed by an authenticated Leave frame but not yet committed as
-    /// a durable DeviceLeft notification intent.
-    pub(crate) pending_child_departure: Option<crate::PendingChildDeparture>,
-    /// At least one committed departure record awaits Trust Center handling.
-    pub(crate) child_departure_pending: bool,
-    /// A local coordinator/Trust Center indication has been emitted for the
-    /// current departure and is waiting for composition-root persistence.
-    pub(crate) child_departure_local_queued: bool,
-    /// Local submission whose child-journal completion still needs to commit.
-    pub(crate) child_departure_remote_submitted: Option<IeeeAddress>,
-    /// Parent-directed remove-children Leave accepted by NWK but not yet
-    /// committed to the child journal. The value is the Leave rejoin bit.
-    pub(crate) pending_child_leave_cascade: Option<bool>,
-    /// A committed remove-children cascade is being serviced.
-    pub(crate) child_leave_cascade_pending: bool,
+    /// Child that took its queued Leave request and is evicted, until its
+    /// removal is reported to the application.
+    pub(crate) delivered_child_leave: Option<crate::DeliveredChildLeave>,
+    /// A parent-directed remove-children Leave is being carried out. The value
+    /// is its rejoin bit. Part of the child journal.
+    pub(crate) child_leave_cascade: Option<bool>,
     /// MAC parent-command servicing handled at least one event since
     /// [`ZigbeeDevice::take_parent_rx_activity`] last read it.
     pub(crate) rx_activity: bool,
@@ -204,17 +180,8 @@ impl RoleState for ParentState {
             pending_child_updates: heapless::Vec::new(),
             persisted_child_fingerprint: 0,
             child_table_persisted: false,
-            pending_child_removal: false,
             delivered_child_leave: None,
-            pending_child_reassignment: None,
-            child_reassignment_pending: false,
-            delivered_child_reassignment: None,
-            pending_child_departure: None,
-            child_departure_pending: false,
-            child_departure_local_queued: false,
-            child_departure_remote_submitted: None,
-            pending_child_leave_cascade: None,
-            child_leave_cascade_pending: false,
+            child_leave_cascade: None,
             rx_activity: false,
         }
     }
@@ -880,17 +847,9 @@ impl DeviceRole for Router {
         let forwarding = false;
         forwarding
             || !state.pending_child_updates.is_empty()
-            || state.pending_child_removal
             || state.delivered_child_leave.is_some()
-            || state.pending_child_reassignment.is_some()
-            || state.child_reassignment_pending
-            || state.delivered_child_reassignment.is_some()
-            || state.pending_child_departure.is_some()
-            || state.child_departure_pending
-            || state.child_departure_local_queued
-            || state.child_departure_remote_submitted.is_some()
-            || state.pending_child_leave_cascade.is_some()
-            || state.child_leave_cascade_pending
+            || state.child_leave_cascade.is_some()
+            || device.child_transaction_pending()
     }
     const IS_PARENT: bool = true;
     const CAN_ROUTE: bool = true;
@@ -935,7 +894,7 @@ impl DeviceRole for Router {
         remove_children: bool,
     ) {
         if remove_children {
-            device.role_state.pending_child_leave_cascade = Some(rejoin);
+            device.begin_child_leave_cascade(rejoin);
         }
     }
 

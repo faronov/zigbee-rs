@@ -119,6 +119,17 @@ fn a_device_behind_a_router_is_routed_through_the_reporting_parent() {
     ))
     .unwrap();
     assert_eq!(next_hop(&device, child), Some(parent));
+
+    // A late report that the previous owner of the address left.
+    let late = ApsmeUpdateDeviceIndication {
+        source_address: CHILD_A,
+        device_address: [0x99; 8],
+        device_short_address: child,
+        status: ApsUpdateDeviceStatus::DeviceLeft,
+    };
+    block_on(runtime.handle_indication(&mut device, ApsmeSecurityIndication::UpdateDevice(late)))
+        .unwrap();
+    assert_eq!(next_hop(&device, child), Some(parent));
 }
 
 /// A sleepy child of the coordinator rejoins through a router. The secured

@@ -19,6 +19,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
     pub fn take_pending_security_indication(
         &mut self,
     ) -> Option<zigbee_aps::apsme::ApsmeSecurityIndication> {
+        self.drop_obsolete_local_departure();
         self.pending_security_indication.take()
     }
 

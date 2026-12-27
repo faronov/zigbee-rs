@@ -572,6 +572,15 @@ impl<M: MacDriver> NwkLayer<M> {
         let is_route_record = command_id == Some(NwkCommandId::RouteRecord as u8);
         #[cfg(feature = "router")]
         let is_rejoin_request = command_id == Some(NwkCommandId::RejoinRequest as u8);
+        // The answer to a rejoin of a device that comes with the address of a
+        // child gives it another one; the child keeps its own. There is one
+        // outcome per frame, and that is the rejoin.
+        #[cfg(feature = "router")]
+        let conflict_outcome = conflict_outcome.filter(|outcome| {
+            !(is_rejoin_request
+                && is_for_us
+                && matches!(outcome, NwkCommandOutcome::ChildAddressConflict { .. }))
+        });
         #[cfg(feature = "router")]
         let relayable_broadcast = is_data || self.broadcast_command_is_relayable(src, command_id);
 
@@ -711,6 +720,7 @@ impl<M: MacDriver> NwkLayer<M> {
         #[cfg(feature = "router")]
         {
             if let Some(security_source) = payload.security_source()
+                && !is_rejoin_request
                 && self.find_ieee_by_short(src) == Some(security_source)
                 && self.authorize_child(src)
             {

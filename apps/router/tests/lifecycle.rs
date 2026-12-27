@@ -64,6 +64,9 @@ use zigbee_zcl::clusters::basic::CMD_RESET_TO_FACTORY_DEFAULTS;
 use zigbee_zcl::frame::ZclFrame;
 use zigbee_zcl::{ClusterDirection, DeviceId};
 
+#[path = "lifecycle/child_model.rs"]
+mod child_model;
+
 const LOCAL_IEEE: [u8; 8] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
 const COORDINATOR_IEEE: [u8; 8] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x00, 0x01];
 /// With `green-power`, every routing frontend requires a durable GP Proxy
@@ -977,6 +980,8 @@ struct FaultChildStoreState {
     successful_stores: u32,
     fail_next_store: bool,
     fail_store_attempt: Option<u32>,
+    /// The failing store has written its record: only the answer is lost.
+    fail_after_commit: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1008,6 +1013,11 @@ impl FaultChildStore {
         );
     }
 
+    /// Whether the store that `fail_store_after` announced is still to come.
+    fn failure_pending(&self) -> bool {
+        self.state.borrow().fail_store_attempt.is_some()
+    }
+
     fn table(&self) -> Option<PersistentChildTable> {
         self.state.borrow().table.clone()
     }
@@ -1027,11 +1037,15 @@ impl ChildTableStore for FaultChildStore {
     }
 
     fn store(&mut self, table: &PersistentChildTable) -> Result<(), ChildStoreError> {
+        table.validate()?;
         let mut state = self.state.borrow_mut();
         state.store_attempts = state.store_attempts.wrapping_add(1);
         if state.fail_next_store || state.fail_store_attempt == Some(state.store_attempts) {
             state.fail_next_store = false;
             state.fail_store_attempt = None;
+            if state.fail_after_commit {
+                state.table = Some(table.clone());
+            }
             return Err(ChildStoreError::Hardware);
         }
         state.successful_stores = state.successful_stores.wrapping_add(1);
@@ -3436,7 +3450,7 @@ fn remove_device_cancels_a_sleepy_child_reassignment_response() {
             .nwk()
             .has_pending_indirect_kind(
                 ShortAddress(CHILD_SHORT),
-                zigbee_nwk::IndirectFrameKind::RejoinResponse
+                zigbee_nwk::IndirectFrameKind::AddressChange
             )
     );
     assert!(
@@ -3466,7 +3480,7 @@ fn remove_device_cancels_a_sleepy_child_reassignment_response() {
             .nwk()
             .has_pending_indirect_kind(
                 ShortAddress(CHILD_SHORT),
-                zigbee_nwk::IndirectFrameKind::RejoinResponse
+                zigbee_nwk::IndirectFrameKind::AddressChange
             )
     );
     let staged = child_store.table().unwrap();
@@ -3614,6 +3628,268 @@ fn crossing_child_transactions_never_fail_a_step() {
                 "{case}"
             );
         }
+    }
+}
+
+/// A sleepy child as it sees itself.
+#[derive(Debug, Clone, Copy)]
+struct SleepyChild {
+    ieee: [u8; 8],
+    address: u16,
+    left: bool,
+}
+
+/// How a child ends up, by the journal, the parent's live table and itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildEnd {
+    /// All three agree on an address and nothing is pending.
+    Here { moved: bool },
+    /// The child took its new address, and the power failed before that was
+    /// written: the pending change names the address it has.
+    Moving,
+    /// Neither the journal nor the parent knows it.
+    Gone,
+    /// Its departure is still to be reported.
+    Unreported,
+    /// Not finished, or wrong.
+    Other,
+}
+
+/// The power fails at any write to the child journal, before or after the
+/// record is committed, while one or two events of one or two children are
+/// worked off. After the restart the work goes on to the same end as without
+/// the cut, no step fails, and in the end nothing is written any more. An
+/// event whose step was cut short comes again.
+///
+/// The children poll and listen on the address they have themselves, also
+/// if the power fails right after a response has reached them.
+#[test]
+fn a_power_cut_at_any_write_does_not_change_the_end_of_a_child_transaction() {
+    use ChildEvent::{Conflict, Departure, Removal};
+
+    let mut runs: Vec<Vec<(usize, ChildEvent)>> = Vec::new();
+    for first in [Conflict, Removal, Departure] {
+        runs.push(vec![(0, first)]);
+        for second in [Conflict, Removal, Departure] {
+            runs.push(vec![(0, first), (0, second)]);
+            runs.push(vec![(0, first), (1, second)]);
+        }
+    }
+    let mut cut_after_delivery = 0;
+    for events in runs {
+        let (ends, _) = run_child_events(&events, None);
+        for (index, end) in ends.iter().enumerate() {
+            let of_child: Vec<_> = events
+                .iter()
+                .filter(|event| event.0 == index)
+                .map(|event| event.1)
+                .collect();
+            // Without a Trust Center, `global-aps-counter` refuses the report
+            // of the departure.
+            let expected = if of_child.contains(&Departure) && cfg!(feature = "global-aps-counter")
+            {
+                ChildEnd::Unreported
+            } else if of_child.contains(&Departure) || of_child.contains(&Removal) {
+                ChildEnd::Gone
+            } else {
+                ChildEnd::Here {
+                    moved: of_child.contains(&Conflict),
+                }
+            };
+            assert_eq!(*end, expected, "{events:?}, child {index}");
+        }
+        for after_commit in [false, true] {
+            let mut write = 0;
+            loop {
+                let (cut_ends, was_cut) = run_child_events(&events, Some((write, after_commit)));
+                if !was_cut {
+                    assert_eq!(cut_ends, ends, "{events:?}");
+                    break;
+                }
+                for (cut_end, end) in cut_ends.iter().zip(ends) {
+                    if *cut_end == ChildEnd::Moving {
+                        assert_eq!(end, ChildEnd::Here { moved: true });
+                        cut_after_delivery += 1;
+                    } else {
+                        assert_eq!(
+                            *cut_end, end,
+                            "{events:?}, write {write}, after commit: {after_commit}"
+                        );
+                    }
+                }
+                write += 1;
+            }
+            assert!(write >= 1, "{events:?}: nothing was written");
+        }
+    }
+    assert!(cut_after_delivery >= 1, "no cut right after a delivery");
+}
+
+/// Work off `events` of two sleepy children, with a power cut at one write
+/// (its number, and whether its record is committed). How they end up, and
+/// whether there was such a write.
+fn run_child_events(
+    events: &[(usize, ChildEvent)],
+    cut: Option<(u32, bool)>,
+) -> ([ChildEnd; 2], bool) {
+    const ADDRESSES: [u16; 2] = [0x5667, 0x5668];
+    let mut children = [0, 1].map(|index| SleepyChild {
+        ieee: [0x67 + index as u8; 8],
+        address: ADDRESSES[index],
+        left: false,
+    });
+    let mut table = PersistentChildTable::new(EXTENDED_PAN_ID);
+    for child in children {
+        table
+            .push(persistent_child(child.ieee, child.address, false))
+            .unwrap();
+    }
+    let store = FaultChildStore::with_table(table);
+    if let Some((write, after_commit)) = cut {
+        store.fail_store_after(write);
+        store.state.borrow_mut().fail_after_commit = after_commit;
+    }
+    let mut security = security_store(false);
+    let mut counter = 60;
+    let mut remaining = events.to_vec();
+    let mut boots = 0;
+    'boot: loop {
+        boots += 1;
+        let case = format!("{events:?}, cut {cut:?}, boot {boots}");
+        assert!(boots <= 2, "{case}: one cut, one restart");
+        let mut test_profile = profile();
+        let mut device = parent_device(&mut test_profile);
+        let node = ZigbeeNode::new(&mut device, &mut security, &mut test_profile);
+        let mut app = ParentRouterApp::new(
+            node,
+            PersistentChildren::new(store.clone()),
+            &POLICY,
+            RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+        )
+        .unwrap()
+        .with_test_gp_store();
+        block_on(app.initialize()).unwrap();
+
+        // Enough for three attempts to a child that does not poll any more.
+        for round in 0..8000 {
+            let mac = app.node_mut().device_mut().mac_mut();
+            mac.set_rx_delay_us(u32::MAX);
+            mac.clear_tx_history();
+            let event = remaining.first().copied();
+            if let Some((index, event)) = event {
+                counter += 1;
+                let child = children[index];
+                let (source, payload) = match event {
+                    ChildEvent::Conflict => (0, child_conflict_frame(child.address, counter)),
+                    ChildEvent::Removal => (
+                        0,
+                        remove_device_frame(child.ieee, counter as u8, counter, counter),
+                    ),
+                    ChildEvent::Departure => {
+                        children[index].left = true;
+                        let parent = ShortAddress(SHORT_ADDRESS);
+                        let leave =
+                            child_leave_frame_to(child.address, child.ieee, parent, counter);
+                        (child.address, leave)
+                    }
+                };
+                mac.set_rx_delay_us(0);
+                mac.enqueue_rx(McpsDataIndication {
+                    src_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(source)),
+                    dst_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(SHORT_ADDRESS)),
+                    lqi: 220,
+                    payload,
+                    security_use: false,
+                });
+            }
+            let known = children.map(|child| {
+                let nwk = app.node().device().bdb().zdo().nwk();
+                nwk.known_child_by_ieee(&child.ieee).map(|short| short.0)
+            });
+            let ends = [0, 1].map(|index| {
+                let child = children[index];
+                match store.table().unwrap().child(&child.ieee) {
+                    None if known[index].is_none() => ChildEnd::Gone,
+                    Some(stored) if stored.departure_pending && known[index].is_none() => {
+                        ChildEnd::Unreported
+                    }
+                    Some(stored) if child.left || stored.removal_pending => ChildEnd::Other,
+                    Some(stored) if stored.reassignment_address == Some(child.address) => {
+                        ChildEnd::Moving
+                    }
+                    Some(stored)
+                        if stored.reassignment_address.is_none()
+                            && stored.short_address == child.address
+                            && known[index] == Some(child.address) =>
+                    {
+                        ChildEnd::Here {
+                            moved: child.address != ADDRESSES[index],
+                        }
+                    }
+                    _ => ChildEnd::Other,
+                }
+            });
+            if event.is_none() && round >= 60 && !ends.contains(&ChildEnd::Other) {
+                // Polls of a child the parent does not know at that address
+                // are another matter.
+                let writes = store.store_attempts();
+                for _ in 0..50 {
+                    block_on(app.step()).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                }
+                assert_eq!(store.store_attempts(), writes, "{case}: writes on");
+                return (ends, cut.is_some() && !store.failure_pending());
+            }
+            if event.is_none() && round % 2 == 0 {
+                for (child, known) in children.iter().zip(known) {
+                    if !child.left && known == Some(child.address) {
+                        let mac = app.node_mut().device_mut().mac_mut();
+                        mac.enqueue_command_event(data_request(child.address));
+                    }
+                }
+            }
+
+            let cut_ahead = store.failure_pending();
+            let result = block_on(app.step());
+            for record in app.node().device().mac().tx_history() {
+                let Some((header, payload)) = decrypt_outbound_nwk(&record.payload) else {
+                    continue;
+                };
+                let listening = children
+                    .iter_mut()
+                    .find(|child| !child.left && child.address == header.dst_addr.0);
+                let (Some(child), true) = (listening, record.indirect) else {
+                    continue;
+                };
+                if payload[0] == NwkCommandId::RejoinResponse as u8 {
+                    assert_eq!(header.dst_ieee, Some(child.ieee), "{case}");
+                    child.address = u16::from_le_bytes([payload[1], payload[2]]);
+                } else if payload[0] == NwkCommandId::Leave as u8 {
+                    child.left = true;
+                }
+            }
+            let table = store.table().unwrap();
+            for child in children.iter().filter(|child| !child.left) {
+                let stored = table
+                    .child(&child.ieee)
+                    .unwrap_or_else(|| panic!("{case}, round {round}: {child:?} is forgotten"));
+                assert!(
+                    stored.short_address == child.address
+                        || stored.reassignment_address == Some(child.address),
+                    "{case}: {child:?} has an address the journal does not know: {stored:?}"
+                );
+            }
+            match result {
+                Ok(_) if event.is_some() => {
+                    remaining.remove(0);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    assert!(cut_ahead && !store.failure_pending(), "{case}: {error:?}");
+                    continue 'boot;
+                }
+            }
+        }
+        panic!("{case}: not finished: {:?}", store.table());
     }
 }
 
