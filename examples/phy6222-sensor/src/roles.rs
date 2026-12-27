@@ -18,10 +18,7 @@ compile_error!(
 use embassy_time::Instant;
 use phy62x2_evk::{InternalFlash, Resources, StatusLed, UserButton};
 use phy62x2_evk_product as product;
-use router_app::{
-    DiagnosticEvent, Diagnostics, NodeArchetype, RouterAppError, RouterParts, RouterStatus,
-    StatusSink, Supervisor,
-};
+use router_app::{DiagnosticEvent, Diagnostics, RouterParts, RouterStatus, StatusSink, Supervisor};
 use zigbee_mac::MacError;
 use zigbee_mac::phy6222::Phy6222RadioPhy;
 
@@ -162,13 +159,6 @@ pub type Parts = RouterParts<LedStatus, ResetSupervisor, NoDiagnostics>;
 
 pub fn parts(led: StatusLed) -> Parts {
     RouterParts::new(LedStatus { led }, ResetSupervisor, NoDiagnostics)
-}
-
-/// Record, show and reset on an unrecoverable lifecycle error.
-pub fn fatal(parts: &mut Parts, archetype: NodeArchetype, error: RouterAppError) -> ! {
-    parts.diagnostics.record(DiagnosticEvent::Fatal(error));
-    parts.status.set(RouterStatus::Fault { archetype });
-    parts.supervisor.reset()
 }
 
 fn fault(mut led: StatusLed) -> ! {

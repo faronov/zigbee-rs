@@ -26,8 +26,8 @@ use efr32s2_hal::{power, rtcc, vectors::Interrupt};
 use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Instant, Timer};
 use sensor_sed_app::{
-    DiagnosticEvent, Diagnostics, EnvironmentReading, EnvironmentSource, SensorStatus, SleepDepth,
-    StatusSink, Supervisor, WaitRequest, WakeController, WakeReason,
+    DiagnosticEvent, Diagnostics, EnvironmentReading, EnvironmentSource, ResetCause, SensorStatus,
+    SleepDepth, StatusSink, Supervisor, WaitRequest, WakeController, WakeReason,
 };
 use zigbee_mac::efr32s2::Efr32s2SoftMac;
 
@@ -266,6 +266,8 @@ impl EnvironmentSource for DieTemperature {
 pub struct Efr32Supervisor;
 
 impl Supervisor for Efr32Supervisor {
+    const RESTS_AFTER_FAULT: bool = true;
+
     fn heartbeat(&mut self) {}
 
     fn max_wait_ms(&self) -> Option<u32> {
@@ -275,6 +277,11 @@ impl Supervisor for Efr32Supervisor {
     fn reset(&mut self) -> ! {
         crate::vcom_log::flush();
         cortex_m::peripheral::SCB::sys_reset()
+    }
+
+    fn reset_with_cause(&mut self, _cause: ResetCause) -> ! {
+        crate::vcom_log::flush();
+        efr32s2_hal::fault::restart()
     }
 }
 

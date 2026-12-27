@@ -26,7 +26,7 @@ use esp_backtrace as _;
 use product::end_device::EndDeviceProfile;
 use product::executor::block_on;
 use roles::{halt, CommissioningTrigger, LogDiagnostics, ResetSupervisor, Status};
-use router_app::{AlwaysOnEndDeviceApp, NodeArchetype};
+use router_app::AlwaysOnEndDeviceApp;
 use static_cell::StaticCell;
 use zigbee_mac::esp::EspSoftMac;
 use zigbee_nwk::DeviceType;
@@ -47,8 +47,6 @@ type App = AlwaysOnEndDeviceApp<
     LogDiagnostics,
 >;
 
-const ARCHETYPE: NodeArchetype = NodeArchetype::AlwaysOnEndDevice;
-
 #[esp_hal::main]
 fn main() -> ! {
     let started = roles::start(product::END_DEVICE_MODEL);
@@ -59,7 +57,7 @@ fn main() -> ! {
 
 async fn run(app: &'static mut App, mut trigger: CommissioningTrigger) -> ! {
     if let Err(error) = app.initialize().await {
-        roles::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
     loop {
         if trigger.poll(app.awaiting_commissioning_request()) {
@@ -67,7 +65,7 @@ async fn run(app: &'static mut App, mut trigger: CommissioningTrigger) -> ! {
         }
         // Bounded by the product's 20 ms receive slice.
         if let Err(error) = app.step().await {
-            roles::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
         #[cfg(feature = "status-led")]
         {

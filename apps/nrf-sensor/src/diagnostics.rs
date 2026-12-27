@@ -255,8 +255,11 @@ impl Diagnostics for NrfDiagnostics {
     }
 }
 
-pub fn persistence_failure(error: SecurityStoreError) -> ! {
+/// The security journal failed before the application took over: restart
+/// after the same pause as the application does.
+pub async fn persistence_failure(error: SecurityStoreError) -> ! {
     let mut diagnostics = NrfDiagnostics;
     diagnostics.record(DiagnosticEvent::SecurityFailure(error));
-    core::panic!("security persistence failure");
+    embassy_time::Timer::after_secs(30).await;
+    cortex_m::peripheral::SCB::sys_reset()
 }

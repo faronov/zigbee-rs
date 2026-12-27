@@ -2,8 +2,8 @@
 //! and diagnostics on the log, and the reset supervisor.
 
 use router_app::{
-    DiagnosticEvent, Diagnostics, NodeArchetype, RouterAppError, RouterParts, RouterStatus,
-    StackEventSummary, StatusSink, Supervisor,
+    DiagnosticEvent, Diagnostics, RouterAppError, RouterParts, RouterStatus, StackEventSummary,
+    StatusSink, Supervisor,
 };
 
 /// Reject an all-zero/all-ones UID64 before it reaches the stack.
@@ -147,7 +147,7 @@ impl Diagnostics for LogDiagnostics {
             #[cfg(feature = "green-power")]
             DiagnosticEvent::GpProxyTableCleared => log::info!("[WB] GP proxy table cleared"),
             DiagnosticEvent::FactoryReset => log::info!("[WB] security journal reset"),
-            DiagnosticEvent::Fatal(error) => log::error!("[WB] fatal: {error:?}"),
+            DiagnosticEvent::Fatal(error) => log::error!("[WB] fatal: {error:?}; reset in 30 s"),
             _ => {}
         }
     }
@@ -180,13 +180,6 @@ pub fn parts(publish: fn(RouterStatus), commission_button: &'static str) -> Part
         ResetSupervisor,
         LogDiagnostics::new(commission_button),
     )
-}
-
-/// Record, show and reset on an unrecoverable lifecycle error.
-pub fn fatal(parts: &mut Parts, archetype: NodeArchetype, error: RouterAppError) -> ! {
-    parts.diagnostics.record(DiagnosticEvent::Fatal(error));
-    parts.status.set(RouterStatus::Fault { archetype });
-    parts.supervisor.reset()
 }
 
 /// Halt on a composition the app rejected (a product policy error).

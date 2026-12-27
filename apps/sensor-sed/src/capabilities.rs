@@ -105,6 +105,10 @@ impl StatusSink for NoStatus {
 
 /// Reset and watchdog supervision selected by the composition root.
 pub trait Supervisor {
+    /// [`Self::reset_with_cause`] makes the next boot rest before it starts
+    /// the radio, so that the lifecycle need not wait before the reset.
+    const RESTS_AFTER_FAULT: bool = false;
+
     /// Feed or service the watchdog after useful application progress.
     fn heartbeat(&mut self);
 
@@ -113,8 +117,8 @@ pub trait Supervisor {
 
     fn reset(&mut self) -> !;
 
-    /// Reset after storing `cause` where the next boot can read it (see
-    /// [`crate::reset_cause`]). The default drops the cause.
+    /// Reset after an unrecoverable error. Store `cause` where the next boot
+    /// can read it (see [`crate::reset_cause`]); the default drops it.
     fn reset_with_cause(&mut self, cause: crate::ResetCause) -> ! {
         let _ = cause;
         self.reset()

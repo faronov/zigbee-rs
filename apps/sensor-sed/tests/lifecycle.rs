@@ -1947,6 +1947,8 @@ fn check_ota_activation_checkpoints(trigger: ActivationTrigger) {
         store.checkpoint_failure = Some(&fault);
         let mut profile = test_profile();
         let mut device = test_device(&profile, &BASE_POLICY);
+        // The pause before the reset polls the clock.
+        device.mac_mut().set_clock_step_us(1_000);
         {
             let node = ZigbeeNode::new(&mut device, &mut store, &mut profile);
             let batches = if trigger == ActivationTrigger::Event {
@@ -1987,11 +1989,13 @@ fn check_ota_activation_checkpoints(trigger: ActivationTrigger) {
             );
             assert_eq!(fault.get(), None, "the selected fault must actually fire");
             if failure.is_some() {
-                let panic = result.expect_err("checkpoint failure must stop the lifecycle");
+                let reset = result.expect_err("checkpoint failure must end the lifecycle");
                 assert_eq!(
-                    panic.downcast_ref::<&str>().copied(),
-                    Some("security persistence failure")
+                    reset.downcast_ref::<String>().map(String::as_str),
+                    Some("reset with cause 0x50000000"),
+                    "a storage error restarts the sensor"
                 );
+                assert!(heartbeats.get() > 1_000, "after a supervised pause");
                 assert_eq!(activated.get(), 0);
                 assert!(
                     diagnostics
@@ -3944,7 +3948,11 @@ fn unrecoverable_sleep_failure_resets_with_its_code() {
         &SLEEP_FAILURE_POLICY,
         test_profile(),
         NoOta,
-        |_| failing.set(1),
+        |device| {
+            failing.set(1);
+            // The pause before the reset polls the clock.
+            device.mac_mut().set_clock_step_us(1_000);
+        },
         4,
         |_, _| {},
         Some((
@@ -3972,7 +3980,11 @@ fn a_zero_failure_limit_keeps_the_legacy_reset() {
         &POLICY,
         test_profile(),
         NoOta,
-        |_| failing.set(1),
+        |device| {
+            failing.set(1);
+            // The pause before the reset polls the clock.
+            device.mac_mut().set_clock_step_us(1_000);
+        },
         4,
         |_, _| {},
         Some((&failing, RECOVERABLE)),

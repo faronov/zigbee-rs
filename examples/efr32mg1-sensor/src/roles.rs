@@ -18,10 +18,7 @@ use efr32mg1_tradfri::resources::BoardResources;
 use efr32mg1_tradfri::{Button, Led};
 use efr32mg1_tradfri_product as product;
 use embassy_time::Instant;
-use router_app::{
-    DiagnosticEvent, Diagnostics, NodeArchetype, RouterAppError, RouterParts, RouterStatus,
-    StatusSink, Supervisor,
-};
+use router_app::{DiagnosticEvent, Diagnostics, RouterParts, RouterStatus, StatusSink, Supervisor};
 
 /// Resources a role composition needs after clocks and time are running.
 pub struct Started {
@@ -179,13 +176,6 @@ pub type Parts = RouterParts<LedStatus, ResetSupervisor, LogDiagnostics>;
 
 pub fn parts(led: Led) -> Parts {
     RouterParts::new(LedStatus::new(led), ResetSupervisor, LogDiagnostics)
-}
-
-/// Record, show and reset on an unrecoverable lifecycle error.
-pub fn fatal(parts: &mut Parts, archetype: NodeArchetype, error: RouterAppError) -> ! {
-    parts.diagnostics.record(DiagnosticEvent::Fatal(error));
-    parts.status.set(RouterStatus::Fault { archetype });
-    parts.supervisor.reset()
 }
 
 /// Stop with the PA0 LED lit; RTT keeps the reason.

@@ -28,9 +28,7 @@ use embassy_executor::Spawner;
 use embassy_time::{Duration, Instant};
 use product::router::{ApsTableStore, ChildStore, RouterProfile};
 use roles::{CommissioningTrigger, LedStatus, LogDiagnostics, ResetSupervisor, halt};
-use router_app::{
-    NoObserver, NodeArchetype, ParentRouterApp, PersistentApsTables, PersistentChildren,
-};
+use router_app::{NoObserver, ParentRouterApp, PersistentApsTables, PersistentChildren};
 use static_cell::StaticCell;
 use zigbee_mac::efr32s2::{EFR32S2_ROUTER_PENDING_RX, Efr32s2RadioPhy, Efr32s2RouterMac};
 use zigbee_runtime::{
@@ -56,7 +54,6 @@ type App = ParentRouterApp<
     PersistentApsTables<ApsTableStore>,
 >;
 
-const ARCHETYPE: NodeArchetype = NodeArchetype::ParentRouter;
 /// Period of the neighbour/child summary on VCOM.
 const SUMMARY_PERIOD: Duration = Duration::from_secs(60);
 
@@ -66,7 +63,7 @@ async fn main(_spawner: Spawner) {
     let mut trigger = CommissioningTrigger::new(started.button);
     let app = compose(started.radio, started.flash, started.led);
     if let Err(error) = app.initialize().await {
-        roles::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
 
     let mut next_summary = Instant::now() + SUMMARY_PERIOD;
@@ -77,7 +74,7 @@ async fn main(_spawner: Spawner) {
         // Bounded by the product's 20 ms receive slice (or an earlier
         // runtime deadline); the receiver stays on between slices.
         if let Err(error) = app.step().await {
-            roles::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
         if Instant::now() >= next_summary {
             next_summary += SUMMARY_PERIOD;

@@ -21,7 +21,7 @@ use embassy_nrf::nvmc::Nvmc;
 use nrf52833_sensor_product as product;
 use product::end_device::EndDeviceProfile;
 use roles::{halt, CommissioningTrigger, LedStatus, LogDiagnostics, ResetSupervisor};
-use router_app::{AlwaysOnEndDeviceApp, NodeArchetype};
+use router_app::AlwaysOnEndDeviceApp;
 use static_cell::StaticCell;
 use zigbee_mac::nrf::NrfIsrSoftMac;
 use zigbee_nwk::DeviceType;
@@ -42,15 +42,13 @@ type App = AlwaysOnEndDeviceApp<
     LogDiagnostics,
 >;
 
-const ARCHETYPE: NodeArchetype = NodeArchetype::AlwaysOnEndDevice;
-
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let started = roles::start(spawner, product::END_DEVICE_MODEL);
     let mut trigger = CommissioningTrigger::new(started.button);
     let app = compose(started.phy, started.nvmc, started.led);
     if let Err(error) = app.initialize().await {
-        roles::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
     loop {
         if trigger.poll(app.awaiting_commissioning_request()) {
@@ -58,7 +56,7 @@ async fn main(spawner: Spawner) {
         }
         // Bounded by the product's 20 ms receive slice.
         if let Err(error) = app.step().await {
-            roles::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
     }
 }

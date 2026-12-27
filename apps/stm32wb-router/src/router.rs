@@ -212,7 +212,7 @@ pub async fn factory_reset<P: ApplicationProfile>(app: &mut App<P>, button: &str
             parts.diagnostics.record(DiagnosticEvent::FactoryReset);
             parts.supervisor.reset()
         }
-        Err(error) => platform::fatal(app.parts_mut(), ARCHETYPE, error),
+        Err(error) => app.fatal(error).await,
     }
 }
 
@@ -347,7 +347,7 @@ impl Button {
 /// Leave, the permit-join state for the indicator and a periodic summary.
 pub async fn run<P: ApplicationProfile>(app: &mut App<P>, buttons: &mut [Button]) -> ! {
     if let Err(error) = app.initialize().await {
-        platform::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
     let mut awaiting_since: Option<Instant> = None;
     // The first summary comes early so a fresh log shows the network state.
@@ -372,7 +372,7 @@ pub async fn run<P: ApplicationProfile>(app: &mut App<P>, buttons: &mut [Button]
         // Bounded by the product's 20 ms receive slice (or an earlier
         // runtime deadline).
         if let Err(error) = app.step().await {
-            platform::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
         reset_if_mailbox_faulted(app).await;
         crate::leds::publish_permit_join(permit_join_open(app));

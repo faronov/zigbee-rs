@@ -24,8 +24,8 @@ use embassy_time::Instant;
 use ha_connect_zbt1::resources::BoardResources;
 use ha_connect_zbt1_product as product;
 use router_app::{
-    AlwaysOnEndDeviceApp, DiagnosticEvent, Diagnostics, NodeArchetype, RouterAppError, RouterParts,
-    RouterStatus, StackEventSummary, StatusSink, Supervisor,
+    AlwaysOnEndDeviceApp, DiagnosticEvent, Diagnostics, RouterParts, RouterStatus,
+    StackEventSummary, StatusSink, Supervisor,
 };
 use static_cell::StaticCell;
 use zigbee_mac::efr32s2::{Efr32s2RadioPhy, Efr32s2SoftMac};
@@ -40,7 +40,6 @@ use zigbee_zcl::clusters::basic::PowerSource;
 use efr32s2_hal::vectors::__INTERRUPTS;
 
 type Mac = Efr32s2SoftMac<{ product::TX_POWER_DBM }>;
-type Parts = RouterParts<LogStatus, ResetSupervisor, LogDiagnostics>;
 type App = AlwaysOnEndDeviceApp<
     'static,
     Mac,
@@ -50,8 +49,6 @@ type App = AlwaysOnEndDeviceApp<
     ResetSupervisor,
     LogDiagnostics,
 >;
-
-const ARCHETYPE: NodeArchetype = NodeArchetype::AlwaysOnEndDevice;
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
@@ -99,7 +96,7 @@ async fn main(_spawner: Spawner) {
 
     let app = compose(radio, flash);
     if let Err(error) = app.initialize().await {
-        fatal(app.parts_mut(), error);
+        app.fatal(error).await;
     }
 
     let mut awaiting_since: Option<Instant> = None;
@@ -118,7 +115,7 @@ async fn main(_spawner: Spawner) {
         // Bounded by the product's 20 ms receive slice (or an earlier
         // runtime deadline); the receiver stays on between slices.
         if let Err(error) = app.step().await {
-            fatal(app.parts_mut(), error);
+            app.fatal(error).await;
         }
     }
 }
@@ -266,7 +263,7 @@ impl Diagnostics for LogDiagnostics {
                 log::warn!("[ZBT1] secure rejoin limit reached at {failures}")
             }
             DiagnosticEvent::FactoryReset => log::info!("[ZBT1] security journal reset"),
-            DiagnosticEvent::Fatal(error) => log::error!("[ZBT1] fatal: {error:?}"),
+            DiagnosticEvent::Fatal(error) => log::error!("[ZBT1] fatal: {error:?}; reset in 30 s"),
             _ => {}
         }
     }
@@ -285,14 +282,6 @@ impl Supervisor for ResetSupervisor {
     fn reset(&mut self) -> ! {
         cortex_m::peripheral::SCB::sys_reset()
     }
-}
-
-fn fatal(parts: &mut Parts, error: RouterAppError) -> ! {
-    parts.diagnostics.record(DiagnosticEvent::Fatal(error));
-    parts.status.set(RouterStatus::Fault {
-        archetype: ARCHETYPE,
-    });
-    parts.supervisor.reset()
 }
 
 /// Stop with interrupts masked; the RTT log keeps the reason.

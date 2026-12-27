@@ -34,9 +34,7 @@ use esp_backtrace as _;
 use product::executor::block_on;
 use product::router::{ApsTableStore, ChildStore, RouterProfile};
 use roles::{halt, CommissioningTrigger, LogDiagnostics, ResetSupervisor, Status};
-use router_app::{
-    NoObserver, NodeArchetype, ParentRouterApp, PersistentApsTables, PersistentChildren,
-};
+use router_app::{NoObserver, ParentRouterApp, PersistentApsTables, PersistentChildren};
 use static_cell::StaticCell;
 use zigbee_mac::esp::EspRouterMac;
 use zigbee_runtime::{
@@ -59,7 +57,6 @@ type App = ParentRouterApp<
     PersistentApsTables<ApsTableStore>,
 >;
 
-const ARCHETYPE: NodeArchetype = NodeArchetype::ParentRouter;
 /// Period of the neighbour/child and radio summary on the console.
 const SUMMARY_PERIOD: Duration = Duration::from_secs(60);
 
@@ -73,7 +70,7 @@ fn main() -> ! {
 
 async fn run(app: &'static mut App, mut trigger: CommissioningTrigger) -> ! {
     if let Err(error) = app.initialize().await {
-        roles::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
     let mut next_summary = Instant::now() + SUMMARY_PERIOD;
     #[cfg(feature = "combo-light")]
@@ -89,7 +86,7 @@ async fn run(app: &'static mut App, mut trigger: CommissioningTrigger) -> ! {
         // Bounded by the product's 20 ms receive slice (or an earlier
         // runtime deadline); the receiver stays on between slices.
         if let Err(error) = app.step().await {
-            roles::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
         #[cfg(feature = "combo-light")]
         combo.service(app, &mut trigger);

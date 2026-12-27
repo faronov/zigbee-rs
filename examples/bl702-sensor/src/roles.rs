@@ -19,10 +19,7 @@ use core::fmt::Write;
 use bl702_xt_zb1_product as product;
 use embassy_time::Instant;
 use product::storage::MainFlash;
-use router_app::{
-    DiagnosticEvent, Diagnostics, NodeArchetype, RouterAppError, RouterParts, RouterStatus,
-    StatusSink, Supervisor,
-};
+use router_app::{DiagnosticEvent, Diagnostics, RouterParts, RouterStatus, StatusSink, Supervisor};
 use zigbee_mac::bl702::radio_phy::Bl702RadioPhy;
 use zigbee_mac::{MacError, MacPib};
 
@@ -198,13 +195,6 @@ pub type Parts = RouterParts<LogStatus, ResetSupervisor, LogDiagnostics>;
 
 pub fn parts() -> Parts {
     RouterParts::new(LogStatus::default(), ResetSupervisor, LogDiagnostics)
-}
-
-/// Record, show and reset on an unrecoverable lifecycle error.
-pub fn fatal(parts: &mut Parts, archetype: NodeArchetype, error: RouterAppError) -> ! {
-    parts.diagnostics.record(DiagnosticEvent::Fatal(error));
-    parts.status.set(RouterStatus::Fault { archetype });
-    parts.supervisor.reset()
 }
 
 fn fault(reason: &str) -> ! {

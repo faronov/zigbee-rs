@@ -60,8 +60,8 @@ use product::router::{RECOMMISSION_AFTER_LEAVE_MS, ROUTER_POLICY};
 use product::stores::{self, Opened};
 use router_app::{
     DiagnosticEvent, Diagnostics, NodeArchetype, ParentRouterApp, PersistentApsTables,
-    PersistentChildren, RouterAppError, RouterParts, RouterStatus, StackEventSummary, StatusSink,
-    StepEvents, Supervisor,
+    PersistentChildren, RouterParts, RouterStatus, StackEventSummary, StatusSink, StepEvents,
+    Supervisor,
 };
 use static_cell::StaticCell;
 use zigbee_mac::efr32s2::{EFR32S2_ROUTER_PENDING_RX, Efr32s2RadioPhy, Efr32s2RouterMac};
@@ -297,7 +297,7 @@ async fn main(_spawner: Spawner) {
     let (app, ias) = compose(radio, flash);
     let resumed = resumable_network(app);
     if let Err(error) = app.initialize().await {
-        fatal(app.parts_mut(), error);
+        app.fatal(error).await;
     }
     restore_zones(app, ias, resumed);
     for (ep, kind) in app.node().profile().endpoints() {
@@ -324,7 +324,7 @@ async fn main(_spawner: Spawner) {
         }
         let events = match app.step().await {
             Ok(events) => events,
-            Err(error) => fatal(app.parts_mut(), error),
+            Err(error) => app.fatal(error).await,
         };
         persist_zones(app, ias, &events, &mut ias_failed);
         if let Err(fault) = product::fatal::check_platform() {
@@ -641,7 +641,7 @@ impl Diagnostics for LogDiagnostics {
                 short_address,
                 ..
             }) => log::info!("[ZOO] device announce 0x{short_address:04X}"),
-            DiagnosticEvent::Fatal(error) => log::error!("[ZOO] fatal: {error:?}"),
+            DiagnosticEvent::Fatal(error) => log::error!("[ZOO] fatal: {error:?}; reset in 30 s"),
             other => log::info!("[ZOO] {other:?}"),
         }
     }
@@ -661,14 +661,6 @@ impl Supervisor for ResetSupervisor {
         host_flush();
         product::fatal::reset(Fatal::Application)
     }
-}
-
-fn fatal(parts: &mut Parts, error: RouterAppError) -> ! {
-    parts.diagnostics.record(DiagnosticEvent::Fatal(error));
-    parts.status.set(RouterStatus::Fault {
-        archetype: ARCHETYPE,
-    });
-    parts.supervisor.reset()
 }
 
 /// A product fatal fault: log it, let the UART finish, then reset with the

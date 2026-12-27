@@ -21,7 +21,7 @@ use {defmt_rtt as _, panic_probe as _};
 use embassy_executor::Spawner;
 use embassy_nrf::gpio;
 use embassy_nrf::{bind_interrupts, peripherals, radio, rng};
-use embassy_time::Instant;
+use embassy_time::{Instant, Timer};
 
 use core::mem::MaybeUninit;
 use nrf52840_router_product::button::{ButtonGesture, ButtonGestures};
@@ -186,7 +186,7 @@ impl Diagnostics for DkRouterDiagnostics {
             DiagnosticEvent::FactoryReset => info!("Security journal reset committed"),
             DiagnosticEvent::Fatal(error) => {
                 error!(
-                    "Fatal always-on End Device application error: {:?}",
+                    "Fatal always-on End Device application error, reset in 30 s: {:?}",
                     defmt::Debug2Format(&error)
                 )
             }
@@ -212,16 +212,6 @@ impl Supervisor for NrfResetOnlySupervisor {
     fn reset(&mut self) -> ! {
         cortex_m::peripheral::SCB::sys_reset()
     }
-}
-
-type NrfEndDeviceParts = RouterParts<DkRouterStatus, NrfResetOnlySupervisor, DkRouterDiagnostics>;
-
-fn fatal(parts: &mut NrfEndDeviceParts, error: RouterAppError) -> ! {
-    parts.diagnostics.record(DiagnosticEvent::Fatal(error));
-    parts.status.set(RouterStatus::Fault {
-        archetype: NodeArchetype::AlwaysOnEndDevice,
-    });
-    parts.supervisor.reset()
 }
 
 #[embassy_executor::main]
@@ -299,9 +289,8 @@ async fn main(_spawner: Spawner) {
             status.set(RouterStatus::Fault {
                 archetype: NodeArchetype::AlwaysOnEndDevice,
             });
-            loop {
-                cortex_m::asm::wfi();
-            }
+            Timer::after_micros(router_app::FAULT_RESET_PAUSE_US.into()).await;
+            NrfResetOnlySupervisor.reset()
         }
     }
 
@@ -314,7 +303,7 @@ async fn main(_spawner: Spawner) {
     .expect("nRF52840 End Device composition is statically valid");
 
     if let Err(error) = app.initialize().await {
-        fatal(app.parts_mut(), error);
+        app.fatal(error).await;
     }
 
     // Product-owned gestures: short press requests commissioning (needed
@@ -334,7 +323,7 @@ async fn main(_spawner: Spawner) {
                         parts.diagnostics.record(DiagnosticEvent::FactoryReset);
                         parts.supervisor.reset();
                     }
-                    Err(error) => fatal(app.parts_mut(), error),
+                    Err(error) => app.fatal(error).await,
                 }
             }
             Some(ButtonGesture::CommissioningRequest) => {
@@ -350,7 +339,7 @@ async fn main(_spawner: Spawner) {
         // receive slice (or an earlier runtime deadline). There is no
         // application-side sleep between slices.
         if let Err(error) = app.step().await {
-            fatal(app.parts_mut(), error);
+            app.fatal(error).await;
         }
     }
 }

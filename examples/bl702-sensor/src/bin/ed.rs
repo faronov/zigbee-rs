@@ -31,7 +31,7 @@ use panic_halt as _;
 use product::end_device::EndDeviceProfile;
 use product::storage::{MainFlash, SecurityStore, SharedFlash};
 use roles::{CommissioningTrigger, LogDiagnostics, LogStatus, ResetSupervisor};
-use router_app::{AlwaysOnEndDeviceApp, NodeArchetype};
+use router_app::AlwaysOnEndDeviceApp;
 use static_cell::StaticCell;
 use zigbee_mac::SoftMacCore;
 use zigbee_mac::bl702::radio_phy::Bl702SoftMac;
@@ -53,8 +53,6 @@ type App = AlwaysOnEndDeviceApp<
     LogDiagnostics,
 >;
 
-const ARCHETYPE: NodeArchetype = NodeArchetype::AlwaysOnEndDevice;
-
 #[riscv_rt::entry]
 fn main() -> ! {
     let resources = roles::boot(product::END_DEVICE_MODEL);
@@ -70,7 +68,7 @@ async fn run(resources: hal::ApplicationResources) {
     let mut trigger = CommissioningTrigger::default();
     let app = compose(started);
     if let Err(error) = app.initialize().await {
-        roles::fatal(app.parts_mut(), ARCHETYPE, error);
+        app.fatal(error).await;
     }
     loop {
         product::stack_guard::check();
@@ -79,7 +77,7 @@ async fn run(resources: hal::ApplicationResources) {
         }
         // Bounded by the product's 20 ms receive slice.
         if let Err(error) = app.step().await {
-            roles::fatal(app.parts_mut(), ARCHETYPE, error);
+            app.fatal(error).await;
         }
     }
 }

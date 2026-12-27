@@ -230,8 +230,11 @@ with `initialize()`; `step()` returns `NotInitialized` until then. If a later
 join/rejoin activation fails while restoring child/APS state or replay floors,
 the next step retries that activation barrier before receiving, ticking, or
 writing live tables. An unread durable snapshot is never replaced by the empty
-live tables left by a failed restore. `run()` retains its fatal-reset policy
-for lifecycle errors.
+live tables left by a failed restore. `run()` ends at any other lifecycle
+error with `fatal(error)`, and a composition root that calls `step()` itself
+does the same: the error is reported, the receiver goes off, and the supervisor
+resets the device 30 s later, so an error that comes back at every boot cannot
+wear the flash.
 
 ## Why there is no devicetree, Kconfig, or god trait
 
