@@ -783,15 +783,15 @@ fn application_link_keys_reserve_before_use_and_skip_old_ranges_on_restore() {
     device
         .aps_mut()
         .security_mut()
-        .add_key(ApsLinkKeyEntry {
-            partner_address: partner,
+        .add_key(ApsLinkKeyEntry::new(
+            partner,
             key,
-            key_type: ApsKeyType::ApplicationLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+            ApsKeyType::ApplicationLinkKey,
+            0,
+            0,
+            0,
+            false,
+        ))
         .unwrap();
     let mut store = RamApsTableStore::new();
 
@@ -801,8 +801,8 @@ fn application_link_keys_reserve_before_use_and_skip_old_ranges_on_restore() {
         .security()
         .find_key(&partner, ApsKeyType::ApplicationLinkKey)
         .unwrap();
-    assert_eq!(live.outgoing_frame_counter, 0);
-    assert_eq!(live.outgoing_frame_counter_limit, 0x400);
+    assert_eq!(live.outgoing_frame_counter(), 0);
+    assert_eq!(live.outgoing_frame_counter_limit(), 0x400);
     assert_eq!(
         store.load().unwrap().unwrap().application_keys()[0].outgoing_frame_counter_limit,
         0x400
@@ -813,7 +813,7 @@ fn application_link_keys_reserve_before_use_and_skip_old_ranges_on_restore() {
         .security_mut()
         .find_key_mut(&partner, ApsKeyType::ApplicationLinkKey)
         .unwrap();
-    live.outgoing_frame_counter = 0x3F0;
+    live.set_outgoing_range(0x3F0, 0x400);
     live.incoming_frame_counter = 17;
     live.incoming_frame_counter_valid = true;
     assert!(device.aps_tables_dirty());
@@ -823,8 +823,8 @@ fn application_link_keys_reserve_before_use_and_skip_old_ranges_on_restore() {
         .security()
         .find_key(&partner, ApsKeyType::ApplicationLinkKey)
         .unwrap();
-    assert_eq!(live.outgoing_frame_counter, 0x400);
-    assert_eq!(live.outgoing_frame_counter_limit, 0x800);
+    assert_eq!(live.outgoing_frame_counter(), 0x400);
+    assert_eq!(live.outgoing_frame_counter_limit(), 0x800);
 
     let mut replay_store = RamSecurityStateStore::new();
     let mut replay_state = PersistentSecurityState::empty();
@@ -854,8 +854,8 @@ fn application_link_keys_reserve_before_use_and_skip_old_ranges_on_restore() {
         .find_key(&partner, ApsKeyType::ApplicationLinkKey)
         .unwrap();
     assert_eq!(snapshot_restored.key, key);
-    assert_eq!(snapshot_restored.outgoing_frame_counter, 0x800);
-    assert_eq!(snapshot_restored.outgoing_frame_counter_limit, 0xC00);
+    assert_eq!(snapshot_restored.outgoing_frame_counter(), 0x800);
+    assert_eq!(snapshot_restored.outgoing_frame_counter_limit(), 0xC00);
     assert_eq!(snapshot_restored.incoming_frame_counter, 17);
     assert!(snapshot_restored.incoming_frame_counter_valid);
     assert_eq!(

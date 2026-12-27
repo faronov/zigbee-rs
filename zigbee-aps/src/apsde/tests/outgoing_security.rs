@@ -206,15 +206,15 @@ fn unique_trust_center_link_key_replaces_global_key() {
     let unique_key = [0xA5; 16];
     let mut security = crate::security::ApsSecurity::new();
     security
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: trust_center,
-            key: unique_key,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x400,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            trust_center,
+            unique_key,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x400,
+            0,
+            false,
+        ))
         .unwrap();
 
     assert_eq!(trust_center_link_key(&security, &trust_center), unique_key);
@@ -247,7 +247,7 @@ fn global_aps_counter_refuses_every_secured_send_until_installed() {
 
 #[test]
 #[cfg(feature = "global-aps-counter")]
-fn global_aps_counter_is_shared_by_every_key_and_leaves_per_key_counters_alone() {
+fn global_aps_counter_is_shared_by_every_key() {
     let mut aps = aps_node(DeviceType::Coordinator, ShortAddress::COORDINATOR);
     aps.security_mut().clear_global_outgoing_counter();
     aps.nwk_mut()
@@ -276,13 +276,8 @@ fn global_aps_counter_is_shared_by_every_key_and_leaves_per_key_counters_alone()
         (unique.frame_counter, global.frame_counter, preconfigured),
         (0x9000, 0x9001, 0x9002)
     );
-    // The NWK counter and the per-key entries are untouched.
+    // The NWK counter is untouched.
     assert_eq!(aps.nwk().nib().outgoing_frame_counter, 0x2000);
-    let entry = aps
-        .security()
-        .find_key(&[0x11; 8], crate::security::ApsKeyType::TrustCenterLinkKey)
-        .unwrap();
-    assert_eq!(entry.outgoing_frame_counter, 0x100);
     // A key-pair entry that does not exist still gets no counter.
     assert!(
         aps.next_key_pair_material(&[0x33; 8], crate::security::ApsKeyType::TrustCenterLinkKey)
@@ -335,15 +330,15 @@ fn installed_default_tc_keys_share_the_durable_global_counter() {
         .set_frame_counter_reservation(0x2000, 0x2400);
     for partner in [first, second] {
         aps.security_mut()
-            .add_key(crate::security::ApsLinkKeyEntry {
-                partner_address: partner,
-                key: default_key,
-                key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-                outgoing_frame_counter: 0x100,
-                outgoing_frame_counter_limit: 0x500,
-                incoming_frame_counter: 7,
-                incoming_frame_counter_valid: true,
-            })
+            .add_key(crate::security::ApsLinkKeyEntry::new(
+                partner,
+                default_key,
+                crate::security::ApsKeyType::TrustCenterLinkKey,
+                0x100,
+                0x500,
+                7,
+                true,
+            ))
             .unwrap();
     }
 
@@ -369,7 +364,7 @@ fn installed_default_tc_keys_share_the_durable_global_counter() {
             .security()
             .find_key(&partner, crate::security::ApsKeyType::TrustCenterLinkKey)
             .unwrap();
-        assert_eq!(entry.outgoing_frame_counter, 0x100);
+        assert_eq!(entry.outgoing_frame_counter(), per_key(0x100));
         assert_eq!(entry.incoming_frame_counter, 7);
     }
 }
@@ -407,7 +402,7 @@ fn trust_center_key_install_carries_the_outgoing_counter_forward() {
         .find_key(&TC_IEEE, crate::security::ApsKeyType::TrustCenterLinkKey)
         .unwrap();
     assert_eq!(entry.key, unique_key);
-    assert_eq!(entry.outgoing_frame_counter, 0x1234);
+    assert_eq!(entry.outgoing_frame_counter(), per_key(0x1234));
 }
 
 #[test]
@@ -418,15 +413,15 @@ fn trust_center_key_reinstall_never_regresses_existing_counters() {
     aps.nwk_mut().nib_mut().outgoing_frame_counter = 0x1200;
     let key = [0xA5; 16];
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: TC_IEEE,
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            TC_IEEE,
             key,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0x1400,
-            outgoing_frame_counter_limit: 0x1800,
-            incoming_frame_counter: 0x2200,
-            incoming_frame_counter_valid: true,
-        })
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0x1400,
+            0x1800,
+            0x2200,
+            true,
+        ))
         .unwrap();
 
     let mut transport_key = [0u8; 33];
@@ -453,7 +448,7 @@ fn trust_center_key_reinstall_never_regresses_existing_counters() {
         .security()
         .find_key(&TC_IEEE, crate::security::ApsKeyType::TrustCenterLinkKey)
         .unwrap();
-    assert_eq!(entry.outgoing_frame_counter, 0x1400);
+    assert_eq!(entry.outgoing_frame_counter(), per_key(0x1400));
     assert_eq!(entry.incoming_frame_counter, 0x2200);
     assert!(entry.incoming_frame_counter_valid);
 }
@@ -467,15 +462,15 @@ fn duplicate_application_transport_key_preserves_existing_counters() {
     let application_key = [0xA3; 16];
     let partner = [0x44; 8];
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: partner,
-            key: application_key,
-            key_type: crate::security::ApsKeyType::ApplicationLinkKey,
-            outgoing_frame_counter: 0x1800,
-            outgoing_frame_counter_limit: 0x1C00,
-            incoming_frame_counter: 0x2200,
-            incoming_frame_counter_valid: true,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            partner,
+            application_key,
+            crate::security::ApsKeyType::ApplicationLinkKey,
+            0x1800,
+            0x1C00,
+            0x2200,
+            true,
+        ))
         .unwrap();
     let mut transport_key = [0u8; 26];
     transport_key[0] = WIRE_KEY_TYPE_APPLICATION_LINK;
@@ -502,8 +497,8 @@ fn duplicate_application_transport_key_preserves_existing_counters() {
         .security()
         .find_key(&partner, crate::security::ApsKeyType::ApplicationLinkKey)
         .unwrap();
-    assert_eq!(entry.outgoing_frame_counter, 0x1800);
-    assert_eq!(entry.outgoing_frame_counter_limit, 0x1C00);
+    assert_eq!(entry.outgoing_frame_counter(), per_key(0x1800));
+    assert_eq!(entry.outgoing_frame_counter_limit(), per_key(0x1C00));
     assert_eq!(entry.incoming_frame_counter, 0x2200);
     assert!(entry.incoming_frame_counter_valid);
     assert!(!aps.application_key_persistence_pending());
@@ -664,17 +659,15 @@ fn tc_verify_key_is_aps_unsecured_and_does_not_consume_the_tclk_counter() {
 
     let key = [0xA5; 16];
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: TC_IEEE,
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            TC_IEEE,
             key,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0x1234,
-            // Verify-Key must still send at the limit because it has no
-            // APS auxiliary security header and spends no TCLK counter.
-            outgoing_frame_counter_limit: 0x1234,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0x1234,
+            0x1234,
+            0,
+            false,
+        ))
         .unwrap();
 
     block_on(aps.send_tc_verify_key(ShortAddress::COORDINATOR)).unwrap();
@@ -709,7 +702,7 @@ fn tc_verify_key_is_aps_unsecured_and_does_not_consume_the_tclk_counter() {
         .security()
         .find_key(&TC_IEEE, crate::security::ApsKeyType::TrustCenterLinkKey)
         .unwrap();
-    assert_eq!(key_entry.outgoing_frame_counter, 0x1234);
+    assert_eq!(key_entry.outgoing_frame_counter(), per_key(0x1234));
     assert_eq!(
         aps.security_handshake_stats().last_verify_key_frame_counter,
         0
@@ -842,15 +835,15 @@ fn remove_device_is_data_key_secured_and_names_the_target() {
         .unwrap();
     let parent_key = [0x6A; 16];
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: PARENT_IEEE,
-            key: parent_key,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0x1000,
-            outgoing_frame_counter_limit: 0x1400,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            PARENT_IEEE,
+            parent_key,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0x1000,
+            0x1400,
+            0,
+            false,
+        ))
         .unwrap();
 
     block_on(aps.send_remove_device(&PARENT_IEEE, &CHILD_IEEE)).unwrap();
@@ -914,15 +907,15 @@ fn application_key_transport_names_the_other_endpoint_and_is_not_installed_at_th
     let parent_tclk = [0x72; 16];
     for (address, key) in [(CHILD_IEEE, child_tclk), (PARENT_IEEE, parent_tclk)] {
         aps.security_mut()
-            .add_key(crate::security::ApsLinkKeyEntry {
-                partner_address: address,
+            .add_key(crate::security::ApsLinkKeyEntry::new(
+                address,
                 key,
-                key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-                outgoing_frame_counter: 0x100,
-                outgoing_frame_counter_limit: 0x500,
-                incoming_frame_counter: 0,
-                incoming_frame_counter_valid: false,
-            })
+                crate::security::ApsKeyType::TrustCenterLinkKey,
+                0x100,
+                0x500,
+                0,
+                false,
+            ))
             .unwrap();
     }
     let application_key = [0xA3; 16];

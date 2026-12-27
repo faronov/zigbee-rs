@@ -766,15 +766,15 @@ impl<M: MacDriver> ApsLayer<M> {
                     );
                     return;
                 }
-                let entry = crate::security::ApsLinkKeyEntry {
-                    partner_address: partner_ieee,
-                    key: *key,
-                    key_type: crate::security::ApsKeyType::ApplicationLinkKey,
-                    outgoing_frame_counter: 0,
-                    outgoing_frame_counter_limit: 0,
-                    incoming_frame_counter: 0,
-                    incoming_frame_counter_valid: false,
-                };
+                let entry = crate::security::ApsLinkKeyEntry::new(
+                    partner_ieee,
+                    *key,
+                    crate::security::ApsKeyType::ApplicationLinkKey,
+                    0,
+                    0,
+                    0,
+                    false,
+                );
                 match self.security_mut().add_key(entry) {
                     Ok(()) => {
                         self.pending_application_key_persistence = true;
@@ -850,8 +850,8 @@ impl<M: MacDriver> ApsLayer<M> {
                     .map(|entry| {
                         (
                             entry.key,
-                            entry.outgoing_frame_counter,
-                            entry.outgoing_frame_counter_limit,
+                            entry.outgoing_frame_counter(),
+                            entry.outgoing_frame_counter_limit(),
                             entry.incoming_frame_counter,
                             entry.incoming_frame_counter_valid,
                         )
@@ -870,15 +870,15 @@ impl<M: MacDriver> ApsLayer<M> {
                         (current, current, 0, false)
                     }
                 };
-                let entry = crate::security::ApsLinkKeyEntry {
-                    partner_address: tc_ieee,
-                    key: *key,
-                    key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
+                let entry = crate::security::ApsLinkKeyEntry::new(
+                    tc_ieee,
+                    *key,
+                    crate::security::ApsKeyType::TrustCenterLinkKey,
                     outgoing_frame_counter,
                     outgoing_frame_counter_limit,
                     incoming_frame_counter,
                     incoming_frame_counter_valid,
-                };
+                );
                 if self.security_mut().add_key(entry).is_err() {
                     log::warn!("[APS] Transport-Key: APS key table is full");
                 }

@@ -417,15 +417,15 @@ mod tests {
             .zdo_mut()
             .aps_mut()
             .security_mut()
-            .add_key(ApsLinkKeyEntry {
-                partner_address: TEST_TC_IEEE,
-                key: TEST_UNIQUE_TCLK,
-                key_type: ApsKeyType::TrustCenterLinkKey,
-                outgoing_frame_counter: 0,
-                outgoing_frame_counter_limit: 0x100,
-                incoming_frame_counter: 0,
-                incoming_frame_counter_valid: false,
-            })
+            .add_key(ApsLinkKeyEntry::new(
+                TEST_TC_IEEE,
+                TEST_UNIQUE_TCLK,
+                ApsKeyType::TrustCenterLinkKey,
+                0,
+                0x100,
+                0,
+                false,
+            ))
             .is_ok();
         assert!(installed, "the test key store must accept the unique TCLK");
     }
@@ -1937,8 +1937,8 @@ mod tests {
             .find_key(&tc_ieee, ApsKeyType::TrustCenterLinkKey)
             .unwrap();
         assert_eq!(stored.key, expected_key);
-        assert_eq!(stored.outgoing_frame_counter, 0x400);
-        assert_eq!(stored.outgoing_frame_counter_limit, 0x800);
+        assert_eq!(stored.outgoing_frame_counter(), 0x400);
+        assert_eq!(stored.outgoing_frame_counter_limit(), 0x800);
     }
 
     /// 18-byte install code (16 data bytes + CRC-16/X-25) and its key.
@@ -1963,15 +1963,15 @@ mod tests {
             bdb.zdo_mut()
                 .aps_mut()
                 .security_mut()
-                .add_key(ApsLinkKeyEntry {
-                    partner_address: TEST_TC_IEEE,
+                .add_key(ApsLinkKeyEntry::new(
+                    TEST_TC_IEEE,
                     key,
-                    key_type: ApsKeyType::TrustCenterLinkKey,
-                    outgoing_frame_counter: 0,
-                    outgoing_frame_counter_limit: 0x100,
-                    incoming_frame_counter: 0,
-                    incoming_frame_counter_valid: false,
-                })
+                    ApsKeyType::TrustCenterLinkKey,
+                    0,
+                    0x100,
+                    0,
+                    false
+                ))
                 .is_ok()
         );
     }
@@ -2987,7 +2987,7 @@ impl<M: MacDriver> BdbLayer<M> {
                 partner_address: entry.partner_address,
                 key: entry.key,
                 key_type: entry.key_type,
-                outgoing_frame_counter: entry.outgoing_frame_counter,
+                outgoing_frame_counter: entry.outgoing_frame_counter(),
                 incoming_frame_counter: entry.incoming_frame_counter,
                 incoming_frame_counter_valid: entry.incoming_frame_counter_valid,
             })
@@ -3002,8 +3002,7 @@ impl<M: MacDriver> BdbLayer<M> {
             .security_mut()
             .find_key_mut(trust_center, ApsKeyType::TrustCenterLinkKey)
             .ok_or(crate::SecurityPersistenceError::InvalidState)?;
-        entry.outgoing_frame_counter = reservation.current;
-        entry.outgoing_frame_counter_limit = reservation.limit;
+        entry.set_outgoing_range(reservation.current, reservation.limit);
         Ok(())
     }
 
@@ -3022,7 +3021,7 @@ impl<M: MacDriver> BdbLayer<M> {
                 partner_address: entry.partner_address,
                 key: entry.key,
                 key_type: entry.key_type,
-                outgoing_frame_counter: entry.outgoing_frame_counter,
+                outgoing_frame_counter: entry.outgoing_frame_counter(),
                 incoming_frame_counter: entry.incoming_frame_counter,
                 incoming_frame_counter_valid: entry.incoming_frame_counter_valid,
             })
@@ -3524,15 +3523,20 @@ impl<M: MacDriver> BdbLayer<M> {
                 }
             };
             state.outgoing_frame_counter = reservation.current;
-            if let Err(_entry) = self.zdo.aps_mut().security_mut().add_key(ApsLinkKeyEntry {
-                partner_address: ex.tc_ieee,
-                key,
-                key_type: ApsKeyType::TrustCenterLinkKey,
-                outgoing_frame_counter: reservation.current,
-                outgoing_frame_counter_limit: reservation.limit,
-                incoming_frame_counter: 0,
-                incoming_frame_counter_valid: false,
-            }) {
+            if let Err(_entry) = self
+                .zdo
+                .aps_mut()
+                .security_mut()
+                .add_key(ApsLinkKeyEntry::new(
+                    ex.tc_ieee,
+                    key,
+                    ApsKeyType::TrustCenterLinkKey,
+                    reservation.current,
+                    reservation.limit,
+                    0,
+                    false,
+                ))
+            {
                 log::error!("[BDB:Steering] Failed to install pre-R21 Trust Center key");
                 return self.finalize_persistence_failure(ex).await;
             }

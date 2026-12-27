@@ -90,6 +90,17 @@ fn aps_node(device_type: DeviceType, address: ShortAddress) -> ApsLayer<MockMac>
     aps
 }
 
+/// What an entry says of its own outgoing counter, which it does not have with
+/// `global-aps-counter`.
+#[cfg(feature = "router")]
+const fn per_key(counter: u32) -> u32 {
+    if cfg!(feature = "global-aps-counter") {
+        0
+    } else {
+        counter
+    }
+}
+
 #[cfg(feature = "router")]
 fn unsecured_command_frame(command: &[u8], aps_counter: u8) -> heapless::Vec<u8, 128> {
     let header = ApsHeader {
@@ -261,15 +272,15 @@ fn assert_secured_command_round_trip(
 
 #[cfg(feature = "global-aps-counter")]
 fn global_test_entry(partner: [u8; 8], key: [u8; 16]) -> crate::security::ApsLinkKeyEntry {
-    crate::security::ApsLinkKeyEntry {
-        partner_address: partner,
+    crate::security::ApsLinkKeyEntry::new(
+        partner,
         key,
-        key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-        outgoing_frame_counter: 0x100,
-        outgoing_frame_counter_limit: 0x500,
-        incoming_frame_counter: 0,
-        incoming_frame_counter_valid: false,
-    }
+        crate::security::ApsKeyType::TrustCenterLinkKey,
+        0x100,
+        0x500,
+        0,
+        false,
+    )
 }
 
 #[cfg(feature = "router")]
@@ -360,15 +371,15 @@ fn secured_unicast_node(limit: u32) -> (ApsLayer<MockMac>, crate::security::AesK
     aps.nwk_mut()
         .update_neighbor_address(CHILD_SHORT, CHILD_IEEE);
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: CHILD_IEEE,
-            key: link_key,
-            key_type: crate::security::ApsKeyType::ApplicationLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: limit,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            CHILD_IEEE,
+            link_key,
+            crate::security::ApsKeyType::ApplicationLinkKey,
+            0,
+            limit,
+            0,
+            false,
+        ))
         .unwrap();
     (aps, link_key)
 }

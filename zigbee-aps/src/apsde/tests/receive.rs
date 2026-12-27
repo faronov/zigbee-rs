@@ -16,15 +16,15 @@ fn secured_aps_command_decrypts_once_then_rejects_the_replay() {
     aps.aib_mut().aps_trust_center_address = TC_IEEE;
     let link_key = [0x7A; 16];
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: TC_IEEE,
-            key: link_key,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x1000,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            TC_IEEE,
+            link_key,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x1000,
+            0,
+            false,
+        ))
         .unwrap();
 
     // The Trust Center encrypts a Confirm-Key command (status SUCCESS,
@@ -139,15 +139,15 @@ fn authenticated_remove_device_targeting_self_is_role_independent() {
     aps.aib_mut().aps_trust_center_address = TC_IEEE;
     let link_key = [0x6A; 16];
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: TC_IEEE,
-            key: link_key,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x1000,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            TC_IEEE,
+            link_key,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x1000,
+            0,
+            false,
+        ))
         .unwrap();
 
     let mut command = [0u8; 9];
@@ -197,15 +197,15 @@ fn an_application_link_key_has_its_own_replay_window() {
     let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
     let app_key = [0xB2; 16];
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: CHILD_IEEE,
-            key: app_key,
-            key_type: crate::security::ApsKeyType::ApplicationLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x1000,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            CHILD_IEEE,
+            app_key,
+            crate::security::ApsKeyType::ApplicationLinkKey,
+            0,
+            0x1000,
+            0,
+            false,
+        ))
         .unwrap();
 
     let payload = [0x18, 0x07, 0x0B];
@@ -271,15 +271,9 @@ fn distinct_key_pair_entries_keep_independent_replay_windows() {
         (app_key, crate::security::ApsKeyType::ApplicationLinkKey),
     ] {
         aps.security_mut()
-            .add_key(crate::security::ApsLinkKeyEntry {
-                partner_address: CHILD_IEEE,
-                key,
-                key_type,
-                outgoing_frame_counter: 0,
-                outgoing_frame_counter_limit: 0x1000,
-                incoming_frame_counter: 0,
-                incoming_frame_counter_valid: false,
-            })
+            .add_key(crate::security::ApsLinkKeyEntry::new(
+                CHILD_IEEE, key, key_type, 0, 0x1000, 0, false,
+            ))
             .unwrap();
     }
 
@@ -656,15 +650,15 @@ fn application_key_load_uses_derived_key_without_ack_or_retransmission() {
         .update_neighbor_address(CHILD_SHORT, CHILD_IEEE);
     let tclk = [0xD4; 16];
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: CHILD_IEEE,
-            key: tclk,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x1000,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            CHILD_IEEE,
+            tclk,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x1000,
+            0,
+            false,
+        ))
         .unwrap();
     let application_key = [0xE5; 16];
     let partner = [0xA7; 8];
@@ -928,15 +922,15 @@ fn last_rx_security_reports_aps_security_and_the_key_source() {
 
     let tc_key = [0xD4; 16];
     aps.security_mut()
-        .add_key(crate::security::ApsLinkKeyEntry {
-            partner_address: CHILD_IEEE,
-            key: tc_key,
-            key_type: crate::security::ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x1000,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(crate::security::ApsLinkKeyEntry::new(
+            CHILD_IEEE,
+            tc_key,
+            crate::security::ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x1000,
+            0,
+            false,
+        ))
         .unwrap();
     assert!(deliver_secured_data(
         &mut aps,

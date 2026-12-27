@@ -230,15 +230,15 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             let aps = self.bdb.zdo_mut().aps_mut();
             aps.aib_mut().aps_trust_center_address = state.trust_center_address;
             aps.security_mut()
-                .add_key(zigbee_aps::security::ApsLinkKeyEntry {
-                    partner_address: state.trust_center_address,
-                    key: state.trust_center_link_key,
-                    key_type: zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
-                    outgoing_frame_counter: tclk_current,
-                    outgoing_frame_counter_limit: tclk_limit,
-                    incoming_frame_counter: state.tclk_incoming_counter,
-                    incoming_frame_counter_valid: state.tclk_incoming_counter_valid,
-                })
+                .add_key(zigbee_aps::security::ApsLinkKeyEntry::new(
+                    state.trust_center_address,
+                    state.trust_center_link_key,
+                    zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
+                    tclk_current,
+                    tclk_limit,
+                    state.tclk_incoming_counter,
+                    state.tclk_incoming_counter_valid,
+                ))
                 .map_err(|_| SecurityStoreError::Full)?;
         } else if cfg!(any(feature = "distributed-security", test))
             && state.node_join_link_key_type.is_distributed()
@@ -784,7 +784,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 )
                 .ok_or(SecurityStoreError::Corrupt)?;
             if tclk.key != state.trust_center_link_key {
-                let current = tclk.outgoing_frame_counter.max(state.tclk_counter_limit);
+                let current = tclk.outgoing_frame_counter().max(state.tclk_counter_limit);
                 let limit = current
                     .checked_add(zigbee_bdb::FRAME_COUNTER_RESERVATION_SIZE)
                     .ok_or(SecurityStoreError::CounterExhausted)?;
@@ -800,14 +800,25 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                     incoming_valid: tclk.incoming_frame_counter_valid,
                 })
             } else {
-                if tclk.outgoing_frame_counter > tclk.outgoing_frame_counter_limit
-                    || tclk.outgoing_frame_counter_limit != state.tclk_counter_limit
-                {
+                #[cfg(not(feature = "global-aps-counter"))]
+                let (outgoing, limit) = (
+                    tclk.outgoing_frame_counter(),
+                    tclk.outgoing_frame_counter_limit(),
+                );
+                // The key has no counter of its own: its range stays unused.
+                #[cfg(feature = "global-aps-counter")]
+                let (outgoing, limit) = (
+                    state
+                        .tclk_counter_limit
+                        .saturating_sub(zigbee_bdb::FRAME_COUNTER_RESERVATION_SIZE),
+                    state.tclk_counter_limit,
+                );
+                if outgoing > limit || limit != state.tclk_counter_limit {
                     return Err(SecurityStoreError::Corrupt);
                 }
                 Some(TclkCounters {
-                    outgoing: tclk.outgoing_frame_counter,
-                    limit: tclk.outgoing_frame_counter_limit,
+                    outgoing,
+                    limit,
                     incoming: tclk.incoming_frame_counter,
                     incoming_valid: tclk.incoming_frame_counter_valid,
                 })
@@ -839,7 +850,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                     (
                         entry.partner_address,
                         entry.key,
-                        entry.outgoing_frame_counter,
+                        entry.outgoing_frame_counter(),
                         entry.incoming_frame_counter,
                         entry.incoming_frame_counter_valid,
                     )
@@ -941,9 +952,9 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                     zigbee_aps::security::ApsKeyType::TrustCenterLinkKey,
                 )
                 .ok_or(SecurityStoreError::Corrupt)?;
-            entry.outgoing_frame_counter_limit = new_tclk_limit;
+            entry.set_outgoing_frame_counter_limit(new_tclk_limit);
             if let Some(current) = adopted_current {
-                entry.outgoing_frame_counter = current;
+                entry.set_outgoing_frame_counter(current);
             }
         }
         #[cfg(feature = "router")]

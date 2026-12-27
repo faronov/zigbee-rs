@@ -305,12 +305,16 @@ pub struct ApsLinkKeyEntry {
     pub partner_address: IeeeAddress,
     pub key: AesKey,
     pub key_type: ApsKeyType,
-    pub outgoing_frame_counter: u32,
-    pub outgoing_frame_counter_limit: u32, // end of the durable reservation
+    outgoing_frame_counter: u32,
+    outgoing_frame_counter_limit: u32, // end of the durable reservation
     pub incoming_frame_counter: u32,
     pub incoming_frame_counter_valid: bool,
 }
 ```
+
+The outgoing pair is read and set through methods. A coordinator NCP
+(`global-aps-counter`) has one shared outgoing counter for all keys and none in
+the entries.
 
 Key management methods:
 
@@ -321,15 +325,15 @@ let mut aps_sec = ApsSecurity::new();
 assert_eq!(aps_sec.default_tc_link_key(), &DEFAULT_TC_LINK_KEY);
 
 // Add an application link key for a specific partner
-aps_sec.add_key(ApsLinkKeyEntry {
-    partner_address: partner_ieee,
-    key: my_app_key,
-    key_type: ApsKeyType::ApplicationLinkKey,
-    outgoing_frame_counter: 0,
-    outgoing_frame_counter_limit: 0, // no reservation: cannot transmit yet
-    incoming_frame_counter: 0,
-    incoming_frame_counter_valid: false,
-})?;
+aps_sec.add_key(ApsLinkKeyEntry::new(
+    partner_ieee,
+    my_app_key,
+    ApsKeyType::ApplicationLinkKey,
+    0,     // outgoing counter
+    0,     // its limit; no reservation: cannot transmit yet
+    0,     // incoming counter
+    false, // no incoming frame verified yet
+))?;
 
 // Look up a key
 let entry = aps_sec.find_key(&partner_ieee, ApsKeyType::ApplicationLinkKey);

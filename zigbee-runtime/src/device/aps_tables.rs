@@ -8,8 +8,11 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
     /// Whether the live APS binding/group tables differ from the last
     /// successfully loaded or stored snapshot.
     pub fn aps_tables_dirty(&self) -> bool {
-        !self.aps_tables_persisted
-            || self.persisted_aps_table_fingerprint != self.live_aps_table_fingerprint()
+        let dirty = !self.aps_tables_persisted
+            || self.persisted_aps_table_fingerprint != self.live_aps_table_fingerprint();
+        // The outgoing range of an application key is nearly used up.
+        #[cfg(not(feature = "global-aps-counter"))]
+        let dirty = dirty
             || self
                 .bdb
                 .zdo()
@@ -22,10 +25,11 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 })
                 .any(|entry| {
                     entry
-                        .outgoing_frame_counter_limit
-                        .saturating_sub(entry.outgoing_frame_counter)
+                        .outgoing_frame_counter_limit()
+                        .saturating_sub(entry.outgoing_frame_counter())
                         <= aps_table_store::APPLICATION_KEY_LOW_WATER
-                })
+                });
+        dirty
     }
 
     /// Persist the APS binding and group tables for the current network.
@@ -45,7 +49,9 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             aps.security(),
         )?;
         store.store(&snapshot)?;
+        #[cfg(not(feature = "global-aps-counter"))]
         let aps = self.bdb.zdo_mut().aps_mut();
+        #[cfg(not(feature = "global-aps-counter"))]
         for stored in snapshot.application_keys() {
             let entry = aps
                 .security_mut()
@@ -57,12 +63,14 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             if entry.key != stored.key {
                 return Err(aps_table_store::ApsTableStoreError::Corrupt);
             }
-            if entry.outgoing_frame_counter_limit != stored.outgoing_frame_counter_limit {
-                entry.outgoing_frame_counter = stored
-                    .outgoing_frame_counter_limit
-                    .checked_sub(aps_table_store::APPLICATION_KEY_RESERVATION)
-                    .ok_or(aps_table_store::ApsTableStoreError::Corrupt)?;
-                entry.outgoing_frame_counter_limit = stored.outgoing_frame_counter_limit;
+            if entry.outgoing_frame_counter_limit() != stored.outgoing_frame_counter_limit {
+                entry.set_outgoing_frame_counter(
+                    stored
+                        .outgoing_frame_counter_limit
+                        .checked_sub(aps_table_store::APPLICATION_KEY_RESERVATION)
+                        .ok_or(aps_table_store::ApsTableStoreError::Corrupt)?,
+                );
+                entry.set_outgoing_frame_counter_limit(stored.outgoing_frame_counter_limit);
             }
         }
         self.mark_aps_tables_persisted();
@@ -127,19 +135,22 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         core::mem::swap(aps.group_table_mut(), groups);
         aps.security_mut().clear_application_link_keys();
         for stored in snapshot.application_keys() {
+            #[cfg(feature = "global-aps-counter")]
             aps.security_mut()
-                .add_key(zigbee_aps::security::ApsLinkKeyEntry {
-                    partner_address: stored.partner_address,
-                    key: stored.key,
-                    key_type: zigbee_aps::security::ApsKeyType::ApplicationLinkKey,
-                    outgoing_frame_counter: stored
+                .note_outgoing_limit(stored.outgoing_frame_counter_limit);
+            aps.security_mut()
+                .add_key(zigbee_aps::security::ApsLinkKeyEntry::new(
+                    stored.partner_address,
+                    stored.key,
+                    zigbee_aps::security::ApsKeyType::ApplicationLinkKey,
+                    stored
                         .outgoing_frame_counter_limit
                         .checked_sub(aps_table_store::APPLICATION_KEY_RESERVATION)
                         .ok_or(aps_table_store::ApsTableStoreError::Corrupt)?,
-                    outgoing_frame_counter_limit: stored.outgoing_frame_counter_limit,
-                    incoming_frame_counter: stored.incoming_frame_counter,
-                    incoming_frame_counter_valid: stored.incoming_frame_counter_valid,
-                })
+                    stored.outgoing_frame_counter_limit,
+                    stored.incoming_frame_counter,
+                    stored.incoming_frame_counter_valid,
+                ))
                 .map_err(|_| aps_table_store::ApsTableStoreError::Full)?;
         }
         self.mark_aps_tables_persisted();

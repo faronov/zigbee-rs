@@ -388,15 +388,15 @@ fn indications_carry_the_last_hop_rssi_and_aps_security() {
         .device_mut()
         .aps_mut()
         .security_mut()
-        .add_key(ApsLinkKeyEntry {
-            partner_address: PEER_IEEE,
-            key: link_key,
-            key_type: ApsKeyType::TrustCenterLinkKey,
-            outgoing_frame_counter: 0,
-            outgoing_frame_counter_limit: 0x1000,
-            incoming_frame_counter: 0,
-            incoming_frame_counter_valid: false,
-        })
+        .add_key(ApsLinkKeyEntry::new(
+            PEER_IEEE,
+            link_key,
+            ApsKeyType::TrustCenterLinkKey,
+            0,
+            0x1000,
+            0,
+            false,
+        ))
         .unwrap();
     let aps = aps_data_frame(
         0x11,

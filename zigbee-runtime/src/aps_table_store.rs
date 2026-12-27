@@ -17,6 +17,7 @@ use zigbee_types::IeeeAddress;
 const BINDING_ENTRY_LEN: usize = 21;
 const GROUP_ENTRY_MAX_LEN: usize = 3 + MAX_ENDPOINTS_PER_GROUP;
 const APPLICATION_KEY_ENTRY_LEN: usize = 33;
+#[cfg(not(feature = "global-aps-counter"))]
 pub(crate) const APPLICATION_KEY_LOW_WATER: u32 = 32;
 pub(crate) const APPLICATION_KEY_RESERVATION: u32 = 0x400;
 
@@ -96,7 +97,7 @@ pub fn aps_table_fingerprint(
     {
         hash = update(hash, &entry.partner_address);
         hash = update(hash, &entry.key);
-        hash = update(hash, &entry.outgoing_frame_counter_limit.to_le_bytes());
+        hash = update(hash, &entry.outgoing_frame_counter_limit().to_le_bytes());
     }
     hash
 }
@@ -221,21 +222,27 @@ impl PersistentApsTables {
             .iter()
             .filter(|entry| entry.key_type == ApsKeyType::ApplicationLinkKey)
         {
+            // The keys share one counter: each gets its limit, as firmware
+            // that counted per key reads one here (at least one reservation).
+            #[cfg(feature = "global-aps-counter")]
+            let limit = security.outgoing_limit().max(APPLICATION_KEY_RESERVATION);
+            #[cfg(not(feature = "global-aps-counter"))]
             let low = entry
-                .outgoing_frame_counter_limit
-                .saturating_sub(entry.outgoing_frame_counter)
+                .outgoing_frame_counter_limit()
+                .saturating_sub(entry.outgoing_frame_counter())
                 <= APPLICATION_KEY_LOW_WATER;
-            let limit = if entry.outgoing_frame_counter >= entry.outgoing_frame_counter_limit || low
-            {
-                let current = entry
-                    .outgoing_frame_counter
-                    .max(entry.outgoing_frame_counter_limit);
-                current
-                    .checked_add(APPLICATION_KEY_RESERVATION)
-                    .ok_or(ApsTableStoreError::CounterExhausted)?
-            } else {
-                entry.outgoing_frame_counter_limit
-            };
+            #[cfg(not(feature = "global-aps-counter"))]
+            let limit =
+                if entry.outgoing_frame_counter() >= entry.outgoing_frame_counter_limit() || low {
+                    let current = entry
+                        .outgoing_frame_counter()
+                        .max(entry.outgoing_frame_counter_limit());
+                    current
+                        .checked_add(APPLICATION_KEY_RESERVATION)
+                        .ok_or(ApsTableStoreError::CounterExhausted)?
+                } else {
+                    entry.outgoing_frame_counter_limit()
+                };
             snapshot
                 .application_keys
                 .push(PersistentApplicationLinkKey {
@@ -287,15 +294,15 @@ impl PersistentApsTables {
     pub fn fingerprint(&self) -> u32 {
         let mut security = ApsSecurity::new();
         for stored in &self.application_keys {
-            let _ = security.add_key(ApsLinkKeyEntry {
-                partner_address: stored.partner_address,
-                key: stored.key,
-                key_type: ApsKeyType::ApplicationLinkKey,
-                outgoing_frame_counter: stored.outgoing_frame_counter_limit.saturating_sub(1),
-                outgoing_frame_counter_limit: stored.outgoing_frame_counter_limit,
-                incoming_frame_counter: stored.incoming_frame_counter,
-                incoming_frame_counter_valid: stored.incoming_frame_counter_valid,
-            });
+            let _ = security.add_key(ApsLinkKeyEntry::new(
+                stored.partner_address,
+                stored.key,
+                ApsKeyType::ApplicationLinkKey,
+                stored.outgoing_frame_counter_limit.saturating_sub(1),
+                stored.outgoing_frame_counter_limit,
+                stored.incoming_frame_counter,
+                stored.incoming_frame_counter_valid,
+            ));
         }
         aps_table_fingerprint(
             self.extended_pan_id,

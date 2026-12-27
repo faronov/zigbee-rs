@@ -1313,6 +1313,47 @@ mod global_aps {
         assert_eq!(next, checkpoint.current);
     }
 
+    /// The APS table journal has a limit for each application key. Firmware
+    /// that counted per key used counters below it.
+    #[test]
+    fn application_keys_of_an_earlier_record_raise_the_counter() {
+        use crate::aps_table_store::{ApsTableStore, RamApsTableStore};
+        const LIMIT: u32 = 0x9_0000;
+        let recorded = |tables: &mut RamApsTableStore| {
+            tables.load().unwrap().unwrap().application_keys()[0].outgoing_frame_counter_limit
+        };
+        let (mut device, mut security_store) = coordinator_with_security_store();
+        let security = device.aps_mut().security_mut();
+        security
+            .add_key(zigbee_aps::security::ApsLinkKeyEntry::new(
+                CHILD_B,
+                [0x5D; 16],
+                ApsKeyType::ApplicationLinkKey,
+                0,
+                0,
+                0,
+                false,
+            ))
+            .unwrap();
+        let mut tables = RamApsTableStore::new();
+        // Before the first reservation: still a whole range for each key.
+        device.save_aps_tables(&mut tables).unwrap();
+        assert_eq!(recorded(&mut tables), APS_COUNTER_RESERVATION);
+        assert_eq!(device.restore_aps_tables(&mut tables).unwrap(), 1);
+        device.aps_mut().security_mut().note_outgoing_limit(LIMIT);
+        device.save_aps_tables(&mut tables).unwrap();
+        assert_eq!(recorded(&mut tables), LIMIT);
+
+        let mut rebooted = restored_coordinator(&mut security_store);
+        assert_eq!(rebooted.restore_aps_tables(&mut tables).unwrap(), 1);
+        let runtime = initialized(RamTrustCenterDeviceStore::new(), &mut rebooted);
+        let checkpoint = runtime.global_aps_counter(&rebooted).unwrap();
+        assert!(checkpoint.current >= LIMIT);
+        assert!(!rebooted.aps_tables_dirty());
+        rebooted.save_aps_tables(&mut tables).unwrap();
+        assert_eq!(recorded(&mut tables), checkpoint.durable_limit);
+    }
+
     #[test]
     fn a_failed_reservation_commit_leaves_aps_sends_refused() {
         let mut device = coordinator();
