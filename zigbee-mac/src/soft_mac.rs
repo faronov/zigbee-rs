@@ -375,6 +375,15 @@ impl MacRole for EndDevice {
     }
 }
 
+/// Whether a received frame for this device had an ACK request: it was
+/// acknowledged, and its sender does not repeat it.
+fn is_acknowledged(frame: &PhyRxFrame) -> bool {
+    frame
+        .as_slice()
+        .first()
+        .is_some_and(|control| control & (1 << 5) != 0)
+}
+
 /// Fixed-capacity FIFO of retained received frames.
 ///
 /// Like `heapless::Deque`, but with byte-sized indices (the frames are
@@ -456,21 +465,21 @@ impl<const N: usize> RxQueue<N> {
         &self.frames[self.tail()]
     }
 
+    /// Full, and every frame in it was acknowledged: another one would cost
+    /// one of them its place.
+    fn is_full_of_acknowledged(&self) -> bool {
+        self.len() == N - 1 && (0..N - 1).all(|index| is_acknowledged(self.get(index)))
+    }
+
     /// Make room for the received frame. A frame with an ACK request was
     /// acknowledged and will not come again, so the oldest other one
     /// (a broadcast) leaves a full queue first; `false` if the received
     /// frame is that one.
     fn make_room(&mut self) -> bool {
-        let acknowledged = |frame: &PhyRxFrame| {
-            frame
-                .as_slice()
-                .first()
-                .is_some_and(|control| control & (1 << 5) != 0)
-        };
         if self.len() == N - 1 {
-            match (0..N - 1).find(|&index| !acknowledged(self.get(index))) {
+            match (0..N - 1).find(|&index| !is_acknowledged(self.get(index))) {
                 Some(index) => self.remove(index),
-                None if acknowledged(self.received()) => self.drop_front(),
+                None if is_acknowledged(self.received()) => self.drop_front(),
                 None => return false,
             }
         }
@@ -709,12 +718,23 @@ impl<P: RadioPhy, R: MacRole, const RX: usize> SoftMacCore<P, R, RX> {
             .map_err(pib_error)?;
         }
         Self::apply_full_config(&mut self.phy, &next)?;
+        self.off_pib = false;
         self.pib = next;
-        self.pending_rx.clear();
-        self.pending_error = None;
+        self.forget_received();
         self.random_state = Self::random_seed(&self.pib);
         self.clear_role_state();
         Ok(())
+    }
+
+    /// Forget every received frame, also those the radio still holds.
+    fn forget_received(&mut self) {
+        for _ in 0..MAX_RX_FRAMES {
+            if !self.phy.take_received(self.pending_rx.rx_slot()) {
+                break;
+            }
+        }
+        self.pending_rx.clear();
+        self.pending_error = None;
     }
 
     /// IEEE 802.15.4 retransmissions (an acknowledged data frame repeated
@@ -1048,14 +1068,16 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
         }
 
         Self::apply_full_config(&mut self.phy, &self.pib)?;
-        self.pending_rx.clear();
-        self.pending_error = None;
+        self.off_pib = false;
+        self.forget_received();
         self.clear_role_state();
         Ok(())
     }
 
     /// Put the radio into its lowest-power idle state ([`RadioPhy::sleep`]).
     pub fn sleep(&mut self) -> Result<(), MacError> {
+        self.restore_after_scan()?;
+        self.take_over_received(true);
         self.phy.sleep().map_err(phy_error)
     }
 
@@ -1180,6 +1202,8 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
         extended_fallback: bool,
     ) -> Result<Option<MacFrame>, MacError> {
         let started_at = self.phy.monotonic_micros();
+        // The radio may hold the parent's answer already.
+        self.take_over_received(true);
         if self.holds_poll_response() {
             return Ok(self.take_pending_data());
         }
@@ -1199,7 +1223,8 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
                 } else {
                     build_data_request(sequence, &coordinator, &self.pib.extended_address())
                 };
-                self.transmit(&request, true).await
+                // Not `transmit`: the hand-over of idle frames is done.
+                P::Tx::transmit(self, &request, true).await
             };
             let elapsed = self.phy.monotonic_micros().wrapping_sub(started_at);
             let frame_pending = match sent {
@@ -1214,7 +1239,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
             // delivers the buffered frame from itself to this device. A
             // frame of the parent heard before this ACK is another one: it
             // answers an attempt whose ACK was lost.
-            if frame_pending {
+            if frame_pending && !self.leaves_rest_to_radio() {
                 let window_us = self.phy.poll_response_wait_us().min(timeout_us - elapsed);
                 self.listen(window_us, Want::PollResponse).await?;
                 // The radio may have handed a frame over late.
@@ -1330,6 +1355,11 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
             if self.listen(remaining, Want::Retained).await?.is_none() {
                 break;
             }
+            // The radio may have handed a frame over late: it stays queued.
+            if timeout_us != 0 && self.phy.monotonic_micros().wrapping_sub(started_at) >= timeout_us
+            {
+                break;
+            }
         }
 
         Err(MacError::NoData)
@@ -1354,6 +1384,8 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
             let duration_us = u32::try_from(scan_duration_us(req.scan_duration))
                 .map_err(|_| MacError::InvalidParameter)?;
 
+            // The scan takes only beacons and retunes the receiver.
+            self.take_over_received(true);
             self.off_pib = true;
             let mut confirm = MlmeScanConfirm {
                 scan_type: req.scan_type,
@@ -1422,7 +1454,38 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
         frame: &'s [u8],
         ack_requested: bool,
     ) -> impl Future<Output = Result<AckResult, MacError>> + 's {
+        self.take_over_received(true);
         P::Tx::transmit(self, frame, ack_requested)
+    }
+
+    /// Move the frames the radio still holds ([`RadioPhy::take_received`])
+    /// into pending RX, where nothing but a newer acknowledged frame costs
+    /// them their place.
+    ///
+    /// `idle`: they were heard between two operations. A receiver that is
+    /// off then would not have heard them, so an end device with
+    /// `macRxOnWhenIdle` = false keeps only those the radio has acknowledged
+    /// and drops the broadcasts.
+    fn take_over_received(&mut self, idle: bool) {
+        // A scan collects its beacons itself, and nothing is acknowledged.
+        if self.off_pib {
+            return;
+        }
+        for _ in 0..MAX_RX_FRAMES {
+            if self.leaves_rest_to_radio() || !self.phy.take_received(self.pending_rx.rx_slot()) {
+                break;
+            }
+            let acknowledged = is_acknowledged(self.pending_rx.received());
+            if acknowledged || !idle || self.pib.rx_on_when_idle() {
+                let _ = self.accept(&mut Want::Retained);
+            }
+        }
+    }
+
+    /// The received frames that do not fit stay in the radio's own queue
+    /// until a poll or receive has made room.
+    fn leaves_rest_to_radio(&self) -> bool {
+        self.phy.queues_received() && self.pending_rx.is_full_of_acknowledged()
     }
 
     /// Transmit `frame` with unslotted CSMA-CA and no ACK request.
@@ -1469,6 +1532,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
                         .await
                         .map(|()| Some(AckResult::default()))
                 };
+                self.take_over_received(false);
                 match result {
                     Ok(ack) => return Ok(ack),
                     Err(PhyError::ChannelBusy) if backoff_count < self.pib.max_csma_backoffs() => {
@@ -1757,8 +1821,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
         self.pib.coord_short_address = coord_short;
         self.pib.coord_extended_address = coord_extended;
         self.pib.associated_pan_coord = false;
-        self.pending_rx.clear();
-        self.pending_error = None;
+        self.forget_received();
         Ok(())
     }
 
@@ -1767,8 +1830,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
         self.pib.coord_short_address = ShortAddress(0xFFFF);
         self.pib.coord_extended_address = [0; 8];
         self.pib.associated_pan_coord = false;
-        self.pending_rx.clear();
-        self.pending_error = None;
+        self.forget_received();
         Ok(())
     }
 
@@ -1867,6 +1929,10 @@ macro_rules! soft_mac_driver_common {
 
         fn mlme_poll_joined(&mut self) -> impl Future<Output = Result<Option<MacFrame>, MacError>> {
             self.poll_with(u32::MAX, false)
+        }
+
+        fn holds_received_data(&self) -> bool {
+            self.pending_rx.len() != 0
         }
 
         fn mlme_poll_timeout(
@@ -2041,6 +2107,13 @@ mod tests {
         rx_on_when_idle: Option<bool>,
         /// Mock time that one `try_transmit` takes.
         tx_duration_us: u32,
+        /// Frames heard outside `receive`, and those that arrive after the
+        /// next transmission attempts.
+        held: heapless::Deque<PhyRxFrame, 8>,
+        /// `held` is a queue of the radio's own; otherwise it is a buffer
+        /// that the next operation reuses.
+        queues_received: bool,
+        heard_after_tx: heapless::Deque<Option<PhyRxFrame>, 8>,
         /// Mock time until `receive` hands a frame over.
         rx_duration_us: u32,
         /// `timeout_us` of every `receive` call.
@@ -2086,6 +2159,9 @@ mod tests {
                 rx_on_when_idle: None,
                 tx_duration_us: 0,
                 rx_duration_us: 0,
+                held: heapless::Deque::new(),
+                queues_received: false,
+                heard_after_tx: heapless::Deque::new(),
                 rx_timeouts: heapless::Vec::new(),
                 poll_wait_us: None,
                 clock_step_us: 0,
@@ -2121,7 +2197,27 @@ mod tests {
             self.last_tx
                 .extend_from_slice(frame)
                 .map_err(|_| PhyError::FrameTooLong)?;
+            if let Some(frame) = self.heard_after_tx.pop_front().flatten() {
+                self.held.push_back(frame).unwrap();
+            }
             self.tx_results.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn take_received(&mut self, frame: &mut PhyRxFrame) -> bool {
+            self.held.pop_front().map(|held| *frame = held).is_some()
+        }
+
+        fn queues_received(&self) -> bool {
+            self.queues_received
+        }
+
+        /// Refused while a received frame would be lost.
+        fn sleep(&mut self) -> Result<(), PhyError> {
+            if self.held.is_empty() {
+                Ok(())
+            } else {
+                Err(PhyError::ChannelBusy)
+            }
         }
 
         async fn send_ack(&mut self, sequence: u8, frame_pending: bool) -> Result<(), PhyError> {
@@ -2162,6 +2258,9 @@ mod tests {
         }
 
         async fn energy_detect(&mut self, _duration_us: u32) -> Result<u8, PhyError> {
+            if !self.queues_received {
+                self.held.clear();
+            }
             if self.energy_pends {
                 core::future::pending::<()>().await;
             }
@@ -5178,6 +5277,207 @@ mod tests {
             }
             assert_eq!(core.phy().tx_attempts, 1);
         }
+    }
+
+    fn sleepy_core() -> SoftMacCore<TestPhy<AckWaitTx, false>> {
+        let mut core = associated_core_of();
+        core.set_pib(PibAttribute::MacRxOnWhenIdle, PibValue::Bool(false))
+            .unwrap();
+        core
+    }
+
+    const ACKED: Result<Option<AckResult>, PhyError> = Ok(Some(AckResult {
+        frame_pending: false,
+    }));
+    const ACKED_MORE: Result<Option<AckResult>, PhyError> = Ok(Some(AckResult {
+        frame_pending: true,
+    }));
+
+    /// The ACK of a report is lost and a broadcast comes in before the
+    /// repetition. The radio holds nothing afterwards, so it can sleep, and
+    /// the next poll returns the broadcast.
+    #[test]
+    fn a_frame_heard_between_two_attempts_does_not_keep_the_device_awake() {
+        let mut core = sleepy_core();
+        let phy = core.phy_mut();
+        phy.offload_results.push_back(Ok(None)).unwrap();
+        phy.offload_results.push_back(ACKED).unwrap();
+        phy.offload_results.push_back(ACKED).unwrap();
+        phy.heard_after_tx
+            .push_back(Some(heard(0x40, 0x1111, 0xFFFF, 0x0A)))
+            .unwrap();
+
+        block_on(core.transmit_acknowledged(&[0x61, 0x88, 0x2A])).unwrap();
+        assert!(core.phy().held.is_empty());
+        core.sleep().unwrap();
+        assert_eq!(block_on(core.poll()).unwrap().unwrap().as_slice(), [0x0A]);
+    }
+
+    /// Two commands wait at the parent. The ACK of the poll is lost, the
+    /// first command arrives before the repetition, whose ACK announces the
+    /// second one. The channel is busy once in between.
+    #[test]
+    fn a_poll_repeated_for_a_lost_ack_loses_no_command() {
+        let mut core = sleepy_core();
+        let phy = core.phy_mut();
+        phy.offload_results.push_back(Ok(None)).unwrap();
+        phy.offload_results.push_back(ACKED_MORE).unwrap();
+        for result in [Ok(()), Err(PhyError::ChannelBusy), Ok(())] {
+            phy.tx_results.push_back(result).unwrap();
+        }
+        phy.heard_after_tx.push_back(None).unwrap();
+        phy.heard_after_tx
+            .push_back(Some(heard(0x40, 0x0000, 0x5678, 0x0A)))
+            .unwrap();
+        phy.rx_frames
+            .push_back(Ok(Some(heard(0x41, 0x0000, 0x5678, 0x0B))))
+            .unwrap();
+
+        for expected in [[0x0A], [0x0B]] {
+            let frame = block_on(core.poll()).unwrap().unwrap();
+            assert_eq!(frame.as_slice(), expected);
+        }
+        assert_eq!(core.phy().tx_attempts, 3);
+    }
+
+    /// Between two operations a sleepy device keeps what the radio has
+    /// acknowledged and drops the broadcasts, before a new frame as before
+    /// sleep.
+    #[test]
+    fn idle_reception_keeps_only_acknowledged_frames() {
+        for sleep in [false, true] {
+            let mut core = sleepy_core();
+            let phy = core.phy_mut();
+            phy.offload_results.push_back(ACKED).unwrap();
+            for frame in [
+                heard(0x40, 0x1111, 0xFFFF, 0x0A),
+                heard(0x41, 0x0000, 0x5678, 0x0B),
+                heard(0x42, 0x1111, 0xFFFF, 0x0C),
+            ] {
+                phy.held.push_back(frame).unwrap();
+            }
+            if sleep {
+                core.sleep().unwrap();
+            } else {
+                block_on(core.transmit_acknowledged(&[0x61, 0x88, 0x2A])).unwrap();
+            }
+            assert_eq!(core.take_pending_data().unwrap().as_slice(), [0x0B]);
+            assert!(core.take_pending_rx().is_none());
+        }
+    }
+
+    /// The radio holds a command already, and the parent does not answer any
+    /// more: the poll returns the command, without a Data Request.
+    #[test]
+    fn a_command_the_radio_holds_spares_the_poll() {
+        let mut core = sleepy_core();
+        for frame in [
+            heard(0x40, 0x1111, 0xFFFF, 0x0A),
+            heard(0x41, 0x0000, 0x5678, 0x0B),
+        ] {
+            core.phy_mut().held.push_back(frame).unwrap();
+        }
+        assert_eq!(block_on(core.poll()).unwrap().unwrap().as_slice(), [0x0B]);
+        assert_eq!(core.phy().tx_attempts, 0);
+    }
+
+    /// More commands than the MAC queue takes: the rest waits in the radio's
+    /// queue, awake, and none is lost.
+    #[test]
+    fn commands_that_do_not_fit_stay_in_the_queue_of_the_radio() {
+        let mut core = sleepy_core();
+        core.phy_mut().queues_received = true;
+        for number in 0..6 {
+            core.phy_mut()
+                .held
+                .push_back(heard(0x40 + number, 0x0000, 0x5678, number))
+                .unwrap();
+        }
+        assert!(core.sleep().is_err());
+        for number in 0..6 {
+            let frame = block_on(core.poll()).unwrap().unwrap();
+            assert_eq!(frame.as_slice(), [number]);
+        }
+        core.sleep().unwrap();
+        assert_eq!(core.phy().tx_attempts, 0);
+    }
+
+    /// What the radio holds when a scan begins survives the scan.
+    #[test]
+    fn a_scan_loses_no_frame_the_radio_holds() {
+        let mut core = sleepy_core();
+        core.phy_mut()
+            .held
+            .push_back(heard(0x40, 0x0000, 0x5678, 0x0A))
+            .unwrap();
+        block_on(core.scan(ed_scan_request())).unwrap();
+        assert_eq!(core.take_pending_data().unwrap().as_slice(), [0x0A]);
+    }
+
+    /// A scan that was dropped halfway is over with a reset, and before
+    /// sleep: afterwards the frames the radio holds are taken over again.
+    #[test]
+    fn a_reset_or_sleep_ends_a_scan_dropped_halfway() {
+        for reset in [None, Some(false), Some(true)] {
+            let mut core = sleepy_core();
+            core.phy_mut().energy_pends = true;
+            {
+                let mut scan = core::pin::pin!(core.scan(ed_scan_request()));
+                assert!(
+                    scan.as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            if let Some(set_default_pib) = reset {
+                core.reset(set_default_pib).unwrap();
+            } else {
+                core.sleep().unwrap();
+            }
+            assert!(core.phy().filter.is_some());
+            let phy = core.phy_mut();
+            phy.held
+                .push_back(heard(0x40, 0x0000, 0x5678, 0x0A))
+                .unwrap();
+            phy.offload_results.push_back(ACKED).unwrap();
+            block_on(core.transmit_acknowledged(&[0x61, 0x88, 0x2A])).unwrap();
+            assert!(core.phy().held.is_empty(), "{reset:?}");
+        }
+    }
+
+    /// A frame handed over after the end of a receive window (a late rejoin
+    /// response) is left to the next one.
+    #[test]
+    fn a_receive_window_that_was_overrun_returns_nothing() {
+        let mut core = sleepy_core();
+        let phy = core.phy_mut();
+        phy.rx_duration_us = 1_001;
+        phy.rx_frames
+            .push_back(Ok(Some(heard(0x40, 0x0000, 0x5678, 0x0A))))
+            .unwrap();
+        assert_eq!(
+            block_on(core.receive_data(1_000)).unwrap_err(),
+            MacError::NoData
+        );
+        let late = block_on(core.receive_data(1_000)).unwrap();
+        assert_eq!(late.payload.as_slice(), [0x0A]);
+    }
+
+    /// The response of a parent whose association had already failed is not
+    /// taken for the answer of the next one.
+    #[test]
+    fn a_new_association_forgets_what_the_radio_holds() {
+        let mut core = core_of::<AckWaitTx, false>();
+        let late = association_response(0x44, ShortAddress(0x0BAD), 0);
+        let phy = core.phy_mut();
+        phy.held
+            .push_back(PhyRxFrame::from_slice(&late, 210).unwrap())
+            .unwrap();
+        // The new parent acknowledges the request and stays silent.
+        phy.offload_results.push_back(ACKED).unwrap();
+
+        assert!(block_on(core.associate(associate_request())).is_err());
+        assert_eq!(core.pib().short_address(), ShortAddress(0xFFFF));
     }
 
     /// Also when it is the extended-source poll, unanswered, that crosses

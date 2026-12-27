@@ -805,6 +805,10 @@ impl MacDriver for MockMac {
         self.mlme_poll().await
     }
 
+    fn holds_received_data(&self) -> bool {
+        !self.poll_queue.is_empty()
+    }
+
     async fn mlme_poll_timeout(&mut self, timeout_us: u32) -> Result<Option<MacFrame>, MacError> {
         if self.poll_delay_us >= timeout_us {
             self.poll_count = self.poll_count.wrapping_add(1);

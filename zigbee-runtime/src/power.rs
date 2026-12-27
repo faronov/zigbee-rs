@@ -94,6 +94,11 @@ impl PowerManager {
         self.failed_polls = 0;
     }
 
+    /// The next poll is due at once: a received frame waits for it.
+    pub(crate) fn poll_again(&mut self, now_ms: u32) {
+        self.last_poll_ms = now_ms.wrapping_sub(u32::MAX / 2);
+    }
+
     /// Record a poll the parent did not acknowledge.
     ///
     /// The attempt still counts as a poll for pacing, so retries no longer

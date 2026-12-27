@@ -750,6 +750,26 @@ fn failed_sleepy_polls_are_paced_independently_of_the_tick_rate() {
 }
 
 #[test]
+fn a_poll_that_left_a_frame_behind_is_repeated_at_once() {
+    // A poll returns the oldest frame it holds: the parent's answer behind a
+    // broadcast must not wait for the next poll interval.
+    let (mut device, _store) = resumed_sleepy_end_device(negotiated_state(0x01, true, 14), 10_000);
+    let _ = device.take_forced_poll();
+    for payload in [1, 2] {
+        let frame = zigbee_mac::MacFrame::from_slice(&[payload]).unwrap();
+        device.mac_mut().enqueue_poll_response(frame);
+    }
+
+    let now_ms = device.advance_power_clock(10);
+    let polls_before = device.mac().poll_count();
+    for _ in 0..20 {
+        let _ = block_on(device.run_sleepy_poll(now_ms, &mut []));
+    }
+    assert_eq!(device.mac().queued_poll_responses(), 0);
+    assert_eq!(device.mac().poll_count(), polls_before + 2);
+}
+
+#[test]
 fn a_pending_rejoin_suppresses_further_failure_accounting() {
     // Once a secure rejoin is scheduled, a persistently silent parent —
     // which under an OTA fast-poll cadence can fail many times per second —
