@@ -22,7 +22,7 @@ status=0
 for copy in "${COPIES[@]}"; do
   NEW="$ROOT/vendor/$copy/src/ieee802154"
   RECORD="$ROOT/vendor/$copy/ieee802154-port.diff"
-  for file in hal.rs frame.rs fcf.rs suspend.rs rx_queue.rs stall.rs; do
+  for file in hal.rs frame.rs fcf.rs suspend.rs rx_queue.rs stall.rs modem_reset.rs; do
     if ! cmp -s "$OLD/$file" "$NEW/$file"; then
       echo "vendor/$copy/src/ieee802154/$file differs from vendor/esp-radio" >&2
       status=1

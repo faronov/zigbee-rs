@@ -209,6 +209,14 @@ reported received frames 10 dB too weak (LQI about 32 too low), which
 looked like a poor radio although the RF path was normal; see the Thread BR
 measurements below.
 
+**Modem reset at the start.** Every image resets the modem once, before the
+radio starts (`vendor/esp-radio/src/ieee802154/modem_reset.rs`). ESP-IDF does
+this at each restart, esp-hal does not. Without it an ESP32-H2 that restarted
+itself (after an update, a panic, a watchdog or a flash over USB) received
+almost nothing below about -60 dBm until its next power cycle, and its energy
+scans read about -40 dBm on every quiet channel. NCP 0.1.15 and older are
+affected: unplug the device for a moment after an update.
+
 **PHY temperature tracking.** ESP-IDF v5.5.1
 (`components/esp_phy/src/phy_common.c`, `phy_init.c`) corrects the RF PLL
 capacitor and the TX gain for the die temperature: `esp_phy_enable` starts

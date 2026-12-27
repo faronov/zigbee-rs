@@ -417,6 +417,7 @@ fn recover_triggered() {}
 pub(crate) fn esp_ieee802154_enable<'d>(
     radio: &mut IEEE802154<'d>,
 ) -> (PhyClockGuard<'d>, PhyInitGuard<'d>) {
+    super::modem_reset::reset_modem_once();
     init_radio_clocks();
     let phy_clock_guard = radio.enable_phy_clock();
     radio.enable_modem_clock(true);

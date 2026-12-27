@@ -44,6 +44,7 @@ pub use self::raw::{TRIGGERED_LATE_US, TriggerFn, TriggeredOutcome};
 mod fcf;
 mod frame;
 mod hal;
+mod modem_reset;
 mod pib;
 mod raw;
 mod rx_queue;
