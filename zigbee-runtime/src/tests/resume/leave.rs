@@ -356,6 +356,55 @@ fn failed_leave_notification_still_clears_local_security_state() {
     assert_eq!(device.bdb().zdo().aps().security().key_count(), 0);
 }
 
+/// An energy scan is asked for in one network and must not go on in another.
+#[test]
+#[cfg(any(not(feature = "end-device"), feature = "router"))]
+fn a_requested_energy_scan_ends_with_the_network() {
+    // Without a network: the storeless tick, the one of the products, and a
+    // Leave that is followed by a new join before any tick.
+    for how in ["tick", "store tick", "leave"] {
+        let mut device = ZigbeeDevice::builder(MockMac::new(IEEE_ADDRESS))
+            .device_type(DeviceType::Router)
+            .build_router();
+        let mut store = RamSecurityStateStore::new();
+        store.store(&commissioned_state()).unwrap();
+        block_on(device.start_or_resume_with_security_store(&mut store)).unwrap();
+        // All channels, five times, 507 ms each.
+        let request = [0x01, 0x00, 0xF8, 0xFF, 0x07, 5, 5];
+        let payload = aps_unicast_payload(0, 0, 0x0038, 0x0000, 1, &request);
+        let frame = nwk_frame(
+            zigbee_nwk::frames::NwkFrameType::Data,
+            ShortAddress(OUR_SHORT),
+            &payload,
+            1,
+            true,
+        );
+        block_on(device.process_incoming_with_security_store(
+            &indication(frame),
+            &mut [],
+            &mut store,
+        ))
+        .unwrap();
+        assert!(device.bdb().zdo().energy_scan_active(), "{how}");
+        match how {
+            "leave" => block_on(device.leave()).unwrap(),
+            _ => device.bdb.zdo_mut().nwk_mut().set_joined(false),
+        }
+        match how {
+            "tick" => {
+                block_on(device.tick(0, &mut []));
+            }
+            "store tick" => {
+                let tick =
+                    device.tick_with_steering_security_store_deferred_reset(0, &mut [], &mut store);
+                block_on(tick).unwrap();
+            }
+            _ => {}
+        }
+        assert!(!device.bdb().zdo().energy_scan_active(), "{how}");
+    }
+}
+
 #[test]
 fn secured_parent_leave_still_drives_rejoin_through_the_shared_nwk_path() {
     let mut device = resumed_device(DeviceType::EndDevice);

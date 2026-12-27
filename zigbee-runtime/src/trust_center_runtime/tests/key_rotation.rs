@@ -18,11 +18,7 @@ fn idle_poll_does_not_rewrite_the_trust_center_journal() {
 #[test]
 fn poll_clock_handles_u32_monotonic_wrap() {
     let mut device = coordinator();
-    block_on(
-        device
-            .mac_mut()
-            .delay_micros(u32::MAX.saturating_sub(500_000)),
-    );
+    device.mac_mut().set_time_micros(u32::MAX - 500_000);
     let mut runtime = TrustCenterRuntime::new(CountingStore::default());
     block_on(runtime.initialize(&mut device)).unwrap();
 

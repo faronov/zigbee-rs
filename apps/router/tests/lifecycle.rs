@@ -1244,6 +1244,91 @@ fn outbound_asdus(mac: &MockMac, cluster_id: u16) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// `Mgmt_NWK_Update_req` for energy scans (R22 2.4.3.3.9) in the running
+/// product: every report comes, a request in the pause is refused, and the
+/// next one after it is served. Afterwards the router can idle again.
+#[test]
+fn requested_energy_scans_are_reported_and_leave_the_router_idle() {
+    const UPDATE_REQ: u16 = 0x0038;
+    const UPDATE_RSP: u16 = 0x8038;
+    const TABLE_FULL: u8 = 0x8C;
+    let mut p = profile();
+    let mut device = parent_device(&mut p);
+    for (channel, energy) in [(11, 90), (15, 20)] {
+        device.mac_mut().add_energy(EdValue { channel, energy });
+    }
+    let mut security = security_store(false);
+    let mut app = ParentRouterApp::new(
+        ZigbeeNode::new(&mut device, &mut security, &mut p),
+        PersistentChildren::new(CountingChildStore::default()),
+        &POLICY,
+        RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+
+    macro_rules! run_while {
+        ($device:ident, $condition:expr) => {{
+            let mac = app.node_mut().device_mut().mac_mut();
+            mac.set_rx_delay_us(u32::MAX);
+            let mut steps = 0;
+            while {
+                let $device = app.node().device();
+                $condition
+            } {
+                block_on(app.step()).unwrap();
+                steps += 1;
+                assert!(steps < 1_000, "it never ends");
+            }
+        }};
+    }
+    macro_rules! request {
+        ($tsn:expr) => {{
+            let mac = app.node_mut().device_mut().mac_mut();
+            mac.set_rx_delay_us(0);
+            // Two scans of the channels 11 and 15.
+            let request = [$tsn, 0x00, 0x88, 0x00, 0x00, 3, 2];
+            let counter = 100 + u32::from($tsn);
+            mac.enqueue_rx(coordinator_request(0, 0, UPDATE_REQ, counter, &request));
+            block_on(app.step()).unwrap();
+        }};
+    }
+    run_while!(device, device.has_timed_work());
+    for tsn in [1, 3] {
+        app.node_mut().device_mut().mac_mut().clear_tx_history();
+        request!(tsn);
+        run_while!(device, device.bdb().zdo().energy_scan_active());
+        request!(tsn + 1);
+        run_while!(device, device.has_timed_work());
+
+        // Nobody acknowledges the answers: each is repeated.
+        let mut answers = Vec::new();
+        for tx in app.node().device().mac().tx_history() {
+            let (header, payload) = decrypt_outbound_nwk(&tx.payload).unwrap();
+            if header.frame_control.frame_type != NwkFrameType::Data as u8 {
+                continue;
+            }
+            let (header, n) = ApsHeader::parse(&payload).unwrap();
+            let answer = (header.aps_counter, payload[n..].to_vec());
+            if header.cluster_id == Some(UPDATE_RSP) && !answers.contains(&answer) {
+                answers.push(answer);
+            }
+        }
+        let answers: Vec<_> = answers.into_iter().map(|(_, asdu)| asdu).collect();
+        let report = [tsn, 0, 0x00, 0x88, 0, 0, 0, 0, 0, 0, 2, 90, 20].to_vec();
+        let refused = [tsn + 1, TABLE_FULL, 0, 0, 0, 0, 0, 0, 0, 0, 0].to_vec();
+        assert_eq!(answers, [report.clone(), report, refused]);
+
+        // The pause.
+        for _ in 0..6 {
+            let mac = app.node_mut().device_mut().mac_mut();
+            block_on(mac.delay_micros(1_000_000));
+            block_on(app.step()).unwrap();
+        }
+    }
+}
+
 /// The target half of Finding & Binding (BDB 8.6) as an initiator sees it.
 /// Routers have it without the `finding-binding` initiator.
 #[test]

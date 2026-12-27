@@ -110,6 +110,21 @@ response ID is always `request_id | 0x8000`:
 | Mgmt_NWK_Update | `0x0038` | `0x8038` |
 | Parent_annce | `0x001F` | `0x801F` |
 
+**Energy scan (`Mgmt_NWK_Update_req`, duration 0–5).** The device does the
+requested number of scans (`ScanCount`, at most 5) and sends one response for
+each, with the channels it really measured. It measures one channel at a time.
+Before the next one it spends at least as long on its own channel and does its
+other work, so five scans of all channels with duration 5 take about 80 s. One
+request at a time. After it comes a pause of four times the measuring time, at
+least 5 s, so that nobody can keep the device deaf. A request during the scan
+or the pause gets `TABLE_FULL`, a broadcast one is dropped. A scan ends without
+a report when the device leaves or loses its network.
+
+**New network manager (duration 0xFF).** The channel mask of the command is
+stored with the manager (`apsChannelMask`), under the same update identifier.
+A mask without a 2.4 GHz channel leaves the present one. The stack only stores
+the mask; it is not kept over a restart.
+
 ## Incoming Request Policy
 
 `ZdoLayer::handle_indication` decides what to send back from the indication's

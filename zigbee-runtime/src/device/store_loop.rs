@@ -597,6 +597,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             } else {
                 await_out_of_line!(self.flush_pending_responses());
                 if !self.is_joined() {
+                    self.cancel_energy_scan();
                     event_loop::TickResult::Idle
                 } else {
                     // Still driven straight from this tick: wrapping the

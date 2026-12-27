@@ -2468,6 +2468,90 @@ fn route_discovery_broadcasts<A: TcApp<Mac = MockMac>>(port: &mut TcPort<A>) -> 
         .count()
 }
 
+/// `Mgmt_NWK_Update_req` for energy scans (R22 2.4.3.3.9), asked of the NCP
+/// by a router: every report comes, a request in the pause is refused, and
+/// the next one after it is served. Afterwards the NCP can idle again.
+#[test]
+fn requested_energy_scans_are_reported_and_leave_the_ncp_idle() {
+    const TABLE_FULL: u8 = 0x8C;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    mac(&mut port).add_energy(zigbee_mac::EdValue {
+        channel: 20,
+        energy: 77,
+    });
+    let key = network_key(&port);
+    let router = admitted_router(&mut port);
+
+    fn run_while<A: TcApp<Mac = MockMac>>(
+        port: &mut TcPort<A>,
+        condition: fn(&ZigbeeDevice<MockMac, Router>) -> bool,
+    ) {
+        let mut count = 0;
+        while condition(port.app_mut().device_mut()) {
+            steps(port, 1);
+            count += 1;
+            assert!(count < 20_000, "it never ends");
+        }
+    }
+    let request = |tsn: u8| {
+        let header = ApsHeader {
+            frame_control: ApsFrameControl {
+                frame_type: ApsFrameType::Data as u8,
+                delivery_mode: ApsDeliveryMode::Unicast as u8,
+                ..Default::default()
+            },
+            dst_endpoint: Some(0),
+            cluster_id: Some(0x0038),
+            profile_id: Some(0),
+            src_endpoint: Some(0),
+            aps_counter: tsn,
+            ..Default::default()
+        };
+        let mut aps = [0u8; 32];
+        let len = header.serialize(&mut aps);
+        // Two scans of the channels 15 and 20.
+        aps[len..len + 7].copy_from_slice(&[tsn, 0x00, 0x80, 0x10, 0x00, 3, 2]);
+        secured_nwk_frame(
+            &key,
+            NwkFrameType::Data,
+            (router, ROUTER_IEEE),
+            ShortAddress::COORDINATOR,
+            0x200 + u32::from(tsn),
+            &aps[..len + 7],
+        )
+    };
+    run_while(&mut port, |device| device.has_timed_work());
+    for tsn in [1, 3] {
+        mac(&mut port).clear_tx_history();
+        receive(&mut port, router, -40, request(tsn));
+        run_while(&mut port, |device| device.bdb().zdo().energy_scan_active());
+        receive(&mut port, router, -40, request(tsn + 1));
+        run_while(&mut port, |device| device.has_timed_work());
+
+        // Nobody acknowledges the answers: each is repeated.
+        let mut answers = Vec::new();
+        for record in mac(&mut port).tx_history() {
+            let (header, plain) = decrypt_sent(&key, record.payload.as_slice());
+            if header.frame_control.frame_type != NwkFrameType::Data as u8 {
+                continue;
+            }
+            let (header, len) = ApsHeader::parse(&plain).unwrap();
+            let answer = (header.aps_counter, plain[len..].to_vec());
+            if header.cluster_id == Some(0x8038) && !answers.contains(&answer) {
+                answers.push(answer);
+            }
+        }
+        let answers: Vec<_> = answers.into_iter().map(|(_, asdu)| asdu).collect();
+        let report = [tsn, 0, 0x00, 0x80, 0x10, 0, 0, 0, 0, 0, 2, 10, 77].to_vec();
+        let refused = [tsn + 1, TABLE_FULL, 0, 0, 0, 0, 0, 0, 0, 0, 0].to_vec();
+        assert_eq!(answers, [report.clone(), report, refused]);
+
+        // The pause.
+        run_seconds(&mut port, 6);
+    }
+}
+
 /// The field capture (NCP 0.1.4): the host interviewed a device the moment
 /// `EVT_DEVICE_JOINED` arrived, and its `Node_Desc_req` became a Route
 /// Request that the device's parent may not answer while the device is an
