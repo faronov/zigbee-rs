@@ -300,8 +300,20 @@ impl RadioPhy for TelinkRadioPhy {
         }
     }
 
-    async fn energy_detect(&mut self, _duration_us: u32) -> Result<u8, PhyError> {
-        Ok(self.radio.measure_energy())
+    /// The highest energy within `duration_us`, measured in pieces of a few
+    /// milliseconds with a yield after each.
+    async fn energy_detect(&mut self, duration_us: u32) -> Result<u8, PhyError> {
+        let started = timer::now_ticks();
+        let duration = timer::us(duration_us);
+        let mut peak = 0;
+        loop {
+            let elapsed = timer::now_ticks().wrapping_sub(started);
+            peak = peak.max(self.radio.measure_energy(duration.saturating_sub(elapsed)));
+            if timer::now_ticks().wrapping_sub(started) >= duration {
+                return Ok(peak);
+            }
+            yield_now().await;
+        }
     }
 
     /// Program the identity the HAL's ISR ACK path and its bounded RX queue
@@ -385,6 +397,20 @@ impl zigbee_crypto::ForwardAesProvider for TelinkRadioPhy {
             .expect("AES engine not installed: call install_aes_engine()");
         zigbee_crypto::tlsr8258::HardwareAes128::new(engine, *key)
     }
+}
+
+/// `Pending` once. The TLSR8258 executor (`tlsr8258_rt::block_on_pinned`)
+/// polls the root future again by itself; its waker does nothing.
+async fn yield_now() {
+    let mut yielded = false;
+    core::future::poll_fn(|_| {
+        if core::mem::replace(&mut yielded, true) {
+            core::task::Poll::Ready(())
+        } else {
+            core::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 impl PlatformServices for TelinkRadioPhy {

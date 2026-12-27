@@ -166,6 +166,22 @@ fn csma_ca(radio: &mut impl CsmaRadio, csma: CsmaParams) -> bool {
     }
 }
 
+/// Whether one piece of an energy measurement is over after `elapsed` ticks
+/// of the `wanted` ones. A frame that is still being received is let through,
+/// for at most `frame` ticks: cutting it off corrupts the next reception (see
+/// `finish_reception`). After a completed one the receiver has to be started
+/// again.
+#[cfg(any(target_arch = "tc32", test))]
+const fn energy_piece_over(
+    elapsed: u32,
+    wanted: u32,
+    frame: u32,
+    receiving: bool,
+    received: bool,
+) -> bool {
+    received || (elapsed >= wanted && !receiving) || elapsed >= wanted.saturating_add(frame)
+}
+
 /// Whether the shared interrupt vector may service a completed reception.
 ///
 /// The radio's own CPU sources are masked for exactly as long as a synchronous
@@ -1249,9 +1265,11 @@ impl Radio {
         hw::rx_raw_window_until(timeout_ticks, max_frames, on_frame)
     }
 
+    /// Highest energy on the channel within the next `ticks`, as an ED value.
+    /// Returns within 7 ms: repeat it for a longer measurement.
     #[cfg(target_arch = "tc32")]
-    pub fn measure_energy(&mut self) -> u8 {
-        hw::measure_energy()
+    pub fn measure_energy(&mut self, ticks: u32) -> u8 {
+        hw::measure_energy(ticks)
     }
 }
 
@@ -1918,6 +1936,20 @@ mod tests {
         assert!(radio.off);
     }
 
+    #[test]
+    fn an_energy_piece_is_bounded_and_cuts_no_frame_off() {
+        let over = |elapsed, receiving, received| {
+            energy_piece_over(elapsed, 2_000, 4_300, receiving, received)
+        };
+        assert!(!over(1_999, false, false));
+        assert!(over(2_000, false, false));
+        // A frame at the end is let through, but not for ever.
+        assert!(!over(2_000, true, false));
+        assert!(!over(6_299, true, false));
+        assert!(over(6_300, true, false));
+        assert!(over(100, false, true));
+    }
+
     /// A timer interrupt during an ACK wait enters the shared vector with the
     /// radio's own sources masked; the frame must stay with the ACK wait.
     #[test]
@@ -2580,6 +2612,9 @@ mod hw {
     const RX_MAX_PPDU_TICKS: u32 = timer::us(4_300);
     const CCA_RX_SETTLE_TICKS: u32 = timer::TICKS_PER_MS * 128 / 1_000;
     const CCA_SAMPLE_TICKS: u32 = timer::TICKS_PER_MS * 128 / 1_000;
+    /// Longest uninterrupted energy measurement. With the receiver's settling
+    /// and a frame let through at its end it takes less than 7 ms.
+    const ENERGY_PIECE_TICKS: u32 = timer::us(2_000);
     const UNIT_BACKOFF_TICKS: u32 = timer::TICKS_PER_MS * 320 / 1_000;
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum TxOutcome {
@@ -2782,17 +2817,45 @@ mod hw {
         }
     }
 
-    pub fn measure_energy() -> u8 {
+    /// Highest 128 us average of the energy on the channel within the next
+    /// `ticks`, but at most [`ENERGY_PIECE_TICKS`]: the caller repeats it for
+    /// a longer measurement. Frames heard meanwhile are dropped, as IEEE
+    /// 802.15.4 lets a device do during an energy scan.
+    pub fn measure_energy(ticks: u32) -> u8 {
+        let ticks = ticks.min(ENERGY_PIECE_TICKS);
         let restore_rx = begin_radio_operation();
-        let rx_ptr = active_rx_ptr();
+        if !phy::rx_in_progress() {
+            phy::set_trx_off();
+            set_rx_armed(false);
+            phy::rx_done_clear();
+            rearm_rx(active_rx_ptr());
+            timer::sleep_ticks(CCA_RX_SETTLE_TICKS);
+        }
+
+        let start = timer::now_ticks();
+        let mut rssi = i32::from(i8::MIN);
+        loop {
+            rssi = rssi.max(average_rssi());
+            if super::energy_piece_over(
+                timer::now_ticks().wrapping_sub(start),
+                ticks,
+                RX_MAX_PPDU_TICKS,
+                phy::rx_in_progress(),
+                phy::rx_done(),
+            ) {
+                break;
+            }
+        }
         phy::set_trx_off();
         set_rx_armed(false);
         phy::rx_done_clear();
-        prepare_rx_dma(rx_ptr);
-        phy::set_rx_mode();
-        set_rx_armed(true);
-        timer::sleep_ticks(CCA_RX_SETTLE_TICKS);
+        end_radio_operation(restore_rx);
 
+        (255 * (rssi.clamp(-99, -15) + 99) / 84) as u8
+    }
+
+    /// RSSI in dBm, averaged over [`CCA_SAMPLE_TICKS`].
+    fn average_rssi() -> i32 {
         let start = timer::now_ticks();
         let mut sum = 0i32;
         let mut samples = 0i32;
@@ -2800,17 +2863,10 @@ mod hw {
             sum += phy::rssi_dbm() as i32;
             samples += 1;
             if timer::now_ticks().wrapping_sub(start) >= CCA_SAMPLE_TICKS {
-                break;
+                return sum / samples;
             }
             unsafe { core::arch::asm!("nop") };
         }
-        phy::set_trx_off();
-        set_rx_armed(false);
-
-        let rssi = (sum / samples).clamp(-99, -15);
-        let energy = (255 * (rssi + 99) / 84) as u8;
-        end_radio_operation(restore_rx);
-        energy
     }
 
     /// Fixed bound for one Beacon Request TX: settle + on-air time at 250
