@@ -49,6 +49,12 @@ router's grows by 60 B). Polls without PAN ID compression, which the
 against ZHA (see [Validation](#validation)); the MAC unification section of
 the firmware-size chapter has their footprint.
 
+**Energy scan.** An energy scan measures for the whole requested time and
+reports the highest 128 µs average (before, one 128 µs sample per channel). It
+does so in pieces of 2 ms, less than 7 ms with a frame that is let through, and
+yields after each. The images run a single future, so nothing else runs in these
+gaps except interrupts (host-tested; no hardware run yet).
+
 **CCA and receptions.** A frame that arrives during a random backoff is
 received and does not use up one of the CSMA-CA attempts: only the CCA does. If
 a frame is still arriving when the backoff ends, it is let through. The CCA
