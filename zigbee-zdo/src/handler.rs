@@ -1223,6 +1223,35 @@ impl<M: MacDriver> ZdoLayer<M> {
         Ok(1)
     }
 
+    /// Whether this network has a Trust Center. A distributed one is marked
+    /// by the broadcast address in its place.
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn network_is_centralized(&self) -> bool {
+        self.aps().aib().aps_trust_center_address != [0xFF; 8]
+    }
+
+    /// Whether `source` may change the channel or the manager of the network:
+    /// its manager, or the coordinator of a centralized one.
+    ///
+    /// Nobody has the address 0x0000 in a distributed network, so a manager of
+    /// 0x0000, the default, means there that it is not known: only this very
+    /// command names one. Until then anybody is followed. Otherwise the device
+    /// would stay behind when the network changes its channel.
+    ///
+    /// R22 does not ask for this check. The NWK source address is no proof
+    /// either: a device with the network key can write any. The check stops a
+    /// device that does so by mistake, not one that forges the address.
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn manages_the_network(&self, source: Option<ShortAddress>) -> bool {
+        let manager = self.nwk().nib().nwk_manager_addr;
+        source == Some(manager)
+            || if self.network_is_centralized() {
+                source == Some(ShortAddress::COORDINATOR)
+            } else {
+                manager == ShortAddress::COORDINATOR
+            }
+    }
+
     /// The status to answer with. `Ok(None)`: no response now. An energy scan
     /// was noted and its reports follow, or the request was dropped.
     #[cfg(any(not(feature = "end-device"), feature = "router"))]
@@ -1234,6 +1263,24 @@ impl<M: MacDriver> ZdoLayer<M> {
         payload: &[u8],
     ) -> Result<Option<ZdpStatus>, ZdoError> {
         let req = MgmtNwkUpdateReq::parse(payload)?;
+        // R22 2.4.3.3.9.1, 4a: the coordinator is the manager of every
+        // centralized network. Dropped without an answer, whoever asks.
+        if let MgmtNwkUpdateReq::ManagerChange {
+            nwk_manager_addr, ..
+        } = req
+            && nwk_manager_addr != ShortAddress::COORDINATOR
+            && self.network_is_centralized()
+        {
+            log::warn!(
+                "[ZDO] Mgmt_NWK_Update: manager 0x{:04X} dropped, the network has a Trust Center",
+                nwk_manager_addr.0,
+            );
+            return Ok(None);
+        }
+        if !matches!(req, MgmtNwkUpdateReq::EdScan { .. }) && !self.manages_the_network(source) {
+            log::warn!("[ZDO] Mgmt_NWK_Update: refused, not from the network manager: {source:?}");
+            return Ok(Some(ZdpStatus::NotAuthorized));
+        }
         let status = match req {
             MgmtNwkUpdateReq::EdScan {
                 scan_channels,
@@ -1262,11 +1309,14 @@ impl<M: MacDriver> ZdoLayer<M> {
                 scan_channels,
                 nwk_update_id,
             } => {
-                // Find the single channel bit set in scan_channels
-                let channel = (0u8..=26).find(|&ch| scan_channels & (1 << ch) != 0);
-                let Some(ch) = channel else {
+                // Exactly one channel, and one of this band (R22 2.4.3.3.9.1,
+                // 3a and 3b).
+                if !scan_channels.is_power_of_two()
+                    || scan_channels & zigbee_types::ChannelMask::ALL_2_4GHZ.0 == 0
+                {
                     return Ok(Some(ZdpStatus::InvRequestType));
-                };
+                }
+                let ch = scan_channels.trailing_zeros() as u8;
 
                 // R22 §3.4.12 — the update ID orders network update state.
                 // Validate *before* touching the NIB/PIB so a stale or
@@ -2884,6 +2934,116 @@ mod tests {
             assert_eq!(tx_count(&zdo), 0, "{hub}: a broadcast gets no answer");
             assert_eq!(zdo.nwk().nib().nwk_update_id(), Some(8), "{hub}");
             assert_switches_after_delivery_time(&mut zdo, START_CHANNEL, 20);
+        }
+    }
+
+    /// Any device of the network could move this one to another channel or
+    /// give it another manager.
+    #[test]
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn only_the_manager_and_the_coordinator_change_the_network() {
+        const STRANGER: ShortAddress = ShortAddress(0x4444);
+        let channel = channel_change(1, NEW_CHANNEL, 5);
+        let manager = manager_change(2, ShortAddress::COORDINATOR, 5);
+        let untouched = |zdo: &ZdoLayer<MockMac>, manager| {
+            assert_eq!(zdo.nwk().pending_channel_change(), None);
+            assert_eq!(zdo.nwk().nib().nwk_manager_addr, manager);
+            assert_eq!(zdo.nwk().nib().nwk_update_id(), Some(4));
+        };
+        let centralized = test_zdo_on_channel(Some(4));
+        let mut with_manager = distributed(test_zdo_on_channel(Some(4)));
+        with_manager.nwk_mut().nib_mut().nwk_manager_addr = NEW_MANAGER;
+        for mut zdo in [centralized, with_manager] {
+            let its_manager = zdo.nwk().nib().nwk_manager_addr;
+            for payload in [&channel[..], &manager[..]] {
+                update_from(&mut zdo, STRANGER, payload);
+                assert_eq!(zdp_status(&zdo), ZdpStatus::NotAuthorized as u8);
+                untouched(&zdo, its_manager);
+                let sent = tx_count(&zdo);
+                let mut request = broadcast(crate::MGMT_NWK_UPDATE_REQ, payload);
+                request.src_address = ApsAddress::Short(STRANGER);
+                block_on(zdo.handle_indication(&request)).unwrap();
+                assert_eq!(tx_count(&zdo), sent, "a refused broadcast stays silent");
+                untouched(&zdo, its_manager);
+            }
+        }
+
+        // A source without a short address is not taken for the coordinator.
+        let mut zdo = test_zdo_on_channel(Some(4));
+        let mut request = unicast(crate::MGMT_NWK_UPDATE_REQ, &channel);
+        request.src_address = ApsAddress::Extended([0x55; 8]);
+        block_on(zdo.handle_indication(&request)).unwrap();
+        untouched(&zdo, ShortAddress::COORDINATOR);
+
+        // The coordinator can take a network back from another manager. In a
+        // distributed one the address 0x0000 has no such right.
+        let mut zdo = test_zdo_on_channel(Some(4));
+        zdo.nwk_mut().nib_mut().nwk_manager_addr = NEW_MANAGER;
+        let back = manager_change(3, ShortAddress::COORDINATOR, 5);
+        update_from(&mut zdo, ShortAddress::COORDINATOR, &back);
+        assert_eq!(zdp_status(&zdo), ZdpStatus::Success as u8);
+        assert_eq!(zdo.nwk().nib().nwk_manager_addr, ShortAddress::COORDINATOR);
+        let mut zdo = distributed(test_zdo_on_channel(Some(4)));
+        zdo.nwk_mut().nib_mut().nwk_manager_addr = NEW_MANAGER;
+        update_from(&mut zdo, ShortAddress::COORDINATOR, &channel);
+        assert_eq!(zdp_status(&zdo), ZdpStatus::NotAuthorized as u8);
+    }
+
+    /// The network of another maker was founded by a router with an address of
+    /// its own, which then manages it. Nothing told this device so: it holds
+    /// the default 0x0000, an address nobody has there. It must not stay
+    /// behind when the network moves to another channel.
+    #[test]
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn a_distributed_network_is_followed_until_its_manager_is_known() {
+        const FOUNDER: ShortAddress = ShortAddress(0x7D3C);
+        let mut zdo = distributed(test_zdo_on_channel(Some(4)));
+        let payload = channel_change(1, NEW_CHANNEL, 5);
+        let mut request = broadcast(crate::MGMT_NWK_UPDATE_REQ, &payload);
+        request.src_address = ApsAddress::Short(FOUNDER);
+        block_on(zdo.handle_indication(&request)).unwrap();
+        assert_switches_after_delivery_time(&mut zdo, START_CHANNEL, NEW_CHANNEL);
+
+        // It names itself. From now on only it is followed.
+        update_from(&mut zdo, FOUNDER, &manager_change(2, FOUNDER, 6));
+        assert_eq!(zdp_status(&zdo), ZdpStatus::Success as u8);
+        let payload = channel_change(3, START_CHANNEL, 7);
+        for other in [NEW_MANAGER, ShortAddress::COORDINATOR] {
+            update_from(&mut zdo, other, &payload);
+            assert_eq!(zdp_status(&zdo), ZdpStatus::NotAuthorized as u8);
+            assert_eq!(zdo.nwk().pending_channel_change(), None);
+        }
+        update_from(&mut zdo, FOUNDER, &payload);
+        assert_eq!(zdp_status(&zdo), ZdpStatus::Success as u8);
+        assert_eq!(zdo.nwk().pending_channel_change(), Some(START_CHANNEL));
+    }
+
+    /// R22 2.4.3.3.9.1, 4a: with a Trust Center the coordinator stays the
+    /// manager. Others are dropped without an answer, whoever asks.
+    #[test]
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn a_centralized_network_keeps_the_coordinator_as_manager() {
+        let mut zdo = test_zdo_on_channel(Some(4));
+        let payload = manager_change(1, NEW_MANAGER, 5);
+        for source in [ShortAddress::COORDINATOR, NEW_MANAGER] {
+            update_from(&mut zdo, source, &payload);
+        }
+        assert_eq!(tx_count(&zdo), 0);
+        assert_eq!(zdo.nwk().nib().nwk_manager_addr, ShortAddress::COORDINATOR);
+        assert_eq!(zdo.nwk().nib().nwk_update_id(), Some(4));
+    }
+
+    #[test]
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn a_channel_change_names_exactly_one_channel_of_this_band() {
+        for channels in [1u32 << 15 | 1 << 20, 1 << 5, 1 << 27 | 1 << 20] {
+            let mut zdo = test_zdo_on_channel(Some(3));
+            let mut payload = channel_change(1, NEW_CHANNEL, 4);
+            payload[1..5].copy_from_slice(&channels.to_le_bytes());
+            update_from(&mut zdo, ShortAddress::COORDINATOR, &payload);
+            assert_eq!(zdp_status(&zdo), ZdpStatus::InvRequestType as u8);
+            assert_eq!(zdo.nwk().pending_channel_change(), None);
+            assert_eq!(zdo.nwk().nib().nwk_update_id(), Some(3));
         }
     }
 
