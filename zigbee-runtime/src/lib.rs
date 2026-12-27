@@ -377,17 +377,12 @@ struct PendingChildUpdate {
     expires_at_us: u32,
 }
 
+/// A child that was evicted because it took its queued Leave with a poll.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PendingChildReassignment {
-    old_short_address: ShortAddress,
-    new_short_address: ShortAddress,
+pub(crate) struct DeliveredChildLeave {
     child_address: IeeeAddress,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PendingChildDeparture {
     short_address: ShortAddress,
-    child_address: IeeeAddress,
+    attempts: u8,
 }
 
 /// A *parent-only* NWK command outcome, extracted from

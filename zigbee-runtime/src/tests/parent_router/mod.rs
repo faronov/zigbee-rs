@@ -60,7 +60,7 @@ fn staged_remote_departure() -> (ZigbeeDevice<MockMac, Router>, FailingChildStor
             ieee: CHILD_IEEE,
         }),
     );
-    assert!(device.stage_pending_child_departure(&mut store).unwrap());
+    assert!(device.save_child_table_if_dirty(&mut store).unwrap());
     device.mac_mut().clear_tx_history();
     (device, store)
 }
@@ -473,8 +473,10 @@ fn authenticated_sleepy_child(device: &mut ZigbeeDevice<MockMac, Router>, child:
         )
         .expect("the child is admitted");
     assert_eq!(assigned, child);
+    nwk.neighbor_table_mut().child_returned(&CHILD_IEEE);
 }
 
+mod child_transactions;
 mod children;
 #[cfg(feature = "green-power")]
 mod green_power;

@@ -898,6 +898,8 @@ impl<M: MacDriver> NwkLayer<M> {
             awaiting_link_status: false,
             #[cfg(feature = "router")]
             route_recorded: false,
+            #[cfg(feature = "router")]
+            child_txn: crate::neighbor::ChildTxn::None,
             active: true,
         };
         let _ = self.neighbors.add_or_update(parent);
@@ -1395,6 +1397,8 @@ impl<M: MacDriver> NwkLayer<M> {
                         awaiting_link_status: false,
                         #[cfg(feature = "router")]
                         route_recorded: false,
+                        #[cfg(feature = "router")]
+                        child_txn: crate::neighbor::ChildTxn::None,
                         active: true,
                     };
                     let _ = self.neighbors.add_or_update(parent);

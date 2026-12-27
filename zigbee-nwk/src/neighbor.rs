@@ -21,10 +21,31 @@ pub enum Relationship {
     Child,
     /// Sibling (same parent, used for routing)
     Sibling,
-    /// Previous child (was our child, now re-joined elsewhere)
+    /// Previous child, kept until its departure is reported
+    /// ([`ChildTxn::Left`]). It is no neighbor any more: it has no address,
+    /// and no lookup or iteration but [`NeighborTable::departed`] sees it.
     PreviousChild,
     /// Unauthenticated child (joined but not yet authenticated)
     UnauthenticatedChild,
+}
+
+/// What a parent still has to do for one child. At most one thing at a time;
+/// it is part of the child's entry, is stored with it in the child journal,
+/// and ends with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChildTxn {
+    #[default]
+    None,
+    /// The address is in conflict: tell the child its new one.
+    Move { new: ShortAddress },
+    /// Ask it to leave, then evict it. `report`: its end is a departure the
+    /// Trust Center has to hear of (a remove-children Leave of the parent).
+    Remove { attempts: u8, report: bool },
+    /// It left; `short` was its address, which no other child gets until the
+    /// departure is reported. The entry is a [`Relationship::PreviousChild`],
+    /// or the device is back and not admitted for good yet. `offered`: the
+    /// local Trust Center was told, and has not stored it yet.
+    Left { short: ShortAddress, offered: bool },
 }
 
 /// Device type of a neighbor
@@ -152,6 +173,9 @@ pub struct NeighborEntry {
     /// a record, whatever this says.
     #[cfg(feature = "router")]
     pub route_recorded: bool,
+    /// What the parent still has to do for this child.
+    #[cfg(feature = "router")]
+    pub child_txn: ChildTxn,
     /// Whether this entry is occupied
     pub active: bool,
 }
@@ -181,8 +205,73 @@ impl NeighborEntry {
             awaiting_link_status: false,
             #[cfg(feature = "router")]
             route_recorded: false,
+            #[cfg(feature = "router")]
+            child_txn: ChildTxn::None,
             active: false,
         }
+    }
+
+    /// Occupied by a device that is still a neighbor.
+    fn is_here(&self) -> bool {
+        self.active
+            && !(cfg!(feature = "router") && self.relationship == Relationship::PreviousChild)
+    }
+
+    /// A child, authenticated or not. Only a parent has children.
+    fn is_child(&self) -> bool {
+        cfg!(feature = "router")
+            && matches!(
+                self.relationship,
+                Relationship::Child | Relationship::UnauthenticatedChild
+            )
+    }
+
+    /// What the parent still has to do for this child.
+    #[cfg(feature = "router")]
+    pub fn txn(&self) -> ChildTxn {
+        self.child_txn
+    }
+
+    /// Only a parent has children.
+    #[cfg(not(feature = "router"))]
+    pub fn txn(&self) -> ChildTxn {
+        ChildTxn::None
+    }
+
+    pub fn set_txn(&mut self, txn: ChildTxn) {
+        #[cfg(feature = "router")]
+        {
+            self.child_txn = txn;
+        }
+        #[cfg(not(feature = "router"))]
+        let _ = txn;
+    }
+
+    /// The child is authenticated: a departure not reported yet is obsolete.
+    pub(crate) fn authenticated(&mut self) {
+        self.relationship = Relationship::Child;
+        if matches!(self.txn(), ChildTxn::Left { .. }) {
+            self.set_txn(ChildTxn::None);
+        }
+    }
+
+    /// End this entry. A departure that has to be reported stays.
+    fn end(&mut self) {
+        let short = match self.txn() {
+            ChildTxn::Remove { report: true, .. } => self.network_address,
+            ChildTxn::Left { short, .. } => short,
+            _ => {
+                self.active = false;
+                return;
+            }
+        };
+        self.relationship = Relationship::PreviousChild;
+        self.network_address = ShortAddress(0xFFFF);
+        self.age = 0;
+        self.set_txn(ChildTxn::Left {
+            short,
+            offered: false,
+        });
     }
 
     /// Create a minimal neighbor entry from a Device_annce.
@@ -275,10 +364,7 @@ impl NeighborEntry {
         if self.is_stale_router_child() {
             return true;
         }
-        !matches!(
-            self.relationship,
-            Relationship::Parent | Relationship::Child | Relationship::UnauthenticatedChild
-        )
+        self.relationship == Relationship::Sibling
     }
 
     /// Order among evictable entries: the largest rank is overwritten first.
@@ -376,7 +462,7 @@ impl NeighborTable {
     pub fn find_by_short(&self, addr: ShortAddress) -> Option<&NeighborEntry> {
         self.entries[..self.count]
             .iter()
-            .find(|e| e.active && e.network_address == addr)
+            .find(|e| e.is_here() && e.network_address == addr)
     }
 
     /// Table slot of `addr`, which it keeps while it is a neighbor.
@@ -384,34 +470,34 @@ impl NeighborTable {
     pub(crate) fn slot_of(&self, addr: ShortAddress) -> Option<usize> {
         self.entries
             .iter()
-            .position(|e| e.active && e.network_address == addr)
+            .position(|e| e.is_here() && e.network_address == addr)
     }
 
     /// Every active neighbor with its table slot.
     #[cfg(feature = "router")]
     pub(crate) fn slots(&self) -> impl Iterator<Item = (usize, &NeighborEntry)> {
-        self.entries.iter().enumerate().filter(|(_, e)| e.active)
+        self.entries.iter().enumerate().filter(|(_, e)| e.is_here())
     }
 
     /// Find neighbor by IEEE address.
     pub fn find_by_ieee(&self, addr: &IeeeAddress) -> Option<&NeighborEntry> {
         self.entries[..self.count]
             .iter()
-            .find(|e| e.active && e.ieee_address == *addr)
+            .find(|e| e.is_here() && e.ieee_address == *addr)
     }
 
     /// Find neighbor by IEEE address (mutable).
     pub fn find_by_ieee_mut(&mut self, addr: &IeeeAddress) -> Option<&mut NeighborEntry> {
         self.entries[..self.count]
             .iter_mut()
-            .find(|e| e.active && e.ieee_address == *addr)
+            .find(|e| e.is_here() && e.ieee_address == *addr)
     }
 
     /// Find neighbor by short address (mutable).
     pub fn find_by_short_mut(&mut self, addr: ShortAddress) -> Option<&mut NeighborEntry> {
         self.entries[..self.count]
             .iter_mut()
-            .find(|e| e.active && e.network_address == addr)
+            .find(|e| e.is_here() && e.network_address == addr)
     }
 
     /// Get our parent entry.
@@ -435,11 +521,9 @@ impl NeighborTable {
     /// Whether a child can be inserted without evicting a parent or a live
     /// child.
     pub fn has_child_slot(&self) -> bool {
-        self.entries.iter().any(|entry| !entry.active)
-            || self
-                .entries
-                .iter()
-                .any(|entry| entry.active && entry.is_evictable())
+        self.entries
+            .iter()
+            .any(|entry| !entry.is_here() || entry.is_evictable())
     }
 
     /// Add or update a neighbor entry. Returns Ok if added, Err if table full.
@@ -447,17 +531,36 @@ impl NeighborTable {
     pub fn add_or_update(&mut self, entry: NeighborEntry) -> Result<(), ()> {
         // Both addresses are unique identifiers. Merge any stale entries that
         // match either one so IEEE and short-address lookups cannot disagree.
+        // Of what the parent has to do for the child, a removal goes on, and
+        // a departure until the child is here for good
+        // ([`Self::child_returned`]).
+        let mut entry = entry;
         let mut existing_index = None;
         for index in 0..self.count {
-            if self.entries[index].active
-                && (self.entries[index].network_address == entry.network_address
-                    || self.entries[index].ieee_address == entry.ieee_address)
+            let old = &mut self.entries[index];
+            let same_device = old.active && old.ieee_address == entry.ieee_address;
+            let matches = if !old.is_here() {
+                same_device && entry.is_child()
+            } else if !same_device && old.network_address == entry.network_address {
+                old.end();
+                !old.active
+            } else {
+                same_device
+            };
+            if !matches {
+                continue;
+            }
+            if same_device
+                && entry.is_child()
+                && entry.txn() == ChildTxn::None
+                && let txn @ (ChildTxn::Remove { .. } | ChildTxn::Left { .. }) = old.txn()
             {
-                if existing_index.is_none() {
-                    existing_index = Some(index);
-                } else {
-                    self.entries[index].active = false;
-                }
+                entry.set_txn(txn);
+            }
+            if existing_index.is_none() {
+                existing_index = Some(index);
+            } else {
+                old.active = false;
             }
         }
         if let Some(index) = existing_index {
@@ -479,18 +582,163 @@ impl NeighborTable {
             // parent/child authorization relationship, or a router child
             // that stopped sending Link Status (R22 §3.6.3.4.3), in
             // `eviction_rank` order.
-            if let Some(victim) = self
+            // A child also takes the place of a departure.
+            let victim = self
                 .entries
-                .iter_mut()
-                .filter(|e| e.active && e.is_evictable())
-                .max_by_key(|e| e.eviction_rank())
-            {
-                *victim = entry;
-                victim.active = true;
-                Ok(())
-            } else {
-                Err(())
-            }
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.is_evictable())
+                .max_by_key(|(_, e)| e.eviction_rank())
+                .map(|(index, _)| index);
+            let victim = match victim {
+                None if entry.is_child() => self.oldest_departure(),
+                victim => victim,
+            };
+            let Some(index) = victim else {
+                return Err(());
+            };
+            self.entries[index] = entry;
+            self.entries[index].active = true;
+            Ok(())
+        }
+    }
+
+    /// The departure to give up for a new child in a full table: one the Trust
+    /// Center was already told of, or else the oldest.
+    fn oldest_departure(&self) -> Option<usize> {
+        let offered = |e: &NeighborEntry| matches!(e.txn(), ChildTxn::Left { offered: true, .. });
+        let (index, entry) = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.active && !e.is_here())
+            .max_by_key(|(_, e)| (offered(e), e.age))?;
+        if !offered(entry) {
+            log::warn!(
+                "[NWK] No room: the Trust Center is not told that {:02X?} left",
+                entry.ieee_address
+            );
+        }
+        Some(index)
+    }
+
+    /// Children that left and whose departure is not reported yet.
+    pub fn departed(&self) -> impl Iterator<Item = &NeighborEntry> {
+        self.entries.iter().filter(|e| e.active && !e.is_here())
+    }
+
+    fn departed_mut(&mut self, ieee_address: &IeeeAddress) -> Option<&mut NeighborEntry> {
+        self.entries
+            .iter_mut()
+            .find(|e| e.active && !e.is_here() && e.ieee_address == *ieee_address)
+    }
+
+    /// Record that the child `ieee_address` left; `short` was its address.
+    /// `false`: it is a child again, is recorded already, or has no place.
+    pub fn note_departed(&mut self, ieee_address: IeeeAddress, short: ShortAddress) -> bool {
+        if self
+            .find_by_ieee(&ieee_address)
+            .is_some_and(NeighborEntry::is_child)
+            || self.departed().any(|e| e.ieee_address == ieee_address)
+        {
+            return false;
+        }
+        let place = self
+            .entries
+            .iter()
+            .position(|e| !e.active)
+            .or_else(|| self.entries.iter().position(NeighborEntry::is_evictable));
+        let Some(index) = place else {
+            log::warn!("[NWK] Table full: departure of {ieee_address:02X?} not recorded");
+            return false;
+        };
+        let mut entry = NeighborEntry::new_from_annce(short, ieee_address);
+        entry.device_type = NeighborDeviceType::EndDevice;
+        entry.security_capable = true;
+        entry.set_txn(ChildTxn::Left {
+            short,
+            offered: false,
+        });
+        entry.end();
+        self.entries[index] = entry;
+        self.count = self.count.max(index + 1);
+        true
+    }
+
+    /// Whether a device other than `ieee_address` has `address`, or is about
+    /// to get it, or left it and that is not reported yet. No child gets such
+    /// an address: the journal could not tell the two apart.
+    pub fn address_spoken_for(&self, address: ShortAddress, ieee_address: &IeeeAddress) -> bool {
+        self.entries.iter().any(|e| {
+            e.active
+                && e.ieee_address != *ieee_address
+                && (e.network_address == address
+                    || match e.txn() {
+                        ChildTxn::Move { new } => new == address,
+                        ChildTxn::Left { short, .. } => short == address,
+                        _ => false,
+                    })
+        })
+    }
+
+    /// The authenticated child `ieee_address` is here for good: its departure
+    /// not reported yet is obsolete. Until then the end of the entry is that
+    /// departure again, and the journal has only the departure.
+    pub fn child_returned(&mut self, ieee_address: &IeeeAddress) {
+        if let Some(entry) = self
+            .find_by_ieee_mut(ieee_address)
+            .filter(|entry| entry.relationship == Relationship::Child)
+        {
+            entry.authenticated();
+        }
+    }
+
+    /// Entries the child journal has to hold.
+    pub fn journal_entries(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.active
+                    && (e.relationship == Relationship::Child
+                        || matches!(e.txn(), ChildTxn::Left { .. }))
+            })
+            .count()
+    }
+
+    /// Give up departures until a journal of `capacity` records holds the
+    /// rest, in the order of a full table.
+    pub fn limit_departures(&mut self, capacity: usize) {
+        while self.journal_entries() > capacity {
+            let Some(index) = self.oldest_departure() else {
+                return;
+            };
+            self.entries[index].active = false;
+        }
+    }
+
+    /// The departure of `ieee_address` is reported.
+    pub fn forget_departed(&mut self, ieee_address: &IeeeAddress) -> bool {
+        self.departed_mut(ieee_address)
+            .map(|entry| entry.active = false)
+            .is_some()
+    }
+
+    /// The local Trust Center was told that `ieee_address` left.
+    pub fn note_departure_offered(&mut self, ieee_address: &IeeeAddress) {
+        if let Some(entry) = self.departed_mut(ieee_address)
+            && let ChildTxn::Left { short, .. } = entry.txn()
+        {
+            entry.set_txn(ChildTxn::Left {
+                short,
+                offered: true,
+            });
+        }
+    }
+
+    /// Drop every departure, for a network that is left.
+    pub fn clear_departed(&mut self) {
+        for entry in &mut self.entries {
+            entry.active = entry.is_here();
         }
     }
 
@@ -499,9 +747,9 @@ impl NeighborTable {
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|e| e.active && e.network_address == addr)
+            .find(|e| e.is_here() && e.network_address == addr)
         {
-            entry.active = false;
+            entry.end();
         }
     }
 
@@ -593,14 +841,19 @@ impl NeighborTable {
                 && entry.age >= max_age
         }) {
             let _ = expired.push(entry.network_address);
-            entry.active = false;
+            entry.end();
         }
         expired
     }
 
-    /// Number of active entries.
+    /// Number of neighbors.
     pub fn len(&self) -> usize {
-        self.entries.iter().filter(|e| e.active).count()
+        self.iter().count()
+    }
+
+    /// Whether every place is taken, by a neighbor or an unreported departure.
+    pub fn is_full(&self) -> bool {
+        self.entries.iter().all(|e| e.active)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -609,12 +862,12 @@ impl NeighborTable {
 
     /// Iterate all active neighbors.
     pub fn iter(&self) -> impl Iterator<Item = &NeighborEntry> {
-        self.entries.iter().filter(|e| e.active)
+        self.entries.iter().filter(|e| e.is_here())
     }
 
     /// Iterate all active neighbors (mutable).
     pub fn iter_mut_all(&mut self) -> impl Iterator<Item = &mut NeighborEntry> {
-        self.entries.iter_mut().filter(|e| e.active)
+        self.entries.iter_mut().filter(|e| e.is_here())
     }
 }
 
@@ -704,5 +957,125 @@ mod tests {
         let found = table.find_by_ieee(&ieee).unwrap();
         assert_eq!(found.network_address, ShortAddress(2));
         assert_eq!(found.relationship, Relationship::UnauthenticatedChild);
+    }
+
+    /// A child with `seed` left; `age` seconds ago.
+    fn departed(table: &mut NeighborTable, seed: u8, age: u16) {
+        assert!(table.note_departed([seed; 8], ShortAddress(u16::from(seed))));
+        table.departed_mut(&[seed; 8]).unwrap().age = age;
+    }
+
+    #[test]
+    fn a_departed_child_is_no_neighbor_and_its_address_is_free() {
+        let mut table = NeighborTable::new();
+        let mut child = entry(0, Relationship::Child);
+        child.set_txn(ChildTxn::Remove {
+            attempts: 1,
+            report: true,
+        });
+        table.add_or_update(child).unwrap();
+        table.remove(ShortAddress(1));
+
+        assert!(table.find_by_ieee(&[1; 8]).is_none());
+        assert!(table.find_by_ieee_mut(&[1; 8]).is_none());
+        for address in [ShortAddress(1), ShortAddress(0xFFFF)] {
+            assert!(table.find_by_short(address).is_none());
+            assert!(table.find_by_short_mut(address).is_none());
+            assert!(table.slot_of(address).is_none());
+        }
+        assert_eq!(table.iter().count() + table.children().count(), 0);
+        assert_eq!(table.iter_mut_all().count() + table.slots().count(), 0);
+        assert_eq!(table.departed().count(), 1);
+
+        // Another device has the address now; its leaving changes nothing.
+        let mut other = entry(1, Relationship::Child);
+        other.network_address = ShortAddress(1);
+        table.add_or_update(other).unwrap();
+        table.remove(ShortAddress(1));
+        let left = table.departed().next().unwrap();
+        assert_eq!(left.ieee_address, [1; 8]);
+        assert!(matches!(left.txn(), ChildTxn::Left { short, .. } if short.0 == 1));
+        assert!(table.forget_departed(&[1; 8]));
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn a_child_that_loses_its_address_to_another_device_is_still_reported() {
+        for report in [false, true] {
+            let mut table = NeighborTable::new();
+            let mut child = entry(0, Relationship::Child);
+            child.set_txn(ChildTxn::Remove {
+                attempts: 0,
+                report,
+            });
+            table.add_or_update(child).unwrap();
+            let mut other = entry(1, Relationship::UnauthenticatedChild);
+            other.network_address = ShortAddress(1);
+            table.add_or_update(other).unwrap();
+
+            let holder = table.find_by_short(ShortAddress(1)).unwrap();
+            assert_eq!(holder.ieee_address, [2; 8]);
+            assert_eq!(holder.txn(), ChildTxn::None);
+            assert_eq!(table.departed().count(), usize::from(report));
+        }
+    }
+
+    #[test]
+    fn a_departure_waits_for_the_authentication_of_a_returned_child() {
+        for authenticated in [true, false] {
+            let mut table = NeighborTable::new();
+            departed(&mut table, 1, 5);
+            let mut back = entry(0, Relationship::UnauthenticatedChild);
+            back.network_address = ShortAddress(9);
+            table.add_or_update(back).unwrap();
+            assert_eq!((table.len(), table.departed().count()), (1, 0));
+
+            if authenticated {
+                let child = table.find_by_short_mut(ShortAddress(9)).unwrap();
+                child.authenticated();
+                assert_eq!(child.txn(), ChildTxn::None);
+            }
+            table.remove(ShortAddress(9));
+            let left = table.departed().map(NeighborEntry::txn).next();
+            assert_eq!(
+                left,
+                (!authenticated).then_some(ChildTxn::Left {
+                    short: ShortAddress(1),
+                    offered: false
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_child_takes_the_place_of_a_departure_and_an_offered_one_first() {
+        let mut table = NeighborTable::new();
+        for index in 3..MAX_NEIGHBORS {
+            table
+                .add_or_update(entry(index, Relationship::Child))
+                .unwrap();
+        }
+        departed(&mut table, 1, 50);
+        departed(&mut table, 2, 90);
+        departed(&mut table, 3, 10);
+        table.note_departure_offered(&[3; 8]);
+        assert!(table.has_child_slot());
+        assert!(
+            table
+                .add_or_update(entry(MAX_NEIGHBORS, Relationship::Sibling))
+                .is_err()
+        );
+        for (index, rest) in [&[1, 2][..], &[1], &[]].into_iter().enumerate() {
+            table
+                .add_or_update(entry(
+                    MAX_NEIGHBORS + index,
+                    Relationship::UnauthenticatedChild,
+                ))
+                .unwrap();
+            let mut left: std::vec::Vec<u8> = table.departed().map(|e| e.ieee_address[0]).collect();
+            left.sort();
+            assert_eq!(left, rest);
+        }
+        assert!(!table.has_child_slot());
     }
 }

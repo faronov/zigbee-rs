@@ -162,6 +162,7 @@ fn test_neighbor_table_add_and_find() {
         parent_annce_pending: false,
         awaiting_link_status: false,
         route_recorded: false,
+        child_txn: Default::default(),
         active: true,
     };
     assert!(table.add_or_update(entry).is_ok());
@@ -197,6 +198,7 @@ fn test_neighbor_table_aging() {
         parent_annce_pending: false,
         awaiting_link_status: false,
         route_recorded: false,
+        child_txn: Default::default(),
         active: true,
     };
     table.add_or_update(entry).unwrap();

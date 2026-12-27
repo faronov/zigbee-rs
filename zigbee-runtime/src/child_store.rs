@@ -417,9 +417,9 @@ impl PersistentChildTable {
         self.children.len()
     }
 
-    /// Whether the table is empty.
+    /// Whether the table is empty: no child, and no Leave to carry out.
     pub fn is_empty(&self) -> bool {
-        self.children.is_empty()
+        self.children.is_empty() && !self.leave_cascade_pending
     }
 
     /// Whether a parent Leave must wait for child Leave/eviction checkpoints.
@@ -444,66 +444,9 @@ impl PersistentChildTable {
             .find(|child| child.ieee_address == *ieee_address)
     }
 
-    /// Mark one stored child for crash-safe parent-side removal.
-    ///
-    /// Replaying the same authenticated Remove-Device command is idempotent
-    /// and preserves the already committed retry count.
-    pub fn stage_removal(&mut self, ieee_address: &IeeeAddress) -> Result<bool, ChildStoreError> {
-        let Some(child) = self
-            .children
-            .iter_mut()
-            .find(|child| child.ieee_address == *ieee_address)
-        else {
-            return Ok(false);
-        };
-        if child.departure_pending {
-            return Ok(false);
-        }
-        if child.removal_pending {
-            return Ok(false);
-        }
-        // Remove-Device supersedes an address-conflict reassignment. Keeping
-        // both intents would persist an invalid child and reboot forever.
-        child.reassignment_address = None;
-        child.removal_pending = true;
-        child.removal_attempts = 0;
-        self.validate()?;
-        Ok(true)
-    }
-
     /// First pending removal, in stable child-table order.
     pub fn pending_removal(&self) -> Option<&PersistentChild> {
         self.children.iter().find(|child| child.removal_pending)
-    }
-
-    /// Durably stage a replacement address before sending the unsolicited
-    /// Rejoin Response required for a child-address conflict.
-    ///
-    /// `Ok(false)`: the child has a transaction already, or the address is
-    /// taken. A conflict that remains is reported again.
-    pub fn stage_reassignment(
-        &mut self,
-        ieee_address: &IeeeAddress,
-        new_short_address: u16,
-    ) -> Result<bool, ChildStoreError> {
-        let Some(index) = self
-            .children
-            .iter()
-            .position(|child| child.ieee_address == *ieee_address)
-        else {
-            return Ok(false);
-        };
-        let child = &mut self.children[index];
-        if child.reassignment_address.is_some() || child.removal_pending || child.departure_pending
-        {
-            return Ok(false);
-        }
-        child.reassignment_address = Some(new_short_address);
-        if self.validate().is_err() {
-            self.children[index].reassignment_address = None;
-            return Ok(false);
-        }
-        Ok(true)
     }
 
     /// First pending address reassignment, in stable child-table order.
@@ -513,194 +456,15 @@ impl PersistentChildTable {
             .find(|child| child.reassignment_address.is_some())
     }
 
-    /// Drop a reassignment; the child keeps its address.
-    pub fn withdraw_reassignment(&mut self, ieee_address: &IeeeAddress) {
-        for child in &mut self.children {
-            if child.ieee_address == *ieee_address {
-                child.reassignment_address = None;
-            }
-        }
-    }
-
-    /// Commit a delivered child-address reassignment.
-    pub fn complete_reassignment(
-        &mut self,
-        ieee_address: &IeeeAddress,
-    ) -> Result<bool, ChildStoreError> {
-        let Some(child) = self
-            .children
-            .iter_mut()
-            .find(|child| child.ieee_address == *ieee_address)
-        else {
-            return Ok(false);
-        };
-        let Some(new_short_address) = child.reassignment_address.take() else {
-            return Err(ChildStoreError::Corrupt);
-        };
-        child.short_address = new_short_address;
-        self.validate()?;
-        Ok(true)
-    }
-
-    /// Retain a departed child until its parent has notified the centralized
-    /// Trust Center with Update-Device(DeviceLeft).
-    ///
-    /// `Ok(false)` for a child with another transaction: it is here again.
-    pub fn stage_departure(
-        &mut self,
-        mut departed: PersistentChild,
-    ) -> Result<bool, ChildStoreError> {
-        if let Some(child) = self
-            .children
-            .iter_mut()
-            .find(|child| child.ieee_address == departed.ieee_address)
-        {
-            if child.departure_pending
-                || child.removal_pending
-                || child.reassignment_address.is_some()
-            {
-                return Ok(false);
-            }
-            child.departure_pending = true;
-            self.validate()?;
-            return Ok(true);
-        }
-        departed.removal_pending = false;
-        departed.removal_attempts = 0;
-        departed.reassignment_address = None;
-        departed.departure_pending = true;
-        self.push(departed)?;
-        self.validate()?;
-        Ok(true)
-    }
-
     /// First child waiting for Update-Device(DeviceLeft).
     pub fn pending_departure(&self) -> Option<&PersistentChild> {
         self.children.iter().find(|child| child.departure_pending)
     }
 
-    /// Iterate all durable departure records.
-    pub fn pending_departures(&self) -> impl Iterator<Item = &PersistentChild> {
-        self.children.iter().filter(|child| child.departure_pending)
-    }
-
-    /// Remove a completed child-departure notification.
-    pub fn complete_departure(
-        &mut self,
-        ieee_address: &IeeeAddress,
-    ) -> Result<bool, ChildStoreError> {
-        let Some(index) = self
-            .children
-            .iter()
-            .position(|child| child.ieee_address == *ieee_address)
-        else {
-            return Ok(false);
-        };
-        if !self.children[index].departure_pending {
-            return Err(ChildStoreError::Corrupt);
-        }
-        self.children.remove(index);
-        Ok(true)
-    }
-
-    /// Stage a durable remove-children cascade. Existing per-child transactions
-    /// are superseded because leaving the network removes every child.
-    ///
-    /// Of two requests, the one without rejoin wins.
-    pub fn stage_leave_cascade(&mut self, rejoin: bool) -> Result<bool, ChildStoreError> {
-        if self.leave_cascade_pending {
-            let changed = self.leave_cascade_rejoin && !rejoin;
-            self.leave_cascade_rejoin &= rejoin;
-            return Ok(changed);
-        }
+    /// Record a remove-children Leave of the parent that is being carried out.
+    pub fn set_leave_cascade(&mut self, rejoin: bool) {
         self.leave_cascade_pending = true;
         self.leave_cascade_rejoin = rejoin;
-        for child in &mut self.children {
-            if child.departure_pending {
-                continue;
-            }
-            child.removal_pending = true;
-            child.removal_attempts = 0;
-            child.reassignment_address = None;
-        }
-        self.validate()?;
-        Ok(true)
-    }
-
-    /// Clear a completed cascade after every child record has been removed.
-    pub fn complete_leave_cascade(&mut self) -> Result<bool, ChildStoreError> {
-        if !self.leave_cascade_pending {
-            return Ok(false);
-        }
-        if !self.children.is_empty() {
-            return Err(ChildStoreError::Corrupt);
-        }
-        self.leave_cascade_pending = false;
-        self.leave_cascade_rejoin = false;
-        Ok(true)
-    }
-
-    /// Commit one failed NWK Leave attempt.
-    pub fn record_removal_failure(
-        &mut self,
-        ieee_address: &IeeeAddress,
-    ) -> Result<u8, ChildStoreError> {
-        let child = self
-            .children
-            .iter_mut()
-            .find(|child| child.ieee_address == *ieee_address)
-            .ok_or(ChildStoreError::Corrupt)?;
-        if !child.removal_pending {
-            return Err(ChildStoreError::Corrupt);
-        }
-        child.removal_attempts = child
-            .removal_attempts
-            .saturating_add(1)
-            .min(MAX_CHILD_REMOVAL_ATTEMPTS);
-        Ok(child.removal_attempts)
-    }
-
-    /// Remove a completed pending transaction and its child snapshot.
-    pub fn complete_removal(
-        &mut self,
-        ieee_address: &IeeeAddress,
-    ) -> Result<bool, ChildStoreError> {
-        let Some(index) = self
-            .children
-            .iter()
-            .position(|child| child.ieee_address == *ieee_address)
-        else {
-            return Ok(false);
-        };
-        if !self.children[index].removal_pending {
-            return Err(ChildStoreError::Corrupt);
-        }
-        self.children.remove(index);
-        Ok(true)
-    }
-
-    /// Convert a completed remove-children Leave into the durable
-    /// Update-Device(DeviceLeft) phase without losing the child identity.
-    pub fn complete_removal_with_departure(
-        &mut self,
-        ieee_address: &IeeeAddress,
-    ) -> Result<bool, ChildStoreError> {
-        let Some(child) = self
-            .children
-            .iter_mut()
-            .find(|child| child.ieee_address == *ieee_address)
-        else {
-            return Ok(false);
-        };
-        if !child.removal_pending {
-            return Err(ChildStoreError::Corrupt);
-        }
-        child.removal_pending = false;
-        child.removal_attempts = 0;
-        child.reassignment_address = None;
-        child.departure_pending = true;
-        self.validate()?;
-        Ok(true)
     }
 
     /// Validate the whole table: it names a real network, every child is
@@ -713,7 +477,7 @@ impl PersistentChildTable {
         // An all-zero or all-ones EPID is not a commissioned network, so a
         // record carrying one could never be validated against a live NIB.
         // Reject it as corrupt instead of storing an unusable binding.
-        if (!self.children.is_empty() || self.leave_cascade_pending)
+        if !self.is_empty()
             && (self.extended_pan_id == [0u8; 8] || self.extended_pan_id == [0xFFu8; 8])
         {
             return Err(ChildStoreError::Corrupt);
@@ -1355,70 +1119,26 @@ mod tests {
     }
 
     #[test]
-    fn pending_removal_state_round_trips_through_current_version() {
-        let mut original = table(&[child(1, 0x0002, 8), child(2, 0x0003, 14)]);
-        assert!(original.stage_removal(&[1; 8]).unwrap());
-        assert_eq!(original.record_removal_failure(&[1; 8]).unwrap(), 1);
-
-        let mut encoded = [0u8; MAX_ENCODED_CHILD_TABLE_LEN];
-        let len = original.encode(&mut encoded);
-        let decoded = PersistentChildTable::decode(&encoded[..len]).unwrap();
-        assert_eq!(decoded, original);
-        let pending = decoded.pending_removal().unwrap();
-        assert_eq!(pending.ieee_address, [1; 8]);
-        assert_eq!(pending.removal_attempts, 1);
-    }
-
-    #[test]
-    fn pending_reassignment_round_trips_and_commits() {
-        let mut original = table(&[child(1, 0x0002, 8), child(2, 0x0003, 14)]);
-        assert!(original.stage_reassignment(&[1; 8], 0x1234).unwrap());
-
-        let mut encoded = [0u8; MAX_ENCODED_CHILD_TABLE_LEN];
-        let len = original.encode(&mut encoded);
-        let mut decoded = PersistentChildTable::decode(&encoded[..len]).unwrap();
-        let pending = decoded.pending_reassignment().unwrap();
-        assert_eq!(pending.ieee_address, [1; 8]);
-        assert_eq!(pending.short_address, 0x0002);
-        assert_eq!(pending.reassignment_address, Some(0x1234));
-
-        assert!(decoded.complete_reassignment(&[1; 8]).unwrap());
-        assert_eq!(decoded.child(&[1; 8]).unwrap().short_address, 0x1234);
-        assert_eq!(decoded.child(&[1; 8]).unwrap().reassignment_address, None);
-    }
-
-    #[test]
-    fn remove_device_supersedes_a_pending_reassignment_atomically() {
-        let address = [1; 8];
-        let mut original = table(&[child(1, 0x0002, 8)]);
-        assert!(original.stage_reassignment(&address, 0x1234).unwrap());
-
-        assert!(original.stage_removal(&address).unwrap());
-        let pending = original.child(&address).unwrap();
-        assert!(pending.removal_pending);
-        assert_eq!(pending.removal_attempts, 0);
-        assert!(pending.reassignment_address.is_none());
+    fn what_is_left_to_do_for_a_child_round_trips() {
+        let mut removed = child(1, 0x0002, 8);
+        removed.removal_pending = true;
+        removed.removal_attempts = 1;
+        let mut moved = child(2, 0x0003, 14);
+        moved.reassignment_address = Some(0x1234);
+        let mut departed = child(3, 0x0004, 8);
+        departed.departure_pending = true;
+        let mut original = table(&[removed, moved, departed]);
+        original.set_leave_cascade(true);
         original.validate().unwrap();
 
         let mut encoded = [0u8; MAX_ENCODED_CHILD_TABLE_LEN];
         let len = original.encode(&mut encoded);
         let decoded = PersistentChildTable::decode(&encoded[..len]).unwrap();
-        let pending = decoded.child(&address).unwrap();
-        assert!(pending.removal_pending);
-        assert!(pending.reassignment_address.is_none());
-    }
-
-    #[test]
-    fn remove_device_is_a_noop_for_an_already_departed_child() {
-        let address = [1; 8];
-        let mut original = table(&[child(1, 0x0002, 8)]);
-        let departed = *original.child(&address).unwrap();
-        assert!(original.stage_departure(departed).unwrap());
-
-        assert!(!original.stage_removal(&address).unwrap());
-        let pending = original.child(&address).unwrap();
-        assert!(pending.departure_pending);
-        assert!(!pending.removal_pending);
+        assert_eq!(decoded, original);
+        assert_eq!(decoded.pending_removal(), Some(&removed));
+        assert_eq!(decoded.pending_reassignment(), Some(&moved));
+        assert_eq!(decoded.pending_departure(), Some(&departed));
+        assert!(decoded.leave_cascade_pending() && decoded.leave_cascade_rejoin());
     }
 
     #[test]
@@ -1459,9 +1179,14 @@ mod tests {
             Err(ChildStoreError::Corrupt)
         );
 
-        // Duplicate short address is rejected by table validation.
-        let dup = table(&[child(1, 0x0002, 8), child(2, 0x0002, 8)]);
-        assert_eq!(dup.validate(), Err(ChildStoreError::Corrupt));
+        // Duplicate short address is rejected by table validation, also one
+        // of a departed child: release 0.1.15 reads no such record.
+        for departed in [false, true] {
+            let mut first = child(1, 0x0002, 8);
+            first.departure_pending = departed;
+            let dup = table(&[first, child(2, 0x0002, 8)]);
+            assert_eq!(dup.validate(), Err(ChildStoreError::Corrupt));
+        }
     }
 
     #[test]
@@ -1713,80 +1438,6 @@ mod tests {
             Ok(Some(table(&[child(1, 0x0002, 14)]))),
             "an interrupted write must never destroy committed child state"
         );
-    }
-
-    #[test]
-    fn pending_departure_round_trips_without_restoring_a_live_child() {
-        let departed = child(1, 0x0002, 8);
-        let mut original = table(&[]);
-        assert!(original.stage_departure(departed).unwrap());
-
-        let mut encoded = [0u8; MAX_ENCODED_CHILD_TABLE_LEN];
-        let len = original.encode(&mut encoded);
-        let mut decoded = PersistentChildTable::decode(&encoded[..len]).unwrap();
-        let pending = decoded.pending_departure().unwrap();
-        assert_eq!(pending.ieee_address, departed.ieee_address);
-        assert_eq!(pending.short_address, departed.short_address);
-
-        assert!(decoded.complete_departure(&departed.ieee_address).unwrap());
-        assert!(decoded.is_empty());
-    }
-
-    #[test]
-    fn leave_cascade_marks_every_child_and_retains_the_rejoin_bit() {
-        let mut original = table(&[child(1, 0x0002, 8), child(2, 0x0003, 14)]);
-        assert!(original.stage_leave_cascade(true).unwrap());
-        assert!(original.leave_cascade_pending());
-        assert!(original.leave_cascade_rejoin());
-        assert!(original.children().all(|child| child.removal_pending));
-
-        let mut encoded = [0u8; MAX_ENCODED_CHILD_TABLE_LEN];
-        let len = original.encode(&mut encoded);
-        let decoded = PersistentChildTable::decode(&encoded[..len]).unwrap();
-        assert!(decoded.leave_cascade_pending());
-        assert!(decoded.leave_cascade_rejoin());
-        assert!(decoded.children().all(|child| child.removal_pending));
-    }
-
-    #[test]
-    fn of_two_leave_requests_the_one_without_rejoin_wins() {
-        let mut original = table(&[child(1, 0x0002, 8)]);
-        assert!(original.stage_leave_cascade(true).unwrap());
-        assert!(!original.stage_leave_cascade(true).unwrap());
-        assert!(original.stage_leave_cascade(false).unwrap());
-        assert!(!original.stage_leave_cascade(true).unwrap());
-        assert!(!original.leave_cascade_rejoin());
-    }
-
-    #[test]
-    fn leave_cascade_preserves_and_adds_device_left_transactions() {
-        let departed = child(1, 0x0002, 8);
-        let leaving = child(2, 0x0003, 14);
-        let mut original = table(&[leaving]);
-        assert!(original.stage_departure(departed).unwrap());
-
-        assert!(original.stage_leave_cascade(true).unwrap());
-        assert!(
-            original
-                .child(&departed.ieee_address)
-                .unwrap()
-                .departure_pending
-        );
-        assert!(
-            original
-                .child(&leaving.ieee_address)
-                .unwrap()
-                .removal_pending
-        );
-
-        assert!(
-            original
-                .complete_removal_with_departure(&leaving.ieee_address)
-                .unwrap()
-        );
-        assert_eq!(original.pending_departures().count(), 2);
-        assert!(original.pending_removal().is_none());
-        assert!(original.leave_cascade_pending());
     }
 
     #[test]

@@ -403,7 +403,13 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         };
         let nwk = device.aps_mut().nwk_mut();
         if indication.status == zigbee_aps::apsme::ApsUpdateDeviceStatus::DeviceLeft {
-            nwk.note_device_left_parent(indication.device_short_address, parent);
+            // A late report: the address, and the route, are another device's.
+            if nwk
+                .find_ieee_by_short(indication.device_short_address)
+                .is_none_or(|owner| owner == indication.device_address)
+            {
+                nwk.note_device_left_parent(indication.device_short_address, parent);
+            }
         } else if matches!(
             action,
             TrustCenterAction::TransportNetworkKey { .. } | TrustCenterAction::None

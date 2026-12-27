@@ -545,20 +545,10 @@ where
         node: &RouterNode<'_, M, S, P, R>,
     ) -> Result<[Option<[u8; 8]>; 2], ChildStoreError>;
 
-    fn stage_reassignment(
-        &mut self,
-        node: &mut RouterNode<'_, M, S, P, R>,
-    ) -> Result<bool, ChildStoreError>;
-
     async fn service_pending_reassignment(
         &mut self,
         node: &mut RouterNode<'_, M, S, P, R>,
     ) -> Result<ChildReassignmentOutcome, ChildStoreError>;
-
-    fn stage_departure(
-        &mut self,
-        node: &mut RouterNode<'_, M, S, P, R>,
-    ) -> Result<bool, ChildStoreError>;
 
     async fn service_pending_departure(
         &mut self,
@@ -570,11 +560,6 @@ where
         &mut self,
         node: &mut RouterNode<'_, M, S, P, R>,
         child_address: &[u8; 8],
-    ) -> Result<bool, ChildStoreError>;
-
-    fn stage_leave_cascade(
-        &mut self,
-        node: &mut RouterNode<'_, M, S, P, R>,
     ) -> Result<bool, ChildStoreError>;
 
     async fn service_pending_leave_cascade(
@@ -638,25 +623,11 @@ where
         Ok([None, None])
     }
 
-    fn stage_reassignment(
-        &mut self,
-        _node: &mut RouterNode<'_, M, S, P, RelayRouter>,
-    ) -> Result<bool, ChildStoreError> {
-        Ok(false)
-    }
-
     async fn service_pending_reassignment(
         &mut self,
         _node: &mut RouterNode<'_, M, S, P, RelayRouter>,
     ) -> Result<ChildReassignmentOutcome, ChildStoreError> {
         Ok(ChildReassignmentOutcome::None)
-    }
-
-    fn stage_departure(
-        &mut self,
-        _node: &mut RouterNode<'_, M, S, P, RelayRouter>,
-    ) -> Result<bool, ChildStoreError> {
-        Ok(false)
     }
 
     async fn service_pending_departure(
@@ -671,13 +642,6 @@ where
         &mut self,
         _node: &mut RouterNode<'_, M, S, P, RelayRouter>,
         _child_address: &[u8; 8],
-    ) -> Result<bool, ChildStoreError> {
-        Ok(false)
-    }
-
-    fn stage_leave_cascade(
-        &mut self,
-        _node: &mut RouterNode<'_, M, S, P, RelayRouter>,
     ) -> Result<bool, ChildStoreError> {
         Ok(false)
     }
@@ -746,25 +710,11 @@ where
         Ok([None, None])
     }
 
-    fn stage_reassignment(
-        &mut self,
-        _node: &mut RouterNode<'_, M, S, P, EndDevice>,
-    ) -> Result<bool, ChildStoreError> {
-        Ok(false)
-    }
-
     async fn service_pending_reassignment(
         &mut self,
         _node: &mut RouterNode<'_, M, S, P, EndDevice>,
     ) -> Result<ChildReassignmentOutcome, ChildStoreError> {
         Ok(ChildReassignmentOutcome::None)
-    }
-
-    fn stage_departure(
-        &mut self,
-        _node: &mut RouterNode<'_, M, S, P, EndDevice>,
-    ) -> Result<bool, ChildStoreError> {
-        Ok(false)
     }
 
     async fn service_pending_departure(
@@ -779,13 +729,6 @@ where
         &mut self,
         _node: &mut RouterNode<'_, M, S, P, EndDevice>,
         _child_address: &[u8; 8],
-    ) -> Result<bool, ChildStoreError> {
-        Ok(false)
-    }
-
-    fn stage_leave_cascade(
-        &mut self,
-        _node: &mut RouterNode<'_, M, S, P, EndDevice>,
     ) -> Result<bool, ChildStoreError> {
         Ok(false)
     }
@@ -881,27 +824,11 @@ where
         &mut self,
         node: &RouterNode<'_, M, S, P, Router>,
     ) -> Result<[Option<[u8; 8]>; 2], ChildStoreError> {
-        // Avoid touching flash on the steady-state path; restore/staging keeps
-        // these role flags synchronized with the durable transactions.
-        if !node.device().child_removal_pending() && !node.device().child_departure_pending() {
-            return Ok([None, None]);
-        }
-        let Some(table) = self.store_mut().load()? else {
-            return Ok([None, None]);
-        };
-        table.validate()?;
+        let device = node.device();
         Ok([
-            table.pending_removal().map(|child| child.ieee_address),
-            table.pending_departure().map(|child| child.ieee_address),
+            device.pending_child_removal(),
+            device.pending_child_departure(),
         ])
-    }
-
-    fn stage_reassignment(
-        &mut self,
-        node: &mut RouterNode<'_, M, S, P, Router>,
-    ) -> Result<bool, ChildStoreError> {
-        node.device_mut()
-            .stage_pending_child_reassignment(self.store_mut())
     }
 
     async fn service_pending_reassignment(
@@ -911,14 +838,6 @@ where
         node.device_mut()
             .service_pending_child_reassignment(self.store_mut())
             .await
-    }
-
-    fn stage_departure(
-        &mut self,
-        node: &mut RouterNode<'_, M, S, P, Router>,
-    ) -> Result<bool, ChildStoreError> {
-        node.device_mut()
-            .stage_pending_child_departure(self.store_mut())
     }
 
     async fn service_pending_departure(
@@ -938,14 +857,6 @@ where
     ) -> Result<bool, ChildStoreError> {
         node.device_mut()
             .complete_local_child_departure(self.store_mut(), child_address)
-    }
-
-    fn stage_leave_cascade(
-        &mut self,
-        node: &mut RouterNode<'_, M, S, P, Router>,
-    ) -> Result<bool, ChildStoreError> {
-        node.device_mut()
-            .stage_pending_child_leave_cascade(self.store_mut())
     }
 
     async fn service_pending_leave_cascade(
@@ -1311,29 +1222,11 @@ where
         Ok(())
     }
 
-    fn stage_pending_child_reassignment(&mut self) -> Result<(), RouterAppError> {
-        if self.children.stage_reassignment(&mut self.node)? {
-            self.parts
-                .diagnostics
-                .record(DiagnosticEvent::ChildTableSaved);
-        }
-        Ok(())
-    }
-
     async fn service_pending_child_reassignment(&mut self) -> Result<(), RouterAppError> {
         let _ = self
             .children
             .service_pending_reassignment(&mut self.node)
             .await?;
-        Ok(())
-    }
-
-    fn stage_pending_child_departure(&mut self) -> Result<(), RouterAppError> {
-        if self.children.stage_departure(&mut self.node)? {
-            self.parts
-                .diagnostics
-                .record(DiagnosticEvent::ChildTableSaved);
-        }
         Ok(())
     }
 
@@ -1352,15 +1245,6 @@ where
             .children
             .service_pending_departure(&mut self.node)
             .await?;
-        Ok(())
-    }
-
-    fn stage_pending_child_leave_cascade(&mut self) -> Result<(), RouterAppError> {
-        if self.children.stage_leave_cascade(&mut self.node)? {
-            self.parts
-                .diagnostics
-                .record(DiagnosticEvent::ChildTableSaved);
-        }
         Ok(())
     }
 
@@ -2222,6 +2106,14 @@ where
     async fn complete_pending_receive_durability<const DEFER_SECURITY: bool>(
         &mut self,
     ) -> Result<(), RouterAppError> {
+        // A child transaction whose write failed is written before the frame
+        // that asked for it is acknowledged.
+        #[cfg(feature = "router")]
+        if self.pending_child_lifecycle_replay_commit
+            || self.node.device().security_indication_persistence_pending()
+        {
+            self.persist_children_if_dirty()?;
+        }
         // From the APS layer's own state, not from what the last step got to:
         // until this is complete, APS drops every frame.
         if !DEFER_SECURITY {
@@ -2371,9 +2263,6 @@ where
 
         // Parent command servicing surrounds receive_timeout and may mutate
         // the child table even when no normal data indication arrived.
-        self.stage_pending_child_leave_cascade()?;
-        self.stage_pending_child_reassignment()?;
-        self.stage_pending_child_departure()?;
         self.pending_child_lifecycle_replay_commit = true;
         self.persist_children_if_dirty()?;
         await_out_of_line!(self.node.complete_child_nwk_lifecycle_persistence())?;

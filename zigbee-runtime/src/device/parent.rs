@@ -4,6 +4,7 @@
 //! the Trust Center, child rejoin, and NWK command outcomes.
 
 use crate::*;
+use zigbee_nwk::neighbor::ChildTxn;
 
 /// Parent-only operational API, available only on a router/parent-role device.
 ///
@@ -82,9 +83,7 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         &mut self,
         store: &mut S,
     ) -> Result<(), child_store::ChildStoreError> {
-        self.save_child_table_inner(store)?;
-        self.mark_child_table_persisted();
-        Ok(())
+        self.write_child_table(store, true).map(|_| ())
     }
 
     /// Replace the durable child table with an empty snapshot.
@@ -106,17 +105,8 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         state.pending_child_updates.clear();
         state.persisted_child_fingerprint = 0;
         state.child_table_persisted = true;
-        state.pending_child_removal = false;
         state.delivered_child_leave = None;
-        state.pending_child_reassignment = None;
-        state.child_reassignment_pending = false;
-        state.delivered_child_reassignment = None;
-        state.pending_child_departure = None;
-        state.child_departure_pending = false;
-        state.child_departure_local_queued = false;
-        state.child_departure_remote_submitted = None;
-        state.pending_child_leave_cascade = None;
-        state.child_leave_cascade_pending = false;
+        state.child_leave_cascade = None;
         Ok(())
     }
 
@@ -130,14 +120,46 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         self.restore_child_table_inner(store)
     }
 
-    /// Whether a durable child Remove-Device transaction still needs service.
-    pub fn child_removal_pending(&self) -> bool {
-        R::parent_state(&self.role_state).pending_child_removal
+    /// First child that still has to be removed ([`ChildTxn::Remove`]).
+    pub fn pending_child_removal(&self) -> Option<IeeeAddress> {
+        self.first_child_with(|txn| matches!(txn, ChildTxn::Remove { .. }))
+            .map(|(ieee, ..)| ieee)
     }
 
-    /// Whether a durable child departure transaction still needs service.
-    pub fn child_departure_pending(&self) -> bool {
-        R::parent_state(&self.role_state).child_departure_pending
+    /// First child that left and whose departure is not reported yet.
+    pub fn pending_child_departure(&self) -> Option<IeeeAddress> {
+        let mut departed = self.bdb.zdo().nwk().neighbor_table().departed();
+        departed.next().map(|entry| entry.ieee_address)
+    }
+
+    /// Whether anything is left to do for a child ([`ChildTxn`]).
+    pub(crate) fn child_transaction_pending(&self) -> bool {
+        let table = self.bdb.zdo().nwk().neighbor_table();
+        table.departed().next().is_some() || table.iter().any(|entry| entry.txn() != ChildTxn::None)
+    }
+
+    /// The first authenticated child with such a transaction: its addresses,
+    /// and whether its receiver is on.
+    fn first_child_with(
+        &self,
+        wanted: impl Fn(&ChildTxn) -> bool,
+    ) -> Option<(IeeeAddress, ShortAddress, bool, ChildTxn)> {
+        let entry = self.bdb.zdo().nwk().neighbor_table().iter().find(|entry| {
+            entry.relationship == zigbee_nwk::neighbor::Relationship::Child && wanted(&entry.txn())
+        })?;
+        Some((
+            entry.ieee_address,
+            entry.network_address,
+            entry.rx_on_when_idle,
+            entry.txn(),
+        ))
+    }
+
+    fn set_child_txn(&mut self, child_address: &IeeeAddress, txn: ChildTxn) {
+        let table = self.bdb.zdo_mut().nwk_mut().neighbor_table_mut();
+        if let Some(entry) = table.find_by_ieee_mut(child_address) {
+            entry.set_txn(txn);
+        }
     }
 
     /// Durably accept a Trust Center Remove-Device command for one current
@@ -150,204 +172,128 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         store: &mut S,
         child_address: &IeeeAddress,
     ) -> Result<bool, child_store::ChildStoreError> {
-        if self
-            .bdb
-            .zdo()
-            .nwk()
-            .known_child_by_ieee(child_address)
-            .is_none()
-        {
-            return Ok(false);
+        let table = self.bdb.zdo().nwk().neighbor_table();
+        let staged = table.find_by_ieee(child_address).and_then(|entry| {
+            (entry.relationship == zigbee_nwk::neighbor::Relationship::Child
+                && !matches!(entry.txn(), ChildTxn::Remove { .. }))
+            .then_some((entry.network_address, entry.txn()))
+        });
+        match staged {
+            // It is not back yet: it stays a child that left.
+            Some((short, ChildTxn::Left { .. })) => {
+                let nwk = self.bdb.zdo_mut().nwk_mut();
+                nwk.remove_child_by_ieee(child_address);
+                nwk.note_undelivered_removal(short);
+            }
+            Some((short, txn)) => {
+                if let ChildTxn::Move { .. } = txn {
+                    self.withdraw_address_change(child_address, short);
+                }
+                self.set_child_txn(
+                    child_address,
+                    ChildTxn::Remove {
+                        attempts: 0,
+                        report: false,
+                    },
+                );
+                R::parent_state_mut(&mut self.role_state).delivered_child_leave = None;
+            }
+            None => {}
         }
-        let previous = store.load()?;
-        let mut table = self.capture_child_table(previous.as_ref())?;
-        if let Some(reassignment) = table.pending_reassignment()
-            && reassignment.ieee_address == *child_address
-        {
-            self.bdb
-                .zdo_mut()
-                .aps_mut()
-                .nwk_mut()
-                .cancel_pending_indirect_kind(
-                    ShortAddress(reassignment.short_address),
-                    zigbee_nwk::IndirectFrameKind::RejoinResponse,
-                )
-                .map_err(|_| child_store::ChildStoreError::Hardware)?;
-        }
-        let staged = table.stage_removal(child_address)?;
-        if staged {
-            store.store(&table)?;
-            self.mark_child_table_persisted();
-        }
-        R::parent_state_mut(&mut self.role_state).pending_child_removal =
-            table.pending_removal().is_some();
-        if staged {
-            R::parent_state_mut(&mut self.role_state).delivered_child_leave = None;
-            R::parent_state_mut(&mut self.role_state).delivered_child_reassignment = None;
-        }
-        R::parent_state_mut(&mut self.role_state).child_reassignment_pending =
-            table.pending_reassignment().is_some();
-        Ok(staged)
+        // Also for one staged before: its write may have failed then.
+        self.save_child_table_if_dirty(store)?;
+        Ok(staged.is_some())
     }
 
-    /// Commit the child-address conflict intent selected by the receive path
-    /// before any unsolicited Rejoin Response is allowed onto the wire.
-    pub fn stage_pending_child_reassignment<S: child_store::ChildTableStore>(
-        &mut self,
-        store: &mut S,
-    ) -> Result<bool, child_store::ChildStoreError> {
-        let Some(pending) = R::parent_state(&self.role_state).pending_child_reassignment else {
-            return Ok(false);
-        };
-        if self
-            .bdb
-            .zdo()
-            .nwk()
-            .known_child_by_ieee(&pending.child_address)
-            != Some(pending.old_short_address)
-        {
-            R::parent_state_mut(&mut self.role_state).pending_child_reassignment = None;
-            return Ok(false);
-        }
-        let previous = store.load()?;
-        let mut table = self.capture_child_table(previous.as_ref())?;
-        let staged =
-            table.stage_reassignment(&pending.child_address, pending.new_short_address.0)?;
-        if staged {
-            store.store(&table)?;
-            self.mark_child_table_persisted();
-        }
-        let state = R::parent_state_mut(&mut self.role_state);
-        state.pending_child_reassignment = None;
-        state.child_reassignment_pending = table.pending_reassignment().is_some();
-        if staged {
-            state.delivered_child_reassignment = None;
-        }
-        Ok(staged)
-    }
-
-    /// Service one durable child-address conflict transaction.
+    /// Service one child-address conflict ([`ChildTxn::Move`]).
     ///
-    /// The child journal already contains the old and replacement addresses,
-    /// so a reboot can retry the same unsolicited Rejoin Response without
-    /// selecting a different address.
+    /// The journal contains the old and the new address before anything is
+    /// sent, so a reboot retries the same unsolicited Rejoin Response.
     pub async fn service_pending_child_reassignment<S: child_store::ChildTableStore>(
         &mut self,
         store: &mut S,
     ) -> Result<child_store::ChildReassignmentOutcome, child_store::ChildStoreError> {
-        if !R::parent_state(&self.role_state).child_reassignment_pending {
-            return Ok(child_store::ChildReassignmentOutcome::None);
+        if self.withdraw_blocked_address_changes() {
+            self.save_child_table_if_dirty(store)?;
         }
-        let Some(mut table) = store.load()? else {
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.child_reassignment_pending = false;
-            state.delivered_child_reassignment = None;
-            return Ok(child_store::ChildReassignmentOutcome::None);
-        };
-        table.validate()?;
-        let extended_pan_id = self.bdb.zdo().nwk().nib().extended_pan_id;
-        if !table.is_empty() && !table.matches_network(&extended_pan_id) {
-            return Err(child_store::ChildStoreError::ForeignNetwork);
-        }
-        let Some(pending) = table.pending_reassignment().copied() else {
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.child_reassignment_pending = false;
-            state.delivered_child_reassignment = None;
-            return Ok(child_store::ChildReassignmentOutcome::None);
-        };
-        let Some(new_short_address) = pending.reassignment_address else {
-            return Err(child_store::ChildStoreError::Corrupt);
-        };
-        let old_short_address = ShortAddress(pending.short_address);
-        let new_short_address = ShortAddress(new_short_address);
-
-        let delivered_indirect = R::parent_state(&self.role_state).delivered_child_reassignment
-            == Some(old_short_address);
+        self.prune_pending_child_updates();
+        // One whose response waits, or finds no place, does not keep the others
+        // waiting.
         let nwk = self.bdb.zdo().nwk();
-        let current = nwk.known_child_by_ieee(&pending.ieee_address);
-        let taken = nwk
+        let answers = &R::parent_state(&self.role_state).pending_child_updates;
+        let next = nwk
             .neighbor_table()
-            .find_by_short(new_short_address)
-            .is_some();
-        if current != Some(new_short_address) && (current != Some(old_short_address) || taken) {
-            return self.withdraw_child_reassignment(store, &mut table, &pending);
-        }
-        if !delivered_indirect
-            && self.bdb.zdo().nwk().has_pending_indirect_kind(
-                old_short_address,
-                zigbee_nwk::IndirectFrameKind::RejoinResponse,
-            )
-        {
-            return Ok(child_store::ChildReassignmentOutcome::Pending {
-                child_address: pending.ieee_address,
-                old_short_address: old_short_address.0,
-                new_short_address: new_short_address.0,
-            });
-        }
-        let delivery = if delivered_indirect {
+            .iter()
+            .filter(|entry| entry.relationship == zigbee_nwk::neighbor::Relationship::Child)
+            .filter_map(|entry| match entry.txn() {
+                ChildTxn::Move { new } => {
+                    let queued = |kind| nwk.has_pending_indirect_kind(entry.network_address, kind);
+                    let waits = !entry.rx_on_when_idle
+                        && (queued(zigbee_nwk::IndirectFrameKind::AddressChange)
+                            // The answer to a rejoin of the child goes first,
+                            // wherever it waits.
+                            || answers
+                                .iter()
+                                .any(|answer| answer.device_address == entry.ieee_address)
+                            || nwk.indirect_queue().is_full());
+                    Some((entry, new, waits))
+                }
+                _ => None,
+            })
+            .min_by_key(|(_, _, waits)| *waits);
+        let Some((entry, new, waits)) = next else {
+            return Ok(child_store::ChildReassignmentOutcome::None);
+        };
+        let (child_address, old) = (entry.ieee_address, entry.network_address);
+        let rx_on_when_idle = entry.rx_on_when_idle;
+        self.save_child_table_if_dirty(store)?;
+
+        let nwk = self.bdb.zdo_mut().nwk_mut();
+        let delivery = if old == new {
             zigbee_nwk::RejoinResponseDelivery::Indirect
         } else {
-            match self
-                .bdb
-                .zdo_mut()
-                .aps_mut()
-                .nwk_mut()
-                .send_rejoin_response(
-                    old_short_address,
-                    pending.ieee_address,
-                    new_short_address,
-                    0x00,
-                    true,
-                    pending.rx_on_when_idle,
-                )
+            let pending = child_store::ChildReassignmentOutcome::Pending {
+                child_address,
+                old_short_address: old.0,
+                new_short_address: new.0,
+            };
+            if waits {
+                return Ok(pending);
+            }
+            match nwk
+                .send_rejoin_response(old, child_address, new, 0x00, true, rx_on_when_idle)
                 .await
             {
-                Ok(zigbee_nwk::RejoinResponseDelivery::Indirect) => {
-                    return Ok(child_store::ChildReassignmentOutcome::Pending {
-                        child_address: pending.ieee_address,
-                        old_short_address: old_short_address.0,
-                        new_short_address: new_short_address.0,
-                    });
-                }
+                Ok(zigbee_nwk::RejoinResponseDelivery::Indirect) => return Ok(pending),
                 Ok(delivery) => delivery,
                 // Sent four times by the MAC. Another attempt at every step
                 // would go on for as long as the child does not answer.
-                Err(_) if pending.rx_on_when_idle => {
-                    return self.withdraw_child_reassignment(store, &mut table, &pending);
+                Err(_) if rx_on_when_idle => {
+                    return self.withdraw_child_reassignment(store, child_address, old);
                 }
                 Err(error) => {
                     return Ok(child_store::ChildReassignmentOutcome::Retry {
-                        child_address: pending.ieee_address,
-                        old_short_address: old_short_address.0,
-                        new_short_address: new_short_address.0,
+                        child_address,
+                        old_short_address: old.0,
+                        new_short_address: new.0,
                         error,
                     });
                 }
             }
         };
-
-        {
-            let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
-            if nwk.known_child_by_ieee(&pending.ieee_address) != Some(new_short_address)
-                && !nwk.reassign_child_address(
-                    old_short_address,
-                    new_short_address,
-                    pending.ieee_address,
-                )
-            {
-                return self.withdraw_child_reassignment(store, &mut table, &pending);
+        if old == new {
+            self.set_child_txn(&child_address, ChildTxn::None);
+        } else {
+            let nwk = self.bdb.zdo_mut().nwk_mut();
+            if !nwk.reassign_child_address(old, new, child_address) {
+                return self.withdraw_child_reassignment(store, child_address, old);
             }
         }
-        table.complete_reassignment(&pending.ieee_address)?;
-        store.store(&table)?;
-        self.mark_child_table_persisted();
-        let state = R::parent_state_mut(&mut self.role_state);
-        state.child_reassignment_pending = table.pending_reassignment().is_some();
-        state.delivered_child_reassignment = None;
+        self.save_child_table_if_dirty(store)?;
         Ok(child_store::ChildReassignmentOutcome::Completed {
-            child_address: pending.ieee_address,
-            old_short_address: old_short_address.0,
-            new_short_address: new_short_address.0,
+            child_address,
+            old_short_address: old.0,
+            new_short_address: new.0,
             delivery,
         })
     }
@@ -357,271 +303,124 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
     fn withdraw_child_reassignment<S: child_store::ChildTableStore>(
         &mut self,
         store: &mut S,
-        table: &mut child_store::PersistentChildTable,
-        child: &child_store::PersistentChild,
+        child_address: IeeeAddress,
+        short: ShortAddress,
     ) -> Result<child_store::ChildReassignmentOutcome, child_store::ChildStoreError> {
-        log::warn!(
-            "[Runtime] Address change of child 0x{:04X} withdrawn",
-            child.short_address
-        );
-        table.withdraw_reassignment(&child.ieee_address);
-        store.store(table)?;
-        let short = ShortAddress(child.short_address);
-        let nwk = self.bdb.zdo_mut().nwk_mut();
-        // One that rejoins waits there for the answer.
-        if nwk.known_child_by_ieee(&child.ieee_address) == Some(short) {
-            let _ = nwk.cancel_indirect_rejoin_response(short);
-        }
-        let state = R::parent_state_mut(&mut self.role_state);
-        state.child_reassignment_pending = table.pending_reassignment().is_some();
-        state.delivered_child_reassignment = None;
+        self.withdraw_address_change(&child_address, short);
+        self.save_child_table_if_dirty(store)?;
         Ok(child_store::ChildReassignmentOutcome::None)
     }
 
-    /// Commit an authenticated child Leave as a durable DeviceLeft
-    /// notification intent before releasing the incoming NWK replay.
-    pub fn stage_pending_child_departure<S: child_store::ChildTableStore>(
-        &mut self,
-        store: &mut S,
-    ) -> Result<bool, child_store::ChildStoreError> {
-        let Some(pending) = R::parent_state(&self.role_state).pending_child_departure else {
-            return Ok(false);
-        };
-        let previous = store.load()?;
-        let departed = previous
-            .as_ref()
-            .and_then(|table| table.child(&pending.child_address))
-            .copied()
-            .unwrap_or(child_store::PersistentChild {
-                ieee_address: pending.child_address,
-                short_address: pending.short_address.0,
-                rx_on_when_idle: false,
-                security_capable: true,
-                is_router: false,
-                end_device_timeout: child_store::DEFAULT_END_DEVICE_TIMEOUT,
-                removal_pending: false,
-                removal_attempts: 0,
-                reassignment_address: None,
-                departure_pending: false,
-            });
-        let mut table = self.capture_child_table(previous.as_ref())?;
-        let staged = table.stage_departure(departed)?;
-        if staged {
-            store.store(&table)?;
-            self.mark_child_table_persisted();
-        }
-        let previous_departure = previous
-            .as_ref()
-            .and_then(|table| table.pending_departure());
-        let preserve_submission = previous_departure.is_some_and(|old| {
-            table.pending_departure().is_some_and(|current| {
-                old.ieee_address == current.ieee_address
-                    && old.short_address == current.short_address
-            })
-        });
-        let state = R::parent_state_mut(&mut self.role_state);
-        state.pending_child_departure = None;
-        state.child_departure_pending = table.pending_departure().is_some();
-        if !preserve_submission {
-            state.child_departure_local_queued = false;
-            state.child_departure_remote_submitted = None;
-        }
-        Ok(staged)
+    fn withdraw_address_change(&mut self, child_address: &IeeeAddress, short: ShortAddress) {
+        log::warn!(
+            "[Runtime] Address change of child 0x{:04X} withdrawn",
+            short.0
+        );
+        self.set_child_txn(child_address, ChildTxn::None);
+        let _ = self
+            .bdb
+            .zdo_mut()
+            .nwk_mut()
+            .cancel_pending_indirect_kind(short, zigbee_nwk::IndirectFrameKind::AddressChange);
     }
 
-    /// Notify the Trust Center of one durably recorded child departure.
+    /// Withdraw every address change whose new address is not free any more,
+    /// together with its queued response: the child must not learn an address
+    /// that the journal does not have. Returns whether there was one.
+    fn withdraw_blocked_address_changes(&mut self) -> bool {
+        let mut withdrawn = false;
+        loop {
+            let nwk = self.bdb.zdo().nwk();
+            let Some((child_address, short)) =
+                nwk.neighbor_table()
+                    .iter()
+                    .find_map(|entry| match entry.txn() {
+                        ChildTxn::Move { new }
+                            if nwk.child_address_taken(new, &entry.ieee_address) =>
+                        {
+                            Some((entry.ieee_address, entry.network_address))
+                        }
+                        _ => None,
+                    })
+            else {
+                return withdrawn;
+            };
+            self.withdraw_address_change(&child_address, short);
+            withdrawn = true;
+        }
+    }
+
+    /// Notify the Trust Center of one child departure ([`ChildTxn::Left`]).
     ///
     /// The composition root must complete the incoming lifecycle replay barrier
     /// and retire the child's replay domains before calling this store-only API.
     /// Remote completion records successful local submission, not TC receipt.
-    /// A failed completion write retains a volatile marker so retries within
+    /// A failed completion write leaves the live table dirty, so retries within
     /// this boot only repeat the journal write; reboot may repeat submission.
+    ///
+    /// A device that is back, but not authenticated yet, is not reported: its
+    /// authentication ends the departure, its removal brings it here again.
     pub async fn service_pending_child_departure<S: child_store::ChildTableStore>(
         &mut self,
         store: &mut S,
     ) -> Result<child_store::ChildDepartureOutcome, child_store::ChildStoreError> {
-        if !R::parent_state(&self.role_state).child_departure_pending {
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.child_departure_local_queued = false;
-            state.child_departure_remote_submitted = None;
-            return Ok(child_store::ChildDepartureOutcome::None);
-        }
-        let Some(mut table) = store.load()? else {
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.child_departure_pending = false;
-            state.child_departure_local_queued = false;
-            state.child_departure_remote_submitted = None;
+        let mut departed = self.bdb.zdo().nwk().neighbor_table().departed();
+        let Some((child_address, ChildTxn::Left { short, offered })) = departed
+            .next()
+            .map(|entry| (entry.ieee_address, entry.txn()))
+        else {
             return Ok(child_store::ChildDepartureOutcome::None);
         };
-        table.validate()?;
-        let extended_pan_id = self.bdb.zdo().nwk().nib().extended_pan_id;
-        if !table.is_empty() && !table.matches_network(&extended_pan_id) {
-            return Err(child_store::ChildStoreError::ForeignNetwork);
-        }
-        let Some(pending) = table.pending_departure().copied() else {
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.child_departure_pending = false;
-            state.child_departure_local_queued = false;
-            state.child_departure_remote_submitted = None;
-            return Ok(child_store::ChildDepartureOutcome::None);
-        };
+        drop(departed);
+        let short_address = short.0;
+        self.save_child_table_if_dirty(store)?;
 
-        // A new local membership supersedes an unsent departure. Persist the
-        // current child instead of notifying the TC about its old incarnation.
-        // It is not in the snapshot before it is authenticated: wait for that,
-        // or for its end, without storing the same table at every step.
-        let nwk = self.bdb.zdo().nwk();
-        if nwk.known_child_by_ieee(&pending.ieee_address).is_some() {
-            if !nwk.child_is_authorized(&pending.ieee_address) {
-                return Ok(child_store::ChildDepartureOutcome::None);
-            }
-            table = self.capture_child_table(Some(&table))?;
-            store.store(&table)?;
-            self.mark_child_table_persisted();
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.child_departure_pending = table.pending_departure().is_some();
-            state.child_departure_local_queued = false;
-            state.child_departure_remote_submitted = None;
-            return Ok(child_store::ChildDepartureOutcome::None);
-        }
-
-        if R::parent_state(&self.role_state).child_departure_local_queued {
+        let left = zigbee_aps::apsme::ApsUpdateDeviceStatus::DeviceLeft;
+        let result = match self.trust_center_mode() {
+            TrustCenterMode::Distributed => Ok(()),
+            TrustCenterMode::Unknown => Err(zigbee_aps::ApsStatus::InvalidParameter),
             #[cfg(feature = "router")]
-            let local_indication_pending = self.pending_security_indication.is_some();
-            #[cfg(not(feature = "router"))]
-            let local_indication_pending = false;
-            if local_indication_pending {
-                return Ok(child_store::ChildDepartureOutcome::PendingLocal {
-                    child_address: pending.ieee_address,
-                    short_address: pending.short_address,
-                });
-            }
-            #[cfg(feature = "router")]
-            {
-                return match self.queue_local_update_device(
-                    pending.ieee_address,
-                    ShortAddress(pending.short_address),
-                    zigbee_aps::apsme::ApsUpdateDeviceStatus::DeviceLeft,
-                ) {
-                    Ok(()) => Ok(child_store::ChildDepartureOutcome::PendingLocal {
-                        child_address: pending.ieee_address,
-                        short_address: pending.short_address,
-                    }),
-                    Err(error) => Ok(child_store::ChildDepartureOutcome::Retry {
-                        child_address: pending.ieee_address,
-                        short_address: pending.short_address,
-                        error,
-                    }),
+            TrustCenterMode::Centralized if self.bdb.zdo().aps().is_trust_center() => {
+                let queued = if offered && self.pending_security_indication.is_some() {
+                    Ok(())
+                } else {
+                    self.queue_local_update_device(child_address, short, left)
                 };
+                match queued {
+                    Ok(()) => {
+                        let table = self.bdb.zdo_mut().nwk_mut().neighbor_table_mut();
+                        table.note_departure_offered(&child_address);
+                        return Ok(child_store::ChildDepartureOutcome::PendingLocal {
+                            child_address,
+                            short_address,
+                        });
+                    }
+                    Err(error) => Err(error),
+                }
             }
-            #[cfg(not(feature = "router"))]
-            {
-                return Ok(child_store::ChildDepartureOutcome::Retry {
-                    child_address: pending.ieee_address,
-                    short_address: pending.short_address,
-                    error: zigbee_aps::ApsStatus::InvalidParameter,
-                });
+            TrustCenterMode::Centralized => {
+                let _ = offered;
+                self.bdb
+                    .zdo_mut()
+                    .aps_mut()
+                    .send_update_device(&child_address, short, left)
+                    .await
             }
-        }
-
-        if R::parent_state(&self.role_state).child_departure_remote_submitted
-            == Some(pending.ieee_address)
-        {
-            table.complete_departure(&pending.ieee_address)?;
-            store.store(&table)?;
-            self.mark_child_table_persisted();
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.child_departure_pending = table.pending_departure().is_some();
-            state.child_departure_remote_submitted = None;
-            return Ok(child_store::ChildDepartureOutcome::Completed {
-                child_address: pending.ieee_address,
-                short_address: pending.short_address,
+        };
+        if let Err(error) = result {
+            return Ok(child_store::ChildDepartureOutcome::Retry {
+                child_address,
+                short_address,
+                error,
             });
         }
-
-        match self.trust_center_mode() {
-            TrustCenterMode::Distributed => {
-                table.complete_departure(&pending.ieee_address)?;
-                store.store(&table)?;
-                self.mark_child_table_persisted();
-                let state = R::parent_state_mut(&mut self.role_state);
-                state.child_departure_pending = table.pending_departure().is_some();
-                state.child_departure_remote_submitted = None;
-                Ok(child_store::ChildDepartureOutcome::Completed {
-                    child_address: pending.ieee_address,
-                    short_address: pending.short_address,
-                })
-            }
-            TrustCenterMode::Unknown => Ok(child_store::ChildDepartureOutcome::Retry {
-                child_address: pending.ieee_address,
-                short_address: pending.short_address,
-                error: zigbee_aps::ApsStatus::InvalidParameter,
-            }),
-            TrustCenterMode::Centralized if self.bdb.zdo().aps().is_trust_center() => {
-                #[cfg(feature = "router")]
-                {
-                    match self.queue_local_update_device(
-                        pending.ieee_address,
-                        ShortAddress(pending.short_address),
-                        zigbee_aps::apsme::ApsUpdateDeviceStatus::DeviceLeft,
-                    ) {
-                        Ok(()) => {
-                            let state = R::parent_state_mut(&mut self.role_state);
-                            state.child_departure_local_queued = true;
-                            state.child_departure_remote_submitted = None;
-                            Ok(child_store::ChildDepartureOutcome::PendingLocal {
-                                child_address: pending.ieee_address,
-                                short_address: pending.short_address,
-                            })
-                        }
-                        Err(error) => Ok(child_store::ChildDepartureOutcome::Retry {
-                            child_address: pending.ieee_address,
-                            short_address: pending.short_address,
-                            error,
-                        }),
-                    }
-                }
-                #[cfg(not(feature = "router"))]
-                {
-                    Ok(child_store::ChildDepartureOutcome::Retry {
-                        child_address: pending.ieee_address,
-                        short_address: pending.short_address,
-                        error: zigbee_aps::ApsStatus::InvalidParameter,
-                    })
-                }
-            }
-            TrustCenterMode::Centralized => match self
-                .bdb
-                .zdo_mut()
-                .aps_mut()
-                .send_update_device(
-                    &pending.ieee_address,
-                    ShortAddress(pending.short_address),
-                    zigbee_aps::apsme::ApsUpdateDeviceStatus::DeviceLeft,
-                )
-                .await
-            {
-                Ok(()) => {
-                    R::parent_state_mut(&mut self.role_state).child_departure_remote_submitted =
-                        Some(pending.ieee_address);
-                    table.complete_departure(&pending.ieee_address)?;
-                    store.store(&table)?;
-                    self.mark_child_table_persisted();
-                    let state = R::parent_state_mut(&mut self.role_state);
-                    state.child_departure_pending = table.pending_departure().is_some();
-                    state.child_departure_remote_submitted = None;
-                    Ok(child_store::ChildDepartureOutcome::Completed {
-                        child_address: pending.ieee_address,
-                        short_address: pending.short_address,
-                    })
-                }
-                Err(error) => Ok(child_store::ChildDepartureOutcome::Retry {
-                    child_address: pending.ieee_address,
-                    short_address: pending.short_address,
-                    error,
-                }),
-            },
-        }
+        let table = self.bdb.zdo_mut().nwk_mut().neighbor_table_mut();
+        table.forget_departed(&child_address);
+        self.save_child_table_if_dirty(store)?;
+        Ok(child_store::ChildDepartureOutcome::Completed {
+            child_address,
+            short_address,
+        })
     }
 
     /// Remove one local Trust Center child-departure record only after the
@@ -632,108 +431,50 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         store: &mut S,
         child_address: &IeeeAddress,
     ) -> Result<bool, child_store::ChildStoreError> {
-        if !R::parent_state(&self.role_state).child_departure_local_queued {
+        let table = self.bdb.zdo_mut().nwk_mut().neighbor_table_mut();
+        let offered = table.departed().any(|entry| {
+            entry.ieee_address == *child_address
+                && matches!(entry.txn(), ChildTxn::Left { offered: true, .. })
+        });
+        if !offered {
             return Ok(false);
         }
-        #[cfg(feature = "router")]
-        if self.pending_security_indication.is_some() {
-            return Err(child_store::ChildStoreError::Corrupt);
-        }
-        let Some(mut table) = store.load()? else {
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.child_departure_pending = false;
-            state.child_departure_local_queued = false;
-            state.child_departure_remote_submitted = None;
-            return Ok(false);
-        };
-        table.validate()?;
-        let extended_pan_id = self.bdb.zdo().nwk().nib().extended_pan_id;
-        if !table.is_empty() && !table.matches_network(&extended_pan_id) {
-            return Err(child_store::ChildStoreError::ForeignNetwork);
-        }
-        let Some(pending) = table.pending_departure().copied() else {
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.child_departure_pending = false;
-            state.child_departure_local_queued = false;
-            state.child_departure_remote_submitted = None;
-            return Ok(false);
-        };
-        if pending.ieee_address != *child_address {
-            return Err(child_store::ChildStoreError::Corrupt);
-        }
-        table.complete_departure(child_address)?;
-        store.store(&table)?;
-        self.mark_child_table_persisted();
-        let state = R::parent_state_mut(&mut self.role_state);
-        state.child_departure_pending = table.pending_departure().is_some();
-        state.child_departure_local_queued = false;
-        state.child_departure_remote_submitted = None;
+        table.forget_departed(child_address);
+        self.save_child_table_if_dirty(store)?;
         Ok(true)
     }
 
-    /// Commit a parent-directed remove-children Leave before transmitting any
-    /// child Leave requests.
-    pub fn stage_pending_child_leave_cascade<S: child_store::ChildTableStore>(
-        &mut self,
-        store: &mut S,
-    ) -> Result<bool, child_store::ChildStoreError> {
-        let Some(rejoin) = R::parent_state(&self.role_state).pending_child_leave_cascade else {
-            return Ok(false);
-        };
-        let pending_departure = R::parent_state(&self.role_state).pending_child_departure;
-        let previous = store.load()?;
-        let previous_departure = previous
-            .as_ref()
-            .and_then(child_store::PersistentChildTable::pending_departure)
-            .map(|child| child.ieee_address);
-        let mut table = self.capture_child_table(previous.as_ref())?;
-        let departure_staged = if let Some(pending) = pending_departure {
-            let departed = previous
-                .as_ref()
-                .and_then(|snapshot| snapshot.child(&pending.child_address))
-                .copied()
-                .unwrap_or(child_store::PersistentChild {
-                    ieee_address: pending.child_address,
-                    short_address: pending.short_address.0,
-                    rx_on_when_idle: false,
-                    security_capable: true,
-                    is_router: false,
-                    end_device_timeout: child_store::DEFAULT_END_DEVICE_TIMEOUT,
-                    removal_pending: false,
-                    removal_attempts: 0,
-                    reassignment_address: None,
-                    departure_pending: false,
-                });
-            table.stage_departure(departed)?
-        } else {
-            false
-        };
-        let cascade_staged = table.stage_leave_cascade(rejoin)?;
-        let staged = departure_staged || cascade_staged;
-        if staged {
-            store.store(&table)?;
-            self.mark_child_table_persisted();
-        }
-        let current_departure = table.pending_departure().map(|child| child.ieee_address);
-        let preserve_departure_delivery =
-            previous_departure.is_some() && previous_departure == current_departure;
+    /// Begin a parent-directed remove-children Leave: every child is asked to
+    /// leave, then evicted. Of two requests, the one without rejoin wins.
+    pub(crate) fn begin_child_leave_cascade(&mut self, rejoin: bool) {
+        let state = R::parent_state_mut(&mut self.role_state);
+        state.child_leave_cascade = Some(rejoin && state.child_leave_cascade.unwrap_or(true));
+        state.delivered_child_leave = None;
+        self.remove_every_child();
+    }
+
+    /// Let every child leave that does not yet: also one that joined since,
+    /// once it is authenticated.
+    fn remove_every_child(&mut self) {
+        while let Some((child_address, short, ..)) =
+            self.first_child_with(|txn| matches!(txn, ChildTxn::Move { .. }))
         {
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.pending_child_leave_cascade = None;
-            state.child_leave_cascade_pending = table.leave_cascade_pending();
-            state.pending_child_removal = table.pending_removal().is_some();
-            state.delivered_child_leave = None;
-            state.pending_child_reassignment = None;
-            state.child_reassignment_pending = table.pending_reassignment().is_some();
-            state.delivered_child_reassignment = None;
-            state.pending_child_departure = None;
-            state.child_departure_pending = current_departure.is_some();
-            if !preserve_departure_delivery {
-                state.child_departure_local_queued = false;
-                state.child_departure_remote_submitted = None;
-            }
+            self.withdraw_address_change(&child_address, short);
         }
-        Ok(staged)
+        let table = self.bdb.zdo_mut().nwk_mut().neighbor_table_mut();
+        for entry in table
+            .iter_mut_all()
+            .filter(|entry| entry.relationship == zigbee_nwk::neighbor::Relationship::Child)
+        {
+            let attempts = match entry.txn() {
+                ChildTxn::Remove { attempts, .. } => attempts,
+                _ => 0,
+            };
+            entry.set_txn(ChildTxn::Remove {
+                attempts,
+                report: true,
+            });
+        }
     }
 
     /// Service one bounded child Leave/eviction pass for a durable
@@ -742,69 +483,25 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         &mut self,
         store: &mut S,
     ) -> Result<child_store::ChildLeaveCascadeOutcome, child_store::ChildStoreError> {
-        if !R::parent_state(&self.role_state).child_leave_cascade_pending {
+        let Some(rejoin) = R::parent_state(&self.role_state).child_leave_cascade else {
             return Ok(child_store::ChildLeaveCascadeOutcome::None);
-        }
+        };
+        self.remove_every_child();
         let _ = self.service_pending_child_removal(store).await?;
         let _ = self.service_pending_child_departure(store).await?;
-        let Some(mut table) = store.load()? else {
-            return Err(child_store::ChildStoreError::Corrupt);
-        };
-        if !table.leave_cascade_pending() {
-            R::parent_state_mut(&mut self.role_state).child_leave_cascade_pending = false;
-            return Ok(child_store::ChildLeaveCascadeOutcome::None);
-        }
-        if !table.is_empty() {
+        if self.child_transaction_pending() {
             return Ok(child_store::ChildLeaveCascadeOutcome::Progress);
         }
-        let rejoin = table.leave_cascade_rejoin();
-        table.complete_leave_cascade()?;
-        store.store(&table)?;
-        self.mark_child_table_persisted();
-        let state = R::parent_state_mut(&mut self.role_state);
-        state.child_leave_cascade_pending = false;
-        state.pending_child_removal = false;
+        R::parent_state_mut(&mut self.role_state).child_leave_cascade = None;
+        if let Err(error) = self.save_child_table_if_dirty(store) {
+            // This device's own Leave is still to come.
+            R::parent_state_mut(&mut self.role_state).child_leave_cascade = Some(rejoin);
+            return Err(error);
+        }
         Ok(child_store::ChildLeaveCascadeOutcome::Completed { rejoin })
     }
 
-    /// End a removal: evict the child if it is still one, and store that. One
-    /// that never took its Leave gets it when it polls again.
-    #[inline(never)]
-    fn complete_child_removal<S: child_store::ChildTableStore>(
-        &mut self,
-        store: &mut S,
-        table: &mut child_store::PersistentChildTable,
-        child_address: &IeeeAddress,
-        short_address: ShortAddress,
-        attempts: u8,
-        delivered: bool,
-    ) -> Result<child_store::ChildRemovalOutcome, child_store::ChildStoreError> {
-        let nwk = self.bdb.zdo_mut().nwk_mut();
-        nwk.remove_child_by_ieee(child_address);
-        if !delivered {
-            nwk.note_undelivered_removal(short_address);
-        }
-        if table.leave_cascade_pending() && self.trust_center_mode() == TrustCenterMode::Centralized
-        {
-            table.complete_removal_with_departure(child_address)?;
-        } else {
-            table.complete_removal(child_address)?;
-        }
-        store.store(table)?;
-        self.mark_child_table_persisted();
-        let state = R::parent_state_mut(&mut self.role_state);
-        state.pending_child_removal = table.pending_removal().is_some();
-        state.delivered_child_leave = None;
-        state.child_departure_pending = table.pending_departure().is_some();
-        Ok(child_store::ChildRemovalOutcome::Completed {
-            child_address: *child_address,
-            short_address: short_address.0,
-            attempts,
-            delivered,
-        })
-    }
-
-    /// Service at most one durable parent-side Remove-Device transaction.
+    /// Service at most one parent-side removal ([`ChildTxn::Remove`]).
     ///
     /// The NWK Leave request is protected by the active network key. Failed
     /// transmissions are committed and retried across reboots; after a bounded
@@ -813,117 +510,73 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         &mut self,
         store: &mut S,
     ) -> Result<child_store::ChildRemovalOutcome, child_store::ChildStoreError> {
-        if !R::parent_state(&self.role_state).pending_child_removal {
-            return Ok(child_store::ChildRemovalOutcome::None);
-        }
-        let Some(mut table) = store.load()? else {
-            R::parent_state_mut(&mut self.role_state).pending_child_removal = false;
-            return Ok(child_store::ChildRemovalOutcome::None);
-        };
-        table.validate()?;
-        let extended_pan_id = self.bdb.zdo().nwk().nib().extended_pan_id;
-        if !table.is_empty() && !table.matches_network(&extended_pan_id) {
-            return Err(child_store::ChildStoreError::ForeignNetwork);
-        }
-        let Some(pending) = table.pending_removal().copied() else {
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.pending_child_removal = false;
-            state.delivered_child_leave = None;
-            return Ok(child_store::ChildRemovalOutcome::None);
-        };
-        let child_address = pending.ieee_address;
-        let live_short = self.bdb.zdo().nwk().known_child_by_ieee(&child_address);
-        let Some(short_address) = live_short else {
-            let state = R::parent_state_mut(&mut self.role_state);
-            let delivered = state.delivered_child_leave == Some(child_address);
-            let outcome = self.complete_child_removal(
-                store,
-                &mut table,
-                &child_address,
-                ShortAddress(pending.short_address),
-                pending.removal_attempts,
-                delivered,
-            )?;
-            let state = R::parent_state_mut(&mut self.role_state);
-            state.child_reassignment_pending = table.pending_reassignment().is_some();
-            state.delivered_child_reassignment = None;
-            return Ok(outcome);
-        };
-
-        if self
-            .bdb
-            .zdo()
-            .aps()
-            .nwk()
-            .indirect_queue()
-            .has_pending(short_address)
-        {
-            return Ok(child_store::ChildRemovalOutcome::Pending {
-                child_address,
-                short_address: short_address.0,
-                attempts: pending.removal_attempts,
+        // It took its Leave with a poll and is evicted already.
+        if let Some(left) = R::parent_state(&self.role_state).delivered_child_leave {
+            self.save_child_table_if_dirty(store)?;
+            R::parent_state_mut(&mut self.role_state).delivered_child_leave = None;
+            return Ok(child_store::ChildRemovalOutcome::Completed {
+                child_address: left.child_address,
+                short_address: left.short_address.0,
+                attempts: left.attempts,
+                delivered: true,
             });
         }
-
-        if pending.removal_attempts >= child_store::MAX_CHILD_REMOVAL_ATTEMPTS {
-            return self.complete_child_removal(
-                store,
-                &mut table,
-                &child_address,
-                short_address,
-                pending.removal_attempts,
-                false,
-            );
-        }
-
-        let delivery = self
-            .bdb
-            .zdo_mut()
-            .aps_mut()
-            .nwk_mut()
-            .send_leave_request(short_address, false, false)
-            .await;
-        let error = match delivery {
-            Ok(zigbee_nwk::LeaveRequestDelivery::Direct) => {
-                return self.complete_child_removal(
-                    store,
-                    &mut table,
-                    &child_address,
-                    short_address,
-                    pending.removal_attempts.saturating_add(1),
-                    true,
-                );
-            }
-            Ok(zigbee_nwk::LeaveRequestDelivery::Indirect) => None,
-            Err(error) => Some(error),
+        let Some((child_address, short, _, ChildTxn::Remove { attempts, report })) =
+            self.first_child_with(|txn| matches!(txn, ChildTxn::Remove { .. }))
+        else {
+            return Ok(child_store::ChildRemovalOutcome::None);
         };
-        let attempts = table.record_removal_failure(&child_address)?;
-        if error.is_some() && attempts >= child_store::MAX_CHILD_REMOVAL_ATTEMPTS {
-            return self.complete_child_removal(
-                store,
-                &mut table,
-                &child_address,
+        self.save_child_table_if_dirty(store)?;
+
+        let short_address = short.0;
+        let nwk = self.bdb.zdo_mut().nwk_mut();
+        if nwk.indirect_queue().has_pending(short) {
+            return Ok(child_store::ChildRemovalOutcome::Pending {
+                child_address,
                 short_address,
                 attempts,
-                false,
-            );
+            });
         }
-        store.store(&table)?;
-        self.mark_child_table_persisted();
-        R::parent_state_mut(&mut self.role_state).pending_child_removal = true;
-        let short_address = short_address.0;
-        Ok(match error {
-            None => child_store::ChildRemovalOutcome::Pending {
-                child_address,
-                short_address,
-                attempts,
-            },
-            Some(error) => child_store::ChildRemovalOutcome::Retry {
-                child_address,
-                short_address,
-                attempts,
-                error,
-            },
+        let result = if attempts < child_store::MAX_CHILD_REMOVAL_ATTEMPTS {
+            Some(nwk.send_leave_request(short, false, false).await)
+        } else {
+            None
+        };
+        let attempts = attempts.saturating_add(u8::from(result.is_some()));
+        let delivered = match result {
+            Some(Ok(zigbee_nwk::LeaveRequestDelivery::Direct)) => true,
+            None => false,
+            Some(Err(_)) if attempts >= child_store::MAX_CHILD_REMOVAL_ATTEMPTS => false,
+            Some(result) => {
+                self.set_child_txn(&child_address, ChildTxn::Remove { attempts, report });
+                self.save_child_table_if_dirty(store)?;
+                return Ok(match result {
+                    Ok(_) => child_store::ChildRemovalOutcome::Pending {
+                        child_address,
+                        short_address,
+                        attempts,
+                    },
+                    Err(error) => child_store::ChildRemovalOutcome::Retry {
+                        child_address,
+                        short_address,
+                        attempts,
+                        error,
+                    },
+                });
+            }
+        };
+        // One that never took its Leave gets it when it polls again.
+        let nwk = self.bdb.zdo_mut().nwk_mut();
+        nwk.remove_child_by_ieee(&child_address);
+        if !delivered {
+            nwk.note_undelivered_removal(short);
+        }
+        self.save_child_table_if_dirty(store)?;
+        Ok(child_store::ChildRemovalOutcome::Completed {
+            child_address,
+            short_address,
+            attempts,
+            delivered,
         })
     }
 
@@ -941,7 +594,18 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
     pub fn child_table_dirty(&self) -> bool {
         let state = R::parent_state(&self.role_state);
         !state.child_table_persisted
-            || state.persisted_child_fingerprint != self.bdb.zdo().nwk().child_table_fingerprint()
+            || state.persisted_child_fingerprint != self.child_table_fingerprint()
+    }
+
+    /// Of everything in the snapshot.
+    fn child_table_fingerprint(&self) -> u32 {
+        let cascade = match R::parent_state(&self.role_state).child_leave_cascade {
+            None => 0,
+            Some(false) => 0x5A5A_0001,
+            Some(true) => 0x5A5A_0002,
+        };
+        let children = self.bdb.zdo().nwk().child_table_fingerprint();
+        children.wrapping_add(cascade)
     }
 
     /// Persist the child table only when it actually changed.
@@ -954,7 +618,25 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         &mut self,
         store: &mut S,
     ) -> Result<bool, child_store::ChildStoreError> {
-        if !self.child_table_dirty() {
+        self.write_child_table(store, false)
+    }
+
+    /// The one way to write the child table: if it is dirty, or `anyway`.
+    fn write_child_table<S: child_store::ChildTableStore>(
+        &mut self,
+        store: &mut S,
+        anyway: bool,
+    ) -> Result<bool, child_store::ChildStoreError> {
+        // What cannot be stored does not stay in the live table either.
+        self.withdraw_blocked_address_changes();
+        if zigbee_nwk::neighbor::MAX_NEIGHBORS > child_store::MAX_PERSISTED_CHILDREN {
+            self.bdb
+                .zdo_mut()
+                .nwk_mut()
+                .neighbor_table_mut()
+                .limit_departures(child_store::MAX_PERSISTED_CHILDREN);
+        }
+        if !anyway && !self.child_table_dirty() {
             return Ok(false);
         }
         self.save_child_table_inner(store)?;
@@ -996,7 +678,7 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
 
     /// Record that the live child table is now the committed snapshot.
     fn mark_child_table_persisted(&mut self) {
-        let fingerprint = self.bdb.zdo().nwk().child_table_fingerprint();
+        let fingerprint = self.child_table_fingerprint();
         let state = R::parent_state_mut(&mut self.role_state);
         state.persisted_child_fingerprint = fingerprint;
         state.child_table_persisted = true;
@@ -1049,98 +731,57 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
     /// [`save_child_table`](Self::save_child_table) lives behind
     /// [`ParentRole`](crate::role::ParentRole) so a leaf device never exposes
     /// child-table persistence.
-    fn capture_child_table(
+    #[inline(never)]
+    fn save_child_table_inner<S: child_store::ChildTableStore>(
         &mut self,
-        previous: Option<&child_store::PersistentChildTable>,
-    ) -> Result<child_store::PersistentChildTable, child_store::ChildStoreError> {
+        store: &mut S,
+    ) -> Result<(), child_store::ChildStoreError>
+    where
+        R: crate::role::ParentRole,
+    {
         use zigbee_nwk::neighbor::{NeighborDeviceType, Relationship};
 
         // The snapshot is bound to the network these children belong to, so a
         // later restore can reject a table left over from a previous network.
         let nwk = self.bdb.zdo().nwk();
-        let extended_pan_id = nwk.nib().extended_pan_id;
-        let mut table = child_store::PersistentChildTable::new(extended_pan_id);
-        for entry in nwk.neighbor_table().iter() {
-            if entry.relationship != Relationship::Child {
-                continue;
-            }
-            let pending = previous
-                .filter(|snapshot| snapshot.matches_network(&extended_pan_id))
-                .and_then(|snapshot| snapshot.child(&entry.ieee_address))
-                .filter(|child| !child.departure_pending);
-            // A child past its End Device Timeout is not re-persisted as
-            // live even before the aging pass evicts it (that pass still
-            // reports it to the host). A child with a durable removal or
-            // address-reassignment transaction keeps its record: that
-            // transaction owns its eviction.
-            let transaction = pending
-                .is_some_and(|child| child.removal_pending || child.reassignment_address.is_some());
-            if !nwk.child_is_live(entry) && !transaction {
-                continue;
-            }
-            let child = child_store::PersistentChild {
+        let mut table = child_store::PersistentChildTable::new(nwk.nib().extended_pan_id);
+        if let Some(rejoin) = R::parent_state(&self.role_state).child_leave_cascade {
+            table.set_leave_cascade(rejoin);
+        }
+        // The children first: the places left are for the departures.
+        let entries = nwk.neighbor_table();
+        for entry in entries.iter().chain(entries.departed()) {
+            let mut child = child_store::PersistentChild {
                 ieee_address: entry.ieee_address,
                 short_address: entry.network_address.0,
                 rx_on_when_idle: entry.rx_on_when_idle,
                 security_capable: entry.security_capable,
                 is_router: entry.device_type == NeighborDeviceType::Router,
                 end_device_timeout: entry.end_device_timeout,
-                removal_pending: pending.is_some_and(|child| child.removal_pending),
-                removal_attempts: pending.map_or(0, |child| child.removal_attempts),
-                // Only from the address it was staged for, and only to a free
-                // one: no snapshot would be valid any more.
-                reassignment_address: pending
-                    .filter(|child| child.short_address == entry.network_address.0)
-                    .and_then(|child| child.reassignment_address)
-                    .filter(|new| {
-                        let new = ShortAddress(*new);
-                        nwk.neighbor_table().find_by_short(new).is_none()
-                    }),
-                departure_pending: pending.is_some_and(|child| child.departure_pending),
+                removal_pending: false,
+                removal_attempts: 0,
+                reassignment_address: None,
+                departure_pending: false,
             };
-            if table.push(child).is_err() {
-                // The neighbour table cannot hold more children than the
-                // persisted table, so this is unreachable, but never silently
-                // drop children — report the overflow.
-                return Err(child_store::ChildStoreError::Full);
-            }
-        }
-        if let Some(previous) =
-            previous.filter(|snapshot| snapshot.matches_network(&extended_pan_id))
-        {
-            for departed in previous.pending_departures() {
-                if table.child(&departed.ieee_address).is_none() {
-                    table.push(*departed)?;
+            match entry.txn() {
+                ChildTxn::Left { short, .. } => {
+                    child.short_address = short.0;
+                    child.departure_pending = true;
+                }
+                _ if entry.relationship != Relationship::Child => continue,
+                // A child past its End Device Timeout is not re-persisted as
+                // live even before the aging pass evicts it (that pass still
+                // reports it to the host).
+                ChildTxn::None if !nwk.child_is_live(entry) => continue,
+                ChildTxn::None => {}
+                ChildTxn::Move { new } => child.reassignment_address = Some(new.0),
+                ChildTxn::Remove { attempts, .. } => {
+                    child.removal_pending = true;
+                    child.removal_attempts = attempts;
                 }
             }
-            if previous.leave_cascade_pending() {
-                table.stage_leave_cascade(previous.leave_cascade_rejoin())?;
-            }
-            // A child that keeps its address must not be told another one.
-            for child in previous.children() {
-                if child.reassignment_address.is_some()
-                    && table.child(&child.ieee_address).is_some_and(|now| {
-                        now.short_address == child.short_address
-                            && now.reassignment_address.is_none()
-                    })
-                {
-                    let _ = self
-                        .bdb
-                        .zdo_mut()
-                        .nwk_mut()
-                        .cancel_indirect_rejoin_response(ShortAddress(child.short_address));
-                }
-            }
+            table.push(child)?;
         }
-        Ok(table)
-    }
-
-    fn save_child_table_inner<S: child_store::ChildTableStore>(
-        &mut self,
-        store: &mut S,
-    ) -> Result<(), child_store::ChildStoreError> {
-        let previous = store.load()?;
-        let table = self.capture_child_table(previous.as_ref())?;
         store.store(&table)
     }
 
@@ -1184,36 +825,52 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             return Err(child_store::ChildStoreError::ForeignNetwork);
         }
         let mut restored = 0;
+        let mut complete = true;
+        let cascade = table.leave_cascade_pending();
         let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
         for child in table.children() {
+            let short_address = ShortAddress(child.short_address);
             if child.departure_pending {
+                nwk.neighbor_table_mut()
+                    .note_departed(child.ieee_address, short_address);
                 continue;
             }
-            if nwk.restore_child(
+            if !nwk.restore_child(
                 child.ieee_address,
-                ShortAddress(child.short_address),
+                short_address,
                 child.rx_on_when_idle,
                 child.security_capable,
                 child.is_router,
                 child.end_device_timeout,
             ) {
-                restored += 1;
+                // No room, or this device has its address by now: the Trust
+                // Center hears that it is no child any more.
+                complete = false;
+                nwk.neighbor_table_mut()
+                    .note_departed(child.ieee_address, short_address);
+                continue;
+            }
+            restored += 1;
+            let txn = match child.reassignment_address {
+                _ if child.removal_pending => ChildTxn::Remove {
+                    attempts: child.removal_attempts,
+                    report: cascade,
+                },
+                Some(new) => ChildTxn::Move {
+                    new: ShortAddress(new),
+                },
+                None => continue,
+            };
+            if let Some(entry) = nwk
+                .neighbor_table_mut()
+                .find_by_ieee_mut(&child.ieee_address)
+            {
+                entry.set_txn(txn);
             }
         }
-        R::parent_state_mut(&mut self.role_state).pending_child_removal =
-            table.pending_removal().is_some();
-        R::parent_state_mut(&mut self.role_state).pending_child_reassignment = None;
-        R::parent_state_mut(&mut self.role_state).child_reassignment_pending =
-            table.pending_reassignment().is_some();
-        R::parent_state_mut(&mut self.role_state).delivered_child_reassignment = None;
-        R::parent_state_mut(&mut self.role_state).pending_child_departure = None;
-        R::parent_state_mut(&mut self.role_state).child_departure_pending =
-            table.pending_departure().is_some();
-        R::parent_state_mut(&mut self.role_state).child_departure_local_queued = false;
-        R::parent_state_mut(&mut self.role_state).child_departure_remote_submitted = None;
-        R::parent_state_mut(&mut self.role_state).pending_child_leave_cascade = None;
-        R::parent_state_mut(&mut self.role_state).child_leave_cascade_pending =
-            table.leave_cascade_pending();
+        let state = R::parent_state_mut(&mut self.role_state);
+        state.delivered_child_leave = None;
+        state.child_leave_cascade = cascade.then(|| table.leave_cascade_rejoin());
         // R22 §2.4.3.1.12 generating conditions: the device has rebooted and
         // is a joined, authenticated router/coordinator. Schedule the jittered
         // `apsParentAnnounceTimer` rather than announcing now; the child list
@@ -1226,6 +883,10 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         // What is now live is exactly what is stored, so the table is not
         // dirty until something changes it.
         self.mark_child_table_persisted();
+        if !complete || self.bdb.zdo().nwk().neighbor_table().journal_entries() != table.len() {
+            log::warn!("[Runtime] Not every stored child is restored");
+            R::parent_state_mut(&mut self.role_state).child_table_persisted = false;
+        }
         log::info!("[Runtime] Restored {restored} children from durable child table");
         Ok(restored)
     }
@@ -1419,6 +1080,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         device_short_address: ShortAddress,
         status: zigbee_aps::apsme::ApsUpdateDeviceStatus,
     ) -> Result<(), zigbee_aps::ApsStatus> {
+        self.drop_obsolete_local_departure();
         if self.pending_security_indication.is_some() {
             return Err(zigbee_aps::ApsStatus::TableFull);
         }
@@ -1434,36 +1096,46 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         Ok(())
     }
 
-    fn prune_pending_child_updates(&mut self)
-    where
-        R: crate::role::ParentRole,
-    {
-        let now = self.bdb.zdo().nwk().mac().monotonic_micros();
-        R::parent_state_mut(&mut self.role_state)
-            .pending_child_updates
-            .retain(|pending| now.wrapping_sub(pending.expires_at_us) >= 0x8000_0000);
+    /// Drop the DeviceLeft waiting for the local Trust Center if that device
+    /// is a child again: it would revoke the device that is here.
+    #[cfg(feature = "router")]
+    pub(crate) fn drop_obsolete_local_departure(&mut self) {
+        let Some(zigbee_aps::apsme::ApsmeSecurityIndication::UpdateDevice(update)) =
+            &self.pending_security_indication
+        else {
+            return;
+        };
+        let nwk = self.bdb.zdo().nwk();
+        if update.status == zigbee_aps::apsme::ApsUpdateDeviceStatus::DeviceLeft
+            && update.source_address == nwk.nib().ieee_address
+            && nwk.known_child_by_ieee(&update.device_address).is_some()
+        {
+            log::info!("[Runtime] Departed child is back: not reported");
+            self.pending_security_indication = None;
+        }
     }
 
-    /// Drop runtime-owned state coupled to a child the NWK layer just evicted.
-    ///
-    /// The NWK layer already cleaned the neighbour entry, indirect queue,
-    /// routing entry, replay counters and MAC Frame Pending for `child`; a
-    /// deferred Trust Center Update-Device is the runtime's own coupled state,
-    /// so it is dropped here to keep the two consistent. A child that later
-    /// re-associates re-runs the notification from scratch.
-    ///
-    /// Only a parent evicts children, so this is compiled only in `router`
-    /// builds; a sensor image never links End Device Timeout child eviction.
-    #[cfg(feature = "router")]
-    pub(crate) fn forget_evicted_child(&mut self, child: ShortAddress)
+    /// Drop deferred notifications that are too old, or whose child has not
+    /// got that address any more (it was evicted), with the answer they belong
+    /// to.
+    pub(crate) fn prune_pending_child_updates(&mut self)
     where
         R: crate::role::ParentRole,
     {
-        R::parent_state_mut(&mut self.role_state)
-            .pending_child_updates
-            .retain(|pending| {
-                pending.poll_address != child && pending.device_short_address != child
-            });
+        loop {
+            let nwk = self.bdb.zdo_mut().nwk_mut();
+            let now = nwk.mac().monotonic_micros();
+            let updates = &mut R::parent_state_mut(&mut self.role_state).pending_child_updates;
+            let Some(index) = updates.iter().position(|pending| {
+                now.wrapping_sub(pending.expires_at_us) < 0x8000_0000
+                    || nwk.known_child_by_ieee(&pending.device_address)
+                        != Some(pending.device_short_address)
+            }) else {
+                return;
+            };
+            let pending = updates.swap_remove(index);
+            let _ = nwk.cancel_indirect_rejoin_response(pending.poll_address);
+        }
     }
 
     #[cfg(feature = "router")]
@@ -1522,16 +1194,12 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         let pending = R::parent_state_mut(&mut self.role_state)
             .pending_child_updates
             .swap_remove(index);
-        if self
-            .bdb
-            .zdo()
-            .nwk()
-            .known_child_by_ieee(&pending.device_address)
-            != Some(pending.device_short_address)
-        {
-            log::warn!("[Runtime] Dropping Update-Device for superseded child membership");
-            return Ok(());
-        }
+        // It has its address now.
+        self.bdb
+            .zdo_mut()
+            .nwk_mut()
+            .neighbor_table_mut()
+            .child_returned(&pending.device_address);
         self.notify_trust_center_of_child(
             pending.device_address,
             pending.device_short_address,
@@ -1648,20 +1316,31 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                             self.complete_pending_child_update(child).await?;
                         }
                         zigbee_nwk::IndirectFrameKind::RejoinResponse => {
-                            R::parent_state_mut(&mut self.role_state)
-                                .delivered_child_reassignment = Some(child);
                             self.complete_pending_child_update(child).await?;
                         }
+                        zigbee_nwk::IndirectFrameKind::AddressChange => {
+                            let nwk = self.bdb.zdo_mut().nwk_mut();
+                            if let Some(entry) = nwk.neighbor_table().find_by_short(child)
+                                && let ChildTxn::Move { new } = entry.txn()
+                            {
+                                let ieee = entry.ieee_address;
+                                nwk.reassign_child_address(child, new, ieee);
+                            }
+                        }
                         zigbee_nwk::IndirectFrameKind::Leave => {
-                            let removed = self
-                                .bdb
-                                .zdo_mut()
-                                .aps_mut()
-                                .nwk_mut()
-                                .remove_child_by_short(child);
-                            if let Some(child_address) = removed {
+                            let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
+                            let txn = nwk.neighbor_table().find_by_short(child).map(|e| e.txn());
+                            if let Some(child_address) = nwk.remove_child_by_short(child) {
+                                let attempts = match txn {
+                                    Some(ChildTxn::Remove { attempts, .. }) => attempts,
+                                    _ => 0,
+                                };
                                 R::parent_state_mut(&mut self.role_state).delivered_child_leave =
-                                    Some(child_address);
+                                    Some(DeliveredChildLeave {
+                                        child_address,
+                                        short_address: child,
+                                        attempts,
+                                    });
                             }
                         }
                         zigbee_nwk::IndirectFrameKind::Data => {}
@@ -1827,55 +1506,51 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 capability.rx_on_when_idle,
             )
             .await;
-        let delivery = match delivery {
-            Ok(delivery) => delivery,
-            Err(error) => {
-                log::warn!(
-                    "[Runtime] Rejoin Response to 0x{:04X} failed: {:?}",
-                    request_address.0,
-                    error
-                );
-                if rejoin_status == 0x00 && !was_existing {
-                    self.bdb
-                        .zdo_mut()
-                        .aps_mut()
-                        .nwk_mut()
-                        .remove_neighbor(assigned_address);
-                }
-                return;
-            }
-        };
-        if rejoin_status != 0x00 || trust_center_mode != TrustCenterMode::Centralized {
+        if let Err(error) = delivery {
+            log::warn!(
+                "[Runtime] Rejoin Response to 0x{:04X} failed: {:?}",
+                request_address.0,
+                error
+            );
+        }
+        if rejoin_status != 0x00 {
             return;
         }
 
         let update_status = Self::child_update_status(Some(secured));
-        match delivery {
-            zigbee_nwk::RejoinResponseDelivery::Direct => {
-                if let Err(error) = self
-                    .notify_trust_center_of_child(device_address, assigned_address, update_status)
-                    .await
-                {
-                    log::warn!("[Runtime] Rejoin Update-Device failed: {:?}", error);
-                }
-            }
-            zigbee_nwk::RejoinResponseDelivery::Indirect => {
-                if let Err(error) = self.queue_pending_child_update(
-                    request_address,
-                    device_address,
-                    assigned_address,
-                    update_status,
-                ) {
-                    log::warn!("[Runtime] Cannot defer Rejoin Update-Device: {:?}", error);
-                    if !was_existing {
-                        self.bdb
-                            .zdo_mut()
-                            .aps_mut()
-                            .nwk_mut()
-                            .remove_neighbor(assigned_address);
-                    }
-                }
-            }
+        let direct = delivery == Ok(zigbee_nwk::RejoinResponseDelivery::Direct);
+        let mut admitted = delivery.is_ok();
+        if admitted
+            && !direct
+            && let Err(error) = self.queue_pending_child_update(
+                request_address,
+                device_address,
+                assigned_address,
+                update_status,
+            )
+        {
+            log::warn!("[Runtime] Cannot defer Rejoin Update-Device: {:?}", error);
+            admitted = false;
+            // The one queued above.
+            let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
+            let _ = nwk.cancel_indirect_rejoin_response(request_address);
+        }
+        let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
+        if !admitted && !was_existing {
+            // A departure that is not reported yet stays.
+            nwk.remove_neighbor(assigned_address);
+            return;
+        }
+        // A sleepy one is back once it has taken its response.
+        if !direct {
+            return;
+        }
+        nwk.neighbor_table_mut().child_returned(&device_address);
+        if let Err(error) = self
+            .notify_trust_center_of_child(device_address, assigned_address, update_status)
+            .await
+        {
+            log::warn!("[Runtime] Rejoin Update-Device failed: {:?}", error);
         }
     }
 
@@ -2131,13 +1806,8 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                     src.0,
                     ieee
                 );
-                let state = R::parent_state_mut(&mut self.role_state);
-                if state.pending_child_departure.is_none() {
-                    state.pending_child_departure = Some(PendingChildDeparture {
-                        short_address: src,
-                        child_address: ieee,
-                    });
-                }
+                let table = self.bdb.zdo_mut().nwk_mut().neighbor_table_mut();
+                table.note_departed(ieee, src);
             }
             ParentNwkOutcome::ChildAddressConflict { child, ieee } => {
                 self.reassign_conflicting_child(child, ieee).await;
@@ -2159,24 +1829,20 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
     ) where
         R: crate::role::ParentRole,
     {
-        if R::parent_state(&self.role_state)
-            .pending_child_reassignment
-            .is_some()
-        {
-            log::warn!("[Runtime] Child-address reassignment already pending");
-            return;
-        }
         let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
         let Some(entry) = nwk.neighbor_table().find_by_short(child) else {
             return;
         };
-        if entry.ieee_address != ieee {
+        if entry.ieee_address != ieee
+            || entry.relationship != zigbee_nwk::neighbor::Relationship::Child
+            || entry.txn() != ChildTxn::None
+        {
             return;
         }
         let mut assigned = child;
         for _ in 0..32 {
             let candidate = nwk.assign_child_address(&ieee);
-            if candidate != child && nwk.neighbor_table().find_by_short(candidate).is_none() {
+            if candidate != child && !nwk.child_address_taken(candidate, &ieee) {
                 assigned = candidate;
                 break;
             }
@@ -2193,11 +1859,6 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             child.0,
             assigned.0,
         );
-        R::parent_state_mut(&mut self.role_state).pending_child_reassignment =
-            Some(PendingChildReassignment {
-                old_short_address: child,
-                new_short_address: assigned,
-                child_address: ieee,
-            });
+        self.set_child_txn(&ieee, ChildTxn::Move { new: assigned });
     }
 }

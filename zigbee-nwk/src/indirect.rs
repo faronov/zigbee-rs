@@ -106,6 +106,11 @@ impl IndirectQueue {
         Some(index)
     }
 
+    /// Whether a frame for another device than the ones waiting finds no place.
+    pub fn is_full(&self) -> bool {
+        self.entries.iter().all(|entry| entry.active)
+    }
+
     fn oldest_index(&self, child: ShortAddress) -> Option<usize> {
         self.entries
             .iter()

@@ -225,23 +225,10 @@ fn failed_frame_pending_disarm_does_not_restore_cancelled_rejoin_response() {
         block_on(parent.send_rejoin_response(ORIGIN, ORIGIN_IEEE, ORIGIN, 0, false, false,)),
         Ok(RejoinResponseDelivery::Indirect)
     );
-    let child = MacAddress::Short(PAN, ORIGIN);
-    let mut saturated = false;
-    for _ in 0..32 {
-        match parent.mac.set_indirect_data_pending(child, true) {
-            Ok(()) => {}
-            Err(zigbee_mac::MacError::TransactionOverflow) => {
-                saturated = true;
-                break;
-            }
-            Err(error) => panic!("unexpected mock failure: {error:?}"),
-        }
-    }
-    assert!(saturated, "the mock pending-state log must be bounded");
-
+    parent.mac.set_frame_pending_clear_failures(1);
     assert_eq!(
         parent.cancel_indirect_rejoin_response(ORIGIN),
-        Err(zigbee_mac::MacError::TransactionOverflow)
+        Err(zigbee_mac::MacError::Other)
     );
     assert!(!parent.has_pending_indirect_kind(ORIGIN, crate::IndirectFrameKind::RejoinResponse));
 }
@@ -2628,4 +2615,122 @@ fn an_announcement_through_another_router_gives_up_the_child() {
         receive(&mut parent, &on_air, NEXT_HOP);
         assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), Some(ORIGIN));
     }
+}
+
+/// Process a NWK Leave indication of `sender` from the address `src`.
+#[cfg(feature = "router")]
+fn leave_of(
+    parent: &mut NwkLayer<MockMac>,
+    sender: &mut NwkLayer<MockMac>,
+    src: ShortAddress,
+) -> Option<NwkCommandOutcome> {
+    let mut payload = [0u8; 32];
+    let len = command_payload(
+        NwkCommandId::Leave,
+        &[LEAVE_INDICATION.serialize()],
+        &mut payload,
+    );
+    let mut plain = [0u8; 128];
+    let header = frame(NwkFrameType::Command, src, OUR_ADDR);
+    let plain_len = encode(&header, &payload[..len], &mut plain);
+    let bytes = secure_as(sender, &plain[..plain_len]);
+    assert!(block_on(parent.process_incoming_nwk_frame_from(&bytes, 200, Some(src))).is_none());
+    parent.take_command_outcome()
+}
+
+/// A child leaves on its own while frames wait for it, one of them a Leave:
+/// the next child with that address gets none of them.
+#[test]
+#[cfg(feature = "router")]
+fn nothing_queued_for_a_child_that_left_reaches_the_next_one_with_its_address() {
+    const NEXT_IEEE: IeeeAddress = [0x7E; 8];
+    let mut parent = parent_with_sleepy_child();
+    block_on(parent.send_leave_request(ORIGIN, false, false)).unwrap();
+    parent.enqueue_indirect_for_child(ORIGIN, &[0xAA]).unwrap();
+    assert!(parent.mac.frame_pending(MacAddress::Short(PAN, ORIGIN)));
+
+    let mut child = secured_node(DeviceType::EndDevice, ORIGIN, ORIGIN_IEEE);
+    assert_eq!(
+        leave_of(&mut parent, &mut child, ORIGIN),
+        Some(NwkCommandOutcome::DeviceLeft {
+            src: ORIGIN,
+            ieee: ORIGIN_IEEE
+        })
+    );
+    assert!(!parent.indirect.has_pending(ORIGIN));
+    assert!(!parent.mac.frame_pending(MacAddress::Short(PAN, ORIGIN)));
+
+    let capability = sleepy_end_device_capability().to_byte();
+    let assigned = parent.handle_child_rejoin(ORIGIN, NEXT_IEEE, capability, true);
+    assert_eq!(assigned, Ok(ORIGIN));
+    parent.mac.clear_tx_history();
+    assert_eq!(
+        block_on(parent.service_child_data_request(MacAddress::Short(PAN, ORIGIN))).unwrap(),
+        crate::ChildPollOutcome::NoData
+    );
+    assert_eq!(parent.known_child_by_ieee(&NEXT_IEEE), Some(ORIGIN));
+}
+
+/// The Leave of the device that had the address before does not remove the
+/// child that has it now, nor its route.
+#[test]
+#[cfg(feature = "router")]
+fn a_late_leave_of_the_previous_owner_of_an_address_changes_nothing() {
+    const PREVIOUS_IEEE: IeeeAddress = [0x7E; 8];
+    let mut parent = parent_with_sleepy_child();
+    parent.routing.update_route(FAR, ORIGIN, 1).unwrap();
+    let mut previous = secured_node(DeviceType::EndDevice, ORIGIN, PREVIOUS_IEEE);
+    let outcome = leave_of(&mut parent, &mut previous, ORIGIN);
+    assert!(!matches!(
+        outcome,
+        Some(NwkCommandOutcome::DeviceLeft { .. })
+    ));
+    assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), Some(ORIGIN));
+    assert_eq!(parent.routing.next_hop(FAR), Some(ORIGIN));
+}
+
+/// A Leave goes one hop and names its sender (R22 §3.4.4.2): one that another
+/// router passed on without that is no word of the child.
+#[test]
+#[cfg(feature = "router")]
+fn a_leave_passed_on_without_its_sender_removes_nobody() {
+    let mut parent = parent_with_sleepy_child();
+    let mut relay = secured_node(DeviceType::Router, NEXT_HOP, [0x7E; 8]);
+    let mut payload = [0u8; 32];
+    let leave = [LEAVE_INDICATION.serialize()];
+    let len = command_payload(NwkCommandId::Leave, &leave, &mut payload);
+    let mut plain = [0u8; 128];
+    let header = frame(NwkFrameType::Command, ORIGIN, OUR_ADDR);
+    let plain_len = encode(&header, &payload[..len], &mut plain);
+    let bytes = secure_as(&mut relay, &plain[..plain_len]);
+    let _ = block_on(parent.process_incoming_nwk_frame_from(&bytes, 200, Some(NEXT_HOP)));
+    assert_eq!(parent.take_command_outcome(), None);
+    assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), Some(ORIGIN));
+}
+
+/// A device rejoins from the address of a child: it is answered, and gets
+/// another address, instead of the child.
+#[test]
+#[cfg(feature = "router")]
+fn a_rejoin_from_the_address_of_a_child_is_no_conflict_of_the_child() {
+    let mut parent = parent_with_sleepy_child();
+    let capability = sleepy_end_device_capability().to_byte();
+    let request = rejoin_request_on_air(OUR_ADDR, 1, true, [0x7E; 8], [0x7E; 8], capability);
+    let _ = block_on(parent.process_incoming_nwk_frame_from(&request, 42, Some(ORIGIN)));
+    let outcome = parent.take_command_outcome();
+    assert!(
+        matches!(outcome, Some(NwkCommandOutcome::ChildRejoinRequest { .. })),
+        "{outcome:?}"
+    );
+}
+
+/// What waits for a child at its old address goes with that address.
+#[test]
+#[cfg(feature = "router")]
+fn a_new_child_address_leaves_nothing_queued_at_the_old_one() {
+    let mut parent = parent_with_sleepy_child();
+    parent.enqueue_indirect_for_child(ORIGIN, &[0xAA]).unwrap();
+    assert!(parent.reassign_child_address(ORIGIN, FAR, ORIGIN_IEEE));
+    assert!(!parent.indirect.has_pending(ORIGIN));
+    assert!(!parent.mac.frame_pending(MacAddress::Short(PAN, ORIGIN)));
 }

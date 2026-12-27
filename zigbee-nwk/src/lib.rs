@@ -204,6 +204,9 @@ pub enum IndirectFrameKind {
     ChildUpdate,
     /// A NWK Rejoin Response delivered only after the child polls.
     RejoinResponse,
+    /// An unsolicited NWK Rejoin Response that carries out
+    /// [`neighbor::ChildTxn::Move`]: the child has its new address with it.
+    AddressChange,
     Leave,
 }
 
@@ -867,13 +870,19 @@ impl<M: MacDriver> NwkLayer<M> {
         &self.neighbors
     }
 
+    /// Mutable access to the neighbor table, for what a parent still has to
+    /// do for its children ([`neighbor::ChildTxn`]).
+    pub fn neighbor_table_mut(&mut self) -> &mut neighbor::NeighborTable {
+        &mut self.neighbors
+    }
+
     /// Remove a device that sent a NWK Leave indication.
     ///
     /// Every route to or through the departed address goes with it: once the
     /// address map entry is gone, a later Device_annce reusing the address
     /// can no longer be matched to these routes and purge them.
     pub fn remove_neighbor(&mut self, address: ShortAddress) {
-        self.neighbors.remove(address);
+        self.forget_child(address);
         self.address_map.remove(address);
         #[cfg(feature = "router")]
         self.forget_routes_for(address);
@@ -969,7 +978,7 @@ impl<M: MacDriver> NwkLayer<M> {
                     Some((Parent | UnauthenticatedChild, _) | (Child, false))
                 ) {
                     if relation == Some((Child, true)) {
-                        self.neighbors.remove(previous);
+                        self.forget_child(previous);
                     }
                     self.routing.remove_through(previous);
                 }
@@ -1021,14 +1030,24 @@ impl<M: MacDriver> NwkLayer<M> {
 
     /// Commit a parent-selected replacement address while preserving the
     /// child's authenticated relationship and timeout state. `false`, and
-    /// nothing changed: no such child, or a neighbor has the new address.
+    /// nothing changed: no such child, or the new address is not free.
+    ///
+    /// The child has the address already, so a router heard there meanwhile is
+    /// no neighbor any more: its next frame is an address conflict.
     pub fn reassign_child_address(
         &mut self,
         old_address: ShortAddress,
         new_address: ShortAddress,
         ieee_address: IeeeAddress,
     ) -> bool {
-        if self.neighbors.find_by_short(new_address).is_some() {
+        if self
+            .neighbors
+            .find_by_short(new_address)
+            .is_some_and(|entry| entry.relationship == neighbor::Relationship::Sibling)
+        {
+            self.neighbors.remove(new_address);
+        }
+        if new_address == old_address || self.child_address_taken(new_address, &ieee_address) {
             return false;
         }
         let Some(entry) = self.neighbors.find_by_short_mut(old_address) else {
@@ -1043,6 +1062,9 @@ impl<M: MacDriver> NwkLayer<M> {
             return false;
         }
         entry.network_address = new_address;
+        entry.set_txn(neighbor::ChildTxn::None);
+        // What waits at the old address is not for its next owner.
+        self.release_child_address(old_address);
         self.routing.remove(old_address);
         self.address_map.update(new_address, ieee_address);
         true
@@ -1151,11 +1173,8 @@ impl<M: MacDriver> NwkLayer<M> {
                 .neighbors
                 .expire_unauthenticated(UNAUTHENTICATED_CHILD_TIMEOUT_SECS);
             for child in unauthorized {
-                self.indirect.remove_all(child);
                 self.routing.remove(child);
-                let _ = self
-                    .mac
-                    .set_indirect_data_pending(MacAddress::Short(self.nib.pan_id, child), false);
+                self.release_child_address(child);
                 log::warn!("[NWK] Unauthenticated child 0x{:04X} expired", child.0);
             }
         }
@@ -1588,12 +1607,8 @@ impl<M: MacDriver> NwkLayer<M> {
         if !removable {
             return false;
         }
-        self.indirect.remove_all(address);
         self.routing.remove(address);
-        let _ = self
-            .mac
-            .set_indirect_data_pending(MacAddress::Short(self.nib.pan_id, address), false);
-        self.neighbors.remove(address);
+        self.forget_child(address);
         true
     }
 
@@ -1604,9 +1619,13 @@ impl<M: MacDriver> NwkLayer<M> {
             return false;
         };
         if entry.relationship != neighbor::Relationship::UnauthenticatedChild {
+            // One that is back has its address now.
+            if entry.relationship == neighbor::Relationship::Child {
+                entry.authenticated();
+            }
             return false;
         }
-        entry.relationship = neighbor::Relationship::Child;
+        entry.authenticated();
         entry.age = 0;
         // A key-proving frame is live evidence of the child, so it counts as
         // confirmed for Parent Announce ownership decisions.
@@ -1903,7 +1922,7 @@ impl<M: MacDriver> NwkLayer<M> {
                 }
             }
             for &short in evicted.iter() {
-                self.neighbors.remove(short);
+                self.forget_child(short);
                 self.routing.remove_through(short);
                 self.source_route_table.remove(short);
                 log::warn!(
@@ -2071,12 +2090,15 @@ impl<M: MacDriver> NwkLayer<M> {
             awaiting_link_status: is_router,
             #[cfg(feature = "router")]
             route_recorded: false,
+            #[cfg(feature = "router")]
+            child_txn: neighbor::ChildTxn::None,
             active: true,
         };
         if device_type == neighbor::NeighborDeviceType::EndDevice {
             entry.refresh_end_device_timeout();
         }
         let installed = self.neighbors.add_or_update(entry).is_ok();
+        self.neighbors.child_returned(&ieee);
         // Its window starts now (not heard yet this power cycle).
         self.mark_child_countdowns();
         // Nothing is known of a restored sleepy child's polling this power
@@ -2112,13 +2134,19 @@ impl<M: MacDriver> NwkLayer<M> {
     /// The part of [`Self::evict_child`] every way to lose a child shares:
     /// its queued frames and its neighbour entry.
     fn forget_child(&mut self, short: ShortAddress) {
+        self.release_child_address(short);
+        self.neighbors.remove(short);
+    }
+
+    /// A child gives up the address `short`: nothing queued for it may reach
+    /// the next device that polls from there.
+    fn release_child_address(&mut self, short: ShortAddress) {
         self.indirect.remove_all(short);
         #[cfg(feature = "adaptive-indirect")]
         self.poll_estimates.forget(short);
         let _ = self
             .mac
             .set_indirect_data_pending(MacAddress::Short(self.nib.pan_id, short), false);
-        self.neighbors.remove(short);
     }
 
     /// Remove every child relationship and its coupled runtime state.
@@ -2132,9 +2160,7 @@ impl<M: MacDriver> NwkLayer<M> {
         for entry in self.neighbors.iter() {
             if matches!(
                 entry.relationship,
-                neighbor::Relationship::Child
-                    | neighbor::Relationship::UnauthenticatedChild
-                    | neighbor::Relationship::PreviousChild
+                neighbor::Relationship::Child | neighbor::Relationship::UnauthenticatedChild
             ) {
                 let _ = children.push((entry.network_address, entry.ieee_address));
             }
@@ -2142,6 +2168,7 @@ impl<M: MacDriver> NwkLayer<M> {
         for (short, ieee) in children {
             self.evict_child(short, &ieee);
         }
+        self.neighbors.clear_departed();
         #[cfg(feature = "router")]
         self.end_stray_polls();
     }
@@ -2386,14 +2413,25 @@ impl<M: MacDriver> NwkLayer<M> {
     /// non-routing device), which is also the fingerprint of a stored empty
     /// table.
     pub fn child_table_fingerprint(&self) -> u32 {
+        use neighbor::{ChildTxn, Relationship};
+
         let mut accumulator = 0u32;
         if !self.can_route() {
             return accumulator;
         }
-        for entry in self.neighbors.iter() {
-            if entry.relationship != neighbor::Relationship::Child {
-                continue;
-            }
+        for entry in self.neighbors.iter().chain(self.neighbors.departed()) {
+            // What `ChildTxn` adds to the record: its kind, and a value.
+            let (short, txn) = match (entry.relationship, entry.txn()) {
+                (_, ChildTxn::Left { short, .. }) => (short, (1, 0)),
+                (Relationship::Child, ChildTxn::None) => (entry.network_address, (0, 0)),
+                (Relationship::Child, ChildTxn::Move { new }) => {
+                    (entry.network_address, (2, new.0))
+                }
+                (Relationship::Child, ChildTxn::Remove { attempts, .. }) => {
+                    (entry.network_address, (3, u16::from(attempts)))
+                }
+                _ => continue,
+            };
             // FNV-1a over the persisted fields, summed so the result does not
             // depend on neighbour table slot order.
             let mut hash = 0x811C_9DC5u32;
@@ -2404,13 +2442,19 @@ impl<M: MacDriver> NwkLayer<M> {
             for byte in entry.ieee_address {
                 mix(byte);
             }
-            for byte in entry.network_address.0.to_le_bytes() {
+            for byte in short.0.to_le_bytes() {
                 mix(byte);
             }
             mix(u8::from(entry.rx_on_when_idle));
             mix(u8::from(entry.security_capable));
             mix(u8::from(entry.is_router()));
             mix(entry.end_device_timeout);
+            if txn.0 != 0 {
+                mix(txn.0);
+                for byte in txn.1.to_le_bytes() {
+                    mix(byte);
+                }
+            }
             accumulator = accumulator.wrapping_add(hash);
         }
         accumulator
@@ -2650,11 +2694,27 @@ impl<M: MacDriver> NwkLayer<M> {
         candidate
     }
 
+    /// Whether the child `ieee` must not have `address`: this device or
+    /// another one has a claim on it. The one rule for every address a child
+    /// asks for, keeps, is given or polls from.
+    pub(crate) fn child_address_claimed(&self, address: ShortAddress, ieee: &IeeeAddress) -> bool {
+        address == self.nib.network_address || self.neighbors.address_spoken_for(address, ieee)
+    }
+
+    /// Whether `ieee` cannot get `address`: it is claimed, or the answer to
+    /// the rejoin of a device that polls from there, but got another address,
+    /// is still waiting.
+    pub fn child_address_taken(&self, address: ShortAddress, ieee: &IeeeAddress) -> bool {
+        self.child_address_claimed(address, ieee)
+            || (self.indirect.has_pending(address)
+                && self.neighbors.find_by_short(address).is_none())
+    }
+
     /// Whether `address` is known to belong to a device other than `ieee`.
     fn child_address_in_use(&self, address: ShortAddress, ieee: &IeeeAddress) -> bool {
         address == self.nib.network_address
             || address == self.nib.parent_address
-            || self.neighbors.find_by_short(address).is_some()
+            || self.child_address_taken(address, ieee)
             || self
                 .address_map
                 .ieee_of(address)
@@ -2741,16 +2801,14 @@ impl<M: MacDriver> NwkLayer<M> {
 
         let assigned_addr = if let Some((address, _)) = existing_neighbor
             && (0x0001..=0xFFF7).contains(&address.0)
-            && address != self.nib.network_address
+            && !self.child_address_taken(address, &child_ieee)
         {
             address
         } else {
             let mut assigned_addr = None;
             for _ in 0..=neighbor::MAX_NEIGHBORS {
                 let candidate = self.assign_child_address(&child_ieee);
-                if candidate != self.nib.network_address
-                    && self.neighbors.find_by_short(candidate).is_none()
-                {
+                if !self.child_address_taken(candidate, &child_ieee) {
                     assigned_addr = Some(candidate);
                     break;
                 }
@@ -2788,6 +2846,8 @@ impl<M: MacDriver> NwkLayer<M> {
             awaiting_link_status: dev_type == neighbor::NeighborDeviceType::Router,
             #[cfg(feature = "router")]
             route_recorded: false,
+            #[cfg(feature = "router")]
+            child_txn: neighbor::ChildTxn::None,
             active: true,
         };
 
@@ -2840,7 +2900,23 @@ impl<M: MacDriver> NwkLayer<M> {
             neighbor::NeighborDeviceType::EndDevice
         };
 
-        if let Some(existing) = self.neighbors.find_by_ieee(&child_ieee) {
+        // The address of a departure not reported yet: the journal has it for
+        // this device until it is here for good.
+        let previous = self
+            .neighbors
+            .departed()
+            .find(|entry| entry.ieee_address == child_ieee)
+            .and_then(|entry| match entry.txn() {
+                neighbor::ChildTxn::Left { short, .. } => Some(short),
+                _ => None,
+            });
+        // A router that comes (back) to this parent from the neighborhood
+        // cannot keep an address that is spoken for here.
+        if let Some(existing) = self.neighbors.find_by_ieee(&child_ieee).filter(|entry| {
+            entry.relationship != neighbor::Relationship::Sibling
+                || (previous.is_none()
+                    && !self.child_address_taken(entry.network_address, &child_ieee))
+        }) {
             let existing_address = existing.network_address;
             let existing_type = existing.device_type;
             let existing_relationship = existing.relationship;
@@ -2848,16 +2924,13 @@ impl<M: MacDriver> NwkLayer<M> {
                 existing_relationship,
                 neighbor::Relationship::Child
                     | neighbor::Relationship::UnauthenticatedChild
-                    | neighbor::Relationship::PreviousChild
                     | neighbor::Relationship::Sibling
             ) {
                 return Err(NwkStatus::NotPermitted);
             }
             let was_child = matches!(
                 existing_relationship,
-                neighbor::Relationship::Child
-                    | neighbor::Relationship::UnauthenticatedChild
-                    | neighbor::Relationship::PreviousChild
+                neighbor::Relationship::Child | neighbor::Relationship::UnauthenticatedChild
             );
             if (!was_child || existing_type != requested_type)
                 && !secured
@@ -2894,11 +2967,11 @@ impl<M: MacDriver> NwkLayer<M> {
                 entry.device_type = requested_type;
                 entry.rx_on_when_idle = capability_info.rx_on_when_idle;
                 entry.security_capable = capability_info.security_capable;
-                entry.relationship = if secured {
-                    neighbor::Relationship::Child
+                if secured {
+                    entry.relationship = neighbor::Relationship::Child;
                 } else {
-                    neighbor::Relationship::UnauthenticatedChild
-                };
+                    entry.relationship = neighbor::Relationship::UnauthenticatedChild;
+                }
                 entry.age = 0;
                 // Its sequence numbers may start anew.
                 entry.link_status_age = 0;
@@ -2911,6 +2984,9 @@ impl<M: MacDriver> NwkLayer<M> {
                 }
                 entry.keepalive_confirmed = secured;
             }
+            // It is told its old address now, and does not have to poll there.
+            let _ = self
+                .cancel_pending_indirect_kind(existing_address, IndirectFrameKind::AddressChange);
             self.mark_child_countdowns();
             if !secured {
                 self.security.clear_frame_counters_for_source(&child_ieee);
@@ -2938,18 +3014,16 @@ impl<M: MacDriver> NwkLayer<M> {
             return Err(NwkStatus::NeighborTableFull);
         }
 
+        let requested_address = previous.unwrap_or(requested_address);
         let requested_is_usable = (0x0001..=0xFFF7).contains(&requested_address.0)
-            && requested_address != self.nib.network_address
-            && self.neighbors.find_by_short(requested_address).is_none();
+            && !self.child_address_taken(requested_address, &child_ieee);
         let assigned_address = if requested_is_usable {
             requested_address
         } else {
             let mut assigned = None;
             for _ in 0..=neighbor::MAX_NEIGHBORS {
                 let candidate = self.assign_child_address(&child_ieee);
-                if candidate != self.nib.network_address
-                    && self.neighbors.find_by_short(candidate).is_none()
-                {
+                if !self.child_address_taken(candidate, &child_ieee) {
                     assigned = Some(candidate);
                     break;
                 }
@@ -2989,6 +3063,8 @@ impl<M: MacDriver> NwkLayer<M> {
             awaiting_link_status: requested_type == neighbor::NeighborDeviceType::Router,
             #[cfg(feature = "router")]
             route_recorded: false,
+            #[cfg(feature = "router")]
+            child_txn: neighbor::ChildTxn::None,
             active: true,
         };
         // A secured rejoin authenticates the child immediately, so arm its R22

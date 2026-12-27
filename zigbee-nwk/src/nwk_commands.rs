@@ -143,8 +143,7 @@ impl<M: MacDriver> NwkLayer<M> {
     fn may_be_another_device(&self, address: ShortAddress) -> bool {
         self.neighbors.find_by_short(address).is_some()
             || self.routing.next_hop(address).is_some()
-            || (self.neighbors.len() >= crate::neighbor::MAX_NEIGHBORS
-                && self.address_map.ieee_of(address).is_some())
+            || (self.neighbors.is_full() && self.address_map.ieee_of(address).is_some())
     }
 
     /// Clear Frame Pending for a device that is no child, unless it became

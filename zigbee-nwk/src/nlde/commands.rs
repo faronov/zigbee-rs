@@ -53,7 +53,21 @@ impl<M: MacDriver> NwkLayer<M> {
         }
 
         match NwkCommandId::from_u8(cmd_id_byte) {
-            Some(NwkCommandId::Leave) => return self.handle_nwk_leave(src, dst, cmd_payload),
+            Some(NwkCommandId::Leave) => {
+                // Its source IEEE address is mandatory, and it goes one hop
+                // (R22 §3.4.4.2). Without one the hop that secured it is the
+                // sender; one that another router has passed on is nobody's.
+                #[cfg(feature = "router")]
+                let from_owner = self.find_ieee_by_short(src).is_none_or(|owner| {
+                    header
+                        .src_ieee
+                        .or(security_source.filter(|_| prev_hop == src))
+                        .map_or(prev_hop == src, |sender| sender == owner)
+                });
+                #[cfg(not(feature = "router"))]
+                let from_owner = true;
+                return self.handle_nwk_leave(src, dst, from_owner, cmd_payload);
+            }
             #[cfg(feature = "router")]
             Some(NwkCommandId::RouteRequest) => {
                 self.handle_route_request(header, prev_hop, lqi, cmd_payload)
@@ -601,6 +615,7 @@ impl<M: MacDriver> NwkLayer<M> {
         &mut self,
         src: ShortAddress,
         dst: ShortAddress,
+        from_owner: bool,
         payload: &[u8],
     ) -> Option<NwkCommandOutcome> {
         let Some(leave) = crate::frames::LeaveCommand::parse(payload) else {
@@ -648,6 +663,11 @@ impl<M: MacDriver> NwkLayer<M> {
         if dst != self.nib.network_address && dst != ShortAddress::BROADCAST_RX_ON_WHEN_IDLE {
             return None;
         }
+        // A late Leave of the device that had this address before.
+        if !from_owner {
+            log::warn!("[NWK] Leave from 0x{:04X} is not of its owner", src.0);
+            return None;
+        }
         crate::host_events::host_event!(self.host_note_leave(src, leave.rejoin));
         #[cfg(feature = "router")]
         let departing_child = self.neighbors.find_by_short(src).and_then(|entry| {
@@ -658,7 +678,7 @@ impl<M: MacDriver> NwkLayer<M> {
             )
             .then_some(entry.ieee_address)
         });
-        self.neighbors.remove(src);
+        self.forget_child(src);
         // The departed device's address is free for reuse: routes to it or
         // through it are stale from now on.
         #[cfg(feature = "router")]

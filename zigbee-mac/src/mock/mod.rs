@@ -902,7 +902,18 @@ impl MacDriver for MockMac {
             self.frame_pending_clear_failures -= 1;
             return Err(MacError::Other);
         }
-        self.indirect_pending_history
+        let history = &mut self.indirect_pending_history;
+        // A long run: only the last entry of each address tells its state.
+        if history.is_full()
+            && let Some(outdated) = (0..history.len()).find(|&index| {
+                history[index + 1..]
+                    .iter()
+                    .any(|(a, _)| *a == history[index].0)
+            })
+        {
+            history.remove(outdated);
+        }
+        history
             .push((child, pending))
             .map_err(|_| MacError::TransactionOverflow)
     }

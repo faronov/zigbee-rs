@@ -698,22 +698,16 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
     where
         R: crate::role::ParentRole,
     {
-        let evicted = {
-            let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
-            let _ = nwk.tick_permit_joining(elapsed_secs).await;
-            nwk.tick_router_maintenance(elapsed_secs);
-            // R22 End Device Timeout aging: evict end-device children that
-            // stopped keeping alive. Returns the evicted short addresses so
-            // the runtime can drop the coupled deferred Update-Device state it
-            // owns; the NWK layer already cleaned the indirect queue, routing,
-            // replay counters and MAC Frame Pending for each one.
-            let evicted = nwk.age_end_device_children(elapsed_secs);
-            await_out_of_line!(nwk.process_pending_routing());
-            evicted
-        };
-        for child in evicted {
-            self.forget_evicted_child(child);
-        }
+        let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
+        let _ = nwk.tick_permit_joining(elapsed_secs).await;
+        nwk.tick_router_maintenance(elapsed_secs);
+        // R22 End Device Timeout aging: evict end-device children that stopped
+        // keeping alive. The NWK layer cleans the indirect queue, routing,
+        // replay counters and MAC Frame Pending for each one; the deferred
+        // Update-Device is the runtime's own coupled state.
+        nwk.age_end_device_children(elapsed_secs);
+        await_out_of_line!(nwk.process_pending_routing());
+        self.prune_pending_child_updates();
         let _ = await_out_of_line!(self.service_parent_commands_inner());
         self.bdb
             .zdo_mut()
