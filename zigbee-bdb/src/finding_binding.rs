@@ -885,7 +885,6 @@ mod tests {
         }
         let aps = ApsLayer::new(nwk);
         let mut zdo = ZdoLayer::new(aps);
-        zdo.set_local_nwk_addr(ShortAddress(0x0001));
         zdo.set_local_ieee_addr(LOCAL_IEEE);
 
         let mut local_inputs: heapless::Vec<u16, 16> = heapless::Vec::new();

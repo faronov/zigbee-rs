@@ -797,7 +797,6 @@ mod tests {
         }
         let aps = ApsLayer::new(nwk);
         let mut zdo = ZdoLayer::new(aps);
-        zdo.set_local_nwk_addr(OLD_ADDRESS);
         zdo.set_local_ieee_addr(DEVICE_IEEE);
         zdo.aps_mut().aib_mut().aps_trust_center_address = TC_IEEE;
         let mut bdb = BdbLayer::new(zdo);

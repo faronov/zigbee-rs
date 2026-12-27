@@ -667,6 +667,98 @@ fn oversized_send_without_fragmentation_is_refused() {
     assert!(device.mac().tx_history().is_empty());
 }
 
+/// R22 §3.6.1.9.2: two routers have the same address and one of them moves. Its
+/// `Device_annce` names the address it has now, so the others learn it and find
+/// no second conflict. One with the old address would claim the address of the
+/// other router again; this stack drops it, as it does not name its sender.
+#[cfg(feature = "router")]
+#[test]
+fn a_router_that_moved_does_not_announce_the_address_it_gave_up() {
+    use zigbee_nwk::frames::{NetworkStatusCommand, NwkCommandId, NwkFrameType, NwkHeader};
+
+    const OTHER_IEEE: [u8; 8] = [0x33; 8];
+    const WITNESS: ShortAddress = ShortAddress(0x4444);
+    let old = ShortAddress(OUR_SHORT);
+    let router = |address: ShortAddress, ieee| {
+        let mut state = commissioned_state();
+        state.short_address = address.0;
+        state.ieee_address = ieee;
+        let mut store = RamSecurityStateStore::new();
+        store.store(&state).unwrap();
+        let mut device = ZigbeeDevice::builder(MockMac::new(ieee))
+            .device_type(DeviceType::Router)
+            .build_router();
+        block_on(device.start_or_resume_with_security_store(&mut store)).unwrap();
+        device.mac_mut().clear_tx_history();
+        device
+    };
+    let mut moving = router(old, IEEE_ADDRESS);
+    let mut other = router(old, OTHER_IEEE);
+    let mut witness = router(WITNESS, [0x44; 8]);
+    let nwk = witness.bdb.zdo_mut().nwk_mut();
+    nwk.update_neighbor_address(old, OTHER_IEEE);
+    let nwk = moving.bdb.zdo_mut().nwk_mut();
+    nwk.update_neighbor_address(NEIGHBOUR, NEIGHBOUR_IEEE);
+
+    let [low, high] = old.0.to_le_bytes();
+    let conflict = [
+        NwkCommandId::NetworkStatus as u8,
+        NetworkStatusCommand::ADDRESS_CONFLICT,
+        low,
+        high,
+    ];
+    let conflict = nwk_frame_from(
+        NwkFrameType::Command,
+        NEIGHBOUR,
+        NEIGHBOUR_IEEE,
+        ShortAddress(0xFFFD),
+        &conflict,
+        31,
+        true,
+    );
+    block_on(moving.process_incoming(&indication_from(conflict, NEIGHBOUR), &mut []));
+    let new = moving.bdb().zdo().nwk().nib().network_address;
+    assert_ne!(new, old);
+
+    let announcement = &moving.mac().tx_history().last().unwrap().payload;
+    let payload = decrypt_outbound_nwk_payload(announcement);
+    let mut identity = [0; 10];
+    identity[..2].copy_from_slice(&new.0.to_le_bytes());
+    identity[2..].copy_from_slice(&IEEE_ADDRESS);
+    assert!(
+        payload.windows(10).any(|bytes| bytes == identity),
+        "another address is announced: {payload:02x?}"
+    );
+    let announcement = announcement.as_slice();
+    for device in [&mut other, &mut witness] {
+        let address = device.bdb().zdo().nwk().nib().network_address;
+        let frame = zigbee_mac::MacFrame::from_slice(announcement).unwrap();
+        block_on(device.process_incoming(&indication_from(frame, new), &mut []));
+        // Time for the jitter of a conflict that was found.
+        for _ in 0..3 {
+            block_on(zigbee_mac::PlatformServices::delay_micros(
+                device.mac_mut(),
+                1_000_000,
+            ));
+            block_on(device.tick(1, &mut []));
+        }
+        let nwk = device.bdb().zdo().nwk();
+        assert_eq!(nwk.nib().network_address, address, "no second conflict");
+        assert_eq!(nwk.find_ieee_by_short(new), Some(IEEE_ADDRESS));
+        for sent in device.mac().tx_history() {
+            let (header, _) = NwkHeader::parse(sent.payload.as_slice()).unwrap();
+            let payload = decrypt_outbound_nwk_payload(&sent.payload);
+            assert!(
+                header.frame_control.frame_type != NwkFrameType::Command as u8
+                    || payload[0] != NwkCommandId::NetworkStatus as u8,
+                "the announcement is a conflict: {payload:02x?}"
+            );
+        }
+    }
+    let known = witness.bdb().zdo().nwk().find_ieee_by_short(old);
+    assert_eq!(known, Some(OTHER_IEEE));
+}
+
 // Relaying needs the router routing/BTR/source-route tables, which are
 // compiled to zero capacity without `zigbee-nwk/router`. Run with
 // `cargo test -p zigbee-runtime --features router`.

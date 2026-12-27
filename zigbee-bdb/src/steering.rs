@@ -184,7 +184,6 @@ mod feature_tests {
         }
         let aps = zigbee_aps::ApsLayer::new(nwk);
         let mut zdo = zigbee_zdo::ZdoLayer::new(aps);
-        zdo.set_local_nwk_addr(ShortAddress(0x1234));
         zdo.set_local_ieee_addr(ieee);
         let mut bdb = BdbLayer::new(zdo);
         bdb.attributes_mut().node_is_on_a_network = true;
@@ -580,7 +579,6 @@ mod tests {
         }
         let aps = ApsLayer::new(nwk);
         let mut zdo = ZdoLayer::new(aps);
-        zdo.set_local_nwk_addr(ShortAddress(0x3344));
         zdo.set_local_ieee_addr(ieee);
         let mut bdb = BdbLayer::new(zdo);
         bdb.attributes_mut().node_is_on_a_network = true;
@@ -2552,7 +2550,6 @@ impl<M: MacDriver> BdbLayer<M> {
 
                     // Step 5c: Send Device_annce now that we have the NWK key
                     self.steering_diagnostics.stage = SteeringStage::Announcing;
-                    self.zdo.set_local_nwk_addr(nwk_addr);
                     self.zdo.set_local_ieee_addr(ieee);
                     bdb_diag!(
                         "[BDB] zdo_local addr=0x{:04X} ieee={:02X?}",
