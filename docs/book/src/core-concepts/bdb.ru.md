@@ -1,5 +1,5 @@
 [English](bdb.md) | **Русский**
-<!-- source: bdb.md sha256:181b96cbb9f9 -->
+<!-- source: bdb.md sha256:83674fc0e8a1 -->
 
 # Ввод в сеть по BDB
 

@@ -1,5 +1,5 @@
 [English](stm32wb.md) | **Русский**
-<!-- source: stm32wb.md sha256:1f88bce2e267 -->
+<!-- source: stm32wb.md sha256:fb87b88e3e2c -->
 
 # STM32WB (STM32WB5MM-DK, P-NUCLEO-WB55)
 
