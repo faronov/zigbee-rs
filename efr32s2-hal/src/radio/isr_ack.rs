@@ -82,6 +82,8 @@
 //! to about 12 ms. [`flash_begin`] lets the ACK in flight end first, within
 //! [`FLASH_ACK_WAIT_US`], and keeps the lines masked; a frame that ends during
 //! the stall is aged from its start as in a lock, so it gets no late ACK.
+//! Whatever else holds a planned ACK back: each step up to the TX start looks
+//! at the clock again and drops an ACK that would start too late.
 //!
 //! The task only delivers queued frames, so an ACK decision always precedes
 //! delivery.
@@ -801,10 +803,36 @@ fn ack_outcome(flags: u32, on_air: u32, give_up: bool) -> Option<bool> {
     }
 }
 
+/// Whether something held the handlers back since the ACK for a frame aged
+/// from `base` was planned for `start`, so that it would start too late now
+/// ([`ACK_LATEST_US`]).
+fn held_back(base: u32, start: u32, now: u32) -> bool {
+    !after(start, now) && now.wrapping_sub(base) > us_to_cycles(ACK_LATEST_US)
+}
+
+/// Give up the ACK before it is on air. Its frame is dropped like a late one,
+/// and the sender repeats it.
+fn drop_ack(s: &mut Shared) {
+    s.stats.late = s.stats.late.wrapping_add(1);
+    if chip::PA_RAMP_IN_TXPD {
+        if s.ack.step == Step::TxStart {
+            chip::pa_ramp_down();
+        }
+        chip::tx_done();
+    }
+    radio_off();
+    end_ack(s, false, cycles());
+}
+
 /// Run the step that is due.
 fn step(s: &mut Shared) {
     match s.ack.step {
         Step::Idle => {}
+        Step::TxSynth | Step::TxPrestage | Step::TxRamp
+            if held_back(s.ack.base, s.ack.start, cycles()) =>
+        {
+            drop_ack(s);
+        }
         Step::TxSynth => {
             if start_synth(false, &mut s.fcal[1]).is_err() {
                 // As `warm_up`: release the warm state so the RSM can be
@@ -838,6 +866,10 @@ fn step(s: &mut Shared) {
         }
         Step::TxStart => {
             chip::pa_ramp_finish(s.ack.ramp);
+            if held_back(s.ack.base, s.ack.start, cycles()) {
+                drop_ack(s);
+                return;
+            }
             while after(s.ack.start, cycles()) {}
             release_warm(RacState::TxWarm, Warm::Tx);
             let now = cycles();
@@ -1434,6 +1466,31 @@ mod tests {
             ack_start(stall, entry),
             Some(entry + us_to_cycles(ACK_START_US))
         );
+    }
+
+    /// The handlers can be held back after the ACK was planned, too.
+    #[test]
+    fn a_planned_ack_that_was_held_back_is_dropped() {
+        for base in [90_000u32, u32::MAX - 1_000] {
+            let start = ack_start(base, base).unwrap();
+            // The steps before the start, and the start itself.
+            for now in [base, start.wrapping_sub(1), start] {
+                assert!(!held_back(base, start, now));
+            }
+            // A short delay still leaves time for the sender to hear it.
+            let latest = base.wrapping_add(us_to_cycles(ACK_LATEST_US));
+            assert!(!held_back(base, start, latest));
+            assert!(held_back(base, start, latest.wrapping_add(1)));
+            // Seen on a BRD4187: 2.8 ms after the frame.
+            let seen = base.wrapping_add(us_to_cycles(2_831));
+            assert!(held_back(base, start, seen));
+        }
+        // The latest start that is planned at all is not refused at its step.
+        let entry = 50_000;
+        let base = entry - us_to_cycles(ACK_LATEST_US - ACK_START_US - 1);
+        let start = ack_start(base, entry).unwrap();
+        let step = start - us_to_cycles(START_MARGIN_US);
+        assert!(!held_back(base, start, step));
     }
 
     /// A frame that completed while the task held the radio may have ended
