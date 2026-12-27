@@ -484,8 +484,11 @@ pub struct EndDeviceTimeoutState {
     pub(crate) response_remaining_secs: Option<u16>,
     /// Remaining no-response retransmissions of the current request.
     pub(crate) retries_left: u8,
-    /// Consecutive forced keepalive TX/poll failures.
+    /// Polls and keepalive requests the parent left unanswered since the last
+    /// contact with it.
     pub(crate) failures: u8,
+    /// Polls since then that found the channel busy and were never on air.
+    pub(crate) busy_polls: u8,
     /// A forced MAC poll is scheduled for the next runtime tick.
     pub(crate) forced_poll: bool,
     /// The initial request of a fresh negotiation is waiting for commissioning
@@ -512,6 +515,7 @@ impl EndDeviceTimeoutState {
             response_remaining_secs: None,
             retries_left: 0,
             failures: 0,
+            busy_polls: 0,
             forced_poll: false,
             start_deferred: false,
             deferred_secs: 0,
@@ -776,6 +780,9 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
     /// Consecutive forced keepalive TX/poll failures tolerated before the
     /// existing secured-rejoin retry path is scheduled.
     const ED_TIMEOUT_MAX_FAILURES: u8 = 3;
+    /// Polls refused by a busy channel that weigh as much as one the parent
+    /// left unanswered.
+    const BUSY_POLLS_PER_FAILURE: u8 = 3;
 
     /// Provision the product-specific distributed-security global link key.
     ///

@@ -170,15 +170,47 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
     where
         R: crate::role::EndDeviceRole,
     {
+        self.record_parent_failure(false);
+    }
+
+    /// Count a poll that was never sent because the channel was busy.
+    ///
+    /// It says nothing about the parent, so it weighs only a third of an
+    /// unanswered one. It still counts: a device that stays shut out of its
+    /// channel has no connection either.
+    pub(crate) fn record_busy_poll(&mut self)
+    where
+        R: crate::role::EndDeviceRole,
+    {
+        self.record_parent_failure(true);
+    }
+
+    /// Count one failure and schedule the secured rejoin once those since the
+    /// last contact weigh as much as [`Self::ED_TIMEOUT_MAX_FAILURES`]
+    /// unanswered polls.
+    #[inline(never)]
+    fn record_parent_failure(&mut self, busy: bool)
+    where
+        R: crate::role::EndDeviceRole,
+    {
         if self.secure_rejoin_pending() {
             return;
         }
-        let failures = self.ed_timeout().failures.saturating_add(1);
-        self.ed_timeout_mut().failures = failures;
-        if failures < Self::ED_TIMEOUT_MAX_FAILURES {
+        let state = self.ed_timeout_mut();
+        if busy {
+            state.busy_polls = state.busy_polls.saturating_add(1);
+        } else {
+            state.failures = state.failures.saturating_add(1);
+        }
+        let weight = u16::from(state.failures) * u16::from(Self::BUSY_POLLS_PER_FAILURE)
+            + u16::from(state.busy_polls);
+        let limit =
+            u16::from(Self::ED_TIMEOUT_MAX_FAILURES) * u16::from(Self::BUSY_POLLS_PER_FAILURE);
+        if weight < limit {
             return;
         }
-        self.ed_timeout_mut().failures = 0;
+        state.failures = 0;
+        state.busy_polls = 0;
         log::warn!("[Runtime] Polls to parent failing — scheduling secure rejoin");
         self.schedule_secure_rejoin_retry();
         if let Some(SecureRejoinRetry::At(deadline)) = self.secure_rejoin_retry_at {
@@ -192,6 +224,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
     {
         let state = self.ed_timeout_mut();
         state.failures = 0;
+        state.busy_polls = 0;
         // The parent acknowledged again before the keepalive retry it caused
         // became due (e.g. a Trust Center that stopped acknowledging for a
         // few hundred milliseconds while writing flash): the evidence is
