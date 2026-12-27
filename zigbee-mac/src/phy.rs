@@ -429,16 +429,15 @@ pub trait RadioPhy {
     /// empties the PHY with this when a transmission begins, before and after
     /// each of its attempts and before [`Self::sleep`], and keeps the frames
     /// in its own queue. After `false` the PHY acknowledges nothing until the
-    /// next operation starts, unless that leaves its frames alone. A PHY of
-    /// an always-on device whose own queue outlasts a transmission may leave
-    /// its frames to `receive` and return `false`.
+    /// next operation starts, unless that leaves its frames alone.
     fn take_received(&mut self, _frame: &mut PhyRxFrame) -> bool {
         false
     }
 
     /// Whether the frames of [`Self::take_received`] wait in a queue that
     /// outlasts every operation. The software MAC then leaves them there
-    /// while its own queue is full of acknowledged ones.
+    /// while its own queue is full of acknowledged ones, and on an always-on
+    /// device until a scan begins.
     fn queues_received(&self) -> bool {
         false
     }

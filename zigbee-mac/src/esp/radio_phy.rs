@@ -1265,11 +1265,10 @@ impl RadioPhy for EspRadioPhy<'_> {
         self.transmit_acknowledged(frame)
     }
 
-    /// An always-on device leaves its frames in the driver's larger queue.
     fn take_received(&mut self, frame: &mut PhyRxFrame) -> bool {
         let (compensation, channel) = (self.rssi_compensation_db, self.config.channel);
         let driver = &mut self.driver;
-        !self.rx_on_when_idle && take_next(|| take_from_radio(driver, frame, compensation, channel))
+        take_next(|| take_from_radio(driver, frame, compensation, channel))
     }
 
     fn queues_received(&self) -> bool {

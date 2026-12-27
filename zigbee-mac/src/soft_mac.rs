@@ -1385,7 +1385,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
                 .map_err(|_| MacError::InvalidParameter)?;
 
             // The scan takes only beacons and retunes the receiver.
-            self.take_over_received(true);
+            self.hand_over_received(true);
             self.off_pib = true;
             let mut confirm = MlmeScanConfirm {
                 scan_type: req.scan_type,
@@ -1458,6 +1458,15 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
         P::Tx::transmit(self, frame, ack_requested)
     }
 
+    /// [`Self::hand_over_received`], unless the frames are safe with the radio:
+    /// an always-on device leaves them in the queue of its own that the radio
+    /// may have, which is the larger one.
+    fn take_over_received(&mut self, idle: bool) {
+        if !(self.phy.queues_received() && self.pib.rx_on_when_idle()) {
+            self.hand_over_received(idle);
+        }
+    }
+
     /// Move the frames the radio still holds ([`RadioPhy::take_received`])
     /// into pending RX, where nothing but a newer acknowledged frame costs
     /// them their place.
@@ -1466,7 +1475,7 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
     /// off then would not have heard them, so an end device with
     /// `macRxOnWhenIdle` = false keeps only those the radio has acknowledged
     /// and drops the broadcasts.
-    fn take_over_received(&mut self, idle: bool) {
+    fn hand_over_received(&mut self, idle: bool) {
         // A scan collects its beacons itself, and nothing is acknowledged.
         if self.off_pib {
             return;
@@ -2241,6 +2250,12 @@ mod tests {
             frame: &mut PhyRxFrame,
         ) -> Result<bool, PhyError> {
             let _ = self.rx_timeouts.push(timeout_us);
+            if self.queues_received
+                && let Some(held) = self.held.pop_front()
+            {
+                *frame = held;
+                return Ok(true);
+            }
             match self.rx_frames.pop_front().unwrap_or(Ok(None)) {
                 Ok(Some(received)) => {
                     self.now_us = self.now_us.wrapping_add(self.rx_duration_us);
@@ -5440,6 +5455,38 @@ mod tests {
             .unwrap();
         block_on(core.scan(ed_scan_request())).unwrap();
         assert_eq!(core.take_pending_data().unwrap().as_slice(), [0x0A]);
+    }
+
+    /// An always-on device leaves its frames in the queue of the radio, but not
+    /// over a scan, which takes only beacons out of it.
+    #[test]
+    fn an_always_on_device_hands_its_frames_over_only_for_a_scan() {
+        let mut core = sleepy_core();
+        core.set_pib(PibAttribute::MacRxOnWhenIdle, PibValue::Bool(true))
+            .unwrap();
+        let phy = core.phy_mut();
+        phy.queues_received = true;
+        for frame in [
+            heard(0x40, 0x1111, 0xFFFF, 0x0A),
+            heard(0x41, 0x1111, 0x5678, 0x0B),
+        ] {
+            phy.held.push_back(frame).unwrap();
+        }
+        phy.offload_results.push_back(ACKED).unwrap();
+        block_on(core.transmit_acknowledged(&[0x61, 0x88, 0x2A])).unwrap();
+        assert_eq!(core.phy().held.len(), 2);
+
+        let request = MlmeScanRequest {
+            scan_type: ScanType::Passive,
+            ..ed_scan_request()
+        };
+        assert_eq!(
+            block_on(core.scan(request)).unwrap_err(),
+            MacError::NoBeacon
+        );
+        for expected in [[0x0A], [0x0B]] {
+            assert_eq!(core.take_pending_data().unwrap().as_slice(), expected);
+        }
     }
 
     /// A scan that was dropped halfway is over with a reset, and before
