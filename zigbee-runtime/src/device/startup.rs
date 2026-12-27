@@ -575,6 +575,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         let channel = nib.logical_channel;
         let pan_id = nib.pan_id;
         let parent = nib.parent_address;
+        let rx_on_when_idle = self.bdb.zdo().nwk().rx_on_when_idle();
 
         log::info!(
             "[Runtime] Resume: addr=0x{:04X} PAN=0x{:04X} ch={} parent=0x{:04X}",
@@ -612,6 +613,12 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         mac.mlme_set(
             zigbee_mac::PibAttribute::MacAssociatedPanCoord,
             zigbee_mac::PibValue::Bool(true),
+        )
+        .await
+        .map_err(|_| event_loop::StartError::InitFailed)?;
+        mac.mlme_set(
+            zigbee_mac::PibAttribute::MacRxOnWhenIdle,
+            zigbee_mac::PibValue::Bool(rx_on_when_idle),
         )
         .await
         .map_err(|_| event_loop::StartError::InitFailed)?;

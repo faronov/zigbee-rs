@@ -1230,20 +1230,17 @@ fn a_tunnelled_key_that_requests_an_ack_is_acknowledged_and_still_forwarded() {
 }
 
 #[test]
-fn end_device_resume_does_not_start_router_operation() {
-    let device = resumed_device(DeviceType::EndDevice);
+fn a_resumed_end_device_listens_between_operations_unless_it_is_sleepy() {
+    let (sleepy, _store) = resumed_sleepy_end_device(commissioned_state(), 1_000);
 
-    assert_eq!(
-        block_on(
-            device
-                .bdb
-                .zdo()
-                .nwk()
-                .mac()
-                .mlme_get(PibAttribute::MacRxOnWhenIdle)
-        )
-        .unwrap(),
-        PibValue::Bool(false),
-        "end-device resume behaviour must be unchanged"
-    );
+    for (device, rx_on_when_idle) in [
+        (resumed_device(DeviceType::EndDevice), true),
+        (sleepy, false),
+    ] {
+        let mac = device.bdb.zdo().nwk().mac();
+        assert_eq!(
+            block_on(mac.mlme_get(PibAttribute::MacRxOnWhenIdle)).unwrap(),
+            PibValue::Bool(rx_on_when_idle)
+        );
+    }
 }
