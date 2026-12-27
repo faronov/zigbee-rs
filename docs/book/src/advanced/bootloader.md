@@ -842,10 +842,10 @@ of the verify path is not measured on hardware.
 ### Phase 3 blockers
 
 - **EFR32MG22 headroom.** With the router tables reclaimed and OTA
-  receive added, the `sed,zrs-boot` sensor (233,872 B, warn-level logs)
-  fits the 236,288 B cap with 2,416 B to spare; the End Device is
-  204,484 B. Any further OTA feature (resume checkpoints) needs
-  headroom first; see [MG22 OTA receive](#efr32mg22-ota-receive).
+  receive added, the `sed,zrs-boot` sensor (219,192 B, warn-level logs, no
+  panic locations) fits the 236,288 B cap with 17,096 B to spare. A further
+  OTA feature (resume checkpoints) has to fit into that; see
+  [MG22 OTA receive](#efr32mg22-ota-receive).
 - **EFR32MG21 devkit.** The layout needs an F1024 part; there is no room
   for two image-sized slots below the router tables on F512.
 - **No confirm in the other `zrs-boot` applications.** The nRF52840,

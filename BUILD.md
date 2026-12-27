@@ -79,8 +79,9 @@ stops with "feature `trim-paths` is required".
 
 The paths compiled into an image (panic and `log` record locations,
 `file!()`) then name each source relative to its package instead of the
-build machine's absolute path. Panic messages keep `file:line:column`, and
-`log`/`defmt` targets (module paths) are unchanged:
+build machine's absolute path. Panic messages keep `file:line:column`
+(except in images built with `-Zlocation-detail=none`), and `log`/`defmt`
+targets (module paths) are unchanged:
 
 | path in the image | source file |
 |---|---|
