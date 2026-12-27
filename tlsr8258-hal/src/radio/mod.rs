@@ -100,17 +100,20 @@ trait CsmaRadio: BackoffReceiver {
 /// Receive for `slots` backoff periods, so that the channel can be assessed.
 ///
 /// A frame in the backoff is received and costs nothing: only the assessment
-/// says whether the channel is busy. The backoff keeps its end, but the
-/// assessment has to wait for a frame that is still arriving then, and for the
-/// ACK that may follow a frame (aTurnaroundTime and 11 octets, 544 us):
-/// between the two the channel looks clear. Both together lengthen the
-/// backoff by at most the longest frame and two periods.
+/// says whether the channel is busy. The backoff keeps its end unless a frame,
+/// or the ACK that may follow it (aTurnaroundTime and 11 octets, 544 us), is
+/// still in the way then: between the two the channel looks clear.
+///
+/// Behind such a frame the backoff ends `last_slot` periods later at most, at
+/// random: every device that waited for the same frame would transmit at the
+/// same moment otherwise. All frames together lengthen the backoff by at most
+/// the longest frame and 2 + `last_slot` periods.
 #[cfg(any(target_arch = "tc32", test))]
 #[inline(always)]
-fn wait_backoff<R: CsmaRadio>(radio: &mut R, slots: u32) {
+fn wait_backoff<R: CsmaRadio>(radio: &mut R, slots: u32, last_slot: u32) {
     let start = radio.now();
     let mut until = R::SETTLE + slots * R::SLOT;
-    let limit = until + R::LONGEST_FRAME + 2 * R::SLOT;
+    let limit = until + R::LONGEST_FRAME + (2 + last_slot) * R::SLOT;
     loop {
         let elapsed = radio.now().wrapping_sub(start);
         if elapsed >= limit {
@@ -118,7 +121,10 @@ fn wait_backoff<R: CsmaRadio>(radio: &mut R, slots: u32) {
         }
         if radio.take_completed() {
             restart_reception(radio);
-            until = until.max(elapsed + 2 * R::SLOT);
+            let ack_over = elapsed + 2 * R::SLOT;
+            if until < ack_over {
+                until = ack_over + (radio.random() & last_slot) * R::SLOT;
+            }
         } else if elapsed >= until && !radio.receiving() {
             return;
         }
@@ -139,7 +145,7 @@ fn csma_ca(radio: &mut impl CsmaRadio, csma: CsmaParams) -> bool {
         // Never turn the transceiver off under a frame being received
         // (see `finish_reception`).
         restart_reception(radio);
-        wait_backoff(radio, slots);
+        wait_backoff(radio, slots, (1 << csma.min_be) - 1);
         // A frame whose preamble began during the energy samples (or one too
         // weak to raise them) is let through instead of being cut off by the
         // transmission. The clear result is as old as that frame is long
@@ -1683,7 +1689,8 @@ mod tests {
         /// Frames of `air` that are over, received or missed.
         gone: usize,
         off: bool,
-        slots: u32,
+        /// Random numbers; the last one repeats.
+        random: &'a [u32],
         assessed: usize,
         busy: usize,
         failures: usize,
@@ -1691,13 +1698,13 @@ mod tests {
     }
 
     impl<'a> FakeRadio<'a> {
-        fn new(air: &'a [OnAir], slots: u32) -> Self {
+        fn new(air: &'a [OnAir], random: &'a [u32]) -> Self {
             Self {
                 air,
                 time: core::cell::Cell::new(0),
                 gone: 0,
                 off: true,
-                slots,
+                random,
                 assessed: 0,
                 busy: 0,
                 failures: 0,
@@ -1744,7 +1751,11 @@ mod tests {
         const LONGEST_FRAME: u32 = 4_300;
 
         fn random(&mut self) -> u32 {
-            self.slots
+            let (first, rest) = self.random.split_first().unwrap();
+            if !rest.is_empty() {
+                self.random = rest;
+            }
+            *first
         }
 
         fn begin_backoff(&mut self, _backoffs: u8) {}
@@ -1796,7 +1807,7 @@ mod tests {
             &[quiet(300, 1_300)][..],
             &[quiet(200, 700), quiet(900, 1_260)],
         ] {
-            let mut radio = FakeRadio::new(air, 7);
+            let mut radio = FakeRadio::new(air, &[7]);
             assert!(csma_ca(&mut radio, CsmaParams::DEFAULT));
             assert_eq!(radio.counts(), (1, 0, 0));
             assert_eq!(radio.received, air.len());
@@ -1808,15 +1819,57 @@ mod tests {
     }
 
     /// The frame that is arriving when the backoff ends is let through, and so
-    /// is its ACK, 192 us behind it. Then the channel is assessed.
+    /// is its ACK, 192 us behind it. The channel is assessed after a new wait.
     #[test]
     fn a_frame_at_the_end_of_the_backoff_is_waited_for_with_its_ack() {
         let air = [quiet(2_000, 6_000), quiet(6_192, 6_544)];
-        let mut radio = FakeRadio::new(&air, 7);
-        assert!(csma_ca(&mut radio, CsmaParams::DEFAULT));
-        assert_eq!(radio.counts(), (1, 0, 0));
-        assert_eq!(radio.received, 2);
-        assert!((6_544 + 128..8_000).contains(&radio.time.get()));
+        // Drawn behind the frame, and again behind the ACK if that is too soon.
+        for (random, assessed) in [
+            (&[7, 0, 0][..], 6_544 + 640),
+            (&[7, 1, 5], 6_544 + 640 + 5 * 320),
+            (&[7, 4], 6_000 + 640 + 4 * 320),
+        ] {
+            let mut radio = FakeRadio::new(&air, random);
+            assert!(csma_ca(&mut radio, CsmaParams::DEFAULT));
+            assert_eq!(radio.counts(), (1, 0, 0));
+            assert_eq!(radio.received, 2);
+            let sent = radio.time.get() - 128;
+            assert!((assessed..assessed + 50).contains(&sent), "{sent}");
+        }
+    }
+
+    /// Four routers whose backoffs end during the same frame: the first one to
+    /// transmit is mostly alone. With a fixed wait behind the frame it never is.
+    #[test]
+    fn routers_that_waited_for_the_same_frame_do_not_transmit_together() {
+        const ROUNDS: usize = 500;
+        let air = [quiet(300, 3_700)];
+        let mut state = 0x2545_F491u32;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state >> 8
+        };
+        let mut together = 0;
+        for _ in 0..ROUNDS {
+            let mut sent = [0; 4];
+            for sent in &mut sent {
+                // The first backoff ends during the frame.
+                let numbers = [1 + random() % 7, random(), random(), random()];
+                let mut radio = FakeRadio::new(&air, &numbers);
+                radio.time.set(random() % 200);
+                assert!(csma_ca(&mut radio, CsmaParams::DEFAULT));
+                assert_eq!(radio.counts(), (1, 0, 0));
+                *sent = radio.time.get();
+            }
+            sent.sort_unstable();
+            // Closer than an assessment and a turnaround, neither hears the
+            // other. Less 20 us: each looks at its clock at its own times.
+            together += usize::from(sent[1] - sent[0] < 128 + 192 - 20);
+        }
+        // 1 - 4 * (0^3 + 1^3 + ... + 7^3) / 8^4 = 23 %.
+        assert!(together < ROUNDS * 3 / 10, "{together} of {ROUNDS}");
     }
 
     /// A frame that begins while the channel is assessed makes the result
@@ -1824,7 +1877,7 @@ mod tests {
     #[test]
     fn a_frame_after_a_clear_channel_costs_one_busy_attempt() {
         let air = [quiet(180, 1_000)];
-        let mut radio = FakeRadio::new(&air, 0);
+        let mut radio = FakeRadio::new(&air, &[0]);
         assert!(csma_ca(&mut radio, CsmaParams::DEFAULT));
         assert_eq!(radio.counts(), (2, 1, 0));
         assert_eq!(radio.received, 1);
@@ -1838,7 +1891,7 @@ mod tests {
             end: u32::MAX,
             loud: true,
         }];
-        let mut radio = FakeRadio::new(&noise, 7);
+        let mut radio = FakeRadio::new(&noise, &[7]);
         // It is no frame that could be received.
         radio.gone = 1;
         assert!(!csma_ca(&mut radio, CsmaParams::DEFAULT));
@@ -1855,11 +1908,12 @@ mod tests {
             let start = index as u32 * 4_500;
             *frame = quiet(start, start + 4_250);
         }
-        let mut radio = FakeRadio::new(&air, 31);
+        let mut radio = FakeRadio::new(&air, &[31]);
         let _ = csma_ca(&mut radio, CsmaParams::DEFAULT);
-        // Each attempt: 31 periods, and at most three frames that are let
-        // through, at its beginning, at its end and after the assessment.
-        let bound = 5 * (128 + 31 * 320 + 640 + 128 + 3 * 4_500);
+        // Each attempt: 31 periods and the 7 of a new wait, and at most three
+        // frames that are let through, at its beginning, at its end and after
+        // the assessment.
+        let bound = 5 * (128 + (31 + 7) * 320 + 640 + 128 + 3 * 4_500);
         assert!(radio.time.get() < bound, "{}", radio.time.get());
         assert!(radio.off);
     }

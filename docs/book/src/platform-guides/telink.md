@@ -51,9 +51,10 @@ the firmware-size chapter has their footprint.
 
 **CCA and receptions.** A frame that arrives during a random backoff is
 received and does not use up one of the CSMA-CA attempts: only the CCA does. If
-a frame is still arriving when the backoff ends, it is let through, and the CCA
-follows 640 µs after it, so that its ACK is not disturbed. That lengthens a
-backoff by at most 5 ms. A frame that begins during a clear CCA makes the result
+a frame is still arriving when the backoff ends, it is let through. The CCA
+follows 640 µs after it, so that its ACK is not disturbed, plus a new random
+wait of 0 to 7 backoff periods, so that the devices that waited for the same
+frame do not transmit together. That lengthens a backoff by at most 7.2 ms. A frame that begins during a clear CCA makes the result
 old: this counts as one busy attempt.
 
 The board owns fitted LEDs, flash/ADC resources, and physical wiring. The
