@@ -45,10 +45,10 @@ const ACK_WAIT: Duration = Duration::from_micros(1_500);
 /// EUI-64 used when DEVINFO carries no unique identifier.
 const FALLBACK_IEEE: IeeeAddress = [0x00, 0x0D, 0x6F, 0xFF, 0xFE, 0xDE, 0xAD, 0x02];
 
-/// Retained-RX depth of the EFR32MG1 end-device MAC: one slot, like the
-/// legacy backend's single association-frame buffer (the TRÅDFRI image has
-/// no SRAM or stack to spare).
-pub const EFR32_PENDING_RX: usize = 1;
+/// Retained-RX depth of the EFR32MG1 end-device MAC: one frame, like the
+/// legacy backend's single association-frame buffer, and the slot to receive
+/// into (the TRÅDFRI image has no SRAM or stack to spare).
+pub const EFR32_PENDING_RX: usize = 2;
 
 /// Shared software MAC (end-device role) on the EFR32MG1 radio.
 pub type Efr32SoftMac = SoftMacCore<Efr32RadioPhy, EndDevice, EFR32_PENDING_RX>;
