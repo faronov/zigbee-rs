@@ -1929,6 +1929,8 @@ struct FaultTrustCenterStoreState {
     state: Option<PersistentTrustCenterState>,
     store_attempts: u32,
     fail_next_store: bool,
+    /// Fail the store of a state that no longer has this device.
+    fail_without: Option<[u8; 8]>,
 }
 
 #[cfg(feature = "trust-center")]
@@ -1977,6 +1979,14 @@ impl TrustCenterDeviceStore for FaultTrustCenterStore {
         state.validate()?;
         let mut fault = self.state.borrow_mut();
         fault.store_attempts = fault.store_attempts.wrapping_add(1);
+        let removed = |address: &[u8; 8]| state.device(address).is_none();
+        if fault
+            .fail_without
+            .take_if(|address| removed(address))
+            .is_some()
+        {
+            return Err(TrustCenterStoreError::Hardware);
+        }
         if fault.fail_next_store {
             fault.fail_next_store = false;
             return Err(TrustCenterStoreError::Hardware);
@@ -5740,6 +5750,128 @@ fn trust_center_store_failure_does_not_stop_later_indications() {
             .device()
             .security_indication_persistence_pending()
     );
+}
+
+/// A coordinator that counts per key: the counter limit of a device that left
+/// is in the security record before its own record goes, and the same key
+/// provisioned again starts above it.
+#[cfg(all(feature = "trust-center", not(feature = "global-aps-counter")))]
+#[test]
+fn a_departed_devices_counter_limit_is_kept_before_its_record_goes() {
+    const PARENT_IEEE: [u8; 8] = [0xA4; 8];
+    const PARENT_SHORT: u16 = 0x42A4;
+    const PARENT_KEY: [u8; 16] = [0x98; 16];
+    const DEPARTED_IEEE: [u8; 8] = [0xA5; 8];
+    const DEPARTED_KEY: [u8; 16] = [0x99; 16];
+
+    let trust_center_store = FaultTrustCenterStore::default();
+    let mut security = RamSecurityStateStore::new();
+    security.store(&commissioned_coordinator_state()).unwrap();
+    let mut test_profile = profile();
+    let mut device = coordinator_device(&mut test_profile);
+    let node = ZigbeeNode::new(&mut device, &mut security, &mut test_profile);
+    let mut app = TrustCenterCoordinatorApp::new(
+        node,
+        PersistentChildren::new(CountingChildStore::default()),
+        trust_center_store.clone(),
+        &POLICY,
+        RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+    )
+    .unwrap()
+    .with_test_gp_store();
+    block_on(app.initialize()).unwrap();
+    app.provision_trust_center_link_key(PARENT_IEEE, PARENT_KEY)
+        .unwrap();
+    app.provision_trust_center_link_key(DEPARTED_IEEE, DEPARTED_KEY)
+        .unwrap();
+    let departed = |store: &FaultTrustCenterStore| {
+        let state = store.state().unwrap();
+        state.device(&DEPARTED_IEEE).copied()
+    };
+    let limit = departed(&trust_center_store)
+        .unwrap()
+        .outgoing_frame_counter_limit;
+
+    // The write that takes the record away fails: a power cut before it.
+    trust_center_store.state.borrow_mut().fail_without = Some(DEPARTED_IEEE);
+    let mac = app.node_mut().device_mut().mac_mut();
+    mac.set_rx_delay_us(0);
+    mac.enqueue_rx(from_device(
+        PARENT_SHORT,
+        update_device_frame(
+            ShortAddress(PARENT_SHORT),
+            PARENT_IEEE,
+            PARENT_KEY,
+            DEPARTED_IEEE,
+            ShortAddress(0x43A5),
+            82,
+            ApsUpdateDeviceStatus::DeviceLeft,
+        ),
+    ));
+    assert!(block_on(app.step()).is_err());
+    assert!(departed(&trust_center_store).unwrap().removal_pending);
+    let record = app.node_mut().load_security_state().unwrap().unwrap();
+    assert_eq!(record.ended_networks_aps_limit(), limit);
+
+    let _ = block_on(app.step());
+    assert_eq!(departed(&trust_center_store), None);
+    app.provision_trust_center_link_key(DEPARTED_IEEE, DEPARTED_KEY)
+        .unwrap();
+    let again = departed(&trust_center_store).unwrap();
+    assert_eq!(again.outgoing_frame_counter, limit);
+}
+
+/// The same over a factory reset: a device joins the next network with the
+/// same key.
+#[cfg(all(feature = "trust-center", not(feature = "global-aps-counter")))]
+#[test]
+fn a_key_goes_on_counting_after_a_factory_reset() {
+    const DEVICE: [u8; 8] = [0xA5; 8];
+    const KEY: [u8; 16] = [0x99; 16];
+    let recorded = |store: &FaultTrustCenterStore| {
+        let state = store.state().unwrap();
+        state.device(&DEVICE).copied().unwrap()
+    };
+
+    for requested_by_user in [false, true] {
+        let trust_center_store = FaultTrustCenterStore::default();
+        let mut security = RamSecurityStateStore::new();
+        security.store(&commissioned_coordinator_state()).unwrap();
+        let mut test_profile = profile();
+        let mut device = coordinator_device(&mut test_profile);
+        let node = ZigbeeNode::new(&mut device, &mut security, &mut test_profile);
+        let mut app = TrustCenterCoordinatorApp::new(
+            node,
+            PersistentChildren::new(CountingChildStore::default()),
+            trust_center_store.clone(),
+            &POLICY,
+            RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
+        )
+        .unwrap()
+        .with_test_gp_store();
+        block_on(app.initialize()).unwrap();
+        app.provision_trust_center_link_key(DEVICE, KEY).unwrap();
+        let limit = recorded(&trust_center_store).outgoing_frame_counter_limit;
+        let old_network = app.node_mut().load_security_state().unwrap().unwrap();
+
+        if requested_by_user {
+            let device = app.node_mut().device_mut();
+            device.user_action(UserAction::FactoryReset);
+            block_on(app.step()).unwrap();
+        } else {
+            block_on(app.urgent_factory_reset_and_recommission()).unwrap();
+        }
+        for _ in 0..3 {
+            let _ = block_on(app.step());
+        }
+        let new_network = app.node_mut().load_security_state().unwrap().unwrap();
+        assert!(new_network.commissioned);
+        assert_ne!(new_network.network_key, old_network.network_key);
+        assert_eq!(new_network.ended_networks_aps_limit(), limit);
+
+        app.provision_trust_center_link_key(DEVICE, KEY).unwrap();
+        assert_eq!(recorded(&trust_center_store).outgoing_frame_counter, limit);
+    }
 }
 
 /// The core step fails after it took the command from the APS layer (here:

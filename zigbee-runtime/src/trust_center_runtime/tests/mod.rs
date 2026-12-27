@@ -418,4 +418,6 @@ fn live_tc_key(device: &ZigbeeDevice<MockMac>, address: &IeeeAddress) -> Option<
 mod join_exchange;
 mod key_rotation;
 mod network_key_delivery;
+#[cfg(not(feature = "global-aps-counter"))]
+mod removed_keys;
 mod restore_and_rejoin;

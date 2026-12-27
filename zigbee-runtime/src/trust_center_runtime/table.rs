@@ -94,6 +94,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             .table
             .device(address)
             .ok_or(TrustCenterError::DeviceNotFound)?;
+        #[cfg(not(feature = "global-aps-counter"))]
+        let new_key_start = self.new_key_start();
         let state = live_mut(&mut self.state, self.live)?;
         if let Some(stored) = state.device_mut(address) {
             if stored.device.link_key != table_device.link_key {
@@ -126,9 +128,9 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         } else if let Err(error) = state.upsert(PersistentTrustCenterDevice {
             device: table_device,
             #[cfg(not(feature = "global-aps-counter"))]
-            outgoing_frame_counter: 0,
+            outgoing_frame_counter: new_key_start,
             #[cfg(not(feature = "global-aps-counter"))]
-            outgoing_frame_counter_limit: APS_COUNTER_RESERVATION,
+            outgoing_frame_counter_limit: reserve_end(new_key_start)?,
             incoming_frame_counter: 0,
             incoming_frame_counter_valid: false,
             network_key_pending,
@@ -339,6 +341,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         device: &mut ZigbeeDevice<M>,
         address: &IeeeAddress,
     ) -> Result<(), TrustCenterRuntimeError> {
+        #[cfg(not(feature = "global-aps-counter"))]
+        self.note_removed_key(address);
         let mut cancel_application_delivery = false;
         if let Ok(state) = live_mut(&mut self.state, self.live) {
             let mut changed = false;

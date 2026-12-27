@@ -1354,6 +1354,20 @@ mod global_aps {
         assert_eq!(recorded(&mut tables), checkpoint.durable_limit);
     }
 
+    /// A build that counts per key leaves the highest limit of the devices it
+    /// removed in the security record. Their keys can come back.
+    #[test]
+    fn the_counter_starts_above_the_devices_removed_by_a_per_key_build() {
+        const LIMIT: u32 = 0x9_0000;
+        let (mut device, mut security_store) = coordinator_with_security_store();
+        let mut record = security_store.load().unwrap().unwrap();
+        assert!(record.raise_ended_networks_aps_limit(LIMIT));
+        security_store.store(&record).unwrap();
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize_with_security_store(&mut device, &mut security_store)).unwrap();
+        assert!(runtime.global_aps_counter(&device).unwrap().current >= LIMIT);
+    }
+
     #[test]
     fn a_failed_reservation_commit_leaves_aps_sends_refused() {
         let mut device = coordinator();

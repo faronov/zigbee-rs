@@ -22,6 +22,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             network_key_propagation_started: None,
             application_key_since: None,
             install_codes_only: false,
+            #[cfg(not(feature = "global-aps-counter"))]
+            removed_keys_limit: 0,
             #[cfg(feature = "global-aps-counter")]
             global_aps_commits: 0,
             #[cfg(feature = "host-passthrough")]
@@ -56,6 +58,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                 network_key_propagation_started: _,
                 application_key_since: _,
                 install_codes_only: _,
+                #[cfg(not(feature = "global-aps-counter"))]
+                    removed_keys_limit: _,
                 #[cfg(feature = "global-aps-counter")]
                     global_aps_commits: _,
                 #[cfg(feature = "host-passthrough")]
@@ -79,6 +83,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             core::ptr::addr_of_mut!((*slot).network_key_propagation_started).write(None);
             core::ptr::addr_of_mut!((*slot).application_key_since).write(None);
             core::ptr::addr_of_mut!((*slot).install_codes_only).write(false);
+            #[cfg(not(feature = "global-aps-counter"))]
+            core::ptr::addr_of_mut!((*slot).removed_keys_limit).write(0);
             #[cfg(feature = "global-aps-counter")]
             core::ptr::addr_of_mut!((*slot).global_aps_commits).write(0);
             #[cfg(feature = "host-passthrough")]

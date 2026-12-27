@@ -44,6 +44,8 @@ mod journal;
 mod key_rotation;
 mod lifecycle;
 mod provisioning;
+#[cfg(not(feature = "global-aps-counter"))]
+mod removed_keys;
 mod requests;
 mod resume;
 mod table;
@@ -175,6 +177,10 @@ pub struct TrustCenterRuntime<S> {
     /// Install-codes-only joining window ([`Self::set_install_codes_only`]):
     /// RAM only, ends when joining closes on this coordinator.
     install_codes_only: bool,
+    /// No removed device's key was used with an outgoing counter at or above
+    /// this one ([`Self::retain_removed_key_limit`]).
+    #[cfg(not(feature = "global-aps-counter"))]
+    removed_keys_limit: u32,
     /// Durable global APS reservations committed since construction.
     #[cfg(feature = "global-aps-counter")]
     global_aps_commits: u32,
