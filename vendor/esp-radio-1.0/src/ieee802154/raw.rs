@@ -1129,6 +1129,7 @@ fn should_send_enhanced_ack(frame: &[u8]) -> bool {
 pub(crate) mod energy_detect {
     use core::sync::atomic::{AtomicI8, AtomicU8, Ordering};
 
+    use super::super::energy::{Scan, WINDOW_SYMBOLS};
     use super::*;
 
     const IDLE: u8 = 0;
@@ -1137,9 +1138,16 @@ pub(crate) mod energy_detect {
 
     static ED_STATE: AtomicU8 = AtomicU8::new(IDLE);
     static ED_RSS: AtomicI8 = AtomicI8::new(i8::MIN);
+    static SCAN: NonReentrantMutex<Scan> = NonReentrantMutex::new(Scan::begin(0, 0));
 
-    /// Start one measurement of `duration_symbols` × 16 µs on the current
-    /// channel. Refused while a transmission, ACK or reception is active.
+    fn now_us() -> u32 {
+        esp_hal::time::Instant::now()
+            .duration_since_epoch()
+            .as_micros() as u32
+    }
+
+    /// Measure the current channel for `duration_symbols` × 16 µs, in windows
+    /// of 8 symbols (`energy.rs`). Refused while a transmission, ACK or reception is active.
     pub(crate) fn start(duration_symbols: u32) -> Result<(), crate::ieee802154::Error> {
         STATE.with(|state| match state.state {
             Ieee802154State::Sleep => Err(crate::ieee802154::Error::Sleeping),
@@ -1153,7 +1161,9 @@ pub(crate) mod energy_detect {
                 stop_current_operation();
                 ieee802154_pib_update();
                 ED_STATE.store(RUNNING, Ordering::Release);
-                set_ed_duration(duration_symbols);
+                SCAN.with(|scan| *scan = Scan::begin(duration_symbols, now_us()));
+                set_ed_duration(WINDOW_SYMBOLS);
+                set_ed_sample_mode(EdSampleMode::Avg);
                 enable_events(Event::EdDone as u16);
                 set_cmd(Command::EdStart);
                 Ok(())
@@ -1161,10 +1171,15 @@ pub(crate) mod energy_detect {
         })
     }
 
-    /// ZB_MAC interrupt part: latch the result and restart the receiver.
+    /// ZB_MAC interrupt part: the next window, or latch the result and restart
+    /// the receiver.
     pub(crate) fn on_interrupt(events: u16) {
         if events & Event::EdDone != 0 && ED_STATE.load(Ordering::Acquire) == RUNNING {
-            ED_RSS.store(ed_rss(), Ordering::Relaxed);
+            let Some(peak) = SCAN.with(|scan| scan.window(ed_rss(), now_us())) else {
+                set_cmd(Command::EdStart);
+                return;
+            };
+            ED_RSS.store(peak, Ordering::Relaxed);
             ED_STATE.store(DONE, Ordering::Release);
             STATE.with(next_operation_inner);
         }

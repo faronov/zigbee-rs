@@ -17,7 +17,7 @@
  use esp_sync::NonReentrantMutex;
  use ieee802154::mac::{self, FooterMode, FrameSerDesContext};
  
-@@ -217,7 +222,7 @@
+@@ -219,7 +224,7 @@
      /// Restore the PHY and receiver after retained sleep, including rejected sleep.
      pub fn resume(&mut self) {
          if self.phy_init_guard.is_none() {
@@ -26,7 +26,7 @@
              raw::resume();
          }
      }
-@@ -626,3 +631,15 @@
+@@ -628,3 +633,15 @@
          raw::coex_break::take_tx_denied()
      }
  }
@@ -122,7 +122,7 @@
  }
  
  #[cfg(not(feature = "ieee802154-extcoex"))] fn ieee802154_set_txrx_pti(txrx_scene: Ieee802154TxRxScene) {
-@@ -1224,7 +1219,8 @@
+@@ -1239,7 +1234,8 @@
  pub(crate) mod extcoex {
      use core::sync::atomic::{AtomicU32, Ordering};
  
