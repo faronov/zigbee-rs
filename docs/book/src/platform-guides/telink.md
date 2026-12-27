@@ -49,6 +49,10 @@ router's grows by 60 B). Polls without PAN ID compression, which the
 against ZHA (see [Validation](#validation)); the MAC unification section of
 the firmware-size chapter has their footprint.
 
+**CCA and receptions.** A frame that is received after a clear CCA makes that
+result old: it counts as one busy attempt of CSMA-CA, and the channel is
+assessed again (host-tested; no hardware run yet).
+
 The board owns fitted LEDs, flash/ADC resources, and physical wiring. The
 product owns identity, profile, battery/poll behavior, sleep policy,
 partitions, linker layout, and which LED state a LOW32K wake restores.

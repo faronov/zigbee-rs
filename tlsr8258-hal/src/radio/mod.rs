@@ -30,9 +30,10 @@ enum IdleRxState {
 trait BackoffReceiver {
     type Buffer;
 
-    /// Take a frame that is complete or still arriving. This hands its buffer
-    /// to the software and makes the other one active.
-    fn finish_reception(&mut self);
+    /// Take a frame that is complete or still arriving, `true` if there was
+    /// one. This hands its buffer to the software and makes the other one
+    /// active.
+    fn finish_reception(&mut self) -> bool;
     fn stop(&mut self);
     /// The buffer the next completed frame will be read from.
     fn active_buffer(&self) -> Self::Buffer;
@@ -47,10 +48,79 @@ trait BackoffReceiver {
 #[cfg(any(target_arch = "tc32", test))]
 #[inline(always)]
 fn restart_reception(receiver: &mut impl BackoffReceiver) {
-    receiver.finish_reception();
+    let _ = receiver.finish_reception();
     receiver.stop();
     let buffer = receiver.active_buffer();
     receiver.receive_into(buffer);
+}
+
+/// Unslotted CSMA-CA parameters (`macMinBE`, `macMaxBE`,
+/// `macMaxCSMABackoffs`).
+#[cfg(any(target_arch = "tc32", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsmaParams {
+    pub min_be: u8,
+    pub max_be: u8,
+    pub max_backoffs: u8,
+}
+
+#[cfg(any(target_arch = "tc32", test))]
+impl CsmaParams {
+    /// IEEE 802.15.4 defaults: macMinBE 3, macMaxBE 5,
+    /// macMaxCSMABackoffs 4.
+    pub const DEFAULT: Self = Self {
+        min_be: 3,
+        max_be: 5,
+        max_backoffs: 4,
+    };
+}
+
+/// The radio as [`csma_ca`] uses it.
+#[cfg(any(target_arch = "tc32", test))]
+trait CsmaRadio: BackoffReceiver {
+    fn random(&mut self) -> u32;
+    /// Settle, then receive for `slots` backoff periods. `true`, at once,
+    /// when a frame completed.
+    fn wait_backoff(&mut self, backoffs: u8, slots: u32) -> bool;
+    fn channel_is_clear(&mut self) -> bool;
+    fn count_busy(&mut self);
+    fn count_failure(&mut self);
+}
+
+/// Unslotted CSMA-CA (IEEE 802.15.4-2006 7.5.1.4). `true`: the channel is
+/// clear, transmit now. `false`: it was busy `macMaxCSMABackoffs` + 1 times.
+/// The transceiver is off afterwards.
+#[cfg(any(target_arch = "tc32", test))]
+#[inline(always)]
+fn csma_ca(radio: &mut impl CsmaRadio, csma: CsmaParams) -> bool {
+    let mut backoffs = 0u8;
+    let mut backoff_exponent = csma.min_be;
+    loop {
+        let slots = radio.random() & ((1u32 << backoff_exponent) - 1);
+        // Never turn the transceiver off under a frame being received
+        // (see `finish_reception`).
+        restart_reception(radio);
+        // A frame whose preamble began during the energy samples (or one too
+        // weak to raise them) is let through instead of being cut off by the
+        // transmission. The clear result is as old as that frame is long
+        // then, and its receiver may be sending the ACK: the channel counts
+        // as busy.
+        if !radio.wait_backoff(backoffs, slots)
+            && radio.channel_is_clear()
+            && !radio.finish_reception()
+        {
+            radio.stop();
+            return true;
+        }
+        radio.count_busy();
+        backoffs = backoffs.saturating_add(1);
+        if backoffs > csma.max_backoffs {
+            radio.count_failure();
+            radio.stop();
+            return false;
+        }
+        backoff_exponent = backoff_exponent.saturating_add(1).min(csma.max_be);
+    }
 }
 
 /// Whether the shared interrupt vector may service a completed reception.
@@ -1513,14 +1583,16 @@ mod tests {
     impl BackoffReceiver for TwoBuffers {
         type Buffer = usize;
 
-        fn finish_reception(&mut self) {
-            if core::mem::take(&mut self.complete) {
+        fn finish_reception(&mut self) -> bool {
+            let complete = core::mem::take(&mut self.complete);
+            if complete {
                 let frame = self.frames[self.active].take();
                 self.read[self.reads] = frame;
                 self.reads += 1;
                 self.active ^= 1;
                 self.dma = self.active;
             }
+            complete
         }
 
         fn stop(&mut self) {
@@ -1547,6 +1619,115 @@ mod tests {
             receiver.finish_reception();
         }
         assert_eq!(receiver.read, [1, 2, 3, 4, 5, 6].map(Some));
+    }
+
+    /// What a CCA finds.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Channel {
+        Clear,
+        Energy,
+        /// Clear by its energy, but a frame is arriving.
+        WeakFrame,
+    }
+
+    struct FakeChannel<'a> {
+        /// What the coming CCAs find; the last one repeats.
+        ahead: &'a [Channel],
+        arriving: bool,
+        off: bool,
+        assessed: usize,
+        busy: usize,
+        failures: usize,
+        slots_asked: [u32; 8],
+    }
+
+    impl<'a> FakeChannel<'a> {
+        fn new(ahead: &'a [Channel]) -> Self {
+            Self {
+                ahead,
+                arriving: false,
+                off: false,
+                assessed: 0,
+                busy: 0,
+                failures: 0,
+                slots_asked: [0; 8],
+            }
+        }
+    }
+
+    impl BackoffReceiver for FakeChannel<'_> {
+        type Buffer = ();
+
+        fn finish_reception(&mut self) -> bool {
+            core::mem::take(&mut self.arriving)
+        }
+
+        fn stop(&mut self) {
+            assert!(!self.arriving, "a reception was cut off");
+            self.off = true;
+        }
+
+        fn active_buffer(&self) {}
+
+        fn receive_into(&mut self, (): ()) {
+            self.off = false;
+        }
+    }
+
+    impl CsmaRadio for FakeChannel<'_> {
+        fn random(&mut self) -> u32 {
+            u32::MAX
+        }
+
+        fn wait_backoff(&mut self, backoffs: u8, slots: u32) -> bool {
+            self.slots_asked[usize::from(backoffs)] = slots;
+            false
+        }
+
+        fn channel_is_clear(&mut self) -> bool {
+            assert!(!self.off, "assessed with the receiver off");
+            let found = self.ahead[self.assessed.min(self.ahead.len() - 1)];
+            self.assessed += 1;
+            self.arriving = found == Channel::WeakFrame;
+            found != Channel::Energy
+        }
+
+        fn count_busy(&mut self) {
+            self.busy += 1;
+        }
+
+        fn count_failure(&mut self) {
+            self.failures += 1;
+        }
+    }
+
+    /// A frame received after the clear result makes that result old: the
+    /// channel is assessed again after a backoff, not taken for clear.
+    #[test]
+    fn a_frame_after_a_clear_channel_costs_one_busy_attempt() {
+        let mut channel = FakeChannel::new(&[Channel::WeakFrame, Channel::Clear]);
+        assert!(csma_ca(&mut channel, CsmaParams::DEFAULT));
+        assert_eq!(
+            (channel.assessed, channel.busy, channel.failures),
+            (2, 1, 0)
+        );
+        assert_eq!(channel.slots_asked[..2], [7, 15]);
+        assert!(channel.off);
+    }
+
+    #[test]
+    fn a_channel_that_stays_busy_ends_in_a_failure() {
+        for busy in [Channel::WeakFrame, Channel::Energy] {
+            let ahead = [busy];
+            let mut channel = FakeChannel::new(&ahead);
+            assert!(!csma_ca(&mut channel, CsmaParams::DEFAULT));
+            assert_eq!(
+                (channel.assessed, channel.busy, channel.failures),
+                (5, 5, 1)
+            );
+            assert_eq!(channel.slots_asked[..5], [7, 15, 31, 31, 31]);
+            assert!(channel.off);
+        }
     }
 
     /// A timer interrupt during an ACK wait enters the shared vector with the
@@ -2114,7 +2295,7 @@ mod hw {
 
     use super::frame::{self, BeaconInfo};
     use super::{
-        AckPendingAddress, AckPendingError, AckPendingTable, DMA_BUF_LEN, DmaBuf,
+        AckPendingAddress, AckPendingError, AckPendingTable, CsmaParams, DMA_BUF_LEN, DmaBuf,
         MAX_MAC_FRAME_LEN, RawRxOutcome, ReceivedFrame, RxAddressFilter, RxPriority, RxQueue,
         RxQueuePush, phy,
     };
@@ -2212,25 +2393,6 @@ mod hw {
     const CCA_RX_SETTLE_TICKS: u32 = timer::TICKS_PER_MS * 128 / 1_000;
     const CCA_SAMPLE_TICKS: u32 = timer::TICKS_PER_MS * 128 / 1_000;
     const UNIT_BACKOFF_TICKS: u32 = timer::TICKS_PER_MS * 320 / 1_000;
-    /// Unslotted CSMA-CA parameters (`macMinBE`, `macMaxBE`,
-    /// `macMaxCSMABackoffs`).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct CsmaParams {
-        pub min_be: u8,
-        pub max_be: u8,
-        pub max_backoffs: u8,
-    }
-
-    impl CsmaParams {
-        /// IEEE 802.15.4 defaults: macMinBE 3, macMaxBE 5,
-        /// macMaxCSMABackoffs 4.
-        pub const DEFAULT: Self = Self {
-            min_be: 3,
-            max_be: 5,
-            max_backoffs: 4,
-        };
-    }
-
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum TxOutcome {
         Sent,
@@ -2326,7 +2488,7 @@ mod hw {
         set_rx_on_when_idle_flag(enabled);
         if enabled {
             if phy::rx_done() {
-                queue_completed_rx();
+                queue_completed_rx_masked();
             }
             if !rx_is_armed() {
                 rearm_rx(active_rx_ptr());
@@ -2828,7 +2990,7 @@ mod hw {
         // A frame may have completed immediately before the CPU mask was
         // changed. Own it before any operation clears RX status or DMA.
         if restore_rx && phy::rx_done() {
-            queue_completed_rx();
+            queue_completed_rx_masked();
         }
         restore_rx
     }
@@ -2837,7 +2999,7 @@ mod hw {
         match super::idle_rx_state(restore_rx) {
             super::IdleRxState::Armed => {
                 if phy::rx_done() {
-                    queue_completed_rx();
+                    queue_completed_rx_masked();
                 }
                 if !rx_is_armed() {
                     rearm_rx(active_rx_ptr());
@@ -3058,6 +3220,14 @@ mod hw {
         if let RawRxOutcome::Frame(frame) = take_completed_rx() {
             push_irq_rx(frame);
         }
+    }
+
+    /// [`queue_completed_rx`] for the callers outside the interrupt handler.
+    /// Out of line, so that the frame it copies is on their stack only once
+    /// and only during the call.
+    #[inline(never)]
+    fn queue_completed_rx_masked() {
+        queue_completed_rx();
     }
 
     fn clear_irq_rx_queue() {
@@ -3475,8 +3645,8 @@ mod hw {
         type Buffer = *mut u8;
 
         #[inline(always)]
-        fn finish_reception(&mut self) {
-            finish_reception();
+        fn finish_reception(&mut self) -> bool {
+            finish_reception()
         }
 
         #[inline(always)]
@@ -3497,63 +3667,44 @@ mod hw {
         }
     }
 
-    fn perform_csma_ca(csma: CsmaParams) -> bool {
-        let mut backoffs = 0u8;
-        let mut backoff_exponent = csma.min_be;
+    impl super::CsmaRadio for CsmaReceiver {
+        #[inline(always)]
+        fn random(&mut self) -> u32 {
+            next_random()
+        }
 
-        loop {
-            let slots = next_random() & ((1u32 << backoff_exponent) - 1);
-
+        #[inline(always)]
+        fn wait_backoff(&mut self, _backoffs: u8, slots: u32) -> bool {
             #[cfg(feature = "lab-radio-log")]
             lab_radio_log::record(
                 timer::now_ticks(),
-                backoffs,
+                _backoffs,
                 lab_radio_log::CSMA_BEGIN,
                 phy::rx_state_raw() as u16 | (phy::rx_done() as u16) << 8,
             );
-            // Never turn the transceiver off under a frame being received
-            // (see `finish_reception`). Only the CCA below decides whether
-            // the channel is busy, as before.
-            super::restart_reception(&mut CsmaReceiver);
-            if wait_while_receiving(CCA_RX_SETTLE_TICKS)
+            wait_while_receiving(CCA_RX_SETTLE_TICKS)
                 || (slots != 0 && wait_while_receiving(slots * UNIT_BACKOFF_TICKS))
-            {
-                increment_counter(core::ptr::addr_of_mut!(CCA_BUSY_COUNT));
-                backoffs = backoffs.saturating_add(1);
-                if backoffs > csma.max_backoffs {
-                    increment_counter(core::ptr::addr_of_mut!(CHANNEL_ACCESS_FAILURE_COUNT));
-                    phy::set_trx_off();
-                    set_rx_armed(false);
-                    phy::rx_done_clear();
-                    return false;
-                }
-                backoff_exponent = backoff_exponent.saturating_add(1).min(csma.max_be);
-                continue;
-            }
-
-            increment_counter(core::ptr::addr_of_mut!(CCA_ATTEMPT_COUNT));
-            if channel_is_clear() {
-                // A frame whose preamble began during the energy samples
-                // (or one too weak to raise them) is let through before
-                // TRX off, instead of being cut off by the transmission.
-                finish_reception();
-                phy::set_trx_off();
-                set_rx_armed(false);
-                phy::rx_done_clear();
-                return true;
-            }
-
-            increment_counter(core::ptr::addr_of_mut!(CCA_BUSY_COUNT));
-            backoffs = backoffs.saturating_add(1);
-            if backoffs > csma.max_backoffs {
-                increment_counter(core::ptr::addr_of_mut!(CHANNEL_ACCESS_FAILURE_COUNT));
-                phy::set_trx_off();
-                set_rx_armed(false);
-                phy::rx_done_clear();
-                return false;
-            }
-            backoff_exponent = backoff_exponent.saturating_add(1).min(csma.max_be);
         }
+
+        #[inline(always)]
+        fn channel_is_clear(&mut self) -> bool {
+            increment_counter(core::ptr::addr_of_mut!(CCA_ATTEMPT_COUNT));
+            channel_is_clear()
+        }
+
+        #[inline(always)]
+        fn count_busy(&mut self) {
+            increment_counter(core::ptr::addr_of_mut!(CCA_BUSY_COUNT));
+        }
+
+        #[inline(always)]
+        fn count_failure(&mut self) {
+            increment_counter(core::ptr::addr_of_mut!(CHANNEL_ACCESS_FAILURE_COUNT));
+        }
+    }
+
+    fn perform_csma_ca(csma: CsmaParams) -> bool {
+        super::csma_ca(&mut CsmaReceiver, csma)
     }
 
     /// Let a frame the baseband is still receiving complete, and queue it,
@@ -3567,12 +3718,13 @@ mod hw {
     /// transmission failed in 27 of 31 lab cases, and that reception is the
     /// ACK of a unicast or a frame this node has to ACK. A completed frame
     /// still waiting for service is queued too instead of being cleared.
-    /// Bounded by the longest PPDU.
+    /// Bounded by the longest PPDU. `true` when there was such a frame.
     // Out of line: inlined into the CSMA loop it deepened the sensor and ED
     // rejoin stack chains past their gates.
     #[inline(never)]
-    fn finish_reception() {
-        if phy::rx_in_progress() {
+    fn finish_reception() -> bool {
+        let receiving = phy::rx_in_progress();
+        if receiving {
             let start = timer::now_ticks();
             while !phy::rx_done()
                 && phy::rx_in_progress()
@@ -3581,16 +3733,18 @@ mod hw {
                 unsafe { core::arch::asm!("nop") };
             }
         }
-        if phy::rx_done() {
-            queue_completed_rx();
+        let received = phy::rx_done();
+        if received {
+            queue_completed_rx_masked();
         }
+        receiving || received
     }
 
     fn wait_while_receiving(ticks: u32) -> bool {
         let start = timer::now_ticks();
         loop {
             if phy::rx_done() {
-                queue_completed_rx();
+                queue_completed_rx_masked();
                 return true;
             }
             if timer::now_ticks().wrapping_sub(start) >= ticks {
@@ -3608,7 +3762,7 @@ mod hw {
             sum += phy::rssi_dbm() as i32;
             samples += 1;
             if phy::rx_done() {
-                queue_completed_rx();
+                queue_completed_rx_masked();
                 return false;
             }
             if timer::now_ticks().wrapping_sub(start) >= CCA_SAMPLE_TICKS {
@@ -3894,7 +4048,7 @@ mod hw {
 
 #[cfg(target_arch = "tc32")]
 pub use hw::{
-    CsmaParams, CsmaStats, RX_WINDOW_TICKS, RxOutcome, TX_TIMEOUT_TICKS, TxOutcome, csma_stats,
+    CsmaStats, RX_WINDOW_TICKS, RxOutcome, TX_TIMEOUT_TICKS, TxOutcome, csma_stats,
     dma_buffers_aligned, handle_irq, init, rx_diagnostics, rx_raw_window_for, rx_window,
     rx_window_for, send_beacon_request, send_mac_frame, set_ack_filter, set_channel,
     set_rx_promiscuous, software_ack_stats,
