@@ -95,7 +95,8 @@ let mac = SoftMacCore::<MyPhy, EndDevice, 8>::new_custom(phy, pib)?;
 let router = SoftMacCore::<MyPhy, Parent<8, 8, 8>, 8>::new_custom(phy, pib)?;
 ```
 
-`RX`, the retained-RX depth, must be 1..=255 (a compile-time assertion).
+`RX`, the slots for received frames, must be 2..=255 (a compile-time assertion):
+one stays free to receive into, the others retain frames.
 Each slot costs 127 B in the MAC struct.
 
 Keep the constructor `#[inline(never)]` if the composition root stores the
@@ -185,10 +186,18 @@ classified synchronously by `accept` the moment it is received:
   commands on a parent (command queue), and Association Responses addressed
   to us. Malformed frames, frames for other destinations, beacons outside a
   scan and MAC commands on an end device are dropped.
-- A poll response from our parent is put at the front of pending RX.
-- Frames are received straight into pending RX's free slot, so a full
-  pending RX evicts its oldest frame when the next frame is *received*,
-  whether or not that frame is then retained. Taking a retained Association
+- A poll returns frames in the order they were heard, the parent's answer
+  behind older traffic: the NWK refuses a frame counter below the last one of
+  the same sender. Only the parent's first unicast after an association (the
+  Transport-Key) is put at the front of pending RX.
+- Only a retained frame of the parent to this device spares a poll its Data
+  Request. Other retained traffic is returned once the parent has acknowledged
+  one, so it never counts as a sign of the parent.
+- Frames are received straight into pending RX. One of its `RX` slots always
+  stays free for that, so a receive that brings nothing costs no retained
+  frame. A full pending RX makes room for a frame to
+  retain: the oldest one without an ACK request leaves first, because an
+  acknowledged frame does not come again. Taking a retained Association
   Response leaves the other frames in order.
 - One window handles at most 256 frames, so a PHY whose clock stalls cannot
   keep the MAC spinning.

@@ -72,8 +72,9 @@ const RX_RETRANSMISSION_SOURCES: usize = 4;
 /// Upper bound on the frames handled by one receive window or receive loop,
 /// so a PHY whose clock stalls cannot keep the MAC spinning forever.
 const MAX_RX_FRAMES: u16 = 256;
-/// Default retained-RX depth (`RX` const parameter of [`SoftMacCore`]).
-pub const DEFAULT_PENDING_RX: usize = 4;
+/// Default retained-RX depth (`RX` const parameter of [`SoftMacCore`]): four
+/// frames and the slot to receive into.
+pub const DEFAULT_PENDING_RX: usize = 5;
 
 type PanDescriptors = heapless::Vec<PanDescriptor, { crate::primitives::MAX_PAN_DESCRIPTORS }>;
 
@@ -214,9 +215,11 @@ enum Want<'a> {
     Retained,
     /// The Imm-Ack with this sequence number.
     Ack(u8),
-    /// Our parent's indirect data frame, or right after association its
-    /// first unicast to the new address; it is queued at the front.
+    /// Our parent's indirect data frame, queued behind older traffic.
     PollResponse,
+    /// Right after association: the parent's first unicast to the new
+    /// address, queued at the front.
+    FirstUnicast,
     /// An Association Response addressed to us.
     AssocResponse,
     /// Beacons on this channel, merged into the descriptor list. Nothing is
@@ -376,12 +379,12 @@ impl MacRole for EndDevice {
 ///
 /// Like `heapless::Deque`, but with byte-sized indices (the frames are
 /// byte-aligned, so this saves the padding of two `usize` indices and a flag
-/// in every copy of the MAC), and a full queue evicts its oldest frame.
+/// in every copy of the MAC), and a full queue makes room for a new frame.
 ///
-/// The PHY receives straight into the free slot behind the last frame
-/// ([`Self::rx_slot`]); [`Self::commit_back`] / [`Self::commit_front`] then
-/// retain it without copying. A frame that is not retained simply leaves the
-/// slot free again.
+/// It retains `N - 1` frames: the slot behind the last one stays free, and
+/// the PHY receives straight into it ([`Self::rx_slot`]), so a receive that
+/// brings nothing costs no retained frame. [`Self::commit_back`] retains the
+/// received frame without copying it.
 struct RxQueue<const N: usize> {
     frames: [PhyRxFrame; N],
     head: u8,
@@ -390,7 +393,7 @@ struct RxQueue<const N: usize> {
 
 impl<const N: usize> RxQueue<N> {
     fn new() -> Self {
-        const { assert!(N > 0 && N <= u8::MAX as usize, "RX must be 1..=255") };
+        const { assert!(N > 1 && N <= u8::MAX as usize, "RX must be 2..=255") };
         Self {
             frames: [const { PhyRxFrame::EMPTY }; N],
             head: 0,
@@ -442,12 +445,8 @@ impl<const N: usize> RxQueue<N> {
         usize::from(Self::wrap(usize::from(self.head) + self.len()))
     }
 
-    /// The free slot the next received frame is written to. A full queue
-    /// evicts its oldest frame to make room.
+    /// The slot the next received frame is written to.
     fn rx_slot(&mut self) -> &mut PhyRxFrame {
-        if self.len() == N {
-            self.drop_front();
-        }
         let tail = self.tail();
         &mut self.frames[tail]
     }
@@ -457,20 +456,42 @@ impl<const N: usize> RxQueue<N> {
         &self.frames[self.tail()]
     }
 
+    /// Make room for the received frame. A frame with an ACK request was
+    /// acknowledged and will not come again, so the oldest other one
+    /// (a broadcast) leaves a full queue first; `false` if the received
+    /// frame is that one.
+    fn make_room(&mut self) -> bool {
+        let acknowledged = |frame: &PhyRxFrame| {
+            frame
+                .as_slice()
+                .first()
+                .is_some_and(|control| control & (1 << 5) != 0)
+        };
+        if self.len() == N - 1 {
+            match (0..N - 1).find(|&index| !acknowledged(self.get(index))) {
+                Some(index) => self.remove(index),
+                None if acknowledged(self.received()) => self.drop_front(),
+                None => return false,
+            }
+        }
+        true
+    }
+
     /// Retain the received frame as the newest one.
     fn commit_back(&mut self) {
-        self.len += 1;
+        if self.make_room() {
+            self.len += 1;
+        }
     }
 
     /// Retain the received frame as the oldest one (consumed next).
     fn commit_front(&mut self) {
-        let tail = self.tail();
-        self.head = Self::wrap(usize::from(self.head) + N - 1);
-        // The free slots run from the tail to just before the head, so the
-        // received frame moves to the new head without touching any other
-        // retained frame.
-        self.frames[usize::from(self.head)] = self.frames[tail];
-        self.len += 1;
+        if self.make_room() {
+            let tail = self.tail();
+            self.head = Self::wrap(usize::from(self.head) + N - 1);
+            self.frames[usize::from(self.head)] = self.frames[tail];
+            self.len += 1;
+        }
     }
 
     /// Remove the `index`-th oldest frame, keeping the others in order.
@@ -607,8 +628,9 @@ impl RxRetransmissions {
 ///
 /// * `P` — the radio backend ([`RadioPhy`] + [`PlatformServices`]).
 /// * `R` — [`EndDevice`] (default) or [`Parent`] for a router.
-/// * `RX` — how many received frames may be retained while the MAC waits for
-///   an ACK, poll response or association response.
+/// * `RX` — slots for received frames: `RX - 1` may be retained while the MAC
+///   waits for an ACK, poll response or association response, and one stays
+///   free to receive into.
 pub struct SoftMacCore<P: RadioPhy, R: MacRole = EndDevice, const RX: usize = DEFAULT_PENDING_RX> {
     phy: P,
     pib: MacPib,
@@ -944,12 +966,12 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
                     if confirm.status == AssociationStatus::Success
                         // Until the parent's first unicast to the new
                         // address (normally the Transport-Key), placed at the
-                        // front like a poll response. Retained RX keeps only
+                        // front. Retained RX keeps only
                         // the newest `RX` frames, so listening on through a
                         // broadcast burst would push the key out before the
                         // upper layer reads it.
                         && let Err(error) =
-                            self.listen(POST_ASSOCIATION_RX_US, Want::PollResponse).await
+                            self.listen(POST_ASSOCIATION_RX_US, Want::FirstUnicast).await
                     {
                         self.pending_error = Some(error);
                     }
@@ -1130,6 +1152,13 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
     /// receive interrupt has already acknowledged such a frame, so dropping
     /// it would lose it.)
     ///
+    /// Only a frame the parent has already sent to this device spares the
+    /// Data Request. Other traffic heard meanwhile (a neighbour's broadcast)
+    /// says nothing about the parent: it is returned once the parent has
+    /// acknowledged a Data Request. Frames are returned in the order they
+    /// were heard, one per call, the parent's answer behind older ones: the
+    /// NWK refuses a frame counter below the last one of the same sender.
+    ///
     /// A short-source poll that returned nothing is followed (with
     /// [`RadioPhy::POLL_EXTENDED_FALLBACK`]) by a second, extended-source
     /// poll that retrieves a frame the parent queued by our EUI-64 (Rejoin
@@ -1151,8 +1180,8 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
         extended_fallback: bool,
     ) -> Result<Option<MacFrame>, MacError> {
         let started_at = self.phy.monotonic_micros();
-        if let Some(frame) = self.take_pending_data() {
-            return Ok(Some(frame));
+        if self.holds_poll_response() {
+            return Ok(self.take_pending_data());
         }
         if let Some(error) = self.pending_error.take() {
             return Err(error);
@@ -1172,40 +1201,34 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
                 };
                 self.transmit(&request, true).await
             };
-            let ack = match sent {
-                Ok(ack) => ack,
+            let elapsed = self.phy.monotonic_micros().wrapping_sub(started_at);
+            let frame_pending = match sent {
                 // Only the first pass (`short_source` still as resolved)
                 // reports a failure.
                 Err(error) if short_source == has_short_source => return Err(error),
-                Err(_) => return Ok(None),
+                _ if elapsed >= timeout_us => return Ok(None),
+                Ok(ack) => ack.frame_pending,
+                Err(_) => return Ok(self.take_pending_data()),
             };
-            let elapsed = self.phy.monotonic_micros().wrapping_sub(started_at);
-            if elapsed >= timeout_us {
-                return Ok(None);
-            }
-            if let Some(frame) = self.take_pending_data() {
-                return Ok(Some(frame));
-            }
             // IEEE 802.15.4-2015 §6.7.3: after Frame Pending the parent
-            // delivers the buffered frame from itself to this device;
-            // `listen` queues it at the front of pending RX.
-            if ack.frame_pending
-                && self
-                    .listen(
-                        self.phy.poll_response_wait_us().min(timeout_us - elapsed),
-                        Want::PollResponse,
-                    )
-                    .await?
-                    .is_some()
+            // delivers the buffered frame from itself to this device. A
+            // frame of the parent heard before this ACK is another one: it
+            // answers an attempt whose ACK was lost.
+            if frame_pending {
+                let window_us = self.phy.poll_response_wait_us().min(timeout_us - elapsed);
+                self.listen(window_us, Want::PollResponse).await?;
+                // The radio may have handed a frame over late.
+                if self.phy.monotonic_micros().wrapping_sub(started_at) >= timeout_us {
+                    return Ok(None);
+                }
+            }
+            if self.holds_poll_response()
+                || !(P::POLL_EXTENDED_FALLBACK
+                    && extended_fallback
+                    && short_source
+                    && has_extended_source)
             {
                 return Ok(self.take_pending_data());
-            }
-            if !(P::POLL_EXTENDED_FALLBACK
-                && extended_fallback
-                && short_source
-                && has_extended_source)
-            {
-                return Ok(None);
             }
             short_source = false;
         }
@@ -1632,9 +1655,15 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
             } else {
                 None
             }
-        } else if matches!(want, Want::PollResponse) && exact && self.is_from_coordinator(&source) {
-            // The poll response is consumed next, ahead of other traffic.
-            self.pending_rx.commit_front();
+        } else if matches!(want, Want::PollResponse | Want::FirstUnicast)
+            && exact
+            && self.is_from_coordinator(&source)
+        {
+            if matches!(want, Want::FirstUnicast) {
+                self.pending_rx.commit_front();
+            } else {
+                self.pending_rx.commit_back();
+            }
             Some(Heard::Queued)
         } else {
             // Kept for a later `receive_data` / `poll`.
@@ -1688,6 +1717,18 @@ impl<P: RadioPhy + PlatformServices, R: MacRole, const RX: usize> SoftMacCore<P,
             }
         }
         None
+    }
+
+    /// Whether a data frame of the parent to exactly this device is retained.
+    fn holds_poll_response(&self) -> bool {
+        (0..self.pending_rx.len()).any(|index| {
+            let data = self.pending_rx.get(index).as_slice();
+            let (source, destination, payload_offset, _) = parse_mac_addresses(data);
+            data.first().is_some_and(|control| control & 0x07 == 0x01)
+                && (3..=data.len()).contains(&payload_offset)
+                && self.is_exact_destination(&destination)
+                && self.is_from_coordinator(&source)
+        })
     }
 
     fn take_pending_data(&mut self) -> Option<MacFrame> {
@@ -2000,6 +2041,8 @@ mod tests {
         rx_on_when_idle: Option<bool>,
         /// Mock time that one `try_transmit` takes.
         tx_duration_us: u32,
+        /// Mock time until `receive` hands a frame over.
+        rx_duration_us: u32,
         /// `timeout_us` of every `receive` call.
         rx_timeouts: heapless::Vec<u32, 8>,
         /// Runtime data-poll response window, if overridden.
@@ -2042,6 +2085,7 @@ mod tests {
                 hw_pending_cleared: false,
                 rx_on_when_idle: None,
                 tx_duration_us: 0,
+                rx_duration_us: 0,
                 rx_timeouts: heapless::Vec::new(),
                 poll_wait_us: None,
                 clock_step_us: 0,
@@ -2095,6 +2139,7 @@ mod tests {
             let _ = self.rx_timeouts.push(timeout_us);
             match self.rx_frames.pop_front().unwrap_or(Ok(None)) {
                 Ok(Some(received)) => {
+                    self.now_us = self.now_us.wrapping_add(self.rx_duration_us);
                     *frame = received;
                     Ok(true)
                 }
@@ -3291,7 +3336,7 @@ mod tests {
             .rx_frames
             .push_back(Ok(Some(PhyRxFrame::from_slice(&key, 200).unwrap())))
             .unwrap();
-        for tag in 0..DEFAULT_PENDING_RX as u8 + 1 {
+        for tag in 0..DEFAULT_PENDING_RX as u8 {
             let broadcast = data(0x60 + tag, 0xFFFF, tag, false);
             core.phy_mut()
                 .rx_frames
@@ -3308,7 +3353,7 @@ mod tests {
             [(0x44, false), (0x55, false)]
         );
         // The burst was left with the radio for the next receive.
-        assert_eq!(core.phy().rx_frames.len(), DEFAULT_PENDING_RX + 1);
+        assert_eq!(core.phy().rx_frames.len(), DEFAULT_PENDING_RX);
     }
 
     #[test]
@@ -3661,21 +3706,84 @@ mod tests {
                 .unwrap();
         }
 
-        let frame = block_on(core.poll()).unwrap().unwrap();
-
-        assert_eq!(frame.as_slice(), [0xEE]);
-        // The neighbour unicast is ACKed on receipt and the parent response
-        // when returned; broadcasts are never ACKed.
+        // Everything in the order it was heard: the parent's broadcast has a
+        // lower NWK frame counter than its answer. One Data Request does.
+        for expected in [[0xBB], [0xCC], [0xDD], [0xEE]] {
+            let frame = block_on(core.poll()).unwrap().unwrap();
+            assert_eq!(frame.as_slice(), expected);
+        }
+        assert_eq!(core.phy().tx_attempts, 1);
+        // The unicasts are ACKed on receipt; broadcasts are never ACKed.
         assert_eq!(
             core.phy().sent_acks.as_slice(),
             [(0x41, false), (0x43, false)]
         );
-        // Everything else stays available to normal reception, in order.
-        for expected in [[0xBB], [0xCC], [0xDD]] {
-            let indication = block_on(core.receive_data(1_000)).unwrap();
-            assert_eq!(indication.payload.as_slice(), expected);
+    }
+
+    /// Short-address data frame with an ACK request unless it is broadcast.
+    fn heard(sequence: u8, source: u16, destination: u16, payload: u8) -> PhyRxFrame {
+        let frame = build_data_frame(
+            sequence,
+            AddressMode::Short,
+            ShortAddress(source),
+            &[0; 8],
+            &MacAddress::Short(PanId(0x1234), ShortAddress(destination)),
+            &[payload],
+            destination != 0xFFFF,
+            false,
+        )
+        .unwrap();
+        PhyRxFrame::from_slice(&frame, 190).unwrap()
+    }
+
+    fn imm_ack(sequence: u8, frame_pending: bool) -> PhyRxFrame {
+        PhyRxFrame::from_slice(&crate::frames::build_ack(sequence, frame_pending), 255).unwrap()
+    }
+
+    /// Traffic left over from an earlier window is no answer of the parent:
+    /// the next poll asks the parent first and fails when it is silent. What
+    /// the parent answers comes behind it.
+    #[test]
+    fn queued_traffic_does_not_stand_in_for_a_poll() {
+        let mut core = associated_core();
+        core.pending_rx.push_back(heard(0x40, 0x0000, 0xFFFF, 0x0A));
+        core.pending_rx.push_back(heard(0x41, 0x0000, 0xFFFF, 0x0B));
+
+        assert!(matches!(block_on(core.poll()), Err(MacError::NoAck)));
+        let sent = core.phy().tx_attempts;
+        assert_ne!(sent, 0);
+
+        let sequence = core.pib.dsn();
+        let rx = &mut core.phy_mut().rx_frames;
+        rx.push_back(Ok(Some(imm_ack(sequence, true)))).unwrap();
+        rx.push_back(Ok(Some(heard(0x42, 0x0000, 0x5678, 0x0C))))
+            .unwrap();
+        for expected in [[0x0A], [0x0B], [0x0C]] {
+            let frame = block_on(core.poll()).unwrap().unwrap();
+            assert_eq!(frame.as_slice(), expected);
         }
-        assert_eq!(core.phy().sent_acks.len(), 2);
+        assert_eq!(core.phy().tx_attempts, sent + 1);
+    }
+
+    /// The parent answered a Data Request whose ACK was lost, and announces
+    /// the next frame in the ACK to the repetition: that one is awaited too.
+    #[test]
+    fn frame_pending_is_honoured_behind_an_earlier_answer() {
+        let mut core = associated_core();
+        let sequence = core.pib.dsn();
+        let rx = &mut core.phy_mut().rx_frames;
+        for frame in [
+            heard(0x42, 0x0000, 0x5678, 0x0A),
+            imm_ack(sequence, true),
+            heard(0x43, 0x0000, 0x5678, 0x0B),
+        ] {
+            rx.push_back(Ok(Some(frame))).unwrap();
+        }
+
+        assert_eq!(block_on(core.poll()).unwrap().unwrap().as_slice(), [0x0A]);
+        assert!(core.phy().rx_frames.is_empty());
+        assert_eq!(block_on(core.poll()).unwrap().unwrap().as_slice(), [0x0B]);
+        assert_eq!(core.phy().tx_attempts, 1);
     }
 
     #[test]
@@ -4804,13 +4912,10 @@ mod tests {
         rx.push_back(Ok(Some(unicast_data(0x70, 0x0000, 0x5678, 0xEE))))
             .unwrap();
 
-        let frame = block_on(core.poll()).unwrap().unwrap();
-
-        assert_eq!(frame.as_slice(), [0xEE]);
-        // Frames 0 and 1 were evicted to make room (queue depth 4).
-        for expected in 2..5 {
-            let indication = block_on(core.receive_data(1_000)).unwrap();
-            assert_eq!(indication.payload.as_slice(), [expected]);
+        // Frames 0 and 1 were evicted to make room (four are retained).
+        for expected in [[2], [3], [4], [0xEE]] {
+            let frame = block_on(core.poll()).unwrap().unwrap();
+            assert_eq!(frame.as_slice(), expected);
         }
         assert!(core.take_pending_rx().is_none());
     }
@@ -5052,10 +5157,54 @@ mod tests {
         assert_eq!(indication.payload.as_slice(), [0xEE]);
     }
 
+    /// The radio handed the answer over after the deadline (a late task):
+    /// kept for the next poll, which needs no Data Request.
+    #[test]
+    fn an_answer_handed_over_after_the_deadline_is_kept() {
+        for (timeout_us, in_time) in [(1_000, false), (1_001, true)] {
+            let mut core = associated_core();
+            let sequence = core.pib().dsn();
+            core.phy_mut().rx_duration_us = 500;
+            let rx = &mut core.phy_mut().rx_frames;
+            rx.push_back(Ok(Some(imm_ack(sequence, true)))).unwrap();
+            rx.push_back(Ok(Some(heard(0x42, 0x0000, 0x5678, 0x0A))))
+                .unwrap();
+
+            let frame = block_on(core.poll_within(timeout_us)).unwrap();
+            assert_eq!(frame.is_some(), in_time);
+            if !in_time {
+                let frame = block_on(core.poll_within(timeout_us)).unwrap();
+                assert_eq!(frame.unwrap().as_slice(), [0x0A]);
+            }
+            assert_eq!(core.phy().tx_attempts, 1);
+        }
+    }
+
+    /// Also when it is the extended-source poll, unanswered, that crosses
+    /// the deadline.
+    #[test]
+    fn a_failed_extended_poll_returns_nothing_past_the_deadline() {
+        for (timeout_us, expected) in [(2_000, None), (2_001, Some(0x0A))] {
+            let mut core = associated_core_of::<SoftwareTx, true>();
+            core.set_pib(PibAttribute::MacMaxFrameRetries, PibValue::U8(0))
+                .unwrap();
+            core.phy_mut().tx_duration_us = 1_000;
+            core.pending_rx.push_back(heard(0x40, 0x0000, 0xFFFF, 0x0A));
+            let first = core.pib().dsn();
+            let rx = &mut core.phy_mut().rx_frames;
+            rx.push_back(Ok(Some(imm_ack(first, false)))).unwrap();
+
+            let frame = block_on(core.poll_within(timeout_us)).unwrap();
+            assert_eq!(frame.map(|frame| frame.as_slice()[0]), expected);
+            assert_eq!(core.phy().tx_attempts, 2);
+            assert_eq!(core.pending_rx.is_empty(), expected.is_some());
+        }
+    }
+
     #[test]
     fn rx_queue_wraps_and_evicts_the_oldest_frame() {
         let frame = |tag: u8| PhyRxFrame::from_slice(&[tag], 0).unwrap();
-        let tags = |queue: &mut RxQueue<3>| {
+        let tags = |queue: &mut RxQueue<4>| {
             let mut out = heapless::Vec::<u8, 3>::new();
             while let Some(frame) = queue.pop_front() {
                 out.push(frame.as_slice()[0]).unwrap();
@@ -5063,7 +5212,7 @@ mod tests {
             out
         };
 
-        let mut queue = RxQueue::<3>::new();
+        let mut queue = RxQueue::<4>::new();
         assert!(queue.is_empty() && queue.front().is_none());
         for tag in 1..=4 {
             queue.push_back(frame(tag));
@@ -5095,7 +5244,7 @@ mod tests {
     #[test]
     fn rx_queue_receives_in_place_and_removes_in_order() {
         let frame = |tag: u8| PhyRxFrame::from_slice(&[tag], 0).unwrap();
-        let tags = |queue: &mut RxQueue<3>| {
+        let tags = |queue: &mut RxQueue<4>| {
             let mut out = heapless::Vec::<u8, 3>::new();
             while let Some(frame) = queue.pop_front() {
                 out.push(frame.as_slice()[0]).unwrap();
@@ -5103,7 +5252,7 @@ mod tests {
             out
         };
 
-        let mut queue = RxQueue::<3>::new();
+        let mut queue = RxQueue::<4>::new();
         // A received frame that is not committed leaves the queue unchanged.
         queue.push_back(frame(1));
         *queue.rx_slot() = frame(2);
@@ -5113,14 +5262,13 @@ mod tests {
         queue.commit_back();
         assert_eq!(tags(&mut queue).as_slice(), [1, 3]);
 
-        // Receiving into a full queue evicts the oldest frame, even if the
-        // new frame is then not retained.
+        // Nor does it cost a full queue a frame; retaining it does. A front
+        // commit lands ahead of the retained frames.
         for tag in 4..=6 {
             queue.push_back(frame(tag));
         }
         *queue.rx_slot() = frame(7);
-        assert_eq!(queue.len(), 2);
-        // A front commit lands ahead of the retained frames.
+        assert_eq!(queue.len(), 3);
         queue.commit_front();
         assert_eq!(tags(&mut queue).as_slice(), [7, 5, 6]);
 
@@ -5134,5 +5282,16 @@ mod tests {
         queue.remove(2);
         queue.remove(0);
         assert_eq!(tags(&mut queue).as_slice(), [10]);
+
+        // A full queue gives up its frames without an ACK request (bit 5)
+        // first, and no acknowledged frame for one of those.
+        for tag in [0x21, 1, 0x22, 0x23, 2] {
+            queue.push_back(frame(tag));
+        }
+        assert_eq!(tags(&mut queue).as_slice(), [0x21, 0x22, 0x23]);
+        for tag in 0x21..=0x24 {
+            queue.push_back(frame(tag));
+        }
+        assert_eq!(tags(&mut queue).as_slice(), [0x22, 0x23, 0x24]);
     }
 }
