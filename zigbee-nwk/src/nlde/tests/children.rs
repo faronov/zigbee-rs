@@ -336,14 +336,14 @@ fn announced_sibling_association_reuses_one_neighbor_entry() {
     let child = parent
         .handle_child_association(ORIGIN_IEEE, capability.to_byte())
         .unwrap();
-    assert_eq!(child, ORIGIN);
+    assert_ne!(child, ORIGIN);
     assert_eq!(parent.neighbors.len(), 1);
     let entry = parent.neighbors.find_by_ieee(&ORIGIN_IEEE).unwrap();
     assert_eq!(
         entry.relationship,
         crate::neighbor::Relationship::UnauthenticatedChild
     );
-    assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), Some(ORIGIN));
+    assert_eq!(parent.known_child_by_ieee(&ORIGIN_IEEE), Some(child));
 }
 
 #[test]
@@ -373,9 +373,17 @@ fn repeated_association_requires_fresh_network_key_proof() {
             .check_frame_counter_for_key(&ORIGIN_IEEE, 0, 0)
     );
 
+    let again = parent
+        .handle_child_association(ORIGIN_IEEE, capability.to_byte())
+        .unwrap();
+    assert_ne!(
+        again, child,
+        "nothing sent to the former address reaches it"
+    );
     assert_eq!(
         parent.handle_child_association(ORIGIN_IEEE, capability.to_byte()),
-        Ok(child)
+        Ok(again),
+        "a repeated request belongs to the same join"
     );
     assert!(!parent.child_is_authorized(&ORIGIN_IEEE));
     assert!(!parent.indirect.has_pending(child));

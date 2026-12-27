@@ -9,6 +9,7 @@
 //! and prints the first sequence of every kind of failure.
 
 use super::*;
+use zigbee_mac::{CapabilityInfo, MlmeAssociateIndication};
 use zigbee_nwk::neighbor::{ChildTxn, NeighborEntry, Relationship};
 
 const DEVICES: usize = 5;
@@ -149,6 +150,17 @@ fn known(app: &App<'_>, ieee: &[u8; 8]) -> Option<Known> {
     })
 }
 
+fn association_request(ieee: [u8; 8], sleepy: bool) -> MacCommandEvent {
+    MacCommandEvent::AssociationRequest(MlmeAssociateIndication {
+        device_address: ieee,
+        coordinator_address: MacAddress::Short(PanId(PAN_ID), ShortAddress(SHORT_ADDRESS)),
+        // Allocate address and security, and the receiver's state.
+        capability_info: CapabilityInfo::from_byte(0xC0 | (u8::from(!sleepy) << 3)),
+        lqi: 180,
+        security_use: false,
+    })
+}
+
 fn nwk_frame(
     header: (u16, Option<[u8; 8]>, u16, bool),
     secured_by: [u8; 8],
@@ -220,6 +232,8 @@ enum Event {
     Remove(usize),
     /// A frame of a joined device, secured with the network key.
     Speak(usize),
+    /// It is paired again: joining is open, and it associates.
+    Pair(usize),
 }
 
 struct World {
@@ -237,6 +251,8 @@ struct World {
     routers: Vec<u16>,
     /// Its rejoin was answered in this step.
     answered: [bool; DEVICES],
+    /// It was paired again in this step.
+    paired: [bool; DEVICES],
     /// The answer to its rejoin went to another device on that address.
     misled: [bool; DEVICES],
     trace: Vec<String>,
@@ -270,7 +286,7 @@ impl World {
             .serialize(),
         ];
         Some(match event {
-            Event::Nothing => return None,
+            Event::Nothing | Event::Pair(_) => return None,
             Event::Conflict(address) => (0, child_conflict_frame(address, counter)),
             Event::Router(router, address) => {
                 let command = [NwkCommandId::LinkStatus as u8, 0x60];
@@ -370,6 +386,7 @@ impl World {
         let poll_address = poller.map(|index| self.devices[index].address);
         self.store.0.borrow_mut().stored.clear();
         self.answered = [false; DEVICES];
+        self.paired = [false; DEVICES];
         self.misled = [false; DEVICES];
         let fault = self.store.0.borrow().fail.is_some();
         let mac = app.node_mut().device_mut().mac_mut();
@@ -388,8 +405,46 @@ impl World {
         if let Some(address) = poll_address {
             mac.enqueue_command_event(data_request(address));
         }
+        let paired = mac.association_responses().len();
+        if let Event::Pair(device) = event {
+            mac.enqueue_command_event(association_request(
+                self.devices[device].ieee,
+                self.devices[device].sleepy,
+            ));
+        }
 
         let result = block_on(app.step());
+        if let Event::Pair(index) = event
+            && let Some(response) = app
+                .node()
+                .device()
+                .mac()
+                .association_responses()
+                .get(paired)
+            && response.status == AssociationStatus::Success
+        {
+            // Nothing meant for it before is for it now. One whose removal was
+            // done in this step gets an address by chance.
+            let address = response.short_address.0;
+            ensure!(
+                before[index].is_none_or(|known| {
+                    !known.authenticated || known.removing() || known.address != address
+                }),
+                "a device that pairs again has its former address: {:?}",
+                before[index]
+            );
+            let device = &mut self.devices[index];
+            device.address = address;
+            device.state = State::Joined { proved: false };
+            device.wants_in = true;
+            self.answered[index] = true;
+            self.paired[index] = true;
+            let known = known(app, &device.ieee);
+            ensure!(
+                known.is_none_or(|known| !known.removing()),
+                "a device that pairs again is still to be removed"
+            );
+        }
         let journal: Vec<PersistentChildTable> = journal_before
             .into_iter()
             .chain(self.store.0.borrow().stored.iter().cloned())
@@ -703,6 +758,13 @@ impl World {
     /// The power is back: the parent has its journal only.
     fn restarted(&mut self) -> Result<(), Failure> {
         let table = self.store.0.borrow().table.clone().unwrap();
+        for (device, paired) in self.devices.iter_mut().zip(self.paired) {
+            if paired {
+                // It was not stored yet: its next poll is answered by a Leave
+                // with rejoin.
+                device.state = State::Out;
+            }
+        }
         let flags = self.ahead.iter_mut().zip(self.answered);
         for (device, (ahead, answered)) in self.devices.iter_mut().zip(flags) {
             let was_ahead = core::mem::take(ahead);
@@ -773,6 +835,7 @@ impl World {
                 }
             }
             15 => Event::Remove(device),
+            16..=17 if !joined && random.one_in(2) => Event::Pair(device),
             16..=17 if joined => Event::Speak(device),
             _ => Event::Nothing,
         }
@@ -817,6 +880,7 @@ fn run(seed: u64, trace: &mut Vec<String>) -> Result<(), Failure> {
         asked: Vec::new(),
         routers: Vec::new(),
         answered: [false; DEVICES],
+        paired: [false; DEVICES],
         misled: [false; DEVICES],
         trace: Vec::new(),
     };
@@ -959,7 +1023,9 @@ fn run_boots(
             let poller = poller.filter(|&index| {
                 let device = &world.devices[index];
                 let acts = match event {
-                    Event::Leave(device) | Event::Rejoin { device, .. } => device == index,
+                    Event::Leave(device) | Event::Rejoin { device, .. } | Event::Pair(device) => {
+                        device == index
+                    }
                     _ => false,
                 };
                 device.sleepy && device.state != State::Out && !acts

@@ -528,3 +528,62 @@ fn a_leave_cascade_takes_back_a_queued_address_change() {
     assert!(!nwk.indirect_queue().has_pending(CHILD));
     assert_saved(&mut device, &mut store);
 }
+
+/// The host has a child removed, and the user pairs it again at once: the
+/// removal, and a Mgmt_Leave_req that the APS still repeats, were for its
+/// former membership.
+#[test]
+fn a_child_that_pairs_again_is_not_removed_any_more() {
+    for restart in [false, true] {
+        let mut device = centralized_router();
+        let mut store = FailingChildStore::default();
+        let nwk = device.bdb_mut().zdo_mut().nwk_mut();
+        assert!(nwk.restore_child(CHILD_IEEE, CHILD, false, true, false, 8));
+        device.save_child_table(&mut store).unwrap();
+        let mgmt_leave = [0x40, 0x73];
+        let aps = device.bdb_mut().zdo_mut().aps_mut();
+        assert!(
+            aps.register_ack_pending(0x73, CHILD.0, &mgmt_leave)
+                .is_some()
+        );
+        assert_eq!(
+            device.stage_child_removal(&mut store, &CHILD_IEEE),
+            Ok(true)
+        );
+        block_on(device.service_pending_child_removal(&mut store)).unwrap();
+        let nwk = device.bdb().zdo().nwk();
+        assert!(nwk.indirect_queue().has_pending(CHILD));
+        if restart {
+            device = centralized_router();
+            device.restore_child_table(&mut store).unwrap();
+            assert_eq!(device.pending_child_removal(), Some(CHILD_IEEE));
+        }
+
+        let new = associate_sleepy_child(&mut device);
+        assert_ne!(new, CHILD);
+        assert_eq!(device.pending_child_removal(), None);
+        let proof = child_secured_command(new, &[0x0B, 8, 0], 1);
+        block_on(device.process_incoming(&proof, &mut []));
+        for _ in 0..30 {
+            block_on(PlatformServices::delay_micros(device.mac_mut(), 1_000_000));
+            block_on(device.tick(1, &mut []));
+            block_on(device.service_pending_child_removal(&mut store)).unwrap();
+            let nwk = device.bdb().zdo().nwk();
+            assert!(!nwk.has_pending_indirect_kind(new, zigbee_nwk::IndirectFrameKind::Leave));
+            poll(&mut device, new);
+        }
+        let to_child = device
+            .mac()
+            .tx_history()
+            .iter()
+            .filter(|sent| sent.dst == MacAddress::Short(PAN, new))
+            .count();
+        assert_eq!(to_child, 1, "only the answer to its own request");
+        let nwk = device.bdb().zdo().nwk();
+        assert!(nwk.child_is_authorized(&CHILD_IEEE));
+        assert_saved(&mut device, &mut store);
+        let stored = store.load().unwrap().unwrap();
+        assert_eq!(stored.child(&CHILD_IEEE).unwrap().short_address, new.0);
+        assert_eq!(stored.pending_removal(), None);
+    }
+}
