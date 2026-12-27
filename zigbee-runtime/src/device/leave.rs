@@ -70,6 +70,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         }
         // Responses were addressed on the network being left.
         self.pending_responses.clear();
+        self.cancel_energy_scan();
         self.bdb.attributes_mut().node_is_on_a_network = false;
         // A resumed network had narrowed the search to its own channel.
         self.bdb.restore_channel_sets();

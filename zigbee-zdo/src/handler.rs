@@ -39,14 +39,6 @@ impl PreparedBindingResponse {
     }
 }
 
-/// R22 Table 2-145 `NOT_AUTHORIZED`.
-///
-/// Trust Center policy procedures return APS-internal status values to the
-/// ZDO implementation. Those values are not valid ZDP status encodings, so a
-/// policy denial is exposed on the wire as the standard ZDP security denial.
-#[cfg(any(not(feature = "end-device"), feature = "router"))]
-const ZDP_STATUS_NOT_AUTHORIZED: u8 = 0x8D;
-
 /// `Status | TotalEntries | StartIndex | ListCount` prefix of the Mgmt
 /// LQI/Rtg/Bind responses.
 const MGMT_LIST_HEADER_LEN: usize = 4;
@@ -424,11 +416,18 @@ impl<M: MacDriver> ZdoLayer<M> {
                 (crate::MGMT_PERMIT_JOINING_RSP, result)
             }
             #[cfg(any(not(feature = "end-device"), feature = "router"))]
-            crate::MGMT_NWK_UPDATE_REQ => (
-                crate::MGMT_NWK_UPDATE_RSP,
-                self.handle_mgmt_nwk_update_req(payload, &mut rsp_buf[1..])
-                    .await,
-            ),
+            crate::MGMT_NWK_UPDATE_REQ => {
+                match self.handle_mgmt_nwk_update_req(response_source, unicast, tsn, payload) {
+                    Ok(Some(status)) if unicast => (
+                        crate::MGMT_NWK_UPDATE_RSP,
+                        MgmtNwkUpdateRsp::status_only(status).serialize(&mut rsp_buf[1..]),
+                    ),
+                    // An energy scan reports by itself, and a broadcast gets
+                    // no answer (R22 2.4.3.3.9.1).
+                    Ok(_) => return Ok(()),
+                    Err(e) => (crate::MGMT_NWK_UPDATE_RSP, Err(e)),
+                }
+            }
 
             // ── Everything else ─────────────────────────────────
             //
@@ -524,7 +523,7 @@ impl<M: MacDriver> ZdoLayer<M> {
             .await
     }
 
-    async fn send_response(
+    pub(crate) async fn send_response(
         &mut self,
         src_short: ShortAddress,
         rsp_cluster: u16,
@@ -1192,11 +1191,11 @@ impl<M: MacDriver> ZdoLayer<M> {
         let is_trust_center = self.aps().is_trust_center();
         if is_trust_center {
             if !self.trust_center_allow_remote_policy_change {
-                rsp[0] = ZDP_STATUS_NOT_AUTHORIZED;
+                rsp[0] = ZdpStatus::NotAuthorized as u8;
                 return Ok(1);
             }
             if self.trust_center_use_whitelist {
-                rsp[0] = ZDP_STATUS_NOT_AUTHORIZED;
+                rsp[0] = ZdpStatus::NotAuthorized as u8;
                 return Ok(1);
             }
         }
@@ -1224,14 +1223,18 @@ impl<M: MacDriver> ZdoLayer<M> {
         Ok(1)
     }
 
+    /// The status to answer with. `Ok(None)`: no response now. An energy scan
+    /// was noted and its reports follow, or the request was dropped.
     #[cfg(any(not(feature = "end-device"), feature = "router"))]
-    async fn handle_mgmt_nwk_update_req(
+    fn handle_mgmt_nwk_update_req(
         &mut self,
+        source: Option<ShortAddress>,
+        unicast: bool,
+        tsn: u8,
         payload: &[u8],
-        rsp: &mut [u8],
-    ) -> Result<usize, ZdoError> {
+    ) -> Result<Option<ZdpStatus>, ZdoError> {
         let req = MgmtNwkUpdateReq::parse(payload)?;
-        match req {
+        let status = match req {
             MgmtNwkUpdateReq::EdScan {
                 scan_channels,
                 scan_duration,
@@ -1240,37 +1243,19 @@ impl<M: MacDriver> ZdoLayer<M> {
                 log::info!(
                     "[ZDO] Mgmt_NWK_Update: ED scan channels=0x{scan_channels:08X} duration={scan_duration} count={scan_count}"
                 );
-                // Perform ED scan (use first scan_count iteration, repeat is optional)
-                match self
-                    .nwk_mut()
-                    .nlme_ed_scan(zigbee_types::ChannelMask(scan_channels), scan_duration)
-                    .await
-                {
-                    Ok(result) => {
-                        let mut energy_values: heapless::Vec<u8, 16> = heapless::Vec::new();
-                        for ed in &result.energy_list {
-                            let _ = energy_values.push(ed.energy);
-                        }
-                        let rsp_data = MgmtNwkUpdateRsp {
-                            status: ZdpStatus::Success,
-                            scanned_channels: scan_channels,
-                            total_transmissions: 0,
-                            transmission_failures: 0,
-                            energy_values,
-                        };
-                        rsp_data.serialize(rsp)
-                    }
-                    Err(e) => {
-                        log::warn!("[ZDO] ED scan failed: {e:?}");
-                        let rsp_data = MgmtNwkUpdateRsp {
-                            status: ZdpStatus::NotSupported,
-                            scanned_channels: scan_channels,
-                            total_transmissions: 0,
-                            transmission_failures: 0,
-                            energy_values: heapless::Vec::new(),
-                        };
-                        rsp_data.serialize(rsp)
-                    }
+                // R22 2.4.3.3.9.1, 5a: only for this device alone.
+                let Some(requester) = source.filter(|_| unicast) else {
+                    return Ok(None);
+                };
+                match self.request_energy_scan(
+                    requester,
+                    tsn,
+                    scan_channels,
+                    scan_duration,
+                    scan_count,
+                ) {
+                    Ok(()) => return Ok(None),
+                    Err(status) => status,
                 }
             }
             MgmtNwkUpdateReq::ChannelChange {
@@ -1280,11 +1265,7 @@ impl<M: MacDriver> ZdoLayer<M> {
                 // Find the single channel bit set in scan_channels
                 let channel = (0u8..=26).find(|&ch| scan_channels & (1 << ch) != 0);
                 let Some(ch) = channel else {
-                    if rsp.is_empty() {
-                        return Err(ZdoError::BufferTooSmall);
-                    }
-                    rsp[0] = ZdpStatus::InvRequestType as u8;
-                    return Ok(1);
+                    return Ok(Some(ZdpStatus::InvRequestType));
                 };
 
                 // R22 §3.4.12 — the update ID orders network update state.
@@ -1297,7 +1278,7 @@ impl<M: MacDriver> ZdoLayer<M> {
                     .nwk()
                     .pending_channel_change()
                     .unwrap_or(current_channel);
-                let status = match nwk_update_id_adoption(
+                match nwk_update_id_adoption(
                     self.nwk().nib().nwk_update_id(),
                     nwk_update_id,
                     ch == effective_channel,
@@ -1340,23 +1321,26 @@ impl<M: MacDriver> ZdoLayer<M> {
                         nwk.nib_mut().set_nwk_update_id(nwk_update_id);
                         ZdpStatus::Success
                     }
-                };
-                if rsp.is_empty() {
-                    return Err(ZdoError::BufferTooSmall);
                 }
-                rsp[0] = status as u8;
-                Ok(1)
             }
             MgmtNwkUpdateReq::ManagerChange {
+                scan_channels,
                 nwk_update_id,
                 nwk_manager_addr,
-                ..
             } => {
                 let current_manager = self.nwk().nib().nwk_manager_addr;
+                // R22 2.4.3.3.9: the command carries a new apsChannelMask, too.
+                // One without a channel of this band would leave none to use:
+                // the present mask stays then.
+                let current_mask = self.aps().aib().aps_channel_mask;
+                let channel_mask = match scan_channels & zigbee_types::ChannelMask::ALL_2_4GHZ.0 {
+                    0 => current_mask,
+                    mask => mask,
+                };
                 match nwk_update_id_adoption(
                     self.nwk().nib().nwk_update_id(),
                     nwk_update_id,
-                    nwk_manager_addr == current_manager,
+                    nwk_manager_addr == current_manager && channel_mask == current_mask,
                 ) {
                     UpdateIdAdoption::Reject => {
                         log::warn!(
@@ -1366,11 +1350,7 @@ impl<M: MacDriver> ZdoLayer<M> {
                             self.nwk().nib().nwk_update_id(),
                             current_manager.0,
                         );
-                        if rsp.is_empty() {
-                            return Err(ZdoError::BufferTooSmall);
-                        }
-                        rsp[0] = ZdpStatus::InvRequestType as u8;
-                        Ok(1)
+                        ZdpStatus::InvRequestType
                     }
                     UpdateIdAdoption::AlreadyApplied => {
                         log::debug!(
@@ -1378,11 +1358,7 @@ impl<M: MacDriver> ZdoLayer<M> {
                              (update_id={nwk_update_id})",
                             nwk_manager_addr.0,
                         );
-                        if rsp.is_empty() {
-                            return Err(ZdoError::BufferTooSmall);
-                        }
-                        rsp[0] = ZdpStatus::Success as u8;
-                        Ok(1)
+                        ZdpStatus::Success
                     }
                     UpdateIdAdoption::Adopt => {
                         log::info!(
@@ -1392,15 +1368,13 @@ impl<M: MacDriver> ZdoLayer<M> {
                         let nib = self.nwk_mut().nib_mut();
                         nib.nwk_manager_addr = nwk_manager_addr;
                         nib.set_nwk_update_id(nwk_update_id);
-                        if rsp.is_empty() {
-                            return Err(ZdoError::BufferTooSmall);
-                        }
-                        rsp[0] = ZdpStatus::Success as u8;
-                        Ok(1)
+                        self.aps_mut().aib_mut().aps_channel_mask = channel_mask;
+                        ZdpStatus::Success
                     }
                 }
             }
-        }
+        };
+        Ok(Some(status))
     }
 }
 
@@ -1947,7 +1921,7 @@ mod tests {
 
         let (cluster, body) = last_zdp_tx(&zdo).unwrap();
         assert_eq!(cluster, crate::MGMT_PERMIT_JOINING_RSP);
-        assert_eq!(body.as_slice(), &[0x42, ZDP_STATUS_NOT_AUTHORIZED]);
+        assert_eq!(body.as_slice(), &[0x42, ZdpStatus::NotAuthorized as u8]);
         assert!(!zdo.nwk().nib().permit_joining);
         assert_eq!(zdo.take_trust_center_allow_joins_update(), None);
     }
@@ -2007,7 +1981,7 @@ mod tests {
             .unwrap();
 
         let (_, body) = last_zdp_tx(&zdo).unwrap();
-        assert_eq!(body.as_slice(), &[0x45, ZDP_STATUS_NOT_AUTHORIZED]);
+        assert_eq!(body.as_slice(), &[0x45, ZdpStatus::NotAuthorized as u8]);
         assert!(matches!(
             body[1],
             0x00 | 0x80..=0x86 | 0x88..=0x8F
@@ -2426,6 +2400,21 @@ mod tests {
         zdo
     }
 
+    /// A network without a Trust Center.
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn distributed(mut zdo: ZdoLayer<MockMac>) -> ZdoLayer<MockMac> {
+        zdo.aps_mut().aib_mut().aps_trust_center_address = [0xFF; 8];
+        zdo
+    }
+
+    /// A Mgmt_NWK_Update_req to this device alone.
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn update_from(zdo: &mut ZdoLayer<MockMac>, source: ShortAddress, payload: &[u8]) {
+        let mut request = unicast(crate::MGMT_NWK_UPDATE_REQ, payload);
+        request.src_address = ApsAddress::Short(source);
+        block_on(zdo.handle_indication(&request)).unwrap();
+    }
+
     #[cfg(any(not(feature = "end-device"), feature = "router"))]
     fn channel_change(tsn: u8, channel: u8, nwk_update_id: u8) -> [u8; 7] {
         let mut payload = [0u8; 7];
@@ -2457,9 +2446,19 @@ mod tests {
 
     #[cfg(any(not(feature = "end-device"), feature = "router"))]
     fn manager_change(tsn: u8, manager: ShortAddress, nwk_update_id: u8) -> [u8; 9] {
+        manager_and_mask_change(tsn, manager, 0, nwk_update_id)
+    }
+
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn manager_and_mask_change(
+        tsn: u8,
+        manager: ShortAddress,
+        mask: u32,
+        nwk_update_id: u8,
+    ) -> [u8; 9] {
         let mut payload = [0u8; 9];
         payload[0] = tsn;
-        payload[1..5].copy_from_slice(&0u32.to_le_bytes());
+        payload[1..5].copy_from_slice(&mask.to_le_bytes());
         payload[5] = 0xFF;
         payload[6] = nwk_update_id;
         payload[7..9].copy_from_slice(&manager.0.to_le_bytes());
@@ -2470,7 +2469,10 @@ mod tests {
     fn zdp_status(zdo: &ZdoLayer<MockMac>) -> u8 {
         let (cluster, body) = last_zdp_tx(zdo).expect("Mgmt_NWK_Update_rsp must be transmitted");
         assert_eq!(cluster, crate::MGMT_NWK_UPDATE_RSP);
-        body[1]
+        // Every answer has all the fields of a notify, also a refusal.
+        let response = MgmtNwkUpdateRsp::parse(&body[1..]).expect("complete");
+        assert_eq!(body.len(), 11 + response.energy_values.len());
+        response.status as u8
     }
 
     /// The pure classification, independent of any NIB.
@@ -2664,7 +2666,7 @@ mod tests {
     #[cfg(any(not(feature = "end-device"), feature = "router"))]
     fn mgmt_nwk_update_manager_change_follows_the_same_rules() {
         // Newer: adopted.
-        let mut zdo = test_zdo_on_channel(Some(4));
+        let mut zdo = distributed(test_zdo_on_channel(Some(4)));
         let original_manager = zdo.nwk().nib().nwk_manager_addr;
         let payload = manager_change(0x71, NEW_MANAGER, 5);
         block_on(zdo.handle_indication(&unicast(crate::MGMT_NWK_UPDATE_REQ, &payload))).unwrap();
@@ -2674,33 +2676,271 @@ mod tests {
 
         // Stale: refused, manager untouched.
         let stale = manager_change(0x72, ShortAddress(0x4444), 4);
-        block_on(zdo.handle_indication(&unicast(crate::MGMT_NWK_UPDATE_REQ, &stale))).unwrap();
+        update_from(&mut zdo, NEW_MANAGER, &stale);
         assert_eq!(zdp_status(&zdo), ZdpStatus::InvRequestType as u8);
         assert_eq!(zdo.nwk().nib().nwk_manager_addr, NEW_MANAGER);
         assert_eq!(zdo.nwk().nib().nwk_update_id(), Some(5));
 
         // Equal and already applied: idempotent.
         let repeat = manager_change(0x73, NEW_MANAGER, 5);
-        block_on(zdo.handle_indication(&unicast(crate::MGMT_NWK_UPDATE_REQ, &repeat))).unwrap();
+        update_from(&mut zdo, NEW_MANAGER, &repeat);
         assert_eq!(zdp_status(&zdo), ZdpStatus::Success as u8);
         assert_eq!(zdo.nwk().nib().nwk_manager_addr, NEW_MANAGER);
 
         // Equal but naming a different manager: refused.
         let conflicting = manager_change(0x74, ShortAddress(0x5555), 5);
-        block_on(zdo.handle_indication(&unicast(crate::MGMT_NWK_UPDATE_REQ, &conflicting)))
-            .unwrap();
+        update_from(&mut zdo, NEW_MANAGER, &conflicting);
         assert_eq!(zdp_status(&zdo), ZdpStatus::InvRequestType as u8);
         assert_eq!(zdo.nwk().nib().nwk_manager_addr, NEW_MANAGER);
         assert_eq!(zdo.nwk().nib().nwk_update_id(), Some(5));
 
         // Unknown local state adopts, from the original manager.
-        let mut zdo = test_zdo_on_channel(None);
+        let mut zdo = distributed(test_zdo_on_channel(None));
         assert_eq!(zdo.nwk().nib().nwk_manager_addr, original_manager);
         let payload = manager_change(0x75, NEW_MANAGER, 0xC0);
         block_on(zdo.handle_indication(&unicast(crate::MGMT_NWK_UPDATE_REQ, &payload))).unwrap();
         assert_eq!(zdp_status(&zdo), ZdpStatus::Success as u8);
         assert_eq!(zdo.nwk().nib().nwk_manager_addr, NEW_MANAGER);
         assert_eq!(zdo.nwk().nib().nwk_update_id(), Some(0xC0));
+    }
+
+    /// The command carries a manager and a channel mask, both under one
+    /// update identifier.
+    #[test]
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn a_manager_change_brings_its_channel_mask() {
+        const TWO: u32 = 1 << 15 | 1 << 20;
+        let mut zdo = distributed(test_zdo_on_channel(Some(4)));
+        let all = zdo.aps().aib().aps_channel_mask;
+        let mut send = |tsn, manager, mask, update_id| {
+            let payload = manager_and_mask_change(tsn, manager, mask, update_id);
+            let sender = zdo.nwk().nib().nwk_manager_addr;
+            update_from(&mut zdo, sender, &payload);
+            let nib = zdo.nwk().nib();
+            (
+                zdp_status(&zdo),
+                nib.nwk_manager_addr,
+                zdo.aps().aib().aps_channel_mask,
+            )
+        };
+        let success = ZdpStatus::Success as u8;
+        let refused = ZdpStatus::InvRequestType as u8;
+        // No channel of this band: the manager changes, the mask stays.
+        assert_eq!(send(1, NEW_MANAGER, 1, 5), (success, NEW_MANAGER, all));
+        assert_eq!(send(2, NEW_MANAGER, TWO, 6), (success, NEW_MANAGER, TWO));
+        // The same again is a repetition, another mask a contradiction.
+        assert_eq!(send(3, NEW_MANAGER, TWO, 6), (success, NEW_MANAGER, TWO));
+        assert_eq!(
+            send(4, NEW_MANAGER, 1 << 11, 6),
+            (refused, NEW_MANAGER, TWO)
+        );
+        // An old update identifier changes neither.
+        assert_eq!(
+            send(5, ShortAddress(0x4444), 1 << 11, 5),
+            (refused, NEW_MANAGER, TWO)
+        );
+    }
+
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn energy_scan_request(tsn: u8, channels: u32, count: u8) -> [u8; 7] {
+        let mut payload = [tsn, 0, 0, 0, 0, 2, count];
+        payload[1..5].copy_from_slice(&channels.to_le_bytes());
+        payload
+    }
+
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn zdo_with_energy(levels: &[(u8, u8)]) -> ZdoLayer<MockMac> {
+        let mut zdo = test_zdo_on_channel(None);
+        for &(channel, energy) in levels {
+            zdo.nwk_mut()
+                .mac_mut()
+                .add_energy(zigbee_mac::EdValue { channel, energy });
+        }
+        zdo
+    }
+
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn now(zdo: &ZdoLayer<MockMac>) -> u32 {
+        zigbee_mac::PlatformServices::monotonic_micros(zdo.nwk().mac())
+    }
+
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn wait(zdo: &mut ZdoLayer<MockMac>, duration_us: u32) {
+        let then = now(zdo) + duration_us;
+        zdo.nwk_mut().mac_mut().set_time_micros(then);
+    }
+
+    /// The next channel, after enough time on the own one.
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn measure(zdo: &mut ZdoLayer<MockMac>) {
+        wait(zdo, 600_000);
+        block_on(zdo.step_energy_scan());
+    }
+
+    /// `ScanCount` scans are done and reported, one channel per step, so that
+    /// the device is back on its own channel in between.
+    #[test]
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn every_requested_energy_scan_is_reported_one_channel_per_step() {
+        let mut zdo = zdo_with_energy(&[(15, 40), (20, 90)]);
+        let payload = energy_scan_request(0x31, 1 << 15 | 1 << 20, 3);
+        block_on(zdo.handle_indication(&unicast(crate::MGMT_NWK_UPDATE_REQ, &payload))).unwrap();
+        assert_eq!(tx_count(&zdo), 0, "nothing is measured yet");
+        for report in 1..=3 {
+            assert!(zdo.energy_scan_active());
+            measure(&mut zdo);
+            assert_eq!(tx_count(&zdo), report - 1, "one channel is left");
+            measure(&mut zdo);
+            assert_eq!(tx_count(&zdo), report);
+            let (cluster, body) = last_zdp_tx(&zdo).unwrap();
+            assert_eq!(cluster, crate::MGMT_NWK_UPDATE_RSP);
+            assert_eq!(body[0], 0x31);
+            let rsp = MgmtNwkUpdateRsp::parse(&body[1..]).unwrap();
+            assert_eq!(rsp.status, ZdpStatus::Success);
+            assert_eq!(rsp.scanned_channels, 1 << 15 | 1 << 20);
+            assert_eq!(rsp.energy_values.as_slice(), &[40, 90]);
+        }
+        assert!(!zdo.energy_scan_active());
+        measure(&mut zdo);
+        assert_eq!(tx_count(&zdo), 3);
+    }
+
+    /// Whatever the duration, the device is at most half of the time away
+    /// from its own channel: between two channels and between two scans.
+    #[test]
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn between_two_channels_the_device_listens_as_long_as_it_measured() {
+        for (duration, measuring) in [(0, 30_720), (5, 506_880)] {
+            let mut zdo = zdo_with_energy(&[(15, 40), (20, 90)]);
+            let mut payload = energy_scan_request(1, 1 << 15 | 1 << 20, 2);
+            payload[5] = duration;
+            update_from(&mut zdo, ShortAddress::COORDINATOR, &payload);
+            for channel in 0..4 {
+                if channel != 0 {
+                    wait(&mut zdo, measuring - 1);
+                    let start = now(&zdo);
+                    block_on(zdo.step_energy_scan());
+                    assert_eq!(now(&zdo), start, "too early");
+                    wait(&mut zdo, 1);
+                }
+                let start = now(&zdo);
+                block_on(zdo.step_energy_scan());
+                assert_eq!(now(&zdo) - start, measuring);
+            }
+            assert_eq!(tx_count(&zdo), 2);
+            assert!(!zdo.energy_scan_active());
+        }
+    }
+
+    #[test]
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn an_energy_scan_reports_only_what_was_measured() {
+        // The MAC has no value for channel 20.
+        let mut zdo = zdo_with_energy(&[(15, 40), (25, 7)]);
+        let payload = energy_scan_request(1, 1 << 15 | 1 << 20 | 1 << 25, 1);
+        block_on(zdo.handle_indication(&unicast(crate::MGMT_NWK_UPDATE_REQ, &payload))).unwrap();
+        for _ in 0..3 {
+            measure(&mut zdo);
+        }
+        let (_, body) = last_zdp_tx(&zdo).unwrap();
+        let rsp = MgmtNwkUpdateRsp::parse(&body[1..]).unwrap();
+        assert_eq!(rsp.scanned_channels, 1 << 15 | 1 << 25);
+        assert_eq!(rsp.energy_values.as_slice(), &[40, 7]);
+        assert!(!zdo.energy_scan_active());
+    }
+
+    #[test]
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn a_scan_request_without_a_channel_is_refused_at_once() {
+        let mut zdo = zdo_with_energy(&[]);
+        let payload = energy_scan_request(1, 1 << 3, 1);
+        block_on(zdo.handle_indication(&unicast(crate::MGMT_NWK_UPDATE_REQ, &payload))).unwrap();
+        assert_eq!(zdp_status(&zdo), ZdpStatus::InvRequestType as u8);
+        assert!(!zdo.energy_scan_active());
+    }
+
+    /// What the hubs send to change the channel, as broadcasts of the
+    /// coordinator: ZHA (zigpy) five times to all devices, Zigbee2MQTT once to
+    /// all devices, the NCP itself to all that listen. With an EmberZNet or
+    /// Z-Stack coordinator the frame is the same.
+    #[test]
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn the_channel_changes_of_the_hubs_are_followed_and_not_answered() {
+        const ALL_DEVICES: ShortAddress = ShortAddress(0xFFFF);
+        const LISTENING: ShortAddress = ShortAddress::BROADCAST_RX_ON_WHEN_IDLE;
+        for (hub, destination, times) in [
+            ("ZHA", ALL_DEVICES, 5),
+            ("Zigbee2MQTT", ALL_DEVICES, 1),
+            ("NCP", LISTENING, 1),
+        ] {
+            let mut zdo = test_zdo_on_channel(Some(7));
+            // Channel 20 = 0x0010_0000, ScanDuration 0xFE, nwkUpdateId 8.
+            let payload = [0x33, 0x00, 0x00, 0x10, 0x00, 0xFE, 8];
+            let mut request = broadcast(crate::MGMT_NWK_UPDATE_REQ, &payload);
+            request.dst_address = ApsAddress::Short(destination);
+            for _ in 0..times {
+                block_on(zdo.handle_indication(&request)).unwrap();
+            }
+            assert_eq!(tx_count(&zdo), 0, "{hub}: a broadcast gets no answer");
+            assert_eq!(zdo.nwk().nib().nwk_update_id(), Some(8), "{hub}");
+            assert_switches_after_delivery_time(&mut zdo, START_CHANNEL, 20);
+        }
+    }
+
+    /// Anybody may ask for an energy scan, but not keep the device deaf.
+    #[test]
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    fn energy_scans_are_followed_by_a_pause_for_everybody() {
+        const OTHER: ShortAddress = ShortAddress(0x4444);
+        let table_full = ZdpStatus::TableFull as u8;
+        let mut zdo = zdo_with_energy(&[(15, 40)]);
+
+        let short = energy_scan_request(1, 1 << 15, 1);
+        block_on(zdo.handle_indication(&broadcast(crate::MGMT_NWK_UPDATE_REQ, &short))).unwrap();
+        assert!(!zdo.energy_scan_active(), "never on a broadcast");
+
+        update_from(&mut zdo, OTHER, &short);
+        assert!(zdo.energy_scan_active());
+        // One at a time, for the same requester, too.
+        update_from(&mut zdo, OTHER, &short);
+        assert_eq!(zdp_status(&zdo), table_full);
+        block_on(zdo.step_energy_scan());
+        assert_eq!(zdp_status(&zdo), ZdpStatus::Success as u8);
+
+        // One channel of 77 ms: the shortest pause.
+        wait(&mut zdo, 5_000_000 - 1);
+        for source in [OTHER, ShortAddress::COORDINATOR] {
+            update_from(&mut zdo, source, &short);
+            assert_eq!(zdp_status(&zdo), table_full);
+            assert!(!zdo.energy_scan_active());
+        }
+        wait(&mut zdo, 1);
+
+        // Five scans of 507 ms: four times as long a pause.
+        let mut long = energy_scan_request(2, 1 << 15, 5);
+        long[5] = 5;
+        update_from(&mut zdo, OTHER, &long);
+        for _ in 0..5 {
+            measure(&mut zdo);
+        }
+        assert!(!zdo.energy_scan_active());
+        wait(&mut zdo, 4 * 5 * 506_880 - 1);
+        update_from(&mut zdo, OTHER, &short);
+        assert_eq!(zdp_status(&zdo), table_full);
+        wait(&mut zdo, 1);
+        update_from(&mut zdo, OTHER, &short);
+        assert!(zdo.energy_scan_active());
+
+        // In another network neither the scan nor the pause counts.
+        zdo.cancel_energy_scan();
+        assert!(!zdo.energy_scan_active());
+        update_from(&mut zdo, OTHER, &short);
+        block_on(zdo.step_energy_scan());
+        update_from(&mut zdo, OTHER, &short);
+        assert_eq!(zdp_status(&zdo), table_full);
+        zdo.cancel_energy_scan();
+        update_from(&mut zdo, OTHER, &short);
+        assert!(zdo.energy_scan_active());
     }
 
     // ── Frame-size budget for Mgmt list responses (R22 2.4.4.3.2-4) ──

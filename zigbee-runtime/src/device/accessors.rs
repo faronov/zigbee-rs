@@ -89,9 +89,9 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
     /// broadcast retries, route discoveries and frames queued for children
     /// ([`NwkLayer::has_timed_work`]), a parent's staged child-table and
     /// Trust Center transactions, ZCL responses to send, a pending user
-    /// action, a pending Device_annce, a Trust Center link-key exchange,
-    /// security indications and key/binding persistence still to commit,
-    /// or a secured rejoin to retry.
+    /// action, a pending Device_annce, a Trust Center link-key exchange, a
+    /// requested energy scan, security indications and key/binding persistence
+    /// still to commit, or a secured rejoin to retry.
     ///
     /// While this is `false` (and nothing is received), a joined always-on
     /// node may run its tick at a coarse idle interval instead of after
@@ -107,7 +107,12 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         #[cfg(not(feature = "router"))]
         let indication = false;
         let zdo = self.bdb.zdo();
+        #[cfg(any(not(feature = "end-device"), feature = "router"))]
+        let energy_scan = zdo.energy_scan_active();
+        #[cfg(not(any(not(feature = "end-device"), feature = "router")))]
+        let energy_scan = false;
         indication
+            || energy_scan
             || self.pending_action.is_some()
             || !self.pending_responses.is_empty()
             || self.secure_rejoin_retry_at.is_some()

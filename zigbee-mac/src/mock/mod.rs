@@ -538,11 +538,21 @@ impl PlatformServices for MockMac {
 impl MacDriver for MockMac {
     async fn mlme_scan(&mut self, req: MlmeScanRequest) -> Result<MlmeScanConfirm, MacError> {
         match req.scan_type {
-            ScanType::Ed => Ok(MlmeScanConfirm {
-                scan_type: ScanType::Ed,
-                pan_descriptors: Vec::new(),
-                energy_list: self.scan_energy.clone(),
-            }),
+            ScanType::Ed => {
+                // aBaseSuperframeDuration * (2^n + 1) on each channel.
+                let superframes = req.channel_mask.0.count_ones() * ((1 << req.scan_duration) + 1);
+                self.time_micros = self.time_micros.wrapping_add(superframes * 15_360);
+                Ok(MlmeScanConfirm {
+                    scan_type: ScanType::Ed,
+                    pan_descriptors: Vec::new(),
+                    energy_list: self
+                        .scan_energy
+                        .iter()
+                        .filter(|ed| req.channel_mask.0 & (1 << ed.channel) != 0)
+                        .cloned()
+                        .collect(),
+                })
+            }
             ScanType::Active | ScanType::Passive => {
                 // Filter beacons by channel mask
                 let mut pds = Vec::new();

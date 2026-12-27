@@ -648,6 +648,17 @@ pub struct MgmtNwkUpdateRsp {
 }
 
 impl MgmtNwkUpdateRsp {
+    /// The answer to a request that scanned nothing.
+    pub fn status_only(status: crate::ZdpStatus) -> Self {
+        Self {
+            status,
+            scanned_channels: 0,
+            total_transmissions: 0,
+            transmission_failures: 0,
+            energy_values: Vec::new(),
+        }
+    }
+
     pub fn serialize(&self, buf: &mut [u8]) -> Result<usize, ZdoError> {
         let total = 10 + self.energy_values.len();
         if buf.len() < total {

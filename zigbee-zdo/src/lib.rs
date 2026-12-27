@@ -31,6 +31,8 @@ pub mod binding_mgmt;
 pub mod descriptors;
 pub mod device_announce;
 pub mod discovery;
+#[cfg(any(not(feature = "end-device"), feature = "router"))]
+mod energy_scan;
 pub mod handler;
 pub mod network_mgmt;
 pub mod parent_annce;
@@ -131,6 +133,9 @@ pub enum ZdpStatus {
     NoMatch = 0x86,
     /// R22 Table 2-138 `TABLE_FULL` (0x8C). `0x87` is reserved.
     TableFull = 0x8C,
+    /// Also the answer to a request the policy of the Trust Center denies: its
+    /// APS-internal status values are no ZDP ones.
+    NotAuthorized = 0x8D,
     NoEntry = 0x88,
     NoDescriptor = 0x89,
     /// APS status returned when remote Trust Center policy changes are disabled.
@@ -154,6 +159,7 @@ impl ZdpStatus {
             0x88 => Some(Self::NoEntry),
             0x89 => Some(Self::NoDescriptor),
             0x8C => Some(Self::TableFull),
+            0x8D => Some(Self::NotAuthorized),
             0xA3 => Some(Self::IllegalRequest),
             0xAA => Some(Self::TrustCenterPolicyNotSupported),
             _ => None,
@@ -312,6 +318,9 @@ pub struct ZdoLayer<M: MacDriver> {
     /// potentially multi-frame Parent Announce sequence.
     #[cfg(feature = "router")]
     parent_annce_sequence_active: bool,
+    /// The energy scan a `Mgmt_NWK_Update_req` asked for.
+    #[cfg(any(not(feature = "end-device"), feature = "router"))]
+    energy_scans: energy_scan::EnergyScans,
     diagnostics: ZdoDiagnostics,
 }
 
@@ -372,6 +381,8 @@ impl<M: MacDriver> ZdoLayer<M> {
             parent_annce_timer_secs: 0,
             #[cfg(feature = "router")]
             parent_annce_sequence_active: false,
+            #[cfg(any(not(feature = "end-device"), feature = "router"))]
+            energy_scans: Default::default(),
             diagnostics: ZdoDiagnostics::default(),
         }
     }
@@ -399,6 +410,8 @@ impl<M: MacDriver> ZdoLayer<M> {
             core::ptr::addr_of_mut!((*slot).parent_annce_timer_secs).write(0);
             #[cfg(feature = "router")]
             core::ptr::addr_of_mut!((*slot).parent_annce_sequence_active).write(false);
+            #[cfg(any(not(feature = "end-device"), feature = "router"))]
+            core::ptr::addr_of_mut!((*slot).energy_scans).write(Default::default());
             core::ptr::addr_of_mut!((*slot).diagnostics).write(ZdoDiagnostics::default());
         }
     }

@@ -449,6 +449,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
 
         self.flush_pending_responses().await;
         if !self.is_joined() {
+            self.cancel_energy_scan();
             return TickResult::Idle;
         }
 
@@ -640,9 +641,19 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
     /// future never contains the child-serving futures. The routing/parent
     /// bodies are additionally gated on the `router` capability feature, so a
     /// sensor build removes them from the image entirely.
+    ///
+    /// A requested energy scan goes on here, so that both tick bodies do it.
     #[inline(never)]
     pub(crate) async fn run_nwk_maintenance(&mut self, elapsed_secs: u16) {
         R::run_role_nwk_maintenance(self, elapsed_secs).await;
+        #[cfg(any(not(feature = "end-device"), feature = "router"))]
+        await_out_of_line!(self.bdb.zdo_mut().step_energy_scan());
+    }
+
+    /// Drop a requested energy scan: the network it was asked in is gone.
+    pub(crate) fn cancel_energy_scan(&mut self) {
+        #[cfg(any(not(feature = "end-device"), feature = "router"))]
+        self.bdb.zdo_mut().cancel_energy_scan();
     }
 
     /// End-device neighbour-cache aging — the leaf role's only NWK maintenance.
