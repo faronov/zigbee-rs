@@ -23,9 +23,11 @@ use crate::trust_center_store::{
     PersistentTrustCenterState, TrustCenterDeviceStore, TrustCenterStoreError,
 };
 use zigbee_aps::ApsStatus;
+#[cfg(not(feature = "global-aps-counter"))]
+use zigbee_aps::apsme::ApsFrameCounterReservation;
 use zigbee_aps::apsme::{
-    ApsFrameCounterReservation, ApsmeRequestKeyIndication, ApsmeSecurityIndication,
-    ApsmeUpdateDeviceIndication, ApsmeVerifyKeyIndication,
+    ApsmeRequestKeyIndication, ApsmeSecurityIndication, ApsmeUpdateDeviceIndication,
+    ApsmeVerifyKeyIndication,
 };
 use zigbee_aps::security::{ApsKeyType, ApsLinkKeyEntry, DEFAULT_TC_LINK_KEY};
 pub use zigbee_bdb::attributes::NetworkKeyUpdateMethod;
@@ -410,6 +412,7 @@ fn validate_coordinator<M: MacDriver>(
     Ok(extended_pan_id)
 }
 
+#[cfg(not(feature = "global-aps-counter"))]
 fn reserve_restored_ranges(
     state: &mut PersistentTrustCenterState,
 ) -> Result<(), TrustCenterRuntimeError> {
@@ -427,23 +430,18 @@ fn reserve_restored_ranges(
 }
 
 /// Lowest safe value of the global APS counter: at or above every value any
-/// key could have used — the durable global limit, every per-key
-/// reservation in the journal and in the live APS key table (the per-key
-/// counters before migration), the live global counter, and the NWK limit
-/// (the preconfigured global keys used the NWK counter before migration).
+/// key could have used — the durable global limit (raised to the highest
+/// per-key one of the journal when it was read), the per-key limits of the
+/// application keys, the live global counter, and the NWK limit (the
+/// preconfigured global keys used the NWK counter before migration).
 #[cfg(feature = "global-aps-counter")]
 fn global_aps_start<M: MacDriver>(
     state: &PersistentTrustCenterState,
     device: &ZigbeeDevice<M>,
 ) -> u32 {
-    let mut start = state.global_aps_limit();
-    for stored in state.devices() {
-        start = start.max(stored.outgoing_frame_counter_limit);
-        if let Some(pending) = stored.pending_link_key {
-            start = start.max(pending.outgoing_frame_counter_limit);
-        }
-    }
-    start = start.max(device.aps().security().noted_outgoing_limit());
+    let mut start = state
+        .global_aps_limit()
+        .max(device.aps().security().noted_outgoing_limit());
     if let Some(live) = device.aps().security().global_outgoing_counter() {
         start = start.max(live.current);
     }
@@ -553,12 +551,11 @@ fn install_key<M: MacDriver>(
         // runtime): a fresh one, for this boot only.
         key = private_unknown_key(device)?;
     }
-    let (mut outgoing, mut incoming) = (
-        stored.outgoing_frame_counter,
-        stored
-            .incoming_frame_counter_valid
-            .then_some(stored.incoming_frame_counter),
-    );
+    #[cfg(not(feature = "global-aps-counter"))]
+    let mut outgoing = stored.outgoing_frame_counter;
+    let mut incoming = stored
+        .incoming_frame_counter_valid
+        .then_some(stored.incoming_frame_counter);
     // The live counters run ahead of the stored ones until the next
     // checkpoint: the same key never goes back.
     if let Some(live) = device
@@ -567,22 +564,31 @@ fn install_key<M: MacDriver>(
         .find_key(&stored.device.ieee_address, ApsKeyType::TrustCenterLinkKey)
         .filter(|live| live.key == key)
     {
-        let last = stored.outgoing_frame_counter_limit.saturating_sub(1);
-        outgoing = outgoing.max(live.outgoing_frame_counter().min(last));
+        #[cfg(not(feature = "global-aps-counter"))]
+        {
+            let last = stored.outgoing_frame_counter_limit.saturating_sub(1);
+            outgoing = outgoing.max(live.outgoing_frame_counter().min(last));
+        }
         incoming = incoming.max(
             live.incoming_frame_counter_valid
                 .then_some(live.incoming_frame_counter),
         );
     }
-    let reservation =
-        ApsFrameCounterReservation::new(outgoing, stored.outgoing_frame_counter_limit)
-            .ok_or(TrustCenterRuntimeError::CounterExhausted)?;
+    #[cfg(not(feature = "global-aps-counter"))]
+    let (current, limit) = {
+        let reservation =
+            ApsFrameCounterReservation::new(outgoing, stored.outgoing_frame_counter_limit)
+                .ok_or(TrustCenterRuntimeError::CounterExhausted)?;
+        (reservation.current(), reservation.limit())
+    };
+    #[cfg(feature = "global-aps-counter")]
+    let (current, limit) = (0, 0);
     let entry = ApsLinkKeyEntry::new(
         stored.device.ieee_address,
         key,
         ApsKeyType::TrustCenterLinkKey,
-        reservation.current(),
-        reservation.limit(),
+        current,
+        limit,
         incoming.unwrap_or(0),
         incoming.is_some(),
     );

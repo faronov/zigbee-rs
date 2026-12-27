@@ -83,7 +83,11 @@ pub struct NetworkKeyRotation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PersistentTrustCenterDevice {
     pub device: TrustCenterDevice,
+    /// The outgoing APS counter of this key. With `global-aps-counter` one
+    /// counter serves every key ([`PersistentTrustCenterState::global_aps_limit`]).
+    #[cfg(not(feature = "global-aps-counter"))]
     pub outgoing_frame_counter: u32,
+    #[cfg(not(feature = "global-aps-counter"))]
     pub outgoing_frame_counter_limit: u32,
     pub incoming_frame_counter: u32,
     pub incoming_frame_counter_valid: bool,
@@ -101,10 +105,29 @@ pub struct PersistentTrustCenterDevice {
     pub pending_link_key: Option<PendingTrustCenterLinkKey>,
 }
 
+impl PersistentTrustCenterDevice {
+    /// Every key has an outgoing counter left below its limit.
+    #[cfg(not(feature = "global-aps-counter"))]
+    fn has_outgoing_ranges(&self) -> bool {
+        self.outgoing_frame_counter < self.outgoing_frame_counter_limit
+            && self.pending_link_key.is_none_or(|pending| {
+                pending.outgoing_frame_counter < pending.outgoing_frame_counter_limit
+            })
+    }
+
+    /// Checked in the record instead ([`highest_recorded_limit`]).
+    #[cfg(feature = "global-aps-counter")]
+    const fn has_outgoing_ranges(&self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingTrustCenterLinkKey {
     pub key: [u8; 16],
+    #[cfg(not(feature = "global-aps-counter"))]
     pub outgoing_frame_counter: u32,
+    #[cfg(not(feature = "global-aps-counter"))]
     pub outgoing_frame_counter_limit: u32,
     /// Transport-Key was sent; the old key remains current until Verify-Key.
     pub transported: bool,
@@ -144,8 +167,8 @@ pub struct PersistentTrustCenterState {
     devices: Vec<PersistentTrustCenterDevice, MAX_TRUST_CENTER_DEVICES>,
     pending_unknown_removals: Vec<PendingUnknownRemoval, MAX_PENDING_UNKNOWN_REMOVALS>,
     /// Exclusive, durably reserved limit of the global outgoing APS counter
-    /// (`global-aps-counter`); 0 = never reserved (a record written before
-    /// the migration, version <= 4).
+    /// (`global-aps-counter`); 0 = never reserved. From a record with limits
+    /// per key (any version) it is at least the highest of them.
     #[cfg(feature = "global-aps-counter")]
     global_aps_limit: u32,
     /// Root key of an EmberZNet Trust Center in hashed link-key mode, kept
@@ -488,10 +511,7 @@ impl PersistentTrustCenterState {
                 || self.devices[index + 1..]
                     .iter()
                     .any(|other| other.device.ieee_address == device.ieee_address)
-                || stored.outgoing_frame_counter >= stored.outgoing_frame_counter_limit
-                || stored.pending_link_key.is_some_and(|pending| {
-                    pending.outgoing_frame_counter >= pending.outgoing_frame_counter_limit
-                })
+                || !stored.has_outgoing_ranges()
                 || stored
                     .confirm_key_pending
                     .is_some_and(|status| status != 0x00 && status != 0xAD)
@@ -599,7 +619,10 @@ impl PersistentTrustCenterState {
         }
         sink.put(&header)?;
         for stored in &self.devices {
-            sink.put(&encode_device(stored))?;
+            let encoded = encode_device(stored);
+            #[cfg(feature = "global-aps-counter")]
+            let encoded = with_shared_range(encoded, self.global_aps_limit);
+            sink.put(&encoded)?;
         }
         sink.put(&[self.application_key_requests.len() as u8])?;
         for entry in &self.application_key_requests {
@@ -803,8 +826,14 @@ impl PersistentTrustCenterState {
             _ => return Err(TrustCenterStoreError::Corrupt),
         };
         let mut encoded = [0u8; DEVICE_ENCODED_LEN];
+        #[cfg(feature = "global-aps-counter")]
+        let mut recorded_limit = 0;
         for _ in 0..count {
             source.take(&mut encoded)?;
+            #[cfg(feature = "global-aps-counter")]
+            {
+                recorded_limit = recorded_limit.max(highest_recorded_limit(&encoded)?);
+            }
             state
                 .devices
                 .push(decode_device(&encoded, layout)?)
@@ -911,6 +940,12 @@ impl PersistentTrustCenterState {
         }
         if source.remaining() != 0 {
             return Err(TrustCenterStoreError::Corrupt);
+        }
+        // Firmware that counted per key used each one below its limit: the
+        // shared counter starts above them all.
+        #[cfg(feature = "global-aps-counter")]
+        {
+            state.global_aps_limit = state.global_aps_limit.max(recorded_limit);
         }
         state.validate()
     }
@@ -1722,17 +1757,68 @@ fn encode_device(stored: &PersistentTrustCenterDevice) -> [u8; DEVICE_ENCODED_LE
         ) << 5)
         | (u8::from(stored.new_network_key_delivered) << 6)
         | (u8::from(stored.is_router.is_some()) << 7);
-    output[38..42].copy_from_slice(&stored.outgoing_frame_counter.to_le_bytes());
-    output[42..46].copy_from_slice(&stored.outgoing_frame_counter_limit.to_le_bytes());
+    #[cfg(not(feature = "global-aps-counter"))]
+    {
+        output[38..42].copy_from_slice(&stored.outgoing_frame_counter.to_le_bytes());
+        output[42..46].copy_from_slice(&stored.outgoing_frame_counter_limit.to_le_bytes());
+    }
     output[46..50].copy_from_slice(&stored.incoming_frame_counter.to_le_bytes());
     if let Some(pending) = stored.pending_link_key {
         output[50..66].copy_from_slice(&pending.key);
-        output[66..70].copy_from_slice(&pending.outgoing_frame_counter.to_le_bytes());
-        output[70..74].copy_from_slice(&pending.outgoing_frame_counter_limit.to_le_bytes());
+        #[cfg(not(feature = "global-aps-counter"))]
+        {
+            output[66..70].copy_from_slice(&pending.outgoing_frame_counter.to_le_bytes());
+            output[70..74].copy_from_slice(&pending.outgoing_frame_counter_limit.to_le_bytes());
+        }
     }
     output[74] =
         stored.confirm_key_pending.unwrap_or(0) | (u8::from(stored.is_router == Some(true)) << 6);
     output
+}
+
+/// The device record with the counter ranges firmware that counts per key
+/// expects in it, all of them the end of the shared one. That firmware starts
+/// at or above `limit` then, and it refuses an empty range.
+#[cfg(feature = "global-aps-counter")]
+fn with_shared_range(
+    mut encoded: [u8; DEVICE_ENCODED_LEN],
+    limit: u32,
+) -> [u8; DEVICE_ENCODED_LEN] {
+    let limit = limit.max(1);
+    let has_pending_key = encoded[37] & 0x02 != 0;
+    for offset in [38, 66] {
+        if offset == 38 || has_pending_key {
+            encoded[offset..offset + 4].copy_from_slice(&(limit - 1).to_le_bytes());
+            encoded[offset + 4..offset + 8].copy_from_slice(&limit.to_le_bytes());
+        }
+    }
+    encoded
+}
+
+/// The highest outgoing counter limit in a device record, of its key and of
+/// its pending one.
+#[cfg(feature = "global-aps-counter")]
+fn highest_recorded_limit(
+    encoded: &[u8; DEVICE_ENCODED_LEN],
+) -> Result<u32, TrustCenterStoreError> {
+    let word = |offset: usize| {
+        u32::from_le_bytes([
+            encoded[offset],
+            encoded[offset + 1],
+            encoded[offset + 2],
+            encoded[offset + 3],
+        ])
+    };
+    let mut highest = 0;
+    for offset in [38, 66] {
+        if offset == 38 || encoded[37] & 0x02 != 0 {
+            if word(offset) >= word(offset + 4) {
+                return Err(TrustCenterStoreError::Corrupt);
+            }
+            highest = highest.max(word(offset + 4));
+        }
+    }
+    Ok(highest)
 }
 
 fn decode_device(
@@ -1770,7 +1856,9 @@ fn decode_device(
         key.copy_from_slice(&encoded[50..66]);
         Some(PendingTrustCenterLinkKey {
             key,
+            #[cfg(not(feature = "global-aps-counter"))]
             outgoing_frame_counter: word(66),
+            #[cfg(not(feature = "global-aps-counter"))]
             outgoing_frame_counter_limit: word(70),
             transported: encoded[37] & 0x20 != 0,
         })
@@ -1814,7 +1902,9 @@ fn decode_device(
         removal_pending: encoded[37] & 0x10 != 0,
         new_network_key_delivered: layout.rotation && encoded[37] & 0x40 != 0,
         is_router,
+        #[cfg(not(feature = "global-aps-counter"))]
         outgoing_frame_counter: word(38),
+        #[cfg(not(feature = "global-aps-counter"))]
         outgoing_frame_counter_limit: word(42),
         incoming_frame_counter: word(46),
         pending_link_key,
@@ -1822,13 +1912,18 @@ fn decode_device(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use embedded_storage::nor_flash::{ErrorType, NorFlashErrorKind, ReadNorFlash};
 
     const EPID: IeeeAddress = [0x11; 8];
     const DEVICE: IeeeAddress = [0x22; 8];
     const PARENT: IeeeAddress = [0x33; 8];
+
+    #[cfg(feature = "global-aps-counter")]
+    pub(crate) mod per_key;
+    #[cfg(feature = "global-aps-counter")]
+    mod per_key_reader;
 
     fn state() -> PersistentTrustCenterState {
         let mut state = PersistentTrustCenterState::new(EPID);
@@ -1844,7 +1939,9 @@ mod tests {
                     join_timeout_remaining_secs: 0,
                     active: true,
                 },
+                #[cfg(not(feature = "global-aps-counter"))]
                 outgoing_frame_counter: 0x1000,
+                #[cfg(not(feature = "global-aps-counter"))]
                 outgoing_frame_counter_limit: 0x1400,
                 incoming_frame_counter: 0x200,
                 incoming_frame_counter_valid: true,
@@ -1856,6 +1953,8 @@ mod tests {
                 pending_link_key: None,
             })
             .unwrap();
+        #[cfg(feature = "global-aps-counter")]
+        assert!(state.set_global_aps_limit(0x1400));
         state
     }
 
@@ -2026,11 +2125,15 @@ mod tests {
 
     #[test]
     fn ram_store_rejects_invalid_counter_ranges_and_clears_atomically() {
-        let mut invalid = state();
-        let device = invalid.device_mut(&DEVICE).unwrap();
-        device.outgoing_frame_counter = device.outgoing_frame_counter_limit;
         let mut store = RamTrustCenterDeviceStore::new();
-        assert_eq!(store.store(&invalid), Err(TrustCenterStoreError::Corrupt));
+        // With `global-aps-counter` the keys have no ranges (`per_key`).
+        #[cfg(not(feature = "global-aps-counter"))]
+        {
+            let mut invalid = state();
+            let device = invalid.device_mut(&DEVICE).unwrap();
+            device.outgoing_frame_counter = device.outgoing_frame_counter_limit;
+            assert_eq!(store.store(&invalid), Err(TrustCenterStoreError::Corrupt));
+        }
 
         let valid = state();
         store.store(&valid).unwrap();
@@ -2174,8 +2277,7 @@ mod tests {
         let mut expected = state();
         for counter in 0x1000..0x1005 {
             let device = expected.device_mut(&DEVICE).unwrap();
-            device.outgoing_frame_counter = counter;
-            device.outgoing_frame_counter_limit = counter + 0x400;
+            device.incoming_frame_counter = counter;
             journal.store(&expected).unwrap();
         }
 
@@ -2449,9 +2551,8 @@ mod tests {
 
     #[cfg(feature = "global-aps-counter")]
     #[test]
-    fn version_5_carries_the_global_aps_limit_and_version_4_reads_as_unmigrated() {
+    fn version_5_carries_the_global_aps_limit_and_version_4_has_it_in_the_keys() {
         let mut state = state();
-        assert_eq!(state.global_aps_limit(), 0);
         assert!(state.set_global_aps_limit(0x0012_3400));
         assert!(
             !state.set_global_aps_limit(0x0012_3000),
@@ -2474,7 +2575,7 @@ mod tests {
         );
         let v4 = PersistentTrustCenterState::decode_v4(&encoded[..len - GLOBAL_APS_TRAILER_LEN])
             .unwrap();
-        assert_eq!(v4.global_aps_limit(), 0);
+        assert_eq!(v4.global_aps_limit(), 0x0012_3400);
 
         let mut journal = TrustCenterDeviceJournal::new(
             MockFlash::new(),

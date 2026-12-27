@@ -27,8 +27,11 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                     ));
                 }
                 stored.device = table_device;
-                stored.outgoing_frame_counter = pending.outgoing_frame_counter;
-                stored.outgoing_frame_counter_limit = pending.outgoing_frame_counter_limit;
+                #[cfg(not(feature = "global-aps-counter"))]
+                {
+                    stored.outgoing_frame_counter = pending.outgoing_frame_counter;
+                    stored.outgoing_frame_counter_limit = pending.outgoing_frame_counter_limit;
+                }
                 stored.incoming_frame_counter = 0;
                 stored.incoming_frame_counter_valid = false;
                 stored.pending_link_key = None;

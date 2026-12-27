@@ -1073,7 +1073,9 @@ fn each_device_proves_the_key_in_its_own_record() {
         state
             .upsert(PersistentTrustCenterDevice {
                 device: entry,
+                #[cfg(not(feature = "global-aps-counter"))]
                 outgoing_frame_counter: 0,
+                #[cfg(not(feature = "global-aps-counter"))]
                 outgoing_frame_counter_limit: APS_COUNTER_RESERVATION,
                 incoming_frame_counter: 0,
                 incoming_frame_counter_valid: false,
@@ -1084,7 +1086,9 @@ fn each_device_proves_the_key_in_its_own_record() {
                 is_router: Some(false),
                 pending_link_key: Some(PendingTrustCenterLinkKey {
                     key: key(n),
+                    #[cfg(not(feature = "global-aps-counter"))]
                     outgoing_frame_counter: APS_COUNTER_RESERVATION,
+                    #[cfg(not(feature = "global-aps-counter"))]
                     outgoing_frame_counter_limit: 2 * APS_COUNTER_RESERVATION,
                     transported: true,
                 }),
