@@ -49,9 +49,12 @@ router's grows by 60 B). Polls without PAN ID compression, which the
 against ZHA (see [Validation](#validation)); the MAC unification section of
 the firmware-size chapter has their footprint.
 
-**CCA and receptions.** A frame that is received after a clear CCA makes that
-result old: it counts as one busy attempt of CSMA-CA, and the channel is
-assessed again (host-tested; no hardware run yet).
+**CCA and receptions.** A frame that arrives during a random backoff is
+received and does not use up one of the CSMA-CA attempts: only the CCA does. If
+a frame is still arriving when the backoff ends, it is let through, and the CCA
+follows 640 µs after it, so that its ACK is not disturbed. That lengthens a
+backoff by at most 5 ms. A frame that begins during a clear CCA makes the result
+old: this counts as one busy attempt.
 
 The board owns fitted LEDs, flash/ADC resources, and physical wiring. The
 product owns identity, profile, battery/poll behavior, sleep policy,
