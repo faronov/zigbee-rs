@@ -191,6 +191,8 @@ pub struct Cc2340RadioPhy {
     /// [`RadioPhy::sleep`] left an undelivered frame in the RX FIFO.
     holds_frame: bool,
     last_rx: Option<LastRx>,
+    /// When `last_rx` arrived.
+    last_rx_ms: u32,
     stats: PhyStats,
     /// Validated `LAES` engine; `None` until the composition root installs
     /// it, in which case every cipher operation fails closed.
@@ -219,6 +221,7 @@ impl Cc2340RadioPhy {
             fifo_only_poll: false,
             holds_frame: false,
             last_rx: None,
+            last_rx_ms: 0,
             stats: PhyStats {
                 duplicates: 0,
                 fifo_evictions: 0,
@@ -458,20 +461,26 @@ impl Cc2340RadioPhy {
 
     /// Classify the frame the driver wrote to `frame`'s buffer and commit it;
     /// `false` if the MAC must not see it.
-    fn accept(&mut self, frame: &mut PhyRxFrame, rx: RxInfo) -> bool {
+    ///
+    /// A DSN repeats after 256 frames of its sender, to whichever nodes, so a
+    /// frame is a retransmission of the last one only for a short time.
+    fn accept(&mut self, frame: &mut PhyRxFrame, rx: RxInfo, now_ms: u32) -> bool {
         let data = &frame.buffer_mut()[..rx.len];
         let prefix = &data[..data.len().min(fifo::RX_HEAD_PREFIX_LEN)];
         if discard_before_mac(prefix, self.drops_broadcasts()) {
             return false;
         }
         if let Some(key) = duplicate_key(data) {
-            if self.last_rx == Some(key) {
+            if self.last_rx == Some(key)
+                && now_ms.wrapping_sub(self.last_rx_ms) < RETRANSMISSION_WINDOW_MS
+            {
                 // The PBE acknowledged the retransmission (the sender missed
                 // our first ACK); deliver the frame only once.
                 self.stats.duplicates = self.stats.duplicates.wrapping_add(1);
                 return false;
             }
             self.last_rx = Some(key);
+            self.last_rx_ms = now_ms;
         }
         frame.set_len(rx.len, rx.lqi).is_ok()
     }
@@ -517,7 +526,7 @@ impl RadioPhy for Cc2340RadioPhy {
     async fn receive(&mut self, timeout_us: u32, frame: &mut PhyRxFrame) -> Result<bool, PhyError> {
         if self.fifo_only_poll {
             while let Some(rx) = self.driver.try_receive(frame.buffer_mut()) {
-                if self.accept(frame, rx) {
+                if self.accept(frame, rx, now_ms()) {
                     return Ok(true);
                 }
             }
@@ -529,7 +538,7 @@ impl RadioPhy for Cc2340RadioPhy {
         loop {
             match self.driver.receive(deadline, frame.buffer_mut()).await {
                 Ok(Some(rx)) => {
-                    if self.accept(frame, rx) {
+                    if self.accept(frame, rx, now_ms()) {
                         return Ok(true);
                     }
                 }
@@ -725,6 +734,15 @@ fn is_data_request(frame: &[u8]) -> bool {
     frame.get(offset) == Some(&COMMAND_DATA_REQUEST)
 }
 
+/// How long the last acknowledged frame can be repeated by its sender, the
+/// common MAC's window: `macMaxFrameRetries` with CSMA backoff on a busy
+/// channel take far less.
+const RETRANSMISSION_WINDOW_MS: u32 = 500;
+
+fn now_ms() -> u32 {
+    Instant::now().as_millis() as u32
+}
+
 fn duplicate_key(data: &[u8]) -> Option<LastRx> {
     if data.len() < 3 || data[0] & FRAME_CONTROL_ACK_REQUEST == 0 {
         return None;
@@ -818,6 +836,11 @@ mod tests {
 
     /// Run `accept` on `data` as if the driver had written it to the slot.
     fn accept(phy: &mut Cc2340RadioPhy, data: &[u8]) -> Option<PhyRxFrame> {
+        accept_at(phy, data, 0)
+    }
+
+    /// [`accept`] at `now_ms`.
+    fn accept_at(phy: &mut Cc2340RadioPhy, data: &[u8], now_ms: u32) -> Option<PhyRxFrame> {
         let mut frame = PhyRxFrame::EMPTY;
         frame.buffer_mut()[..data.len()].copy_from_slice(data);
         let info = RxInfo {
@@ -826,7 +849,7 @@ mod tests {
             lqi: 200,
             modem_lqi: None,
         };
-        phy.accept(&mut frame, info).then_some(frame)
+        phy.accept(&mut frame, info, now_ms).then_some(frame)
     }
 
     #[test]
@@ -993,6 +1016,23 @@ mod tests {
         // Another DSN or another sender is new.
         assert!(accept(&mut phy, &data_frame(8, 0x5678, 0x0000)).is_some());
         assert!(accept(&mut phy, &data_frame(8, 0x5678, 0x1111)).is_some());
+    }
+
+    /// The parent's DSN came round after 255 frames to other nodes.
+    #[test]
+    fn a_reused_dsn_is_a_new_frame_once_the_retries_are_over() {
+        let mut phy = Cc2340RadioPhy::new(VALID_IEEE).unwrap();
+        let frame = data_frame(7, 0x5678, 0x0000);
+        // The clock may wrap in between.
+        let first = u32::MAX - 100;
+        for (after_ms, new) in [(0, true), (499, false), (500, true), (30_500, true)] {
+            assert_eq!(
+                accept_at(&mut phy, &frame, first.wrapping_add(after_ms)).is_some(),
+                new,
+                "after {after_ms} ms"
+            );
+        }
+        assert_eq!(phy.stats().0.duplicates, 1);
     }
 
     #[test]
