@@ -2009,6 +2009,11 @@ clear `BdbAttributes::trust_center_admit_secured_rejoins` (a zigbee-rs
 setting, not a BDB attribute); unknown devices are then answered with
 Remove-Device.
 
+A removed device that is paired again (MAC association while joining is open)
+is a new device: a removal still in progress ends, and the device gets another
+short address, so a `Mgmt_Leave_req` still being repeated for the old one does
+not reach it. A rejoin does not end a removal.
+
 ### 7.6 TABLES (`0x05xx`, endpoint 3)
 
 Section 8 defines these commands.

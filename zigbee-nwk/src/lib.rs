@@ -2799,7 +2799,22 @@ impl<M: MacDriver> NwkLayer<M> {
             neighbor::NeighborDeviceType::EndDevice
         };
 
+        // A device that pairs again is a new one: a removal of its former
+        // membership ends, as in the Trust Center, and it gets another
+        // address, so that nothing on its way to the former one (a Mgmt_Leave
+        // repeated by the APS, say) reaches it. Only the repeated request of a
+        // join that is not finished gets the same address again.
+        let mut same_join = false;
+        if let Some(entry) = self.neighbors.find_by_ieee_mut(&child_ieee) {
+            let removal = matches!(entry.txn(), neighbor::ChildTxn::Remove { .. });
+            if removal {
+                entry.set_txn(neighbor::ChildTxn::None);
+            }
+            same_join =
+                !removal && entry.relationship == neighbor::Relationship::UnauthenticatedChild;
+        }
         let assigned_addr = if let Some((address, _)) = existing_neighbor
+            && same_join
             && (0x0001..=0xFFF7).contains(&address.0)
             && !self.child_address_taken(address, &child_ieee)
         {
@@ -2808,7 +2823,8 @@ impl<M: MacDriver> NwkLayer<M> {
             let mut assigned_addr = None;
             for _ in 0..=neighbor::MAX_NEIGHBORS {
                 let candidate = self.assign_child_address(&child_ieee);
-                if !self.child_address_taken(candidate, &child_ieee) {
+                let former = existing_neighbor.is_some_and(|(address, _)| address == candidate);
+                if !former && !self.child_address_taken(candidate, &child_ieee) {
                     assigned_addr = Some(candidate);
                     break;
                 }
