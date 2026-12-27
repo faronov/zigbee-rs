@@ -87,6 +87,16 @@ mod esp_entropy;
     feature = "esp32c5",
     feature = "esp32s31"
 ))]
+#[cfg_attr(not(feature = "esp-parent"), allow(dead_code))]
+mod esp_cca;
+
+#[cfg(any(
+    test,
+    feature = "esp32c6",
+    feature = "esp32h2",
+    feature = "esp32c5",
+    feature = "esp32s31"
+))]
 mod esp_rssi;
 
 #[cfg(any(

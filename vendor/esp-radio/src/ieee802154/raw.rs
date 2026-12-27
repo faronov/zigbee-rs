@@ -12,6 +12,7 @@ use esp_wifi_sys::include::{
 };
 
 use super::{
+    cca::CcaRefusal,
     frame::{
         FRAME_SIZE, FRAME_VERSION_1, FRAME_VERSION_2, frame_get_version, frame_is_ack_required,
     },
@@ -28,12 +29,15 @@ struct IeeeState {
     state: Ieee802154State,
     rx_queue: RxQueue<RawReceived>,
     ack: AckSlot,
+    /// The clear channel assessment refused the last transmission.
+    cca_refusal: Option<CcaRefusal>,
 }
 
 static STATE: NonReentrantMutex<IeeeState> = NonReentrantMutex::new(IeeeState {
     state: Ieee802154State::Idle,
     rx_queue: RxQueue::new(10),
     ack: AckSlot::Idle,
+    cca_refusal: None,
 });
 
 /// Decides the Frame Pending bit of the hardware auto-ACK for one received
@@ -95,6 +99,8 @@ enum Ieee802154State {
     Idle,
     Receive,
     Transmit,
+    /// Assesses the channel and transmits if it is clear.
+    TxCca,
     TxAck,
     Sleep,
 }
@@ -308,7 +314,7 @@ fn triggered_fire() {
         let now = rx_timestamp_us();
         let fired_after_us = now.saturating_sub(rx_done_us) as u32;
         STATE.with(|state| match state.state {
-            Ieee802154State::Transmit | Ieee802154State::TxAck | Ieee802154State::Sleep => {
+            Ieee802154State::Transmit | Ieee802154State::TxCca | Ieee802154State::TxAck | Ieee802154State::Sleep => {
                 if now.saturating_sub(target_us) < u64::from(TRIGGERED_LATE_US) {
                     // Try again shortly.
                     IEEE802154::regs()
@@ -473,8 +479,6 @@ fn ieee802154_mac_init() {
             | RxAbortReason::TxAckStop,
     );
 
-    set_ed_sample_mode(EdSampleMode::Avg);
-
     #[cfg(not(feature = "ieee802154-extcoex"))] unsafe { esp_coex_ieee802154_ack_pti_set(ieee802154_coex_event_t_IEEE802154_MIDDLE) }; #[cfg(feature = "ieee802154-extcoex")] extcoex::apply_ack_pti();
     ieee802154_set_txrx_pti(Ieee802154TxRxScene::Idle);
 
@@ -539,6 +543,15 @@ pub fn ieee802154_transmit(frame: *const u8, cca: bool) -> Result<(), super::Err
     transmit_keeping(frame, cca, usize::MAX, None)
 }
 
+/// Length of the clear channel assessment before a transmission, in symbols
+/// (128 µs; IEEE 802.15.4 `phyCCADuration`, ESP-IDF `CCA_DETECTION_TIME`).
+const CCA_DURATION_SYMBOLS: u32 = 8;
+
+const _: () = assert!(
+    CcaRefusal::BUSY == TxAbortReason::CcaBusy as u8
+        && CcaRefusal::FAILED == TxAbortReason::CcaFailed as u8
+);
+
 /// [`ieee802154_transmit`] that first drops the received frames behind the
 /// first `keep_queued`, and with `ack_sequence` waits for that Imm-Ack
 /// ([`take_ack`]) (local patches, see LOCAL-PATCHES.md).
@@ -578,7 +591,7 @@ fn transmit_inner(
     STATE.with(|state| {
         #[cfg(feature = "ieee802154-tx-ack-watchdog")] tx_ack_watchdog::recover(state); match state.state {
             Ieee802154State::Sleep => return Err(super::Error::Sleeping),
-            Ieee802154State::Transmit | Ieee802154State::TxAck => return Err(super::Error::Busy),
+            Ieee802154State::Transmit | Ieee802154State::TxCca | Ieee802154State::TxAck => return Err(super::Error::Busy),
             _ if events() != 0
                 || (!preempt_rx && receive_in_progress())
                 || rx_queue_blocks_tx(state)
@@ -597,23 +610,22 @@ fn transmit_inner(
         }
         // The receiver is off: an ACK heard from here on follows this frame.
         state.ack.begin(ack_sequence);
+        state.cca_refusal = None;
         tx_init(frame);
 
         #[cfg(not(feature = "ieee802154-extcoex"))] ieee802154_set_txrx_pti(Ieee802154TxRxScene::Tx); #[cfg(feature = "ieee802154-extcoex")] ieee802154_set_txrx_pti(if preempt_rx { Ieee802154TxRxScene::TxAt } else { Ieee802154TxRxScene::Tx });
 
         if cca {
-            // disable_events(IEEE802154_EVENT_ED_DONE);
-            // set_cmd(IEEE802154_CMD_CCA_TX_START);
-            // ieee802154_state = IEEE802154_STATE_TX_CCA;
+            // The radio measures, then sends or ends in TX_ABORT
+            // (`cca_refused`) by itself. An energy detection left its own
+            // settings in the registers.
+            set_ed_duration(CCA_DURATION_SYMBOLS);
+            set_ed_sample_mode(EdSampleMode::Avg);
+            set_cmd(Command::CcaTxStart);
+            state.state = Ieee802154State::TxCca;
         } else {
             set_cmd(Command::TxStart);
-            // if (ieee802154_frame_get_type(frame) == IEEE802154_FRAME_TYPE_ACK
-            //     && ieee802154_frame_get_version(frame) == IEEE802154_FRAME_VERSION_2)
-            // {
-            //     ieee802154_state = IEEE802154_STATE_TX_ENH_ACK;
-            // } else {
             state.state = Ieee802154State::Transmit;
-            // }
         }
         Ok(())
     })
@@ -626,6 +638,7 @@ pub fn ieee802154_receive() -> i32 {
             Ieee802154State::Receive
                 | Ieee802154State::TxAck
                 | Ieee802154State::Transmit
+                | Ieee802154State::TxCca
                 | Ieee802154State::Sleep
         ) {
             return;
@@ -659,7 +672,7 @@ pub(crate) fn apply_pib() -> Result<(), super::Error> {
     STATE.with(|state| {
         match state.state {
             Ieee802154State::Sleep => return Ok(()),
-            Ieee802154State::Transmit | Ieee802154State::TxAck => return Err(super::Error::Busy),
+            Ieee802154State::Transmit | Ieee802154State::TxCca | Ieee802154State::TxAck => return Err(super::Error::Busy),
             // A triggered frame goes out with the configuration of its trigger.
             _ if events() != 0 || receive_in_progress() || triggered_waiting() => {
                 return Err(super::Error::Busy);
@@ -697,7 +710,7 @@ pub(crate) fn can_transmit() -> Result<(), super::Error> {
     recover_triggered();
     STATE.with(|state| { #[cfg(feature = "ieee802154-tx-ack-watchdog")] tx_ack_watchdog::recover(state); match state.state {
         Ieee802154State::Sleep => Err(super::Error::Sleeping),
-        Ieee802154State::Transmit | Ieee802154State::TxAck => Err(super::Error::Busy),
+        Ieee802154State::Transmit | Ieee802154State::TxCca | Ieee802154State::TxAck => Err(super::Error::Busy),
         _ if events() != 0 || receive_in_progress() => Err(super::Error::Busy),
         #[cfg(feature = "ieee802154-triggered-tx")]
         _ if triggered_waiting() => Err(super::Error::Busy),
@@ -711,7 +724,7 @@ impl super::suspend::Boundary for SleepBoundary<'_> {
     fn busy(&self) -> bool {
         matches!(
             self.0.state,
-            Ieee802154State::Transmit | Ieee802154State::TxAck
+            Ieee802154State::Transmit | Ieee802154State::TxCca | Ieee802154State::TxAck
         ) || receive_in_progress()
     }
 
@@ -789,7 +802,10 @@ pub(crate) fn resume() {
 
 pub(crate) fn cancel_transmit() {
     STATE.with(|state| {
-        if state.state == Ieee802154State::Transmit {
+        if matches!(
+            state.state,
+            Ieee802154State::Transmit | Ieee802154State::TxCca
+        ) {
             set_cmd(Command::Stop);
             clear_events(Event::TxDone | Event::TxAbort | Event::TxSfdDone);
             abort_tx();
@@ -820,6 +836,11 @@ pub fn ieee802154_poll() -> Option<RawReceived> {
 /// once ([`transmit_keeping`]).
 pub(crate) fn take_ack() -> Option<bool> {
     STATE.with(|state| state.ack.take())
+}
+
+/// Why the clear channel assessment refused the last transmission, once.
+pub(crate) fn take_cca_refusal() -> Option<CcaRefusal> {
+    STATE.with(|state| state.cca_refusal.take())
 }
 
 /// Received frames queued now.
@@ -940,7 +961,7 @@ fn next_operation_inner(state: &mut IeeeState) -> Ieee802154State {
 fn notify_state(state: Ieee802154State) {
     match state {
         Ieee802154State::Receive => super::rx_available(),
-        Ieee802154State::Transmit => super::tx_done(),
+        Ieee802154State::Transmit | Ieee802154State::TxCca => super::tx_done(),
         Ieee802154State::TxAck => super::rx_available(),
         _ => (),
     }
@@ -988,6 +1009,36 @@ fn tx_ack_aborted(reason: u8) {
         });
         notify_state(previous);
     }
+}
+
+/// TX_ABORT with the `tx_abort_status` `reason`, read before `abort_tx`
+/// cleared it (local patch `ieee802154-cca`). When the clear channel
+/// assessment refused the transmission it ends here, as in ESP-IDF v5.5.1
+/// `isr_handle_tx_abort`.
+fn cca_refused(reason: u8) {
+    let Some(refusal) = CcaRefusal::from_abort(reason) else {
+        return;
+    };
+    let previous = STATE.with(|state| {
+        // A transmission without CCA (a timed Green Power reply) is not meant.
+        if state.state != Ieee802154State::TxCca {
+            return Ieee802154State::Idle;
+        }
+        state.cca_refusal = Some(refusal);
+        end_refused_transmission(state)
+    });
+    notify_state(previous);
+}
+
+/// A transmission the radio refused is over: receive again. Returns the state
+/// to notify.
+fn end_refused_transmission(state: &mut IeeeState) -> Ieee802154State {
+    // As `cancel_transmit`: stop whatever is left of the TX command before
+    // the receiver restarts.
+    set_cmd(Command::Stop);
+    // No ACK can answer it.
+    state.ack.begin(None);
+    next_operation_inner(state)
 }
 
 #[handler(priority = Priority::Priority1)]
@@ -1105,8 +1156,12 @@ fn zb_mac_handler() {
     }
 
     if events & Event::TxAbort != 0 {
-        trace!("TxAbort"); #[cfg(feature = "ieee802154-extcoex")] let reason = IEEE802154::regs().tx_status().read().tx_abort_status().bits();
-        abort_tx(); #[cfg(feature = "ieee802154-extcoex")] coex_break::tx_aborted(reason);
+        trace!("TxAbort");
+        let reason = tx_abort_reason();
+        abort_tx();
+        cca_refused(reason);
+        #[cfg(feature = "ieee802154-extcoex")]
+        coex_break::tx_aborted(reason);
     } #[cfg(feature = "ieee802154-energy-detect")] energy_detect::on_interrupt(events);
 }
 
@@ -1147,7 +1202,7 @@ pub(crate) mod energy_detect {
     pub(crate) fn start(duration_symbols: u32) -> Result<(), crate::ieee802154::Error> {
         STATE.with(|state| match state.state {
             Ieee802154State::Sleep => Err(crate::ieee802154::Error::Sleeping),
-            Ieee802154State::Transmit | Ieee802154State::TxAck => {
+            Ieee802154State::Transmit | Ieee802154State::TxCca | Ieee802154State::TxAck => {
                 Err(crate::ieee802154::Error::Busy)
             }
             _ if events() != 0 || receive_in_progress() || triggered_waiting() => {
@@ -1158,6 +1213,7 @@ pub(crate) mod energy_detect {
                 ieee802154_pib_update();
                 ED_STATE.store(RUNNING, Ordering::Release);
                 set_ed_duration(duration_symbols);
+                set_ed_sample_mode(EdSampleMode::Max);
                 enable_events(Event::EdDone as u16);
                 set_cmd(Command::EdStart);
                 Ok(())
@@ -1362,7 +1418,7 @@ pub(crate) fn debug_state() -> (u8, u16, u8, u8) {
         let code = match state.state {
             Ieee802154State::Idle => 0,
             Ieee802154State::Receive => 1,
-            Ieee802154State::Transmit => 2,
+            Ieee802154State::Transmit | Ieee802154State::TxCca => 2,
             Ieee802154State::TxAck => 3,
             Ieee802154State::Sleep => 4,
         };
@@ -1507,14 +1563,14 @@ pub(crate) mod coex_break {
             return;
         }
         let previous = super::STATE.with(|state| {
-            if state.state != super::Ieee802154State::Transmit {
+            if !matches!(
+                state.state,
+                super::Ieee802154State::Transmit | super::Ieee802154State::TxCca
+            ) {
                 return super::Ieee802154State::Idle;
             }
-            // As `cancel_transmit`: stop whatever is left of the TX
-            // command before the receiver restarts.
-            super::set_cmd(super::Command::Stop);
             TX_DENIED.store(true, Ordering::Release);
-            super::next_operation_inner(state)
+            super::end_refused_transmission(state)
         });
         super::notify_state(previous);
     }

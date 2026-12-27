@@ -42,13 +42,19 @@
 //! # Why [`AckWaitTx`], not [`crate::FullTx`]
 //!
 //! The ESP32-C6/H2 radio has no hardware CSMA-CA backoff or retransmission
-//! engine, and `esp-radio` 0.17 offers neither a usable CCA-gated transmit
-//! (the CCA branch of `ieee802154_transmit()` is disabled) nor hardware ACK
-//! reception. The PHY therefore performs one raw transmission plus the
-//! software ACK window, and the software MAC keeps the backoff and retry
-//! policy. Without CCA, [`PhyError::ChannelBusy`] stands for "the radio
-//! refused or did not finish the transmission" — the same signal the legacy
-//! `EspMac` CSMA loop backed off on.
+//! engine, and `esp-radio` 0.17 has no hardware ACK reception. The PHY
+//! therefore performs one CCA and transmission plus the software ACK window,
+//! and the software MAC keeps the backoff and retry policy.
+//!
+//! # Clear channel assessment
+//!
+//! Every ordinary frame starts with a CCA by the radio (local `esp-radio`
+//! patch `ieee802154-cca`; energy only, threshold and counters in
+//! `crate::esp_cca`). A busy channel, a failed measurement and a radio that
+//! did not become free are all [`PhyError::ChannelBusy`]: the software MAC
+//! backs off and gives the frame up after `macMaxCSMABackoffs`. It is never
+//! sent without a clear channel. Exempt are the automatic ACKs and the timed
+//! Green Power replies: they have a fixed instant.
 //!
 //! # Delivery status policy
 //!
@@ -77,7 +83,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_time::{Instant, Timer};
-use esp_radio::ieee802154::{Config, Ieee802154, SuspendError};
+use esp_radio::ieee802154::{CcaMode, Config, Ieee802154, SuspendError};
 use zigbee_types::IeeeAddress;
 
 use super::{AesEngineError, EspAesEngine, EspHardwareAes128};
@@ -245,6 +251,8 @@ static PARENT_TX_NO_ACK: AtomicU32 = AtomicU32::new(0);
 static PARENT_TX_ERRORS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "esp-parent")]
 static PARENT_TX_DEFERRED: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "esp-parent")]
+static PARENT_CCA: crate::esp_cca::CcaCounters = crate::esp_cca::CcaCounters::new();
 
 /// Free-running counters of the parent PHY since boot (wrap at `u32::MAX`).
 #[cfg(feature = "esp-parent")]
@@ -262,7 +270,7 @@ pub struct EspParentStats {
     pub tx_no_ack: u32,
     /// Of the raw transmissions, those that failed: the radio stayed busy
     /// for longer than the deferral bound, or never completed. The core
-    /// retries them as a busy channel.
+    /// retries them as a busy channel. Without those the CCA refused.
     pub tx_errors: u32,
     /// Times a transmission waited for a receive, automatic ACK or
     /// interrupt work to finish (esp-radio `Busy`) before it was started.
@@ -270,11 +278,20 @@ pub struct EspParentStats {
     pub tx_deferred: u32,
     /// Received frames dropped because the driver's receive queue was full.
     pub rx_dropped: u32,
+    /// Of the raw transmissions, those not sent because the CCA found the
+    /// channel busy.
+    pub cca_busy: u32,
+    /// Of the raw transmissions, those not sent because the CCA could not
+    /// measure.
+    pub cca_failed: u32,
+    /// Frames given up after the last CSMA-CA attempt ended in one of these.
+    pub cca_gave_up: u32,
 }
 
 /// Snapshot of the parent PHY counters (Frame Pending and TX health).
 #[cfg(feature = "esp-parent")]
 pub fn parent_stats() -> EspParentStats {
+    let (cca_busy, cca_failed, cca_gave_up) = PARENT_CCA.read();
     EspParentStats {
         data_requests: PARENT_DATA_REQUESTS.load(Ordering::Relaxed),
         frame_pending_acks: PARENT_FP_ACKS.load(Ordering::Relaxed),
@@ -284,6 +301,9 @@ pub fn parent_stats() -> EspParentStats {
         tx_errors: PARENT_TX_ERRORS.load(Ordering::Relaxed),
         tx_deferred: PARENT_TX_DEFERRED.load(Ordering::Relaxed),
         rx_dropped: esp_radio::ieee802154::rx_dropped(),
+        cca_busy,
+        cca_failed,
+        cca_gave_up,
     }
 }
 
@@ -770,7 +790,8 @@ impl<'a> EspRadioPhy<'a> {
         }
     }
 
-    /// Transmit a raw 802.15.4 frame and wait for TX completion.
+    /// Assess the channel, transmit one 802.15.4 frame and wait for TX
+    /// completion.
     ///
     /// The ESP32 802.15.4 hardware interprets PHR as total OTA length
     /// INCLUDING FCS, so two padding bytes are added for the FCS the
@@ -781,8 +802,9 @@ impl<'a> EspRadioPhy<'a> {
         #[cfg(feature = "esp-parent")]
         {
             PARENT_RAW_TX.fetch_add(1, Ordering::Relaxed);
+            PARENT_CCA.begin();
             let result = self.transmit_raw_frame(frame, ack);
-            if result.is_err() {
+            if result.is_err() && !PARENT_CCA.refused() {
                 PARENT_TX_ERRORS.fetch_add(1, Ordering::Relaxed);
             }
             result
@@ -808,7 +830,7 @@ impl<'a> EspRadioPhy<'a> {
         let started = esp_hal::time::Instant::now();
         while let Err(error) =
             self.driver
-                .transmit_raw_keeping(&padded[..frame.len() + 2], usize::MAX, ack)
+                .transmit_raw_keeping(&padded[..frame.len() + 2], true, usize::MAX, ack)
         {
             if !(error == esp_radio::ieee802154::Error::Busy && self.defer_busy(started)) {
                 return Err(map_radio_error(error));
@@ -830,6 +852,11 @@ impl<'a> EspRadioPhy<'a> {
         // On the normal path the ISR already put us back into RX
         // (`rx_when_idle`); calling `start_receive()` here could abort an ACK
         // we are transmitting for a frame that arrived in the meantime.
+        if let Some(_refusal) = self.driver.take_cca_refusal() {
+            #[cfg(feature = "esp-parent")]
+            PARENT_CCA.refuse(_refusal == esp_radio::ieee802154::CcaRefusal::Busy);
+            return Err(PhyError::ChannelBusy);
+        }
         tx_outcome(&mut self.driver, PhyError::ChannelBusy)
     }
 
@@ -1100,7 +1127,7 @@ impl RadioPhy for EspRadioPhy<'_> {
         }
     }
 
-    /// One raw transmission without CCA (see the module documentation).
+    /// One CCA and transmission (see the module documentation).
     async fn try_transmit(&mut self, frame: &[u8]) -> Result<(), PhyError> {
         self.transmit(frame, false)
     }
@@ -1279,6 +1306,11 @@ impl RadioPhy for EspRadioPhy<'_> {
         self.rx_on_when_idle = enabled;
     }
 
+    #[cfg(feature = "esp-parent")]
+    fn channel_access_failed(&mut self) {
+        PARENT_CCA.give_up();
+    }
+
     /// Arm/disarm Frame Pending for one child's Data Requests in the
     /// hardware auto-ACK (see the module documentation).
     #[cfg(feature = "esp-parent")]
@@ -1415,6 +1447,9 @@ fn apply_radio_policy(cfg: &mut Config) {
     // machine on any 2015-version frame.
     cfg.enhance_ack_tx = false;
     cfg.coordinator = false;
+    // Clear channel assessment by energy alone, as ESP-IDF's default.
+    cfg.cca_mode = CcaMode::Ed;
+    cfg.cca_threshold = crate::esp_cca::CCA_THRESHOLD_DBM;
     // Let the ISR put the radio straight back into RX after every RX, TX and
     // auto-ACK. Without this the radio parks in idle and stays deaf until
     // software re-arms it — and software re-arming is exactly what destroys
@@ -1460,7 +1495,7 @@ fn read_efuse_ieee() -> IeeeAddress {
 }
 
 /// Hardware ED scan on the current channel (local esp-radio patch
-/// `ieee802154-energy-detect`). The radio reports the average RSS in dBm,
+/// `ieee802154-energy-detect`). The radio reports the highest RSS in dBm,
 /// mapped linearly from -100..=+5 dBm onto 0..=255 (`crate::lqi::ed_from_dbm`).
 /// Reception pauses for the measurement and resumes afterwards.
 #[cfg(feature = "energy-detect")]

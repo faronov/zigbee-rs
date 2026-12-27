@@ -124,7 +124,7 @@ that path needs.
 | `type Tx =` | the PHY implements | the core keeps |
 |---|---|---|
 | `zigbee_mac::SoftwareTx` | `try_transmit` (one CCA + TX) and `send_ack` | CSMA-CA, ACK wait, retries |
-| `zigbee_mac::AckWaitTx` | `try_transmit_acknowledged(frame)`: one CCA + TX + Imm-Ack wait in the ISR or radio core. Returns `Ok(Some(ack))`, `Ok(None)` when no ACK arrived, or `ChannelBusy`. Used by EFR32, PHY62x2, CC2340 (PBE) and ESP32-C6/H2 (raw TX plus a software ACK window: esp-radio 0.17 has no usable CCA or retry engine). | CSMA-CA backoffs, retries |
+| `zigbee_mac::AckWaitTx` | `try_transmit_acknowledged(frame)`: one CCA + TX + Imm-Ack wait in the ISR or radio core. Returns `Ok(Some(ack))`, `Ok(None)` when no ACK arrived, or `ChannelBusy`. Used by EFR32, PHY62x2, CC2340 (PBE) and ESP32-C6/H2 (CCA + TX by the radio plus a software ACK window: esp-radio 0.17 has no retry engine). | CSMA-CA backoffs, retries |
 | `zigbee_mac::FullTx` | `transmit_offloaded(frame, ack_requested, TxParams)`: the complete CSMA-CA, ACK wait and retry sequence. `TxParams` carries `macMaxCSMABackoffs`, `macMinBE`, `macMaxBE` and `macMaxFrameRetries`. Used by TLSR8258. | nothing |
 
 The unused methods keep their `Unsupported` defaults.

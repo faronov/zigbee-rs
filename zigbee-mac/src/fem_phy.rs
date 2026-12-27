@@ -233,6 +233,10 @@ impl<P: RadioPhy, F: FemControl<P>> RadioPhy for FemPhy<P, F> {
         self.phy.set_rx_on_when_idle(enabled);
     }
 
+    fn channel_access_failed(&mut self) {
+        self.phy.channel_access_failed();
+    }
+
     /// The PHY's sleep, then PA/LNA off and the power line released.
     fn sleep(&mut self) -> Result<(), PhyError> {
         let result = self.phy.sleep();

@@ -692,6 +692,9 @@ fn mac_counters() -> product::radio::MacCounters {
         stats.frame_pending_acks,
         esp_radio::ieee802154::tx_ack_recoveries(),
         stats.rx_dropped,
+        stats.cca_busy,
+        stats.cca_failed,
+        stats.cca_gave_up,
     ]
 }
 

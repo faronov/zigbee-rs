@@ -41,8 +41,9 @@ Local, version-pinned HAL/radio sources live in `vendor/`; their
 The MAC is the shared `SoftMacCore` over `EspRadioPhy` (`EspSoftMac`):
 scan, association, polling, CSMA-CA backoff and retries are the common
 implementation. The radio supplies raw TX, hardware auto-ACK with frame-pending
-control and a software Imm-Ack wait (`type Tx = AckWaitTx`; esp-radio has no
-usable CCA/retry engine), and 10 dBm through
+control, a clear channel assessment before each ordinary frame and a software
+Imm-Ack wait (`type Tx = AckWaitTx`; esp-radio has no retry engine), and
+10 dBm through
 `RadioPhy::DEFAULT_TX_POWER_DBM`. Hardware evidence below that names an
 image older than this migration predates it; the C5 and S31 results, the
 NCP results and the later C6/H2 runs are on `SoftMacCore`.
@@ -188,6 +189,28 @@ own in the driver, so neither a backlog nor a full queue hides it, and an ACK
 received before the transmission does not confirm it. A beacon that completes
 after a scan has moved on to the next channel is dropped, not attributed to
 that channel.
+
+**Clear channel assessment (CCA).** The radio measures the energy on the
+channel for 128 µs before every ordinary frame and sends only when the average
+is below -75 dBm, as ESP-IDF does by default since v5.5.2 (local esp-radio patch
+`ieee802154-cca`). On a busy channel the software MAC backs off and tries
+again, up to 5 times per frame (`macMaxCSMABackoffs` = 4), then it gives the
+frame up with a channel access failure.
+
+- **On a permanently busy channel frames fail that earlier versions still
+  sent.** They sent without looking. This is what IEEE 802.15.4 asks for, but
+  it has to be compared on a board, next to a busy Wi-Fi channel, before any
+  release.
+- Without CCA go automatic ACKs and timed Green Power replies: they have a
+  fixed instant.
+- Counted on routers and NCPs: channel busy, measurement failed, frames given
+  up because of these (`EspParentStats::cca_busy`, `cca_failed`,
+  `cca_gave_up`; NCP counters `mac_cca_busy`, `mac_cca_failed`,
+  `mac_cca_gave_up`). `tx_errors` does not include them.
+- **ESP32-H2, unverified:** most parts report received frames 10 dB too weak
+  (below). If the energy measurement has the same offset, the H2 calls the
+  channel busy only from about -65 dBm on.
+- **Not run on hardware yet.**
 
 All images
 convert RSSI to the IEEE 0–255 LQI scale (`zigbee_mac::lqi`) for neighbour
@@ -1178,7 +1201,7 @@ ESP-IDF v6.1.1 C API: esp_ieee802154_*, esp_aes_*, esp_fill_random, esp_timer
 
 | Concern | ESP-IDF API | Notes |
 |---|---|---|
-| TX | `esp_ieee802154_transmit(frame, cca = true)` | one CCA + TX; the radio waits for the Imm-Ack (auto-ACK RX) and the driver reports it, so `type Tx = AckWaitTx` with real CCA (the esp-hal backend has none) |
+| TX | `esp_ieee802154_transmit(frame, cca = true)` | one CCA + TX; the radio waits for the Imm-Ack (auto-ACK RX) and the driver reports it, so `type Tx = AckWaitTx` with real CCA |
 | RX | `rx_done` callback → 32-frame ring → `esp_ieee802154_receive_handle_done` | the driver keeps the receiver on (`rx_when_idle`) and auto-ACKs in hardware |
 | Address filter | `set_panid`/`set_short_address`/`set_extended_address`, `set_promiscuous` | the EUI-64 in over-the-air order, as `IeeeAddress` stores it; promiscuous mode turns auto-ACK off |
 | Frame Pending (parent) | `set_pending_mode(ENABLE)`, `add/clear_pending_addr`, `reset_pending_table` | mirror of zigbee-mac's `AckPendingTable` (64 sources); each Data Request is marked with the FP the driver configured for its ACK (`frame_info.pending`), which holds frames back; `POLL_ACK_REPORT = Unknown`, because the driver delivers a poll whose ACK it abandoned (TX-ACK timeout, coexistence break, `stop_tx_ack`) the same way |

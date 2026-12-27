@@ -494,3 +494,37 @@ Part of `ieee802154-triggered-tx`, no feature of its own. The decision is in
   which only the watchdog left, 2 ms later at the next poll.
 - **Patch:** the order of ESP-IDF v5.5.1: TX_ACK-phase aborts after RX_DONE.
   The receiver is off after such an abort, so no later frame can be meant.
+
+## Clear channel assessment before a transmission (`ieee802154-cca`)
+
+No cargo feature. `transmit_raw_keeping(.., cca: true, ..)` and
+`Ieee802154::take_cca_refusal()`; `transmit`, `transmit_raw`, the timed and the
+triggered transmission stay without CCA. The mapping of the abort reasons is
+in `src/ieee802154/cca.rs`, host-tested through `products/esp32-zigbee-devkit`.
+
+- **Why:** upstream's `cca` branch is empty (commented out), and every caller
+  passes `false`: the radio sent into any interference.
+- **Patch**, as ESP-IDF **v5.5.1** `ieee802154_transmit_internal`: set the
+  measurement to 8 symbols (128 us; an energy detection leaves its own length
+  in that register), then command `0x43` instead of `0x41`. The radio
+  measures, then sends by itself or ends in TX_ABORT with `tx_abort_status` 25
+  (busy) or 24 (not measured). `isr_handle_tx_abort` fails the transmission
+  and starts the next operation; so does this driver (`cca_refused`: `Stop`,
+  receiver restarted, TX-done callback). Before, these two aborts were only
+  cleared and the state would have stayed `Transmit` until the caller's
+  timeout.
+- The driver state is `TxCca` from the measurement to the end of the frame.
+  It is treated like `Transmit` (sleep veto, `cancel_transmit`, refusal of a
+  second transmission), but only it can be ended by a CCA abort: a late one
+  does not end a timed Green Power reply.
+- The level is the average of the samples, as in ESP-IDF. Upstream's
+  `set_ed_sample_mode(Avg)` wrote the PAC field `ed_sample_mode`, which is the
+  sampling rate (bits 11 and 12); averaging is bit 13. So the highest sample
+  counted, and one short burst would have refused a frame. An energy detection
+  keeps reporting the highest sample: a scan asks for the maximum (IEEE
+  802.15.4-2006 7.5.2.1.1), and that is what every image has reported so far.
+- A reception in progress still refuses the transmission with `Busy` before
+  the radio is stopped.
+- Threshold and mode come from `Config` (upstream default -60 dBm;
+  `zigbee-mac` sets -75 dBm, `esp_cca.rs`).
+- **Hardware:** not run yet.
