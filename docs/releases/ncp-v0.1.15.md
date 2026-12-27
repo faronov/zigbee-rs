@@ -258,4 +258,26 @@ a test network of their own, the third is in daily use.
 
 ## Images
 
-The sizes come from CI's builds of this version and are added before the release.
+CI's builds of this version, against those of 0.1.14. "RAM" is the change in
+what is left for the stack and, on the ESP32, the heap (the ESP32 values are from
+local builds).
+
+| Image | Flash 0.1.14 | Flash 0.1.15 | Change | Flash left | RAM |
+|---|---:|---:|---:|---:|---:|
+| ESP32-C6 USJ | 819,872 B | 820,944 B | +1,072 B | 1,145,136 B | +5,448 B |
+| ESP32-H2 USJ | 803,344 B | 804,368 B | +1,024 B | 1,161,712 B | +5,448 B |
+| ESP32-H2 Thread BR, 4 MB | 813,168 B | 813,808 B | +640 B | 1,152,272 B | +5,448 B |
+| ESP32-H2 Thread BR, 2 MB | 813,168 B | 813,808 B | +640 B | 103,696 B | +5,448 B |
+| ESP32-H2 ZBBridge-PR2 | 813,168 B | 813,792 B | +624 B | 103,712 B | +5,448 B |
+| EFR32MG24 Dongle-M | 500,208 B | 503,240 B | +3,032 B | 881,208 B | +3,584 B |
+| CC2652P7 | 490,432 B | 493,704 B | +3,272 B | 55,160 B | +5,136 B |
+| nRF52840 DK, UART | 494,808 B | 497,776 B | +2,968 B | 386,960 B | +3,536 B |
+| nRF52840 DK, USB | 505,296 B | 507,668 B | +2,372 B | 377,068 B | +3,536 B |
+| nRF52840 PCA10059 | 505,960 B | 508,332 B | +2,372 B | 241,236 B | +3,536 B |
+| nRF52840 MDK dongle | 505,232 B | 507,596 B | +2,364 B | 323,892 B | +3,536 B |
+| nRF52840 MDK dongle, Open Bootloader | 505,304 B | 507,676 B | +2,372 B | 241,892 B | +3,536 B |
+| nRF52840 ProMicro | 505,240 B | 507,604 B | +2,364 B | 155,948 B | +3,536 B |
+| GTW360 | 498,468 B | 501,116 B | +2,648 B | 383,620 B | +3,536 B |
+| GTW360 behind MCUboot | 440,492 B | 443,192 B | +2,700 B | 26,824 B | +3,536 B |
+
+All layout and stack checks pass.
