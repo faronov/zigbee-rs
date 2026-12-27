@@ -1,5 +1,5 @@
 [English](architecture.md) | **Русский**
-<!-- source: architecture.md sha256:b85c4e239cc1 -->
+<!-- source: architecture.md sha256:b6a1b48a7b83 -->
 
 # Архитектура
 

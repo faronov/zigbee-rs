@@ -1,5 +1,5 @@
 [English](esp32.md) | **Русский**
-<!-- source: esp32.md sha256:a3ecd63defca -->
+<!-- source: esp32.md sha256:8b9259936e30 -->
 
 # ESP32-C6 / ESP32-H2 / ESP32-C5 / ESP32-S31
 

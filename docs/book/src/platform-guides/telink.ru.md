@@ -1,5 +1,5 @@
 [English](telink.md) | **Русский**
-<!-- source: telink.md sha256:4d8ab6d47683 -->
+<!-- source: telink.md sha256:40df8baa321a -->
 
 # Telink TLSR8258
 
