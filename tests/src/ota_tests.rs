@@ -131,12 +131,22 @@ fn block_request_serialize() {
         file_version: 0x00000002,
         file_offset: 256,
         max_data_size: 48,
+        minimum_block_period: 0,
     };
     let mut buf = [0u8; 16];
     let len = req.serialize(&mut buf);
     assert_eq!(len, 14);
     assert_eq!(u32::from_le_bytes([buf[9], buf[10], buf[11], buf[12]]), 256);
     assert_eq!(buf[13], 48);
+
+    let paced = ImageBlockRequest {
+        field_control: BLOCK_REQUEST_HAS_PERIOD,
+        minimum_block_period: 0x03E8,
+        ..req
+    };
+    assert_eq!(paced.serialize(&mut buf), 16);
+    assert_eq!(buf[0], 0x02);
+    assert_eq!(buf[13..], [48, 0xE8, 0x03]);
 }
 
 #[test]
@@ -1436,6 +1446,33 @@ fn ota_manager_resumes_the_same_image_at_the_saved_offset_after_a_timeout() {
     let end = mgr.take_pending_frame().expect("Upgrade End Request");
     assert_eq!(end.zcl_data[2], CMD_UPGRADE_END_REQUEST.0);
     assert_eq!(end.zcl_data[3], 0x00);
+}
+
+/// A session the application ends (the keep-awake limit of a sleepy sensor)
+/// keeps what a running download staged: the next one goes on from there.
+#[test]
+fn ota_manager_ending_a_running_download_keeps_it_for_the_next_session() {
+    let firmware = resume_firmware(0);
+    let file = build_ota_file(RESUME_MFG, RESUME_TYPE, 2, &firmware);
+    let total = file.len() as u32;
+    let mut mgr = resume_manager(true);
+
+    resume_start_session(&mut mgr, 2, total);
+    resume_serve_blocks(&mut mgr, &file, 2, 144);
+    mgr.end_session();
+    assert_eq!(mgr.state(), OtaState::Idle);
+    assert_eq!(
+        mgr.suspended_download().map(|(_, offset)| offset),
+        Some(144)
+    );
+
+    resume_start_session(&mut mgr, 2, total);
+    let request = mgr.take_pending_frame().expect("resumed block request");
+    assert_eq!(pending_block_offset(&request), 144);
+    assert!(mgr.requeue_pending_frame(request));
+    resume_serve_blocks(&mut mgr, &file, 2, u32::MAX);
+    assert_eq!(mgr.state(), OtaState::WaitingActivate);
+    assert_eq!(mgr.writer().data(), &firmware[..]);
 }
 
 /// zigpy answers block requests after its stall timeout with ABORT. That is

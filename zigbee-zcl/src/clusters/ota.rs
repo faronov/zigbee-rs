@@ -213,6 +213,9 @@ impl QueryNextImageResponse {
 }
 
 /// Image Block Request (client → server).
+///
+/// `field_control` announces the optional field the request carries: bit 1
+/// ([`BLOCK_REQUEST_HAS_PERIOD`]) the MinimumBlockPeriod.
 #[derive(Debug, Clone)]
 pub struct ImageBlockRequest {
     pub field_control: u8,
@@ -221,13 +224,22 @@ pub struct ImageBlockRequest {
     pub file_version: u32,
     pub file_offset: u32,
     pub max_data_size: u8,
+    /// Milliseconds the client keeps between two block requests; on the wire
+    /// only with [`BLOCK_REQUEST_HAS_PERIOD`].
+    pub minimum_block_period: u16,
 }
+
+/// Field control bit of an Image Block Request with MinimumBlockPeriod
+/// (ZCL r8 §11.13.6.3).
+pub const BLOCK_REQUEST_HAS_PERIOD: u8 = 0x02;
 
 impl ImageBlockRequest {
     /// Serialize into a buffer. Returns bytes written.
     /// Returns 0 (nothing written) if `buf` is too small.
     pub fn serialize(&self, buf: &mut [u8]) -> usize {
-        if buf.len() < 14 {
+        let paced = self.field_control & BLOCK_REQUEST_HAS_PERIOD != 0;
+        let len = if paced { 16 } else { 14 };
+        if buf.len() < len {
             return 0;
         }
         buf[0] = self.field_control;
@@ -236,7 +248,10 @@ impl ImageBlockRequest {
         buf[5..9].copy_from_slice(&self.file_version.to_le_bytes());
         buf[9..13].copy_from_slice(&self.file_offset.to_le_bytes());
         buf[13] = self.max_data_size;
-        14
+        if paced {
+            buf[14..16].copy_from_slice(&self.minimum_block_period.to_le_bytes());
+        }
+        len
     }
 }
 
@@ -552,6 +567,8 @@ impl OtaCluster {
     pub fn start_query(&mut self) -> OtaAction {
         self.state = OtaState::QuerySent;
         self.set_attr(ATTR_IMAGE_UPGRADE_STATUS, ZclValue::Enum8(STATUS_NORMAL));
+        // The pace is the server's; a new session may have another one.
+        self.set_attr(ATTR_MIN_BLOCK_PERIOD, ZclValue::U16(0));
         let hw = self.hardware_version;
         OtaAction::SendQuery(QueryNextImageRequest {
             field_control: if hw.is_some() { 0x01 } else { 0x00 },
@@ -1026,14 +1043,30 @@ impl OtaCluster {
         }
     }
 
+    /// MinimumBlockPeriod: milliseconds the server asked to keep between two
+    /// block requests, 0 for no limit.
+    pub fn minimum_block_period_ms(&self) -> u16 {
+        match self.store.get(ATTR_MIN_BLOCK_PERIOD) {
+            Some(ZclValue::U16(period)) => *period,
+            _ => 0,
+        }
+    }
+
     fn build_block_request(&self, offset: u32, _total_size: u32) -> OtaAction {
+        // A server that set a pace sees in the request that it is kept.
+        let minimum_block_period = self.minimum_block_period_ms();
         OtaAction::SendBlockRequest(ImageBlockRequest {
-            field_control: 0x00,
+            field_control: if minimum_block_period == 0 {
+                0x00
+            } else {
+                BLOCK_REQUEST_HAS_PERIOD
+            },
             manufacturer_code: self.manufacturer_code,
             image_type: self.image_type,
             file_version: self.target_version,
             file_offset: offset,
             max_data_size: self.block_size,
+            minimum_block_period,
         })
     }
 

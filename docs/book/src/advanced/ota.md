@@ -89,11 +89,15 @@ geometry, boot selection, and reset.
 arrives or the 120 s response timeout expires. The first retry is after 2 s,
 the interval grows by 1 s per retry, and it is capped at 5 s, so a server that
 aborts after 30 s without progress (zigpy) sees several retries first. Late or
-mismatched blocks never consume the retry copy.
+mismatched blocks never consume the retry copy. A server that sets a
+MinimumBlockPeriod gets no two block requests closer than that, and finds the
+period in each of them.
 
-A response timeout or a server ABORT during a download that has already staged
-data suspends the session instead of discarding it: the writer is not aborted,
-and the server is not sent an Upgrade End. When the next Query Next Image
+A response timeout, a server ABORT or the end of the session by the application
+(`max_ota_awake_ms`) during a download that has already staged data suspends
+the session instead of discarding it: the writer is not aborted, and the server
+is not sent an Upgrade End. A download that takes longer than
+`max_ota_awake_ms` so goes on with the next query. When the next Query Next Image
 response offers the same manufacturer code, image type, file version and size,
 the download continues at the saved offset without erasing the slot. Any other
 offer, an explicit abort, or a verification failure discards the staged data
