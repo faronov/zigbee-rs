@@ -416,7 +416,9 @@ pub struct AckStats {
     /// Of those, with Frame Pending set (Data Request from a pending child).
     pub fp_acks: u32,
     /// Frames that requested our ACK but were examined too late (or while
-    /// the receiver was off): dropped unacknowledged so the sender retries.
+    /// the receiver was off), or whose ACK was held back until it was too
+    /// late (these count in `ack_tx_fail`, too): dropped unacknowledged so
+    /// the sender retries.
     pub late: u32,
     /// Frames for another node or PAN, and ACKs, dropped by the interrupt.
     pub filtered: u32,

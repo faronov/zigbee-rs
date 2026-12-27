@@ -573,15 +573,19 @@ the hardware buffer until `TxEnd` has seen `TXDONE`, so a frame whose ACK
 failed is never delivered (`ack_tx_fail`). `FRC` and `TIMER0` share the ACK
 state without further locking, so the HAL gives `TIMER0` the `FRC`
 priority; all other interrupts keep the default priority, and a step that
-starts late (another handler, a critical section) only delays the steps
-after it. `AckStats::max_isr_us` records the longest `FRC`/`TIMER0` run.
+starts late (another handler, a critical section) delays the steps after it.
+Each step up to the TX start looks at the clock again: an ACK that would start
+more than 512 µs after the frame is dropped (`late`). `AckStats::max_isr_us` records the longest `FRC`/`TIMER0` run.
 
 A flash erase stalls these handlers for about 12 ms. `flash.rs` therefore lets
 the ACK in flight end before each page erase and each burst of writes. It
 waits up to 700 µs for `TXDONE`, then switches the transmitter off. A frame
 that ends during the operation is aged from its start: if that is too long ago,
-it gets no ACK and its sender repeats it (host-tested and build-checked; no
-hardware run yet).
+it gets no ACK and its sender repeats it. In a run on a BRD4187 with 220 flash
+writes, 1 of 3,573 ACKs still started 2.8 ms after its frame (39 of 3,629 were
+late before, by up to 28 ms). What held it back is not known. The check of the
+clock in each step was added for such cases (host-tested; not run on hardware
+yet).
 
 Measured on the MG24 lab pair (2026-11-28): BRD4187A ZRHP NCP (20 dBm PA)
 and EK2703A Router (10 dBm PA), a test network, `hubctl`, 300 s of Basic reads
