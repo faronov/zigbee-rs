@@ -6,6 +6,8 @@ rustflags = [
     "-L", "../../cc26x2-hal/link",
     "-C", "link-arg=-Tlink.x",
     "-C", "link-arg=--nmagic",
+    # Share identical monomorphized functions (~1.2 KiB on the router).
+    "-C", "link-arg=--icf=all",
     # Panic locations cost ~4 KiB of strings; the panic message stays.
     "-Zlocation-detail=none",
 ]
@@ -14,6 +16,8 @@ rustflags = [
 # Enables `trim-paths` in `[profile.release]` below.
 trim-paths = true
 build-std = ["core"]
+# Small number formatting and sorting in `core`, same results (~1 KiB).
+build-std-features = ["optimize_for_size"]
 # Required by the `immediate-abort` panic strategy of `release-compact`.
 panic-immediate-abort = true
 
