@@ -48,33 +48,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                     stored.device.join_timeout_remaining_secs.max(1),
                 )?;
             }
-            // A network key still to be delivered gets its deadline again
-            // (the table keeps it in RAM only): a whole join timeout from
-            // the restart, then the admission ends as without the restart.
-            // A device with a verified key, or one whose device type is
-            // known, is a member: it only stops being sent it. The type is
-            // known from its announcement in its membership (a member's
-            // Trust Center rejoin keeps it, see `upsert_table_device`) or,
-            // for a child of this node restored from a backup, from the
-            // restored child table (`restored_child_type`). A new admission
-            // has no known type and is removed at the deadline. (A restored
-            // device that is no child of this node and has not announced
-            // itself yet, with a key that is not verified, counts as a new
-            // admission here.)
-            // Without a free place the key is not sent again
-            // ([`Self::resume_network_key`] ends the intent).
-            if stored.network_key_pending {
-                let member = stored.device.key_attributes
-                    == zigbee_bdb::trust_center::TrustCenterKeyAttributes::Verified
-                    || stored.is_router.is_some();
-                if !self.table.arm_network_key_delivery(
-                    &stored.device.ieee_address,
-                    join_timeout,
-                    member,
-                ) {
-                    log::warn!("[TC] No delivery deadline free for a restored network key");
-                }
-            }
+            rearm_network_key_delivery(&mut self.table, stored, join_timeout);
         }
         reserve_restored_ranges(state)?;
         // Global APS counter: resume at (or migrate to) the highest value any

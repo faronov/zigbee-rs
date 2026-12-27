@@ -1192,9 +1192,8 @@ fn record<S: TrustCenterDeviceStore>(
 }
 
 /// `CHILD_A` has its replacement key, asks for it once more, and that
-/// transmission fails: it is still to be sent again. The device proves the key
-/// it has; that is refused and changes nothing. Returns the key.
-fn prove_before_the_resend<S: TrustCenterDeviceStore>(
+/// transmission fails: it is still to be sent again. Returns the key.
+fn owe_a_resend<S: TrustCenterDeviceStore>(
     runtime: &mut TrustCenterRuntime<S>,
     device: &mut ZigbeeDevice<MockMac>,
 ) -> [u8; 16] {
@@ -1210,15 +1209,6 @@ fn prove_before_the_resend<S: TrustCenterDeviceStore>(
     assert_eq!((again.key, again.transported), (first.key, false));
     device.mac_mut().set_tx_failures(0);
     device.mac_mut().clear_tx_history();
-
-    let before = (*runtime.table().device(&CHILD_A).unwrap(), record(runtime));
-    prove(runtime, device, &first.key);
-    assert_eq!(
-        (*runtime.table().device(&CHILD_A).unwrap(), record(runtime)),
-        before
-    );
-    assert!(runtime.table().has_pending_link_key_for(&CHILD_A));
-    assert!(device.mac().tx_history().is_empty());
     first.key
 }
 
@@ -1244,17 +1234,131 @@ fn assert_exchange_completed<S: TrustCenterDeviceStore>(
     assert_eq!(record(runtime).confirm_key_pending, None);
 }
 
-/// The device repeats its proof, as it does without a Confirm-Key: after the
-/// resend it counts.
+/// A proof shows that the device has the key, whatever became of the resend:
+/// it counts, and nothing is sent again. A wrong one is answered as such and
+/// changes neither the key nor what is owed.
 #[test]
-fn a_proof_before_the_resend_is_refused_and_counts_after_it() {
+fn a_proof_before_the_resend_counts_and_ends_it() {
     let mut device = coordinator();
     let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
-    let key = prove_before_the_resend(&mut runtime, &mut device);
-    run_seconds(&mut runtime, &mut device, 1);
-    assert!(record(&runtime).pending_link_key.unwrap().transported);
+    let key = owe_a_resend(&mut runtime, &mut device);
+    let before = record(&runtime);
+    prove(&mut runtime, &mut device, &[0x77; 16]);
+    let refused = PersistentTrustCenterDevice {
+        confirm_key_pending: Some(0xAD),
+        ..before
+    };
+    assert_eq!(record(&runtime), refused);
+    assert!(runtime.table().has_pending_link_key_for(&CHILD_A));
     prove(&mut runtime, &mut device, &key);
     assert_exchange_completed(&mut runtime, &mut device, key);
+    device.mac_mut().clear_tx_history();
+    run_seconds(&mut runtime, &mut device, 20);
+    assert!(device.mac().tx_history().is_empty());
+}
+
+/// Power is lost after the key was sent and before the record says so. The
+/// device has the key: its proof counts at the restarted Trust Center, whether
+/// the key could be sent again by then or not.
+#[test]
+fn a_proof_counts_after_a_power_loss_between_the_send_and_its_record() {
+    for resent in [false, true] {
+        let (mut device, mut security_store) = coordinator_with_security_store();
+        let short = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        join(&mut runtime, &mut device, CHILD_A, short);
+        request_key(&mut runtime, &mut device);
+        // The journal as it was before the last write.
+        let mut saved = runtime.store_mut().load().unwrap().unwrap();
+        let sent = saved.device_mut(&CHILD_A).unwrap();
+        let sent = sent.pending_link_key.as_mut().unwrap();
+        assert!(core::mem::take(&mut sent.transported));
+        let key = sent.key;
+        let mut store = RamTrustCenterDeviceStore::new();
+        store.store(&saved).unwrap();
+
+        let mut device = restored_coordinator(&mut security_store);
+        restore_child_at(&mut device, CHILD_A, short);
+        let mut runtime = TrustCenterRuntime::new(store);
+        device.mac_mut().set_tx_failures(u32::from(!resent));
+        block_on(runtime.initialize(&mut device)).unwrap();
+        device.mac_mut().set_tx_failures(0);
+        let pending = record(&runtime).pending_link_key.unwrap();
+        assert_eq!((pending.key, pending.transported), (key, resent));
+        prove(&mut runtime, &mut device, &key);
+        assert_exchange_completed(&mut runtime, &mut device, key);
+    }
+}
+
+/// The write of a proven key fails. Table, record and live APS key go on
+/// alike: with the new key when it was written and only the check failed, with
+/// the old one otherwise. The device repeats its proof and finishes.
+#[test]
+fn a_failed_write_of_a_proven_key_leaves_table_record_and_live_key_alike() {
+    for written in [false, true] {
+        let mut device = coordinator();
+        let mut runtime = TrustCenterRuntime::new(FailingStore::default());
+        let short = add_child(&mut device, CHILD_A);
+        block_on(runtime.initialize(&mut device)).unwrap();
+        join(&mut runtime, &mut device, CHILD_A, short);
+        request_key(&mut runtime, &mut device);
+        let key = record(&runtime).pending_link_key.unwrap().key;
+
+        runtime.store_mut().fail_next_store = !written;
+        runtime.store_mut().fail_next_check = written;
+        let proof = verify_key(CHILD_A, &key);
+        block_on(runtime.handle_verify_key(&mut device, proof)).unwrap_err();
+        let expected = if written { key } else { DEFAULT_TC_LINK_KEY };
+        let entry = runtime.table().device(&CHILD_A).unwrap();
+        assert_eq!(entry.link_key, expected, "written: {written}");
+        assert_eq!(record(&runtime).device.link_key, expected);
+        assert_eq!(live_tc_key(&device, &CHILD_A), Some(expected));
+        assert_eq!(runtime.table().has_pending_link_key_for(&CHILD_A), !written);
+
+        if !written {
+            prove(&mut runtime, &mut device, &key);
+        }
+        assert_exchange_completed(&mut runtime, &mut device, key);
+    }
+}
+
+/// A deadline ends an admission, and the write of the removal fails. The device
+/// is in the table again, as in its record, and the removal is tried again: for
+/// an exchange that was not finished, and for a network key never used.
+#[test]
+fn a_removal_whose_write_fails_is_tried_again() {
+    for (delivered, written) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut device = coordinator();
+        if !delivered {
+            // Only the delivery has a deadline.
+            lenient(&mut device);
+        }
+        let short = add_child(&mut device, CHILD_A);
+        let mut runtime = TrustCenterRuntime::new(FailingStore::default());
+        block_on(runtime.initialize(&mut device)).unwrap();
+        if delivered {
+            join(&mut runtime, &mut device, CHILD_A, short);
+        } else {
+            begin_join(&mut runtime, &mut device, CHILD_A, short);
+        }
+        let policy = TrustCenterPolicy::from_attributes(device.bdb().attributes());
+        let action = runtime.table.tick(policy, 255);
+        assert!(matches!(action, TrustCenterAction::RemoveDevice { .. }));
+        assert!(runtime.table().device(&CHILD_A).is_none());
+
+        runtime.store_mut().fail_next_store = !written;
+        runtime.store_mut().fail_next_check = written;
+        block_on(runtime.execute_action(&mut device, action)).unwrap_err();
+        let case = std::format!("delivered: {delivered}, written: {written}");
+        assert_eq!(record(&runtime).removal_pending, written, "{case}");
+        let entry = runtime.table().device(&CHILD_A).expect(&case);
+        assert_eq!(*entry, record(&runtime).device, "{case}");
+
+        run_seconds(&mut runtime, &mut device, 60);
+        let left = runtime.live_state().unwrap().device(&CHILD_A).copied();
+        assert!(left.is_none_or(|stored| stored.removal_pending), "{case}");
+    }
 }
 
 /// The device never answers the resend. Asking again it still finishes, in the
@@ -1265,7 +1369,7 @@ fn a_device_that_ignores_the_resend_finishes_when_it_asks_again() {
         let mut device = coordinator();
         lenient(&mut device);
         let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
-        let key = prove_before_the_resend(&mut runtime, &mut device);
+        let key = owe_a_resend(&mut runtime, &mut device);
         run_seconds(
             &mut runtime,
             &mut device,
@@ -1295,7 +1399,7 @@ fn a_device_that_ignores_the_resend_finishes_when_it_asks_again() {
 fn a_device_that_ignores_the_resend_is_removed_when_the_exchange_is_required() {
     let mut device = coordinator();
     let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
-    prove_before_the_resend(&mut runtime, &mut device);
+    owe_a_resend(&mut runtime, &mut device);
     run_seconds(&mut runtime, &mut device, 40);
     assert!(runtime.table().device(&CHILD_A).is_none());
     let state = runtime.live_state().unwrap();

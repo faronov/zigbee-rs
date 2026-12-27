@@ -21,7 +21,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         let previous_status = stored.confirm_key_pending;
         if status == 0 {
             if let Some(pending) = stored.pending_link_key {
-                if !pending.transported || table_device.link_key != pending.key {
+                if table_device.link_key != pending.key {
                     return Err(TrustCenterRuntimeError::Policy(
                         TrustCenterError::RequestNotPermitted,
                     ));
@@ -46,13 +46,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
         }
         stored.confirm_key_pending = Some(status);
         if let Err(error) = self.commit() {
-            // Verify-Key mutates the policy table first. Restore it too if
-            // the verified key and response obligation cannot be committed
-            // (`commit` reloaded the durable state; a closed runtime
-            // rebuilds the table on re-initialization).
-            if self.live {
-                self.restore_policy_device_from_state(&address)?;
-            }
+            // Verify-Key mutates the policy table first.
+            self.realign_after_failed_commit(device, &address);
             return Err(error);
         }
         if previous_status.is_some_and(|previous| previous != status)
@@ -120,7 +115,7 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
 
     pub(super) fn stage_removal<M: MacDriver>(
         &mut self,
-        _device: &mut ZigbeeDevice<M>,
+        device: &mut ZigbeeDevice<M>,
         address: IeeeAddress,
         parent_address: IeeeAddress,
         short_address: ShortAddress,
@@ -144,7 +139,19 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             state.set_pending_application_key(None);
         }
         state.remove_application_key_requests_for(&address);
-        self.commit()?;
+        if let Err(error) = self.commit() {
+            // An expired deadline has already taken the device out of the
+            // policy table: it returns with a new deadline, and the removal
+            // is tried again.
+            self.realign_after_failed_commit(device, &address);
+            let join_timeout = device.bdb().attributes().trust_center_node_join_timeout;
+            if let Some(stored) =
+                live_ref(&self.state, self.live).and_then(|state| state.device(&address))
+            {
+                rearm_network_key_delivery(&mut self.table, stored, join_timeout);
+            }
+            return Err(error);
+        }
         let cancel_delivery = self.pending_delivery.is_some_and(|pending| {
             pending.kind != TrustCenterDeliveryKind::RemoveDevice
                 && (pending.address == address

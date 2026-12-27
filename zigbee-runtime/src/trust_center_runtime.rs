@@ -511,6 +511,37 @@ fn private_unknown_key<M: MacDriver>(
     Ok(key)
 }
 
+/// A network key still to be delivered gets its deadline again (the table
+/// keeps it in RAM only): a whole join timeout from now, then the admission
+/// ends as it would have.
+///
+/// A device with a verified key, or one whose device type is known, is a
+/// member: it only stops being sent it. The type is known from its
+/// announcement in its membership (a member's Trust Center rejoin keeps it, see
+/// `upsert_table_device`) or, for a child of this node restored from a backup,
+/// from the restored child table (`restored_child_type`). A new admission has
+/// no known type and is removed at the deadline. (A restored device that is no
+/// child of this node and has not announced itself yet, with a key that is not
+/// verified, counts as a new admission here.)
+///
+/// Without a free place the key is not sent again
+/// (`TrustCenterRuntime::resume_network_key` ends the intent).
+fn rearm_network_key_delivery(
+    table: &mut TrustCenterTable,
+    stored: &PersistentTrustCenterDevice,
+    join_timeout: u8,
+) {
+    if !stored.network_key_pending {
+        return;
+    }
+    let member = stored.device.key_attributes
+        == zigbee_bdb::trust_center::TrustCenterKeyAttributes::Verified
+        || stored.is_router.is_some();
+    if !table.arm_network_key_delivery(&stored.device.ieee_address, join_timeout, member) {
+        log::warn!("[TC] No delivery deadline free for a restored network key");
+    }
+}
+
 fn install_key<M: MacDriver>(
     device: &mut ZigbeeDevice<M>,
     stored: &PersistentTrustCenterDevice,
