@@ -1,5 +1,5 @@
 [English](efr32.md) | **Русский**
-<!-- source: efr32.md sha256:0deb2ab2225b -->
+<!-- source: efr32.md sha256:ba244c210915 -->
 
 > Сокращённый перевод; нормативный текст — английская версия: [efr32.md](efr32.md).
 
@@ -196,6 +196,16 @@ EM2 около 9,1 мкА (без DC-DC и deep power-down SPI-flash).
 Путь считается вместе с логгером и всеми вложенными прерываниями. Таким
 коротким его держат `zigbee-runtime/in-place-futures` и сборка датчика по шагам
 (`init_profile`, `init_device`, `init_security`, `init_app`).
+
+**Flash.** `examples/efr32mg22-sensor/.cargo/config.toml` задаёт
+`-Zlocation-detail=none` для датчика и End Device. Датчик за загрузчиком
+занимает 219 192 из 236 288 Б; с местами в исходниках было 235 028.
+
+*Что теряется:* паника печатает сообщение, но без файла и строки
+(`panicked at <redacted>:0:0`). По сообщению вроде ``called `Option::unwrap()`
+on a `None` value`` уже не видно, где это случилось. Чтобы найти место, уберите
+опцию и прошейте датчик без загрузчика: там для этого есть место. Строки лога и
+`HARDFAULT … pc=… lr=…` не изменились.
 
 ### EFR32MG21 BRD4181A
 

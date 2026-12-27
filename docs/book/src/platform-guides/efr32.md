@@ -322,6 +322,16 @@ The path includes the logger and all interrupts nested. The sensor keeps it
 that short with `zigbee-runtime/in-place-futures` and a composition in steps
 (`init_profile`, `init_device`, `init_security`, `init_app`).
 
+**Flash.** `examples/efr32mg22-sensor/.cargo/config.toml` sets
+`-Zlocation-detail=none`, for the sensor and the End Device. The sensor behind
+the loader then takes 219,192 of its 236,288 B; with locations it took 235,028.
+
+*What is lost:* a panic prints its message, but no file and line
+(`panicked at <redacted>:0:0`). A message such as ``called `Option::unwrap()`
+on a `None` value`` no longer tells where. To find the place, take the option
+out and flash the sensor without the loader, which has room for locations. Log
+lines and the `HARDFAULT … pc=… lr=…` line are as before.
+
 ### EFR32MG21 BRD4181A
 
 | item | value |
