@@ -45,10 +45,10 @@ const ACK_WAIT: Duration = Duration::from_micros(1_500);
 /// EUI-64 used when DEVINFO carries no unique identifier.
 const FALLBACK_IEEE: IeeeAddress = [0x00, 0x0D, 0x6F, 0xFF, 0xFE, 0xDE, 0xAD, 0x02];
 
-/// Retained-RX depth of the EFR32MG1 end-device MAC: one frame, like the
-/// legacy backend's single association-frame buffer, and the slot to receive
-/// into (the TRÅDFRI image has no SRAM or stack to spare).
-pub const EFR32_PENDING_RX: usize = 2;
+/// Retained-RX depth of the EFR32MG1 end-device MAC: two frames (the answer to
+/// a poll whose ACK was lost, and the next one) and the slot to receive into.
+/// The TRÅDFRI image has no SRAM or stack to spare for more.
+pub const EFR32_PENDING_RX: usize = 3;
 
 /// Shared software MAC (end-device role) on the EFR32MG1 radio.
 pub type Efr32SoftMac = SoftMacCore<Efr32RadioPhy, EndDevice, EFR32_PENDING_RX>;
@@ -203,9 +203,8 @@ impl RadioPhy for Efr32RadioPhy {
     /// Legacy single ACK wait: the first completed reception decides.
     ///
     /// The FRC IRQ already drops ACKs for other DSNs. A non-ACK frame that
-    /// completes inside the 1.5 ms window ends the wait as "no ACK" and is
-    /// not retained (the single-slot ISR buffer is reused by the retry), as
-    /// in the legacy backend.
+    /// completes inside the 1.5 ms window ends the wait as "no ACK"; it waits
+    /// for [`RadioPhy::take_received`].
     #[allow(clippy::manual_async_fn)] // avoids a second copy of the arguments
     fn try_transmit_acknowledged(
         &mut self,
@@ -223,7 +222,12 @@ impl RadioPhy for Efr32RadioPhy {
                 .driver
                 .read_rx_frame(|data, _| crate::frames::ack_info(data))
             {
+                Ok(None) => {
+                    self.driver.leave_rx_done();
+                    Ok(None)
+                }
                 Ok(ack) => {
+                    self.driver.free_rx_slot();
                     self.driver.rearm_rx();
                     Ok(matching_ack(ack, frame[2]))
                 }
@@ -249,8 +253,16 @@ impl RadioPhy for Efr32RadioPhy {
         async move {
             let live = self.rx_live;
             // A reception completed while nobody was listening is still in
-            // the single-slot ISR buffer.
-            if live || !self.driver.take_rx_done() {
+            // the single-slot ISR buffer. The slot is closed for the look:
+            // the restart would drop a frame that completes after it.
+            let waiting = if live {
+                self.driver.open_rx_slot();
+                false
+            } else {
+                let empty = self.driver.close_rx_slot();
+                self.driver.take_rx_done() || !empty
+            };
+            if !waiting {
                 if !live {
                     self.driver.restart_rx().map_err(map_radio_error)?;
                 }
@@ -272,6 +284,7 @@ impl RadioPhy for Efr32RadioPhy {
                 .read_rx_frame(|data, rssi| frame.set(data, crate::lqi::from_rssi_dbm(rssi)))
             {
                 Ok(Ok(())) => {
+                    self.driver.free_rx_slot();
                     if live {
                         self.driver.rearm_rx();
                     }
@@ -287,6 +300,26 @@ impl RadioPhy for Efr32RadioPhy {
                 }
             }
         }
+    }
+
+    /// `false` closes the ISR's buffer, and with it the ACKs, until the next
+    /// receive or the ACK wait of the next transmission: every operation in
+    /// between stops the receiver.
+    fn take_received(&mut self, frame: &mut PhyRxFrame) -> bool {
+        while !self.driver.close_rx_slot() {
+            let _ = self.driver.take_rx_done();
+            let read = self
+                .driver
+                .read_rx_frame(|data, rssi| frame.set(data, crate::lqi::from_rssi_dbm(rssi)));
+            self.driver.free_rx_slot();
+            if self.rx_live {
+                self.driver.rearm_rx();
+            }
+            if matches!(read, Ok(Ok(()))) {
+                return true;
+            }
+        }
+        false
     }
 
     fn set_channel(&mut self, channel: u8) -> Result<(), PhyError> {
