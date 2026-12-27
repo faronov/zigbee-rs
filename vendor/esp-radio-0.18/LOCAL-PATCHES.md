@@ -38,7 +38,7 @@ patch documented in `vendor/esp-radio/LOCAL-PATCHES.md`), adapted only to
 | --- | --- | --- |
 | `mod.rs` | `vendor/esp-radio` | `PhyClockGuard`/`PhyInitGuard` and `enable_phy()` from `esp_phy` (moved out of `esp_hal::clock` / `PhyController`); `#![allow(missing_docs)]` as upstream 0.18's own `mod.rs` |
 | `raw.rs` | `vendor/esp-radio` | imports from `crate::radio_clocks` and `crate::sys` as upstream 0.18 `raw.rs`; `esp_phy::enable_phy_clock()`, `enable_ieee802154(true)` and `esp_phy::enable_phy()` instead of the 0.17 peripheral clock traits; ZB_MAC bound with `IEEE802154::bind_mac_interrupt` (0.18); the C6 `coex_pti_tab_ptr` fix-up also on the C5 (`cfg(any(esp32c6, esp32c5))`, as upstream 0.18) |
-| `hal.rs`, `frame.rs`, `fcf.rs`, `suspend.rs`, `rx_queue.rs`, `stall.rs` | `vendor/esp-radio` | none |
+| `hal.rs`, `frame.rs`, `fcf.rs`, `suspend.rs`, `rx_queue.rs`, `stall.rs`, `modem_reset.rs` | `vendor/esp-radio` | none |
 | `pib.rs` | upstream 0.18.0 | none (has the C5 TX-power table: ESP-IDF v5.5.1 `hal/esp32c5/include/hal/ieee802154_ll.h`, −15…20 dBm, index min 3, same as the C6) |
 
 Cargo features added to `Cargo.toml` and `Cargo.toml.orig`, with the same

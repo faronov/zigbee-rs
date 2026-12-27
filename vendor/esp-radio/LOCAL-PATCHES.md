@@ -494,3 +494,25 @@ Part of `ieee802154-triggered-tx`, no feature of its own. The decision is in
   which only the watchdog left, 2 ms later at the next poll.
 - **Patch:** the order of ESP-IDF v5.5.1: TX_ACK-phase aborts after RX_DONE.
   The receiver is off after such an abort, so no later frame can be meant.
+
+## The modem is reset at the first start (`ieee802154-modem-reset`)
+
+In every image without Wi-Fi and Bluetooth, no feature of its own. The code
+is `src/ieee802154/modem_reset.rs`, the same file in all three copies.
+
+- **Cause:** `esp_hal::system::software_reset`, a watchdog of the core and a
+  reset over USB leave the modem as the running receiver left it, and the PHY
+  calibration of the next start goes wrong. Measured on an ESP32-H2: energy
+  scans read about -40 dBm on every quiet channel instead of -89 dBm, beacons
+  of -70 dBm and less were no longer heard, and at -16 dBm a nearby sender got
+  1 ACK for 90 frames instead of 90. It lasted until a power cycle or a reset
+  by the pin. Closing the PHY (`phy_close_rf`) before the restart did not help.
+- **Reference:** ESP-IDF resets the modem at each restart
+  (`components/esp_system/port/soc/<chip>/system_internal.c`,
+  `esp_system_reset_modules_on_exit`); esp-hal does not.
+- **Patch:** `esp_ieee802154_enable` pulses the same reset bits before it sets
+  up the modem clocks, once per boot. At the start and not at the restart: so
+  it also helps after an older image, a panic or the ROM loader.
+- **Limit:** Wi-Fi and Bluetooth share the modem and may be running, so images
+  with `wifi` or `ble` do not do it. Measured on the ESP32-H2 only; the C6, C5
+  and S31 have the reset bits of ESP-IDF, not a measurement.
