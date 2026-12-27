@@ -117,6 +117,12 @@ mod pinned {
                 .transmit_offloaded(frame, ack_requested, params)
                 .await
         }
+        fn take_received(&mut self, frame: &mut PhyRxFrame) -> bool {
+            self.0.take_received(frame)
+        }
+        fn queues_received(&self) -> bool {
+            self.0.queues_received()
+        }
         fn set_rx_on_when_idle(&mut self, enabled: bool) {
             self.0.set_rx_on_when_idle(enabled)
         }

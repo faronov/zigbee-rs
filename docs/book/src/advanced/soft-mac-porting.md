@@ -138,6 +138,8 @@ The unused methods keep their `Unsupported` defaults.
 | `set_ack_frame_pending(src, on)` / `clear_ack_frame_pending()` | `Unsupported` / no-op | A parent with `hardware_auto_ack` must arm FP in the hardware or ISR source-match table. |
 | `const POLL_ACK_REPORT` | `PollAckReport::Unknown` | How exactly a `hardware_auto_ack` parent's `PhyRxFrame::acked_without_frame_pending` marks report each poll's ACK decision to the host (`MlmeDataRequestIndication::ack_frame_pending`, ZRHP `EVT_CHILD_POLL`): `Exact` (marked FP = 0, unmarked FP = 1, a poll whose decision was lost is dropped), `MarkedClear` (only a mark is a value) or `Unknown`. A mark that can be wrong, even in a race, means `Unknown`. The marks drive the NWK hold whatever the level; the software ACK path always knows its decision. Per parent: the table below. |
 | `sleep()` / `wake()` | `Ok(())` | Radio power-down between polls. `SoftMacCore::wake` re-applies channel, power and filter. |
+| `take_received(frame)` | `false` | Hands over a received frame the PHY still holds, without waiting. Needed by a PHY that acknowledges by itself and can hear a frame outside `receive`: the sender will not repeat it. The core empties the PHY with it when a transmission begins, after each attempt and before `sleep`. A sleepy end device then keeps only what was acknowledged and drops broadcasts. |
+| `queues_received()` | `false` | The frames of `take_received` wait in a queue that outlasts every operation (ESP32). The core leaves them there while pending RX is full of acknowledged ones. |
 | `set_rx_on_when_idle(on)` | no-op | The radio keeps its receiver (or receive IRQ path) armed between operations. Called on `macRxOnWhenIdle` changes and on full reconfiguration after wake. Telink uses it to switch its IRQ-driven RX/ACK path. |
 
 The core selects the transmit path through the sealed `TxOffload` trait
@@ -197,8 +199,11 @@ classified synchronously by `accept` the moment it is received:
   stays free for that, so a receive that brings nothing costs no retained
   frame. A full pending RX makes room for a frame to
   retain: the oldest one without an ACK request leaves first, because an
-  acknowledged frame does not come again. Taking a retained Association
-  Response leaves the other frames in order.
+  acknowledged frame does not come again. When all were acknowledged, a radio
+  with a queue of its own (`queues_received`, ESP32) keeps the rest there and
+  stays awake; with other radios the oldest frame is lost. That limit is
+  accepted: a sleepy device meets it only when it does not fetch its frames.
+  Taking a retained Association Response leaves the other frames in order.
 - One window handles at most 256 frames, so a PHY whose clock stalls cannot
   keep the MAC spinning.
 

@@ -428,10 +428,6 @@ pub struct EspRadioPhy<'a> {
     /// `macRxOnWhenIdle`: a receiver that must stay on vetoes sleep.
     rx_on_when_idle: bool,
     aes_engine: Option<EspAesEngine<'a>>,
-    /// How many frames at the head of the driver's queue were received by the
-    /// end of the last ACK window: a sleepy end device keeps those when it
-    /// drops what it heard while idle, and does not sleep on them.
-    window_rx: usize,
     /// Data-poll Frame Pending window; see
     /// [`Self::with_poll_response_wait_us`].
     poll_response_wait_us: u32,
@@ -581,7 +577,6 @@ impl<'a> EspRadioPhy<'a> {
             rx_armed: false,
             rx_on_when_idle: false,
             aes_engine: None,
-            window_rx: 0,
             poll_response_wait_us: <Self as RadioPhy>::POLL_RESPONSE_WAIT_US,
             #[cfg(feature = "timed-tx")]
             gp_reply_src: 0,
@@ -805,25 +800,15 @@ impl<'a> EspRadioPhy<'a> {
         let mut padded = [0u8; MAX_PHY_FRAME_LEN + 2];
         padded[..frame.len()].copy_from_slice(frame);
 
-        // Idle-RX discard. esp-radio keeps its receiver on between
-        // operations (`rx_when_idle`), so a sleepy end device hears every
-        // broadcast between two polls while its stack is not receiving, and
-        // the queue fills: no room is left for the answer to the poll. A
-        // receiver that was really off while idle would never have heard
-        // those frames, so esp-radio drops them inside the critical section
-        // it already takes for the transmission. Frames of an earlier ACK
-        // window and frames received after this point are kept; always-on
-        // devices (`macRxOnWhenIdle`) keep every frame.
-        let keep_received = if ack && !self.rx_on_when_idle {
-            self.window_rx
-        } else {
-            usize::MAX
-        };
+        // Every received frame is kept: the radio may have acknowledged it.
+        // What a sleepy end device hears between two operations
+        // (`rx_when_idle` keeps the receiver on) is taken out of the queue
+        // with `take_received`, so it does not fill up.
         arm_tx(&mut self.driver);
         let started = esp_hal::time::Instant::now();
         while let Err(error) =
             self.driver
-                .transmit_raw_keeping(&padded[..frame.len() + 2], keep_received, ack)
+                .transmit_raw_keeping(&padded[..frame.len() + 2], usize::MAX, ack)
         {
             if !(error == esp_radio::ieee802154::Error::Busy && self.defer_busy(started)) {
                 return Err(map_radio_error(error));
@@ -982,7 +967,6 @@ impl<'a> EspRadioPhy<'a> {
             }
             spin_micros(ACK_POLL_SPIN_US);
         };
-        self.window_rx = self.driver.received_queued();
         #[cfg(feature = "esp-parent")]
         if ack.is_none() {
             PARENT_TX_NO_ACK.fetch_add(1, Ordering::Relaxed);
@@ -1207,11 +1191,7 @@ impl RadioPhy for EspRadioPhy<'_> {
             let compensation = self.rssi_compensation_db;
             let channel = self.config.channel;
             let driver = &mut self.driver;
-            let window_rx = &mut self.window_rx;
-            if take_next(|| {
-                *window_rx = window_rx.saturating_sub(1);
-                take_from_radio(driver, frame, compensation, channel)
-            }) {
+            if take_next(|| take_from_radio(driver, frame, compensation, channel)) {
                 return Ok(true);
             }
             let now = Instant::now();
@@ -1220,10 +1200,16 @@ impl RadioPhy for EspRadioPhy<'_> {
             }
             self.track_phy_if_due();
             if deadline - now < embassy_time::Duration::from_micros(RX_IRQ_WAIT_MIN_US.into()) {
-                Timer::after_micros(RX_POLL_INTERVAL_US).await;
+                let next = now + embassy_time::Duration::from_micros(RX_POLL_INTERVAL_US);
+                Timer::at(deadline.min(next)).await;
             } else {
                 let recheck = now + embassy_time::Duration::from_micros(RX_IRQ_RECHECK_US);
                 rx_signal_or(deadline.min(recheck)).await;
+            }
+            // The executor may resume late: what the radio queued meanwhile
+            // stays there.
+            if Instant::now() >= deadline {
+                return Ok(false);
             }
         }
     }
@@ -1279,6 +1265,17 @@ impl RadioPhy for EspRadioPhy<'_> {
         self.transmit_acknowledged(frame)
     }
 
+    /// An always-on device leaves its frames in the driver's larger queue.
+    fn take_received(&mut self, frame: &mut PhyRxFrame) -> bool {
+        let (compensation, channel) = (self.rssi_compensation_db, self.config.channel);
+        let driver = &mut self.driver;
+        !self.rx_on_when_idle && take_next(|| take_from_radio(driver, frame, compensation, channel))
+    }
+
+    fn queues_received(&self) -> bool {
+        true
+    }
+
     fn set_rx_on_when_idle(&mut self, enabled: bool) {
         self.rx_on_when_idle = enabled;
     }
@@ -1310,19 +1307,15 @@ impl RadioPhy for EspRadioPhy<'_> {
     /// Quiesce the radio for retained light sleep.
     ///
     /// Only an idle sleepy end device may stop its receiver: `macRxOnWhenIdle`,
-    /// promiscuous mode (scan), frames of the last ACK window, a racing
-    /// receive, an active TX/ACK or a pending radio interrupt veto sleep.
-    /// Frames queued while the device was idle are discarded first (see
-    /// `transmit_raw_frame`).
+    /// promiscuous mode (scan), a racing receive, an active TX/ACK or a
+    /// pending radio interrupt veto sleep. The software MAC has taken every
+    /// queued frame before ([`RadioPhy::take_received`]), so a frame vetoes
+    /// at most the one attempt it races with.
     fn sleep(&mut self) -> Result<(), PhyError> {
         let result = if self.rx_on_when_idle || self.config.promiscuous {
             Err(SuspendError::Busy)
-        } else if self.window_rx != 0 {
-            Err(SuspendError::PendingReceive)
         } else {
-            // Idle-RX discard (see `transmit_raw_frame`): frames queued
-            // while idle would otherwise veto sleep indefinitely.
-            self.driver.try_suspend_discarding_received()
+            self.driver.try_suspend()
         };
         match result {
             Ok(()) => {

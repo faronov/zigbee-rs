@@ -316,6 +316,13 @@ pub trait MacDriver: PlatformServices {
         self.mlme_poll()
     }
 
+    /// Whether a received data frame waits for the next poll or data
+    /// indication. A poll returns one frame, the oldest, so the answer of the
+    /// parent can still be here after it.
+    fn holds_received_data(&self) -> bool {
+        false
+    }
+
     /// MLME-ORPHAN.response — answer an orphan notification from a child.
     ///
     /// A parent that recognises the orphan as its child transmits a

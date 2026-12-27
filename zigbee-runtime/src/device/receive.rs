@@ -274,6 +274,9 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         match frame {
             Some(frame) => {
                 self.power.record_activity(self.power_now_ms);
+                if self.bdb.zdo().nwk().mac().holds_received_data() {
+                    self.power.poll_again(self.power_now_ms);
+                }
                 // Wrap the raw poll response in a McpsDataIndication.
                 // The parent address comes from NIB; LQI is unknown from poll.
                 let parent = self.bdb.zdo().nwk().nib().parent_address;

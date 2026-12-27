@@ -220,6 +220,14 @@ impl<P: RadioPhy, F: FemControl<P>> RadioPhy for FemPhy<P, F> {
         self.phy.take_gp_reply_outcome()
     }
 
+    fn take_received(&mut self, frame: &mut PhyRxFrame) -> bool {
+        self.phy.take_received(frame)
+    }
+
+    fn queues_received(&self) -> bool {
+        self.phy.queues_received()
+    }
+
     fn set_rx_on_when_idle(&mut self, enabled: bool) {
         self.fem.power_up();
         self.phy.set_rx_on_when_idle(enabled);

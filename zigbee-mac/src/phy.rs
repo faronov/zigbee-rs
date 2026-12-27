@@ -421,6 +421,26 @@ pub trait RadioPhy {
         None
     }
 
+    /// Hand over the next received frame the PHY still holds, without
+    /// waiting; `false` when there is none.
+    ///
+    /// For PHYs that acknowledge by themselves and may hear a frame outside
+    /// [`Self::receive`]: its sender will not repeat it. The software MAC
+    /// empties the PHY with this when a transmission begins, after each of
+    /// its attempts and before [`Self::sleep`], and keeps the frames in its
+    /// own queue. A PHY of an always-on device whose own queue outlasts a
+    /// transmission may leave its frames to `receive` and return `false`.
+    fn take_received(&mut self, _frame: &mut PhyRxFrame) -> bool {
+        false
+    }
+
+    /// Whether the frames of [`Self::take_received`] wait in a queue that
+    /// outlasts every operation. The software MAC then leaves them there
+    /// while its own queue is full of acknowledged ones.
+    fn queues_received(&self) -> bool {
+        false
+    }
+
     /// Follow `macRxOnWhenIdle`: keep the receiver (and its ISR receive /
     /// auto-ACK path) armed between MAC operations when `enabled`.
     ///
