@@ -548,19 +548,6 @@ impl<M: MacDriver> ZdoLayer<M> {
         tx_result
     }
 
-    /// This node's short address, preferring the live NIB value.
-    ///
-    /// The ZDO copy is refreshed at join/restore; the NIB is authoritative and
-    /// also tracks address changes, so it wins whenever it names a real device.
-    fn local_short_address(&self) -> ShortAddress {
-        let nib_addr = self.nwk().nib().network_address;
-        if is_unicast_short(nib_addr) {
-            nib_addr
-        } else {
-            self.local_nwk_addr()
-        }
-    }
-
     /// Bytes available for a ZDP response after the echoed TSN.
     ///
     /// R22 2.4.4.3.2-4: list responses carry "as many entries as fit" in one
@@ -592,7 +579,7 @@ impl<M: MacDriver> ZdoLayer<M> {
                 if is_broadcast_short(dst) || !is_unicast_short(dst) {
                     return false;
                 }
-                let local = self.local_short_address();
+                let local = self.local_nwk_addr();
                 // Before a short address is assigned there is nothing to
                 // compare against, and the lower layers only deliver frames
                 // addressed to this node, so treat it as an individual frame.
@@ -635,7 +622,7 @@ impl<M: MacDriver> ZdoLayer<M> {
         }
         let request_type = payload[key_len];
         let start_index = payload[key_len + 1];
-        let local_short = self.local_short_address();
+        let local_short = self.local_nwk_addr();
         let local_ieee = self.local_ieee_addr();
         let (requested_ieee, requested_short) = if by_nwk_addr {
             (
@@ -749,10 +736,10 @@ impl<M: MacDriver> ZdoLayer<M> {
 
     fn handle_node_desc_req(&self, payload: &[u8], rsp: &mut [u8]) -> Result<usize, ZdoError> {
         let req = NodeDescReq::parse(payload)?;
-        let rsp_data = if req.nwk_addr_of_interest == self.local_short_address() {
+        let rsp_data = if req.nwk_addr_of_interest == self.local_nwk_addr() {
             NodeDescRsp {
                 status: ZdpStatus::Success,
-                nwk_addr_of_interest: self.local_short_address(),
+                nwk_addr_of_interest: self.local_nwk_addr(),
                 node_descriptor: Some(*self.node_descriptor()),
             }
         } else {
@@ -767,10 +754,10 @@ impl<M: MacDriver> ZdoLayer<M> {
 
     fn handle_power_desc_req(&self, payload: &[u8], rsp: &mut [u8]) -> Result<usize, ZdoError> {
         let req = NodeDescReq::parse(payload)?; // same layout as PowerDescReq
-        let rsp_data = if req.nwk_addr_of_interest == self.local_short_address() {
+        let rsp_data = if req.nwk_addr_of_interest == self.local_nwk_addr() {
             PowerDescRsp {
                 status: ZdpStatus::Success,
-                nwk_addr_of_interest: self.local_short_address(),
+                nwk_addr_of_interest: self.local_nwk_addr(),
                 power_descriptor: Some(*self.power_descriptor()),
             }
         } else {
@@ -785,7 +772,7 @@ impl<M: MacDriver> ZdoLayer<M> {
 
     fn handle_simple_desc_req(&self, payload: &[u8], rsp: &mut [u8]) -> Result<usize, ZdoError> {
         let req = SimpleDescReq::parse(payload)?;
-        if req.nwk_addr_of_interest != self.local_short_address() {
+        if req.nwk_addr_of_interest != self.local_nwk_addr() {
             let rsp_data = SimpleDescRsp {
                 status: ZdpStatus::DeviceNotFound,
                 nwk_addr_of_interest: req.nwk_addr_of_interest,
@@ -797,7 +784,7 @@ impl<M: MacDriver> ZdoLayer<M> {
             Some(sd) => {
                 let rsp_data = SimpleDescRsp {
                     status: ZdpStatus::Success,
-                    nwk_addr_of_interest: self.local_short_address(),
+                    nwk_addr_of_interest: self.local_nwk_addr(),
                     simple_descriptor: Some(sd.clone()),
                 };
                 rsp_data.serialize(rsp)
@@ -810,7 +797,7 @@ impl<M: MacDriver> ZdoLayer<M> {
                 };
                 let rsp_data = SimpleDescRsp {
                     status,
-                    nwk_addr_of_interest: self.local_short_address(),
+                    nwk_addr_of_interest: self.local_nwk_addr(),
                     simple_descriptor: None,
                 };
                 rsp_data.serialize(rsp)
@@ -820,7 +807,7 @@ impl<M: MacDriver> ZdoLayer<M> {
 
     fn handle_active_ep_req(&self, payload: &[u8], rsp: &mut [u8]) -> Result<usize, ZdoError> {
         let req = NodeDescReq::parse(payload)?; // same layout
-        if req.nwk_addr_of_interest != self.local_short_address() {
+        if req.nwk_addr_of_interest != self.local_nwk_addr() {
             let rsp_data = ActiveEpRsp {
                 status: ZdpStatus::DeviceNotFound,
                 nwk_addr_of_interest: req.nwk_addr_of_interest,
@@ -834,7 +821,7 @@ impl<M: MacDriver> ZdoLayer<M> {
         }
         let rsp_data = ActiveEpRsp {
             status: ZdpStatus::Success,
-            nwk_addr_of_interest: self.local_short_address(),
+            nwk_addr_of_interest: self.local_nwk_addr(),
             active_ep_list: ep_list,
         };
         rsp_data.serialize(rsp)
@@ -854,8 +841,7 @@ impl<M: MacDriver> ZdoLayer<M> {
         rsp: &mut [u8],
     ) -> Result<Option<usize>, ZdoError> {
         let req = MatchDescReq::parse(payload)?;
-        if req.nwk_addr_of_interest != self.local_short_address()
-            && req.nwk_addr_of_interest != self.local_nwk_addr()
+        if req.nwk_addr_of_interest != self.local_nwk_addr()
             && !is_broadcast_short(req.nwk_addr_of_interest)
         {
             if !unicast {
@@ -905,7 +891,7 @@ impl<M: MacDriver> ZdoLayer<M> {
         };
         let rsp_data = MatchDescRsp {
             status,
-            nwk_addr_of_interest: self.local_short_address(),
+            nwk_addr_of_interest: self.local_nwk_addr(),
             match_list: matches,
         };
         rsp_data.serialize(rsp).map(Some)
@@ -1541,7 +1527,6 @@ mod tests {
             nib.parent_address = PARENT;
             nib.ieee_address = LOCAL_IEEE;
         }
-        zdo.set_local_nwk_addr(LOCAL_SHORT);
         zdo.set_local_ieee_addr(LOCAL_IEEE);
 
         let mut input_clusters = heapless::Vec::new();
@@ -2974,8 +2959,7 @@ mod tests {
     #[test]
     fn descriptor_requests_follow_the_live_nib_address() {
         let mut zdo = test_zdo();
-        // Address-conflict resolution changed the NIB address; the cached
-        // ZDO copy is stale.
+        // Address-conflict resolution changed the NIB address.
         zdo.nwk_mut().nib_mut().network_address = ShortAddress(0x2468);
         block_on(zdo.handle_indication(&unicast(crate::NODE_DESC_REQ, &[0x79, 0x68, 0x24])))
             .unwrap();

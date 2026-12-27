@@ -291,8 +291,6 @@ pub struct ZdoLayer<M: MacDriver> {
     node_descriptor: NodeDescriptor,
     /// This node's power descriptor.
     power_descriptor: PowerDescriptor,
-    /// Cached local NWK (short) address.
-    local_nwk_addr: ShortAddress,
     /// Cached local IEEE (extended) address.
     local_ieee_addr: IeeeAddress,
     /// Pending ZDP request-response table for TSN correlation.
@@ -365,7 +363,6 @@ impl<M: MacDriver> ZdoLayer<M> {
             endpoints: heapless::Vec::new(),
             node_descriptor: NodeDescriptor::default(),
             power_descriptor: PowerDescriptor::default(),
-            local_nwk_addr: ShortAddress::UNASSIGNED,
             local_ieee_addr: [0u8; 8],
             pending_responses: core::array::from_fn(|_| PendingZdpResponse::default()),
             trust_center_allow_remote_policy_change: false,
@@ -392,7 +389,6 @@ impl<M: MacDriver> ZdoLayer<M> {
             core::ptr::addr_of_mut!((*slot).endpoints).write(heapless::Vec::new());
             core::ptr::addr_of_mut!((*slot).node_descriptor).write(NodeDescriptor::default());
             core::ptr::addr_of_mut!((*slot).power_descriptor).write(PowerDescriptor::default());
-            core::ptr::addr_of_mut!((*slot).local_nwk_addr).write(ShortAddress::UNASSIGNED);
             core::ptr::addr_of_mut!((*slot).local_ieee_addr).write([0u8; 8]);
             core::ptr::addr_of_mut!((*slot).pending_responses)
                 .write(core::array::from_fn(|_| PendingZdpResponse::default()));
@@ -662,11 +658,10 @@ impl<M: MacDriver> ZdoLayer<M> {
 
     // ── Local addresses ─────────────────────────────────────
 
-    pub fn set_local_nwk_addr(&mut self, addr: ShortAddress) {
-        self.local_nwk_addr = addr;
-    }
+    /// This node's short address. The NIB has the only copy: it changes also
+    /// without a join, when an address conflict is resolved.
     pub fn local_nwk_addr(&self) -> ShortAddress {
-        self.local_nwk_addr
+        self.nwk().nib().network_address
     }
 
     pub fn set_local_ieee_addr(&mut self, addr: IeeeAddress) {

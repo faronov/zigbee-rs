@@ -464,7 +464,6 @@ mod tests {
             nib.outgoing_frame_counter_limit = 0x400;
         }
         let mut zdo = ZdoLayer::new(ApsLayer::new(nwk));
-        zdo.set_local_nwk_addr(ShortAddress(0x4321));
         zdo.set_local_ieee_addr([0x11; 8]);
         let mut bdb = BdbLayer::new(zdo);
         bdb.attributes_mut().node_is_on_a_network = true;

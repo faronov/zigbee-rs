@@ -42,7 +42,6 @@ fn joined_end_device() -> BdbLayer<MockMac> {
     }
     let aps = ApsLayer::new(nwk);
     let mut zdo = ZdoLayer::new(aps);
-    zdo.set_local_nwk_addr(ShortAddress(0x1234));
     zdo.set_local_ieee_addr(ieee);
     let mut bdb = BdbLayer::new(zdo);
     bdb.attributes_mut().node_is_on_a_network = true;

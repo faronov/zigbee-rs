@@ -376,7 +376,6 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
         let ieee = self.bdb.zdo().nwk().nib().ieee_address;
         log::info!("[Runtime] Joined network as 0x{:04X}", addr);
 
-        self.bdb.zdo_mut().set_local_nwk_addr(ShortAddress(addr));
         self.bdb.zdo_mut().set_local_ieee_addr(ieee);
 
         self.state_dirty = !self.bdb.tclk_exchange_active();
@@ -558,9 +557,6 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             nwk.nib_mut().permit_joining_duration = 0;
             nwk.set_joined(true);
         }
-        self.bdb
-            .zdo_mut()
-            .set_local_nwk_addr(ShortAddress::COORDINATOR);
         self.bdb.zdo_mut().set_local_ieee_addr(hw_ieee);
         self.state_dirty = true;
         self.secure_rejoin_retry_at = None;
@@ -641,7 +637,6 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
             ));
         }
         self.bdb.zdo_mut().nwk_mut().nib_mut().ieee_address = hw_ieee;
-        self.bdb.zdo_mut().set_local_nwk_addr(ShortAddress(addr));
         self.bdb.zdo_mut().set_local_ieee_addr(hw_ieee);
         log::info!("[Runtime] NIB IEEE set from MAC: {:02X?}", hw_ieee);
         Ok(addr)
