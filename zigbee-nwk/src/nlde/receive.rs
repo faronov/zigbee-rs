@@ -664,7 +664,7 @@ impl<M: MacDriver> NwkLayer<M> {
                 })
                 .or_else(|| {
                     (is_for_us && is_command)
-                        .then(|| self.classify_lifecycle_command(src, dst, payload.as_slice()))
+                        .then(|| self.classify_lifecycle_command(&header, payload.as_slice()))
                         .flatten()
                 })
                 .or_else(|| (is_for_us && is_data).then_some(NwkLifecyclePersistence::LocalData))
