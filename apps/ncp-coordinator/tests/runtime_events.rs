@@ -1291,6 +1291,58 @@ fn the_outcome_is_known_soon_after_a_sleepy_child_took_the_frame() {
     );
 }
 
+/// After a restart, requests to children that do not poll any more take every
+/// transaction of the host and every place in the queue, for the time one
+/// frame is held (65.5 s), and no longer: four times that before. Then a child
+/// that polls is served again.
+#[test]
+fn children_that_do_not_poll_block_the_others_for_one_hold_only() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let request = |child: ShortAddress| DataRequest {
+        req_tid: child.0,
+        dst: Destination::Nwk(child.0),
+        dst_ep: 1,
+        src_ep: 1,
+        profile: PROFILE_HOME_AUTOMATION,
+        cluster: 0x0000,
+        tx_options: 0x01,
+        radius: 0,
+        asdu: heapless::Vec::from_slice(&[0x00, 0x01, 0x00, 0x04, 0x00]).unwrap(),
+    };
+    let child = sleepy_child(&mut port, 0x3344, [0xB1; 8]);
+    let slots = port.ack_slots_available().unwrap();
+    // Two requests for each of them.
+    let silent: Vec<ShortAddress> = (0..slots as u8 / 2)
+        .map(|n| sleepy_child(&mut port, 0x4000 + u16::from(n), [0xC0 + n; 8]))
+        .collect();
+    for silent in silent.iter().chain(&silent) {
+        assert!(
+            pollster::block_on(port.send(&request(*silent)))
+                .unwrap()
+                .deferred()
+        );
+    }
+    let mut secs = 0;
+    let mut outcomes = 0;
+    while port.ack_slots_available() != Some(slots) && secs < 300 {
+        child_polled(&mut port, child, None);
+        run_seconds(&mut port, 1);
+        secs += 1;
+        while let Some(done) = port.take_data_confirm() {
+            assert_eq!(done.confirm.zb_status, 0xA7, "NO_ACK");
+            outcomes += 1;
+        }
+    }
+    assert!((65..=67).contains(&secs), "after {secs} s");
+    assert_eq!(outcomes, slots);
+    mac(&mut port).clear_tx_history();
+    pollster::block_on(port.send(&request(child))).unwrap();
+    child_polled(&mut port, child, None);
+    run_seconds(&mut port, 1);
+    assert_eq!(sent_to(&mut port, child), 1);
+}
+
 // ── The host side (ZRHP over an in-memory pipe) ────────────────────
 
 #[derive(Default)]

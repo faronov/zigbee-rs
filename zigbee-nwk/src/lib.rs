@@ -2578,6 +2578,14 @@ impl<M: MacDriver> NwkLayer<M> {
         Some(self.poll_estimates.hold_secs(child, timeout_secs))
     }
 
+    /// Whether the sleepy `child` has stopped polling, as far as this parent
+    /// can tell ([`poll_estimate::PollEstimates::is_silent`]).
+    #[cfg(feature = "adaptive-indirect")]
+    pub fn sleepy_child_is_silent(&self, child: ShortAddress) -> bool {
+        self.poll_estimates
+            .is_silent(child, self.mac.monotonic_micros())
+    }
+
     /// The child and the APS counter of the frame it took with the poll just
     /// serviced, when that is an unfragmented, acknowledged APS unicast of this
     /// device and the child's radio acknowledged it. `None` for anything else:

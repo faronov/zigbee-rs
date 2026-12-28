@@ -1685,7 +1685,18 @@ after 8 s, and a Leave failed with NO_ACK after about 38 s. Fast-poll bursts
 do not replace the bound. With bit5, a sleepy destination that is not a child of the NCP gets the
 default 7.68 s indirect hold of its own parent added to each ACK wait: the NCP
 does not see when it takes the frame. A confirm can therefore take up to
-4 × (hold + 1.5 s) when the child does not poll. For a child that polls every
+4 × (hold + 1.5 s) when the child does not poll.
+
+A child is taken for silent when it has not polled for 64 s, or for longer than
+its poll interval + 25 % + 1 s if that is more; after a reboot its silence
+counts from there. If such a child did not take a frame within the hold, there
+is no retry, and the confirm comes with NO_ACK. Otherwise requests to children
+with empty batteries would keep `max_aps_inflight` and the indirect queue full
+for minutes: after a reboot each one was open for 262 s up to NCP 0.1.17, and
+is for 65.5 s now. A child that polls more seldom than every 64 s can miss
+the first request after a reboot.
+
+For a child that polls every
 second and never sends its APS ACK it takes about 10 s. `elapsed_ms`
 saturates at 65535.
 

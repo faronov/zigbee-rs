@@ -1723,6 +1723,19 @@ impl<M: MacDriver> ApsLayer<M> {
                 );
                 continue;
             }
+            // A child that has stopped polling: the last copy was held for its
+            // whole time in vain. Three more would keep a place in the queue
+            // and one of the host's transactions for minutes, from children
+            // that do poll.
+            #[cfg(feature = "adaptive-indirect")]
+            if entry.queued_here
+                && !entry.fetched
+                && self
+                    .nwk
+                    .sleepy_child_is_silent(zigbee_types::ShortAddress(entry.dst_addr))
+            {
+                entry.retries = 0;
+            }
             if entry.retries == 0 {
                 log::warn!(
                     "[APS] ACK timeout counter={} dst=0x{:04X}",

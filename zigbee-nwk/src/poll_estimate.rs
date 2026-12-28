@@ -169,6 +169,22 @@ impl PollEstimates {
             .clamp(u32::from(DEFAULT_HOLD_SECS), u32::from(MAX_HOLD_SECS));
         hold as u8
     }
+
+    /// Whether `child` has not polled for as long as a frame can wait for it,
+    /// and for longer than its poll interval where that is known. After a
+    /// reboot its silence counts from there. A frame that was held in vain
+    /// meanwhile is not worth another copy.
+    pub fn is_silent(&self, child: ShortAddress, now_us: u32) -> bool {
+        let Some(entry) = self.entries.iter().find(|entry| entry.child == child) else {
+            return false;
+        };
+        let expected_secs = if entry.seeded {
+            u32::from(MAX_HOLD_SECS)
+        } else {
+            wanted_hold_secs(entry.interval_ms).max(u32::from(MAX_HOLD_SECS))
+        };
+        now_us.wrapping_sub(entry.last_poll_us) / 1_000_000 >= expected_secs
+    }
 }
 
 impl Default for PollEstimates {
@@ -263,6 +279,30 @@ mod tests {
             estimates.note_poll(CHILD, now);
         }
         assert_eq!(estimates.hold_secs(CHILD, 60 << 14), DEFAULT_HOLD_SECS);
+    }
+
+    #[test]
+    fn a_child_is_silent_after_the_longest_hold_or_its_own_interval() {
+        const SEC: u32 = 1_000_000;
+        let max = u32::from(MAX_HOLD_SECS) * SEC;
+        let mut estimates = PollEstimates::new();
+        assert!(!estimates.is_silent(CHILD, max), "not known");
+        // After a reboot, and again after its first poll.
+        estimates.seed(CHILD, 5 * SEC);
+        assert!(!estimates.is_silent(CHILD, 5 * SEC + max - 1));
+        assert!(estimates.is_silent(CHILD, 5 * SEC + max));
+        estimates.note_poll(CHILD, 100 * SEC);
+        assert!(!estimates.is_silent(CHILD, 100 * SEC + max - 1));
+        // It polls every 120 s: silent after 151 s.
+        estimates.note_poll(CHILD, 220 * SEC);
+        assert!(!estimates.is_silent(CHILD, 371 * SEC - 1));
+        assert!(estimates.is_silent(CHILD, 371 * SEC));
+        // Every 30 s: not before the longest hold.
+        estimates.forget(CHILD);
+        estimates.note_poll(CHILD, 0);
+        estimates.note_poll(CHILD, 30 * SEC);
+        assert!(!estimates.is_silent(CHILD, 30 * SEC + max - 1));
+        assert!(estimates.is_silent(CHILD, 30 * SEC + max));
     }
 
     #[test]
