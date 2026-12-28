@@ -1058,3 +1058,71 @@ fn a_confirmed_transmission_frees_its_ack_slot() {
         );
     }
 }
+
+/// The address of a child is in conflict and it gets another one; the old one
+/// goes to a new device. What was sent to the first is not for the second.
+#[test]
+#[cfg(feature = "router")]
+fn a_frame_is_not_sent_again_to_the_next_owner_of_the_address() {
+    const FORMER: [u8; 8] = [0x60; 8];
+    const NEXT: [u8; 8] = [0x61; 8];
+    const ADDRESS: ShortAddress = ShortAddress(0x3D7A);
+    for (listens, taken) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+        let nwk = aps.nwk_mut();
+        assert!(nwk.restore_child(FORMER, ADDRESS, listens, true, false, 8));
+        let handle = aps
+            .register_ack_pending(0x42, ADDRESS.0, &[0xAA])
+            .and_then(|_| aps.ack_handle(ADDRESS.0, 0x42));
+        let handle = handle.expect("a free ACK slot");
+        let nwk = aps.nwk_mut();
+        assert!(nwk.reassign_child_address(ADDRESS, ShortAddress(0x5B00), FORMER));
+        if taken {
+            assert!(nwk.restore_child(NEXT, ADDRESS, true, true, false, 8));
+        }
+        for _ in 0..40 {
+            assert!(aps.age_ack_table().is_empty(), "{listens} {taken}");
+            advance_aps_clock(&mut aps, crate::APS_ACK_WAIT_DURATION_US);
+        }
+        assert_eq!(aps.ack_status(handle), None, "not acknowledged");
+        assert_eq!(aps.consecutive_ack_failures(), 0, "no fault of a route");
+    }
+}
+
+/// The same for a device somewhere in the network. One that announces itself
+/// again at its address, or that nothing was heard of, gets its retries.
+#[test]
+#[cfg(feature = "router")]
+fn only_a_device_that_kept_its_address_gets_the_retries() {
+    const DEVICE: [u8; 8] = [0x60; 8];
+    const ADDRESS: ShortAddress = ShortAddress(0x3D7A);
+    /// The addresses heard of afterwards, and whose they are.
+    type Heard<'a> = &'a [(u16, [u8; 8])];
+    let cases: [(Heard, usize); 5] = [
+        (&[], 1),
+        (&[(ADDRESS.0, DEVICE)], 1),
+        (&[(0x5B00, [0x61; 8])], 1),
+        (&[(0x5B00, DEVICE)], 0),
+        (&[(ADDRESS.0, [0x61; 8])], 0),
+    ];
+    for (heard, retries) in cases {
+        let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+        aps.nwk_mut().update_address_map(ADDRESS, DEVICE);
+        aps.register_ack_pending(0x42, ADDRESS.0, &[0xAA])
+            .expect("a free ACK slot");
+        for (address, ieee) in heard {
+            let nwk = aps.nwk_mut();
+            nwk.update_address_map(ShortAddress(*address), *ieee);
+        }
+        advance_aps_clock(&mut aps, crate::APS_ACK_WAIT_DURATION_US);
+        assert_eq!(aps.age_ack_table().len(), retries, "{heard:x?}");
+    }
+
+    // Whose address it was is not known: the retry goes out as ever.
+    let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+    aps.register_ack_pending(0x42, ADDRESS.0, &[0xAA])
+        .expect("a free ACK slot");
+    aps.nwk_mut().update_address_map(ADDRESS, DEVICE);
+    advance_aps_clock(&mut aps, crate::APS_ACK_WAIT_DURATION_US);
+    assert_eq!(aps.age_ack_table().len(), 1);
+}

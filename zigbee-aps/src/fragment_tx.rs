@@ -68,6 +68,9 @@ struct FragmentTxSecurity {
 /// State of the outgoing fragmented transaction.
 pub(crate) struct FragmentTxSession {
     dst: ShortAddress,
+    /// As in `PendingApsAckEntry`.
+    #[cfg(feature = "router")]
+    owner: Option<IeeeAddress>,
     confirm: ApsdeDataConfirm,
     dst_endpoint: u8,
     src_endpoint: u8,
@@ -253,6 +256,8 @@ impl<M: MacDriver> ApsLayer<M> {
         payload[..req.payload.len()].copy_from_slice(req.payload);
         self.fragment_tx = Some(FragmentTxSession {
             dst: nwk_dst,
+            #[cfg(feature = "router")]
+            owner: self.nwk.find_ieee_by_short(nwk_dst),
             confirm: ApsdeDataConfirm {
                 status: ApsStatus::Success,
                 dst_addr_mode: req.dst_addr_mode,
@@ -433,6 +438,13 @@ impl<M: MacDriver> ApsLayer<M> {
         };
         if !session.waiting || now.wrapping_sub(session.waiting_since_us) < APS_ACK_WAIT_DURATION_US
         {
+            return;
+        }
+        #[cfg(feature = "router")]
+        if let Some(owner) = &session.owner
+            && self.nwk.address_was_given_up(session.dst, owner)
+        {
+            self.finish_fragment_tx(ApsStatus::NoAck);
             return;
         }
         if !session.next_attempt() {
@@ -725,6 +737,35 @@ mod tests {
             .take_fragmented_tx_confirm()
             .expect("transaction failed");
         assert_eq!(done.status, ApsStatus::NoAck);
+    }
+
+    /// The receiver got another address in the middle of the message: its
+    /// blocks are not for the next owner of the old one.
+    #[test]
+    fn blocks_are_not_repeated_to_the_next_owner_of_the_address() {
+        for taken in [false, true] {
+            let mut aps = node();
+            let child = ShortAddress(0x3D7A);
+            let nwk = aps.nwk_mut();
+            assert!(nwk.restore_child([0x61; 8], child, true, true, false, 8));
+            let data = payload();
+            block_on(aps.apsde_data_request(&request(
+                &data,
+                ApsAddress::Short(child),
+                ApsAddressMode::Short,
+                options(false, true),
+            )))
+            .unwrap();
+            let nwk = aps.nwk_mut();
+            assert!(nwk.reassign_child_address(child, ShortAddress(0x5B00), [0x61; 8]));
+            if taken {
+                assert!(nwk.restore_child([0x62; 8], child, true, true, false, 8));
+            }
+            advance(&mut aps, APS_ACK_WAIT_DURATION_US);
+            assert!(aps.age_ack_table().is_empty(), "{taken}");
+            let done = aps.take_fragmented_tx_confirm().expect("it has ended");
+            assert_eq!(done.status, ApsStatus::NoAck);
+        }
     }
 
     // ── Sender and receiver, every frame and acknowledgement at risk ──

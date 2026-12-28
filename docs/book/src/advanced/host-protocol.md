@@ -1611,7 +1611,7 @@ status (R22 2.2.4.1.2):
 |---|---|
 | `0x00` SUCCESS | Transmitted (and, with `tx_options` bit0, acknowledged) |
 | `0xA0` ASDU_TOO_LONG | Payload too long for the destination mode or fragmentation |
-| `0xA7` NO_ACK | No APS ACK after the retries, the ACK tracking was evicted or the network was reset; also a transmission failure without a more specific status |
+| `0xA7` NO_ACK | No APS ACK after the retries, the device gave up its short address meanwhile (no retry goes to the next owner), the ACK tracking was evicted or the network was reset; also a transmission failure without a more specific status |
 | `0xA8` NO_BOUND_DEVICE | Indirect (binding) addressing without a matching binding |
 | `0xA9` NO_SHORT_ADDRESS | IEEE destination missing from the address map |
 | `0xAD` SECURITY_FAIL | APS security requested without a usable link key |
