@@ -454,14 +454,22 @@ impl<M: MacDriver> NwkLayer<M> {
             return Err(NwkStatus::InvalidRequest);
         }
 
+        self.set_local_address(candidate).await?;
+        Ok(candidate)
+    }
+
+    /// Use another short address from now on: a chosen one, or the one the
+    /// parent has assigned. The caller stores and announces it.
+    pub async fn set_local_address(&mut self, address: ShortAddress) -> Result<(), NwkStatus> {
+        let previous = self.nib.network_address;
         self.mac
             .mlme_set(
                 zigbee_mac::PibAttribute::MacShortAddress,
-                zigbee_mac::PibValue::ShortAddress(candidate),
+                zigbee_mac::PibValue::ShortAddress(address),
             )
             .await
             .map_err(|_| NwkStatus::InvalidRequest)?;
-        self.nib.network_address = candidate;
+        self.nib.network_address = address;
         // The old address is no longer ours: drop routing state that named it
         // so a stale entry cannot send our traffic to the offending device.
         self.routing.remove(previous);
@@ -473,15 +481,15 @@ impl<M: MacDriver> NwkLayer<M> {
         {
             self.pending_nwk_status = Some(crate::NlmeNwkStatusIndication {
                 status: crate::frames::NetworkStatusCommand::NETWORK_ADDRESS_UPDATE,
-                network_addr: candidate,
+                network_addr: address,
             });
         }
         log::warn!(
             "[NWK] Short address changed 0x{:04X} -> 0x{:04X} after conflict",
             previous.0,
-            candidate.0,
+            address.0,
         );
-        Ok(candidate)
+        Ok(())
     }
 
     // ── PAN identifier conflicts (R22 §3.6.1.13) ────────────────

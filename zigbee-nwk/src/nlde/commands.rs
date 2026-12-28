@@ -139,6 +139,39 @@ impl<M: MacDriver> NwkLayer<M> {
         None
     }
 
+    /// The new short address that this end device gets from its parent with a
+    /// Rejoin Response it did not ask for, because its own is in conflict (R22
+    /// §3.6.1.9.3). Anything else about such a command is ignored: it has to be
+    /// the parent's own frame, for this device by both of its addresses, and
+    /// secured with the active network key.
+    pub(super) fn new_address_from_parent(
+        &self,
+        header: &NwkHeader,
+        prev_hop: ShortAddress,
+        security: crate::security::NwkReplayCounter,
+        payload: &[u8],
+    ) -> Option<ShortAddress> {
+        let payload = payload.strip_prefix(&[NwkCommandId::RejoinResponse as u8])?;
+        let response = crate::frames::RejoinResponse::parse(payload)?;
+        let parent = header.src_addr;
+        let address = response.short_address;
+        (self.device_type == DeviceType::EndDevice
+            && self.is_parent(parent)
+            && prev_hop == parent
+            && header.src_ieee == Some(security.source)
+            && self
+                .find_ieee_by_short(parent)
+                .is_none_or(|ieee| ieee == security.source)
+            && security.key_sequence == self.nib.active_key_seq_number
+            && header.dst_addr == self.nib.network_address
+            && header.dst_ieee == Some(self.nib.ieee_address)
+            && response.rejoin_status == 0
+            && address != header.dst_addr
+            && address != parent
+            && (0x0001..=0xFFF7).contains(&address.0))
+        .then_some(address)
+    }
+
     pub(super) fn classify_lifecycle_command(
         &self,
         header: &NwkHeader,
@@ -221,7 +254,8 @@ impl<M: MacDriver> NwkLayer<M> {
                 NwkCommandOutcome::LeaveRequested { .. } | NwkCommandOutcome::ParentLeft { .. } => {
                     3
                 }
-                NwkCommandOutcome::AddressConflict { .. } => 2,
+                NwkCommandOutcome::AddressConflict { .. }
+                | NwkCommandOutcome::NewAddress { .. } => 2,
                 #[cfg(feature = "router")]
                 NwkCommandOutcome::ChildAddressConflict { .. }
                 | NwkCommandOutcome::DeviceLeft { .. } => 1,

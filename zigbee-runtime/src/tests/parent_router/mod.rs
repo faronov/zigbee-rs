@@ -482,3 +482,4 @@ mod children;
 mod green_power;
 mod joining;
 mod key_fanout;
+mod new_address;

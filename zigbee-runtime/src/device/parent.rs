@@ -1683,6 +1683,15 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 self.resolve_local_address_conflict(previous, resolution)
                     .await
             }
+            zigbee_nwk::nlde::NwkCommandOutcome::NewAddress { address } => {
+                let nwk = self.bdb.zdo_mut().nwk_mut();
+                match nwk.set_local_address(address).await {
+                    Ok(()) => self.announce_new_address().await,
+                    // The parent finds this device at its old address.
+                    Err(error) => log::warn!("[Runtime] New address not set: {:?}", error),
+                }
+                None
+            }
             #[cfg(feature = "router")]
             zigbee_nwk::nlde::NwkCommandOutcome::ChildAddressConflict { child, ieee } => {
                 // R22 §3.6.1.9.3: only the parent of the conflicting child may
@@ -1694,6 +1703,29 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 )
                 .await;
                 None
+            }
+        }
+    }
+
+    /// This device has another short address: tell the others. Not before it
+    /// is stored: with a store, that and the `Device_annce` follow at the end
+    /// of the step.
+    async fn announce_new_address(&mut self) {
+        let nib = self.bdb.zdo_mut().nwk_mut().nib_mut();
+        nib.device_announce_pending = true;
+        if self.pending_nwk_lifecycle_replay().is_some() {
+            return;
+        }
+        match self.send_device_annce().await {
+            Ok(()) => {
+                let nib = self.bdb.zdo_mut().nwk_mut().nib_mut();
+                nib.device_announce_pending = false;
+            }
+            Err(error) => {
+                log::warn!(
+                    "[Runtime] Device_annce after address change failed: {:?}",
+                    error
+                );
             }
         }
     }
@@ -1727,34 +1759,8 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 .assign_new_local_address()
                 .await;
             match assigned {
-                Ok(address) => {
-                    self.bdb
-                        .zdo_mut()
-                        .nwk_mut()
-                        .nib_mut()
-                        .device_announce_pending = true;
-                    if self.pending_nwk_lifecycle_replay().is_none() {
-                        match self.send_device_annce().await {
-                            Ok(()) => {
-                                self.bdb
-                                    .zdo_mut()
-                                    .nwk_mut()
-                                    .nib_mut()
-                                    .device_announce_pending = false;
-                            }
-                            Err(error) => {
-                                log::warn!(
-                                    "[Runtime] Device_annce after address change failed: {:?}",
-                                    error
-                                );
-                            }
-                        }
-                    }
-                    log::warn!(
-                        "[Runtime] Short address 0x{:04X} replaced by 0x{:04X}",
-                        previous.0,
-                        address.0,
-                    );
+                Ok(_) => {
+                    self.announce_new_address().await;
                     return None;
                 }
                 Err(error) => {

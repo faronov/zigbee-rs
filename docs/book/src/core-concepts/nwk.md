@@ -752,7 +752,9 @@ the same 16-bit PAN identifier. Both are resolved by NWK commands, in
   announcement arrives first). The device that must move either picks a new
   random address — stochastic addressing on a router — or rejoins, which is
   what an end device always does. A parent reassigns a conflicting end-device
-  child with an unsolicited Rejoin Response.
+  child with an unsolicited Rejoin Response. An end device takes that address
+  if the response comes from its parent, names it by both addresses and is
+  secured with the active network key; it stores the address, then announces it.
 * A PAN ID conflict is reported to `nwkManagerAddr` with a Network Report
   (0x09) listing the PAN identifiers seen nearby. The network manager picks a
   replacement that appears in neither that list nor its own neighborhood,

@@ -141,6 +141,10 @@ pub enum NwkCommandOutcome {
         /// Requested Timeout Enumeration (already parsed to 0..=14).
         requested_timeout: u8,
     },
+    /// The parent of this end device has given it a new short address
+    /// (an unsolicited Rejoin Response, R22 §3.6.1.9.3). It is not used yet:
+    /// see [`NwkLayer::set_local_address`](crate::NwkLayer::set_local_address).
+    NewAddress { address: ShortAddress },
     /// An address conflict was detected on *this* device's own short address
     /// (R22 §3.6.1.9.2). The NWK layer has already informed the network where
     /// R22 requires it; the runtime owns the resolution, which either rejoins
