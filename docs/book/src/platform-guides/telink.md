@@ -339,7 +339,7 @@ then nested under the failing secure rejoin (`SensorApp::record_failed_rejoin`
 -> steering -> network discovery -> radio TX), and the End Device at 19,096 B;
 both exceeded or nearly filled the previous 20 KiB stack. The fallback now
 runs from the top of the lifecycle (`SensorApp::service_fallback_rejoin`),
-which bounds it at 19,404 B and the default sensor's worst path at 20,644 B. Hardware paint of the default sensor on the old 20 KiB
+which bounds it at 19,484 B and the default sensor's worst path at 20,724 B. Hardware paint of the default sensor on the old 20 KiB
 layout measured 15,136 B (fresh join and interview, CCM* decrypt), 13,472 B
 (cold resume) and 13,788 B (Identify); the rejoin-failure path was not
 exercised on hardware.

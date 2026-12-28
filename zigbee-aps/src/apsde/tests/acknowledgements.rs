@@ -1126,3 +1126,30 @@ fn only_a_device_that_kept_its_address_gets_the_retries() {
     advance_aps_clock(&mut aps, crate::APS_ACK_WAIT_DURATION_US);
     assert_eq!(aps.age_ack_table().len(), 1);
 }
+
+/// A group or broadcast frame asks nobody for an ACK, whatever its request
+/// says: every receiver would answer, and without an answer the whole network
+/// would get it three more times (R22 §2.2.5.1.1.5).
+#[test]
+fn a_group_or_broadcast_frame_asks_for_no_ack() {
+    for (mode, address) in [
+        (ApsAddressMode::Group, ApsAddress::Group(0x4321)),
+        (
+            ApsAddressMode::Short,
+            ApsAddress::Short(ShortAddress::BROADCAST_RX_ON_WHEN_IDLE),
+        ),
+    ] {
+        let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+        let mut request = secured_request(mode, address, &SECURED_PAYLOAD);
+        request.tx_options.security_enabled = false;
+        request.tx_options.ack_request = true;
+        block_on(aps.apsde_data_request(&request)).expect("sent");
+        let history = aps.nwk().mac().tx_history();
+        assert_eq!(history.len(), 1);
+        let (header, _) = ApsHeader::parse(&nwk_payload(&history[0])).unwrap();
+        assert!(!header.frame_control.ack_request);
+        assert!(!aps.has_pending_ack());
+        advance_aps_clock(&mut aps, crate::APS_ACK_WAIT_DURATION_US);
+        assert!(aps.age_ack_table().is_empty(), "sent once");
+    }
+}

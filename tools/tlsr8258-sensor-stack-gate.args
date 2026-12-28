@@ -38,8 +38,12 @@ _rust_entry
 # service_fallback_rejoin() runs it from the top of the lifecycle (cold
 # start, end of a step). Fallback chain 22,428 -> 19,404 B; worst path and
 # steering-rejoin 22,428 -> 20,644 B, 3,932 B under the declared SVC stack.
+# rejoin-failure re-baselined 19456 -> 19712: the chain had grown to 19,452 B,
+# and retry_secure_rejoin_with_security_store(), a wrapper with a 32 B frame,
+# is no longer inlined into it: 19,484 B. No other frame changed. Worst path
+# 20,724 B, 3,852 B under the declared 24 KiB SVC stack.
 --chain-budget
-rejoin-failure=SensorApp<.*>::(service_fallback_rejoin|rejoin_after_reset)=19456
+rejoin-failure=SensorApp<.*>::(service_fallback_rejoin|rejoin_after_reset)=19712
 --chain-budget
 steering-rejoin=(start_or_resume_steering|secure_rejoin|rejoin_with|start_fresh_steering|nlme_network_discovery)=20736
 

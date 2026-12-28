@@ -235,7 +235,7 @@ impl<M: MacDriver> ApsLayer<M> {
 
         match nwk_result {
             Ok(_) => {
-                if req.tx_options.ack_request {
+                if aps_header.frame_control.ack_request {
                     let entry =
                         self.register_ack_pending(aps_counter, nwk_dst.0, &aps_buf[..total_len]);
                     if let Some(entry) = entry {
@@ -273,7 +273,13 @@ impl<M: MacDriver> ApsLayer<M> {
                 delivery_mode: delivery_mode as u8,
                 ack_format: false,
                 security,
-                ack_request: req.tx_options.ack_request,
+                // Every receiver of a group or broadcast frame would have to
+                // answer: none is asked to (R22 §2.2.5.1.1.5).
+                ack_request: req.tx_options.ack_request
+                    && !matches!(
+                        delivery_mode,
+                        ApsDeliveryMode::Group | ApsDeliveryMode::Broadcast
+                    ),
                 extended_header,
             },
             dst_endpoint: match delivery_mode {
