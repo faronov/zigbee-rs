@@ -218,6 +218,9 @@ Problems found later on hardware:
   and `RxOverflow` is left only through `CLEARRXOVERFLOW`. `force_off`
   therefore uses FRC `RXABORT` and `CLEARRXOVERFLOW`. A SEQIF clear can race
   the flag, so the release loop runs until the state changes.
+  With the receiver enabled the RSM goes from `RxOverflow` to `RxWarm`, which
+  the xG22 and the xG24 hold until the driver releases it. Before it did that,
+  one overflow left the receiver deaf and every CCA busy (`leave_overflow`).
 - **EM2.** RAC/FRC radio state is lost in EM2, so `Radio::resume` re-programs
   the PHY after wake. The channel, TX power and VCO cache are kept.
 - **Stack.** The 32 KiB xG22 needs the `#[inline(never)] compose()` pattern

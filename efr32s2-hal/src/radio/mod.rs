@@ -64,6 +64,7 @@ pub(crate) use isr_ack::{flash_begin, flash_end};
 compile_error!("efr32s2-hal: `isr-ack` firmware needs the `rt` feature");
 
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::delay::{Deadline, cycles, spin_cycles, us_to_cycles};
 
@@ -130,6 +131,10 @@ pub const UNIT_BACKOFF_US: u32 = 20 * SYMBOL_US;
 pub const CCA_US: u32 = 8 * SYMBOL_US;
 /// macAckWaitDuration for O-QPSK 2.4 GHz (54 symbols).
 pub const ACK_WAIT_US: u32 = 54 * SYMBOL_US;
+/// Longest wait for the RSM to leave `RXOVERFLOW` and the `RXWARM` after it.
+const OVERFLOW_EXIT_US: u32 = 100;
+/// `RXWARM` for longer than this, outside a warm-up, is a hang.
+const RX_WARM_LIMIT_US: u32 = 50;
 
 /// Per-chip register placement that differs between xG21 and xG22.
 pub(crate) struct Layout {
@@ -519,6 +524,35 @@ pub struct RadioStats {
     pub synth_failures: u32,
 }
 
+/// What the receiver was brought back from since boot, by the task or by the
+/// interrupt; readable without the [`Radio`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RxRecoveries {
+    /// The receive buffer overflowed and was emptied; frames were lost.
+    pub overflows: u32,
+    /// The receiver hung in its warm-up and was started again
+    /// ([`Radio::rx_on`]). 0 on a healthy radio.
+    pub restarts: u32,
+}
+
+static RX_OVERFLOWS: AtomicU32 = AtomicU32::new(0);
+static RX_RESTARTS: AtomicU32 = AtomicU32::new(0);
+
+pub fn rx_recoveries() -> RxRecoveries {
+    RxRecoveries {
+        overflows: RX_OVERFLOWS.load(Ordering::Relaxed),
+        restarts: RX_RESTARTS.load(Ordering::Relaxed),
+    }
+}
+
+/// One more in a counter that one context at a time writes.
+fn count(counter: &AtomicU32) {
+    counter.store(
+        counter.load(Ordering::Relaxed).wrapping_add(1),
+        Ordering::Relaxed,
+    );
+}
+
 /// Initialized 802.15.4 radio.
 pub struct Radio {
     _token: RadioToken,
@@ -652,10 +686,16 @@ impl Radio {
     }
 
     radio_op! {
-        /// Enter continuous receive (RX search) on the current channel.
+        /// Enter continuous receive (RX search) on the current channel. A
+        /// receiver that is on but hangs in its warm-up is started again: it
+        /// hears nothing, and its RSSI stands still, so that every CCA could
+        /// find a busy channel.
         pub fn rx_on(&mut self) -> Result<(), RadioError> {
             if self.rx_enabled {
-                return Ok(());
+                if !rx_hangs() {
+                    return Ok(());
+                }
+                count(&RX_RESTARTS);
             }
             self.start_rx()?;
             self.rx_enabled = true;
@@ -1019,12 +1059,7 @@ impl Radio {
         let flags = unsafe { read(L.frc + FRC_IF) };
         if flags & FRC_IF_RXOF != 0 || rac_state_raw() == RacState::RxOverflow {
             self.stats.rx_overflows += 1;
-            unsafe {
-                write(L.frc + FRC_CMD, FRC_CMD_RXABORT);
-                write(buf(1) + BUF_CMD, BUF_CMD_CLEAR);
-                write(L.rac + RAC_CMD, RAC_CMD_CLEARRXOVERFLOW);
-                write(L.frc + FRC_IF + CLR, FRC_IF_RXOF);
-            }
+            leave_overflow();
         }
     }
 
@@ -1240,6 +1275,41 @@ fn release_warm(state: RacState, warm: Warm) {
             return;
         }
     }
+}
+
+/// Drop what an RX overflow left in the buffer and bring the receiver back
+/// to work. With the receiver still enabled the RSM goes on to `RXWARM`,
+/// which the xG22 and the xG24 hold until it is released. Nobody waits for it
+/// here, so it is released at once; the synthesizer runs on. Without this the
+/// receiver hung there for good (EFR32MG24, on the board).
+fn leave_overflow() {
+    count(&RX_OVERFLOWS);
+    unsafe {
+        write(L.frc + FRC_CMD, FRC_CMD_RXABORT);
+        write(buf(1) + BUF_CMD, BUF_CMD_CLEAR);
+        write(L.rac + RAC_CMD, RAC_CMD_CLEARRXOVERFLOW);
+        write(L.frc + FRC_IF + CLR, FRC_IF_RXOF);
+    }
+    let deadline = Deadline::after_us(OVERFLOW_EXIT_US);
+    while !deadline.expired() {
+        service_sequencer();
+        match rac_state_raw() {
+            RacState::RxOverflow => {}
+            RacState::RxWarm => chip::seq_release(Warm::Rx),
+            _ => return,
+        }
+    }
+}
+
+/// Whether the RSM stays in `RXWARM` although no warm-up is in progress.
+fn rx_hangs() -> bool {
+    let deadline = Deadline::after_us(RX_WARM_LIMIT_US);
+    while rac_state_raw() == RacState::RxWarm {
+        if deadline.expired() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Wait for the RSM to reach `state` (a warm state held by
