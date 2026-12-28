@@ -321,7 +321,12 @@ mod tests {
 
         assert!(!block_on(bdb.wait_for_transport_key()));
         assert_eq!(bdb.steering_diagnostics.passive_rx_frames, 0);
-        assert_eq!(bdb.zdo().nwk().mac().poll_count(), 128);
+        // The parent answers every poll at once: the whole wait is used.
+        assert_eq!(
+            bdb.zdo().nwk().mac().monotonic_micros(),
+            TRANSPORT_KEY_WAIT_US
+        );
+        assert_eq!(bdb.zdo().nwk().mac().poll_count(), 100);
     }
 
     #[test]
@@ -3767,11 +3772,14 @@ impl<M: MacDriver> BdbLayer<M> {
         // listen, 128 back-to-back polls (about 1-2 s, far short of
         // `TRANSPORT_KEY_WAIT_US`) never read a directly delivered key (ESP32
         // hwlab session `2026-11-01T171249Z-esp32h2-ed-v3-join`). The listen
-        // also paces the polls.
+        // also paces the polls. A sleepy child pauses between them instead:
+        // the key may take seconds when it comes over several hops, and
+        // back-to-back polls keep the parent from receiving it.
         const MAX_TOTAL_ROUNDS: usize = 128;
         const MAX_EMPTY_ROUNDS: u16 = 128;
         const POLL_TIMEOUT_US: u32 = 500_000;
         const RX_ON_LISTEN_US: u32 = 100_000;
+        const SLEEPY_POLL_PAUSE_US: u32 = 50_000;
         let mut empty_count: u16 = 0;
         let mut total_rounds: usize = 0;
         let mut data_frames: usize = 0;
@@ -3846,6 +3854,10 @@ impl<M: MacDriver> BdbLayer<M> {
                 bdb_diag!("[BDB] key_wait[{}] total={}", total_rounds, data_frames);
             } else {
                 empty_count += 1;
+                if !rx_on {
+                    let mac = self.zdo.aps_mut().nwk_mut().mac_mut();
+                    mac.delay_micros(SLEEPY_POLL_PAUSE_US.min(remaining)).await;
+                }
             }
         }
 

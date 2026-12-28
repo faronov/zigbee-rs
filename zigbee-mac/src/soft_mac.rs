@@ -281,7 +281,7 @@ fn upsert_pan_descriptor(descriptors: &mut PanDescriptors, descriptor: PanDescri
             *existing = descriptor;
         }
     } else {
-        let _ = descriptors.push(descriptor);
+        crate::primitives::add_pan_descriptor(descriptors, descriptor);
     }
 }
 

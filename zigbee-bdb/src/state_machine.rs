@@ -599,6 +599,9 @@ impl<M: MacDriver> BdbLayer<M> {
             return Err(BdbStatus::SteeringFailure);
         }
 
+        // Each of them takes a battery device 5 s of polling.
+        const MAX_PARENTS_WITHOUT_KEY: u8 = 3;
+        let mut without_key = 0;
         for network in &networks[..suitable] {
             log::info!(
                 "[BDB] Rejoin: trying PAN 0x{:04X} ch {} via 0x{:04X} (update_id={} LQI={} depth={})",
@@ -635,10 +638,14 @@ impl<M: MacDriver> BdbLayer<M> {
                             log::warn!(
                                 "[BDB] Trust Center rejoin accepted but no current network key arrived"
                             );
-                            self.rollback_failed_rejoin(
-                                crate::attributes::BdbCommissioningStatus::NoNetwork,
-                            );
-                            return Err(BdbStatus::SteeringFailure);
+                            // This parent may have no path to the Trust
+                            // Center: the next one is asked as well.
+                            self.zdo.nwk_mut().set_joined(false);
+                            without_key += 1;
+                            if without_key == MAX_PARENTS_WITHOUT_KEY {
+                                break;
+                            }
+                            continue;
                         }
                         // Keep the persisted Table 6 regime authoritative.
                         // A rejoin may use a later generated unique TCLK,
@@ -682,6 +689,8 @@ impl<M: MacDriver> BdbLayer<M> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use core::future::Future;
     use zigbee_aps::ApsLayer;
@@ -742,6 +751,14 @@ mod tests {
 
     #[cfg(feature = "centralized-tclk")]
     fn unsecured_rejoin_response() -> zigbee_mac::MacFrame {
+        unsecured_rejoin_response_from(ShortAddress::COORDINATOR, OLD_ADDRESS)
+    }
+
+    #[cfg(feature = "centralized-tclk")]
+    fn unsecured_rejoin_response_from(
+        parent: ShortAddress,
+        child: ShortAddress,
+    ) -> zigbee_mac::MacFrame {
         let header = NwkHeader {
             frame_control: NwkFrameControl {
                 frame_type: NwkFrameType::Command as u8,
@@ -754,8 +771,8 @@ mod tests {
                 src_ieee_present: true,
                 end_device_initiator: false,
             },
-            dst_addr: OLD_ADDRESS,
-            src_addr: ShortAddress::COORDINATOR,
+            dst_addr: child,
+            src_addr: parent,
             radius: 1,
             seq_number: 0x43,
             dst_ieee: Some(DEVICE_IEEE),
@@ -856,6 +873,45 @@ mod tests {
             crate::attributes::BdbCommissioningStatus::NoNetwork
         );
         assert_eq!(bdb.state(), &BdbState::Idle);
+    }
+
+    /// A parent that accepts the rejoin but has no path to the Trust Center
+    /// delivers no key. The next suitable parents are asked in the same
+    /// attempt, but not all of a crowded neighbourhood: each takes 5 s.
+    #[cfg(feature = "centralized-tclk")]
+    #[test]
+    fn a_trust_center_rejoin_without_a_key_goes_on_with_the_next_parent() {
+        let mut bdb = restored_bdb(true);
+        bdb.zdo_mut().nwk_mut().set_rx_on_when_idle(false);
+        let mut parents = std::vec![ShortAddress::COORDINATOR];
+        for index in 0..3 {
+            let mut router = rejoin_beacon();
+            let address = ShortAddress(0x4567 + u16::from(index));
+            router.coord_address = MacAddress::Short(PAN_ID, address);
+            router.superframe_spec.pan_coordinator = false;
+            router.zigbee_beacon.device_depth = 1 + index;
+            bdb.zdo_mut().nwk_mut().mac_mut().add_beacon(router);
+            parents.push(address);
+        }
+        let mut child = OLD_ADDRESS;
+        for &parent in &parents {
+            let response = unsecured_rejoin_response_from(parent, child);
+            bdb.zdo_mut().nwk_mut().mac_mut().enqueue_reply(response);
+            child = NEW_ADDRESS;
+        }
+        assert_eq!(
+            block_on(bdb.trust_center_rejoin_previous_network()),
+            Err(BdbStatus::SteeringFailure)
+        );
+        let mac = bdb.zdo().nwk().mac();
+        let mut asked: std::vec::Vec<_> = mac.tx_history().iter().map(|sent| sent.dst).collect();
+        asked.dedup();
+        let expected = [parents[0], parents[1], parents[2]];
+        assert_eq!(
+            asked,
+            expected.map(|parent| MacAddress::Short(PAN_ID, parent))
+        );
+        assert!(!bdb.zdo().nwk().is_joined());
     }
 
     #[cfg(feature = "centralized-tclk")]

@@ -127,6 +127,42 @@ pub struct MlmeScanConfirm {
 pub const MAX_PAN_DESCRIPTORS: usize = 16;
 pub type PanDescriptorList = heapless::Vec<PanDescriptor, MAX_PAN_DESCRIPTORS>;
 
+/// Add the beacon of a router not heard before in this scan.
+///
+/// One list serves all channels of a scan, so in a dense neighbourhood it
+/// fills up on the first ones. The MAC does not know which network the device
+/// is looking for. So a full list gives up a beacon that is not Zigbee PRO,
+/// else one of the network with the most entries: there the worst one, joining
+/// closed, then without capacity, then with the lowest LQI. So the
+/// best router of each of up to 16 networks stays, on whatever channel it is.
+#[cfg_attr(not(any(feature = "mock", test)), allow(dead_code))]
+pub(crate) fn add_pan_descriptor(list: &mut PanDescriptorList, descriptor: PanDescriptor) {
+    let Err(descriptor) = list.push(descriptor) else {
+        return;
+    };
+    let network = descriptor.zigbee_beacon.extended_pan_id;
+    let rank = |candidate: &PanDescriptor| {
+        let beacon = &candidate.zigbee_beacon;
+        let entries = list
+            .iter()
+            .chain([&descriptor])
+            .filter(|other| other.zigbee_beacon.extended_pan_id == beacon.extended_pan_id)
+            .count();
+        (
+            beacon.protocol_id != 0 || beacon.stack_profile != 2,
+            entries,
+            !candidate.superframe_spec.association_permit,
+            !(beacon.router_capacity || beacon.end_device_capacity),
+            !candidate.lqi,
+        )
+    };
+    let worst = (0..list.len()).max_by_key(|&index| rank(&list[index]));
+    if let Some(worst) = worst.filter(|&worst| rank(&list[worst]) > rank(&descriptor)) {
+        log::debug!("[MAC] Beacon list full, network {network:02X?} takes a place");
+        list[worst] = descriptor;
+    }
+}
+
 /// Fixed-capacity list of ED values
 pub const MAX_ED_VALUES: usize = 16;
 pub type EdList = heapless::Vec<EdValue, MAX_ED_VALUES>;
@@ -837,5 +873,101 @@ mod pan_coordinator_tests {
             validate_parent_start(&beacon, ShortAddress(0)),
             Err(MacError::Unsupported)
         );
+    }
+}
+
+#[cfg(test)]
+mod beacon_list_tests {
+    extern crate std;
+
+    use std::vec::Vec;
+
+    use super::*;
+    use zigbee_types::{PanId, ShortAddress};
+
+    fn beacon(network: u8, router: u16, open: bool, lqi: u8) -> PanDescriptor {
+        PanDescriptor {
+            channel: 11,
+            coord_address: MacAddress::Short(PanId(0x1A62), ShortAddress(router)),
+            superframe_spec: SuperframeSpec {
+                association_permit: open,
+                ..Default::default()
+            },
+            lqi,
+            security_use: false,
+            zigbee_beacon: ZigbeeBeaconPayload {
+                protocol_id: 0,
+                stack_profile: 2,
+                protocol_version: 2,
+                router_capacity: true,
+                device_depth: 1,
+                end_device_capacity: true,
+                extended_pan_id: [network; 8],
+                tx_offset: [0xFF; 3],
+                update_id: 0,
+            },
+        }
+    }
+
+    fn heard(beacons: impl IntoIterator<Item = PanDescriptor>) -> PanDescriptorList {
+        let mut list = PanDescriptorList::new();
+        for beacon in beacons {
+            add_pan_descriptor(&mut list, beacon);
+        }
+        list
+    }
+
+    fn routers(list: &PanDescriptorList, network: u8) -> Vec<u16> {
+        list.iter()
+            .filter(|beacon| beacon.zigbee_beacon.extended_pan_id == [network; 8])
+            .map(|beacon| match beacon.coord_address {
+                MacAddress::Short(_, address) => address.0,
+                MacAddress::Extended(..) => unreachable!(),
+            })
+            .collect()
+    }
+
+    /// Two large networks fill the list on the first channels of a scan; the
+    /// one the device looks for, open or its own, comes last and weakest.
+    #[test]
+    fn a_network_heard_last_is_not_lost_behind_a_large_one() {
+        let crowd = (0..40).map(|router| beacon(1 + router as u8 % 2, router, false, 200));
+        for open in [true, false] {
+            let list = heard(crowd.clone().chain([beacon(9, 0x77, open, 10)]));
+            assert_eq!(list.len(), MAX_PAN_DESCRIPTORS);
+            assert_eq!(routers(&list, 9), [0x77]);
+        }
+    }
+
+    /// More routers of one network than places: open ones with room for a
+    /// child stay, then the strongest, in whatever order they are heard.
+    #[test]
+    fn a_full_list_keeps_the_best_routers() {
+        let mut beacons: Vec<_> = (0..30u16)
+            .map(|router| match router {
+                // The strongest ones are closed.
+                0..10 => beacon(1, router, false, 200 + router as u8),
+                _ => beacon(1, router, true, 100 + router as u8),
+            })
+            .collect();
+        beacons[29].zigbee_beacon.router_capacity = false;
+        beacons[29].zigbee_beacon.end_device_capacity = false;
+        let expected: Vec<u16> = (13..29).collect();
+        for reverse in [false, true] {
+            if reverse {
+                beacons.reverse();
+            }
+            let list = heard(beacons.clone());
+            let mut kept = routers(&list, 1);
+            kept.sort_unstable();
+            assert_eq!(kept, expected);
+        }
+        // Beacons of another protocol go first.
+        for beacon in &mut beacons[..16] {
+            beacon.zigbee_beacon.stack_profile = 1;
+            beacon.lqi = 255;
+        }
+        let list = heard(beacons);
+        assert!((0..14).all(|router| routers(&list, 1).contains(&router)));
     }
 }

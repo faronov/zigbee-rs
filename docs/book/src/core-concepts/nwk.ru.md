@@ -1,5 +1,5 @@
 [English](nwk.md) | **Русский**
-<!-- source: nwk.md sha256:c08f294cc4ec -->
+<!-- source: nwk.md sha256:b9ef12bab13e -->
 
 # Сетевой уровень
 
@@ -87,7 +87,10 @@ let networks = nwk.nlme_network_discovery(
 1. Устанавливается `macAutoRequest = false` (не запрашивать данные
    автоматически во время сканирования).
 2. Через MAC выполняется **активное сканирование** (Active Scan) — beacon
-   request на каждом канале.
+   request на каждом канале. Список вмещает 16 роутеров. Когда он полон, новый
+   beacon вытесняет beacon не Zigbee PRO, а если таких нет — худший из сети, у
+   которой записей больше всего: закрытый, затем без свободных мест, затем с
+   наименьшим LQI. Так одна большая сеть не может скрыть другую.
 3. Восстанавливается `macAutoRequest = true`.
 4. Из собранных `PanDescriptor` отбираются beacon Zigbee PRO
    (`protocol_id == 0`, `stack_profile == 2`).
