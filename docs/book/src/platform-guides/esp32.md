@@ -196,15 +196,16 @@ router to link cost 7, which made end-device rejoin parent selection reject
 every beacon ("none suitable as parent").
 
 **RSSI compensation (ESP32-H2).** The RSSI byte the radio writes over the
-first FCS octet is not the received power on most ESP32-H2 parts. ESP-IDF
+first FCS octet is not the received power on every ESP32-H2 part. ESP-IDF
 v5.5.1 adds `IEEE802154_RSSI_COMPENSATION_VALUE` to it for every received
 frame (`esp_ieee802154_dev.c` `ieee802154_rx_frame_info_update`); on the H2
 that is `bt_bb_get_rssi_comp()` from `libbtbb`, 10 dB unless the PHY reports
-chip version 5 (then 0), and 0 on the C6/C5. `EspRadioPhy` reads the same
+chip version 5 (H2 v1.2: then 0), and 0 on the C6/C5. `EspRadioPhy` reads the same
 library value once the radio is enabled and adds it before deriving RSSI and
 LQI (`zigbee-mac/src/esp_rssi.rs`, `EspRadioPhy::rssi_compensation_db`; the
 NCP logs it at boot as `[RADIO] RSSI compensation … dB`). Energy-detect
-results stay uncompensated, as in ESP-IDF. Before this, every H2 image
+results get the same correction, as in ESP-IDF since v5.5.2; up to NCP 0.1.16
+a scan on such a chip showed every channel 10 dB too quiet. Before this, every H2 image
 reported received frames 10 dB too weak (LQI about 32 too low), which
 looked like a poor radio although the RF path was normal; see the Thread BR
 measurements below.
