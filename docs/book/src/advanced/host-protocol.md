@@ -1617,7 +1617,7 @@ status (R22 2.2.4.1.2):
 | `0xAD` SECURITY_FAIL | APS security requested without a usable link key |
 | `0xAE` TABLE_FULL | No free slot (pending ACKs, the fragmented-transmission slot) |
 | `0xD0` ROUTE_DISCOVERY_FAILED | NWK pass-through: no route to the destination was found |
-| `0xD1` ROUTE_ERROR | NWK pass-through: the next hop did not take the frame |
+| `0xD1` ROUTE_ERROR | NWK pass-through: the next hop did not acknowledge the frame (it may have received it), or the channel stayed busy and nothing repeats the frame |
 
 Firmware before the R22 alignment (zigbee-rs master before the
 `aps-status-codes` merge) reported `0xA6` for NO_ACK on some paths and `0xA8`
@@ -1629,8 +1629,19 @@ follows once the ACK arrives (`SUCCESS`, flags bit0) or once the APS retries
 are exhausted, the ACK tracking was evicted by newer acknowledged sends, or
 the network was reset (`FAILURE`, `zb_status` `0xA7` NO_ACK). The NCP keeps
 running the stack meanwhile (`ApsLayer::last_ack_handle` + `ack_status`).
-`elapsed_ms` then counts from the transmission. Group and broadcast frames,
-and frames without bit0, are confirmed after the MAC/NWK transmission.
+`elapsed_ms` then counts from the transmission.
+
+If the channel is busy when such a unicast is first sent, the MAC gives it up
+after its CSMA-CA attempts, and the APS retries send it, up to three times,
+1.5 s apart. The host is not told of the busy channel: that the request was
+accepted does not mean that the frame was on air. The confirm carries the
+outcome of the APS transaction: an ACK, or `0xA7` NO_ACK, nominally 6 s after
+the request and later while the NCP is busy. NCP 0.1.17 and older confirmed
+such a frame with `0xD1` at once.
+
+Group and broadcast frames, and frames without bit0, are confirmed after the
+MAC/NWK transmission. Nothing repeats them for a busy channel: the confirm
+carries `0xD1` then.
 
 Sleepy destinations. A sleepy end-device child of the NCP is reached through
 the NCP's indirect queue. The NCP learns each child's poll interval from its

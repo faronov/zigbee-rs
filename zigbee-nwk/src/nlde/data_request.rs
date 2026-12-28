@@ -263,9 +263,10 @@ impl<M: MacDriver> NwkLayer<M> {
                     // The record went nowhere: the many-to-one route failed
                     // at its first hop (R22 §3.6.3.7.1), as a data frame
                     // would have.
-                    if status == NwkStatus::FrameNotBuffered {
-                        // Not sent, the channel was busy: the route stands.
-                        return Err(NwkStatus::RouteError);
+                    if status == NwkStatus::ChannelAccessFailure {
+                        // The channel was busy: the route stands, and the
+                        // record still comes before the next data frame.
+                        return Err(status);
                     }
                     let failed_hop = self.routing.next_hop(dst_addr);
                     self.routing.remove(dst_addr);
@@ -443,7 +444,10 @@ impl<M: MacDriver> NwkLayer<M> {
             }
         }
 
-        mac_result.map_err(|_| NwkStatus::RouteError)?;
+        mac_result.map_err(|error| match error {
+            zigbee_mac::MacError::ChannelAccessFailure => NwkStatus::ChannelAccessFailure,
+            _ => NwkStatus::RouteError,
+        })?;
         Ok(NldeDataConfirm {
             status: NwkStatus::Success,
             nsdu_handle: seq,

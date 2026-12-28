@@ -342,6 +342,8 @@ pub struct ApsRetransmission {
     /// NWK radius of the original transmission; 0: the default.
     pub radius: u8,
     pub frame: heapless::Vec<u8, 128>,
+    /// The transaction it belongs to; `None` for a fragment.
+    transaction: Option<ApsAckHandle>,
 }
 
 /// Stable identity of one acknowledged APS unicast.
@@ -538,6 +540,10 @@ struct PendingApsAckEntry {
     /// Never evicted for another transaction ([`ApsLayer::set_pin_next_ack`]):
     /// a host's acknowledged unicast, whose outcome the host is waiting for.
     pinned: bool,
+    /// At least one copy may have gone on air. `false` while the channel was
+    /// busy at every attempt: then a missing ACK says nothing about the
+    /// parent or the route.
+    on_air: bool,
     /// Remaining retries (decremented each timeout tick)
     retries: u8,
     /// NWK radius of the retries; 0: the default.
@@ -693,6 +699,8 @@ pub struct ApsLayer<M: MacDriver> {
     next_ack_generation: u16,
     /// Unicasts without an APS ACK after every retry since the last ACK.
     consecutive_ack_failures: u8,
+    /// [`Self::unsent_unicasts`].
+    unsent_unicasts: u8,
     /// The next acknowledged unicast goes to a sleepy destination (ZRHP
     /// `tx_options` bit5, `adaptive-indirect`).
     #[cfg(feature = "adaptive-indirect")]
@@ -744,6 +752,7 @@ impl<M: MacDriver> ApsLayer<M> {
             ack_table: heapless::Vec::new(),
             ack_completions: heapless::Vec::new(),
             consecutive_ack_failures: 0,
+            unsent_unicasts: 0,
             #[cfg(feature = "adaptive-indirect")]
             extended_timeout: false,
             pin_next_ack: false,
@@ -808,6 +817,7 @@ impl<M: MacDriver> ApsLayer<M> {
             core::ptr::addr_of_mut!((*slot).extended_timeout).write(false);
             core::ptr::addr_of_mut!((*slot).pin_next_ack).write(false);
             core::ptr::addr_of_mut!((*slot).consecutive_ack_failures).write(0);
+            core::ptr::addr_of_mut!((*slot).unsent_unicasts).write(0);
             core::ptr::addr_of_mut!((*slot).host_rx).write(HostRxSecurity::new());
             init_field(
                 core::ptr::addr_of_mut!((*slot).fragment_rx),
@@ -1158,32 +1168,27 @@ impl<M: MacDriver> ApsLayer<M> {
         dst_addr: u16,
         frame_bytes: &[u8],
     ) -> Option<usize> {
-        self.register_ack_pending_inner(aps_counter, dst_addr, frame_bytes, None)
+        self.register_ack_pending_inner(aps_counter, dst_addr, frame_bytes, None, true)
     }
 
-    /// Register an APS-secured outbound frame for ACK tracking.
+    /// [`Self::register_ack_pending`] with everything about the first
+    /// transmission.
     ///
-    /// `plaintext_frame` is the APS header followed by the *unencrypted*
-    /// payload; `security` records the key-pair entry, nonce source and
-    /// security-control byte the frame went out with, so
+    /// For an APS-secured frame, `frame_bytes` is the APS header followed by
+    /// the *unencrypted* payload; `security` records the key-pair entry, nonce
+    /// source and security-control byte the frame went out with, so
     /// [`Self::age_ack_table`] can encrypt each retry again under a fresh
     /// frame counter instead of replaying the original ciphertext.
-    pub(crate) fn register_secured_ack_pending(
-        &mut self,
-        aps_counter: u8,
-        dst_addr: u16,
-        plaintext_frame: &[u8],
-        security: PendingApsSecurity,
-    ) -> Option<usize> {
-        self.register_ack_pending_inner(aps_counter, dst_addr, plaintext_frame, Some(security))
-    }
-
-    fn register_ack_pending_inner(
+    ///
+    /// `on_air`: the frame was sent. One the channel had no room for only gets
+    /// a free slot: it takes none from a frame that waits for its ACK.
+    pub(crate) fn register_ack_pending_inner(
         &mut self,
         aps_counter: u8,
         dst_addr: u16,
         frame_bytes: &[u8],
         security: Option<PendingApsSecurity>,
+        on_air: bool,
     ) -> Option<usize> {
         let generation = self.next_ack_generation;
         self.next_ack_generation = self.next_ack_generation.wrapping_add(1);
@@ -1216,6 +1221,7 @@ impl<M: MacDriver> ApsLayer<M> {
                     owner,
                     confirmed: false,
                     pinned,
+                    on_air,
                     retries: 3,
                     radius: 0,
                     waiting_since_us: now,
@@ -1243,6 +1249,7 @@ impl<M: MacDriver> ApsLayer<M> {
             owner,
             confirmed: false,
             pinned,
+            on_air,
             retries: 3,
             radius: 0,
             waiting_since_us: now,
@@ -1259,6 +1266,10 @@ impl<M: MacDriver> ApsLayer<M> {
         if self.ack_table.push(new_entry).is_ok() {
             return Some(idx);
         }
+        if !on_air {
+            log::warn!("[APS] ACK tracking table full, cannot repeat counter={aps_counter}");
+            return None;
+        }
 
         // Every slot is occupied by a transmission still inside its
         // acknowledgement window. Entries now live for up to four
@@ -1274,11 +1285,12 @@ impl<M: MacDriver> ApsLayer<M> {
         // host would be told NOT_DELIVERED for a frame that may still be
         // delivered. Hosts are admitted against `ack_slots_free`, so this
         // only leaves the stack's own frame untracked when every entry is
-        // pinned.
+        // pinned. One that was never on air stays, too: its repeats are its
+        // only transmissions.
         let mut victim: Option<(usize, u32)> = None;
         #[cfg(not(feature = "adaptive-indirect"))]
         for (i, entry) in self.ack_table.iter().enumerate() {
-            if entry.pinned {
+            if entry.pinned || !entry.on_air {
                 continue;
             }
             let waited = now.wrapping_sub(entry.waiting_since_us);
@@ -1293,7 +1305,7 @@ impl<M: MacDriver> ApsLayer<M> {
         {
             let mut closest = u32::MAX;
             for (i, entry) in self.ack_table.iter().enumerate() {
-                if entry.pinned {
+                if entry.pinned || !entry.on_air {
                     continue;
                 }
                 let waited = now.wrapping_sub(entry.waiting_since_us);
@@ -1324,6 +1336,7 @@ impl<M: MacDriver> ApsLayer<M> {
             owner,
             confirmed: false,
             pinned,
+            on_air,
             retries: 3,
             radius: 0,
             waiting_since_us: now,
@@ -1422,6 +1435,29 @@ impl<M: MacDriver> ApsLayer<M> {
 
     pub fn consecutive_ack_failures(&self) -> u8 {
         self.consecutive_ack_failures
+    }
+
+    /// Acknowledged unicasts that ended without an ACK because the channel was
+    /// busy at every attempt (wraps). They are neither a delivery nor evidence
+    /// against the parent, and do not count as [`Self::consecutive_ack_failures`].
+    pub fn unsent_unicasts(&self) -> u8 {
+        self.unsent_unicasts
+    }
+
+    /// `repeat` was handed to the NWK layer and may have gone on air: the
+    /// result was anything but `ChannelAccessFailure`.
+    pub fn note_repeat_on_air(&mut self, repeat: &ApsRetransmission) {
+        let Some(handle) = repeat.transaction else {
+            return;
+        };
+        if let Some(entry) = self.ack_table.iter_mut().find(|entry| {
+            entry.active
+                && entry.generation == handle.generation
+                && entry.aps_counter == handle.aps_counter
+                && entry.dst_addr == handle.dst_addr
+        }) {
+            entry.on_air = true;
+        }
     }
 
     /// Forget accumulated end-to-end failures, e.g. after other evidence
@@ -1700,10 +1736,14 @@ impl<M: MacDriver> ApsLayer<M> {
                     zigbee_types::ShortAddress(entry.dst_addr),
                     entry.aps_counter,
                 );
-                self.consecutive_ack_failures = self.consecutive_ack_failures.saturating_add(1);
-                // A concentrator repairs many-to-one routes on it.
-                self.nwk
-                    .note_aps_delivery_failure(zigbee_types::ShortAddress(entry.dst_addr));
+                if entry.on_air {
+                    self.consecutive_ack_failures = self.consecutive_ack_failures.saturating_add(1);
+                    // A concentrator repairs many-to-one routes on it.
+                    self.nwk
+                        .note_aps_delivery_failure(zigbee_types::ShortAddress(entry.dst_addr));
+                } else {
+                    self.unsent_unicasts = self.unsent_unicasts.wrapping_add(1);
+                }
             } else {
                 entry.retries = entry.retries.saturating_sub(1);
                 entry.waiting_since_us = now;
@@ -1739,6 +1779,11 @@ impl<M: MacDriver> ApsLayer<M> {
         for index in due {
             let dst_addr = zigbee_types::ShortAddress(self.ack_table[index].dst_addr);
             let radius = self.ack_table[index].radius;
+            let transaction = Some(ApsAckHandle::new(
+                dst_addr.0,
+                self.ack_table[index].aps_counter,
+                self.ack_table[index].generation,
+            ));
             let Some(security) = self.ack_table[index].security else {
                 let frame = self.ack_table[index].original_frame.clone();
                 retransmit
@@ -1746,6 +1791,7 @@ impl<M: MacDriver> ApsLayer<M> {
                         dst_addr,
                         radius,
                         frame,
+                        transaction,
                     })
                     .expect("retransmission capacity matches the ACK table");
                 continue;
@@ -1758,6 +1804,7 @@ impl<M: MacDriver> ApsLayer<M> {
                             dst_addr,
                             radius,
                             frame,
+                            transaction,
                         })
                         .expect("retransmission capacity matches the ACK table");
                 }
@@ -1789,6 +1836,7 @@ impl<M: MacDriver> ApsLayer<M> {
                         dst_addr,
                         radius,
                         frame,
+                        transaction: None,
                     })
                     .expect("capacity checked above");
             }

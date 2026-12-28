@@ -3435,6 +3435,56 @@ fn restore_bounds_the_group_table() {
     assert_eq!((0..).map_while(|index| port.group(index)).count(), 16);
 }
 
+/// The channel is busy when a channel change is to be announced: nobody heard
+/// of it, so nothing is stored and the radio stays.
+#[test]
+fn a_channel_change_on_a_busy_channel_fails_and_stores_nothing() {
+    setup!(ncp, host, port, platform, pipe, log, now, exchange);
+    let form = host.request(&form_request(0x1A62, 1 << 20));
+    exchange!();
+    assert_eq!(host.response(form).status(), 0);
+    // A router in range: the NWK would repeat its own broadcasts.
+    let device = port.app_mut().device_mut();
+    assert!(device.aps_mut().nwk_mut().restore_child(
+        [0xB1; 8],
+        zigbee_types::ShortAddress(0x3344),
+        true,
+        true,
+        true,
+        8
+    ));
+    macro_rules! stored {
+        () => {{
+            let (_, store) = TcApp::device_and_store_mut(port.app_mut());
+            let state = zigbee_runtime::security_store::SecurityStateStore::load(store);
+            let state = state.unwrap().unwrap();
+            (state.channel, state.update_id)
+        }};
+    }
+    let before = stored!();
+    let device = port.app_mut().device_mut();
+    device.mac_mut().set_busy_channel(u32::MAX);
+    let change = host.request(&NwkChangeChannel {
+        channel: 25,
+        nwk_update_id: 0,
+    });
+    exchange!();
+    assert_ne!(host.response(change).status(), 0);
+    assert_eq!(stored!(), before);
+    assert_eq!((port.info().channel, port.info().nwk_update_id), before);
+
+    // Nothing is left over from it: the next one is taken.
+    let device = port.app_mut().device_mut();
+    device.mac_mut().set_busy_channel(0);
+    let change = host.request(&NwkChangeChannel {
+        channel: 25,
+        nwk_update_id: 0,
+    });
+    exchange!();
+    assert_eq!(host.response(change).status(), 0);
+    assert_eq!(stored!(), (25, before.1.wrapping_add(1)));
+}
+
 /// `NWK_CHANGE_CHANNEL` (R22 2.4.3.3.9): the Mgmt_NWK_Update_req broadcast
 /// and the NV commit come first, the radio follows after
 /// `nwkNetworkBroadcastDeliveryTime`, then `EVT_CHANNEL_CHANGED`.

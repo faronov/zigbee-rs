@@ -1,5 +1,5 @@
 [English](host-protocol.md) | **Русский**
-<!-- source: host-protocol.md sha256:a778ce03848e -->
+<!-- source: host-protocol.md sha256:b9868c36b549 -->
 
 > Сокращённый перевод; нормативный текст — английская версия: [host-protocol.md](host-protocol.md).
 

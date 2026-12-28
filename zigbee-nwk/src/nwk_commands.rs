@@ -367,7 +367,7 @@ impl<M: MacDriver> NwkLayer<M> {
             }
             // A busy channel says nothing about the route (`channel_busy`).
             result.map_err(|error| match error {
-                zigbee_mac::MacError::ChannelAccessFailure => NwkStatus::FrameNotBuffered,
+                zigbee_mac::MacError::ChannelAccessFailure => NwkStatus::ChannelAccessFailure,
                 _ => NwkStatus::RouteError,
             })?;
         }

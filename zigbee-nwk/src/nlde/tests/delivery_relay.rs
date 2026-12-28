@@ -949,6 +949,62 @@ fn broadcast_retransmissions_stop_at_nwk_max_broadcast_retries() {
     assert!(router.broadcast_tx.entries.is_empty());
 }
 
+/// A broadcast the channel had no room for fails at once and is not sent later:
+/// its sender goes on only when it was heard (a new channel, a new key).
+#[test]
+#[cfg(feature = "router")]
+fn an_own_broadcast_on_a_busy_channel_fails_and_is_not_kept() {
+    let mut router = node(DeviceType::Router, OUR_ADDR);
+    neighbour_with_cost(&mut router, NEXT_HOP, 1);
+    router.mac.set_busy_channel(1);
+    let sent =
+        block_on(router.nlde_data_request(ShortAddress::BROADCAST, 5, &[1, 2], false, false));
+    assert_eq!(sent.err(), Some(NwkStatus::ChannelAccessFailure));
+    assert!(router.broadcast_tx.entries.is_empty());
+}
+
+/// The Route Record that goes before a frame to the concentrator found a busy
+/// channel: nothing was sent, the route stands, and the next attempt sends the
+/// record and then the frame.
+#[test]
+#[cfg(feature = "router")]
+fn a_route_record_on_a_busy_channel_is_sent_with_the_next_attempt() {
+    use crate::routing::ConcentratorType::HighRam;
+    let mut router = node(DeviceType::Router, OUR_ADDR);
+    router.nib.parent_address = ShortAddress::BROADCAST;
+    neighbour_with_cost(&mut router, NEXT_HOP, 1);
+    router
+        .routing
+        .update_route_many_to_one(CONCENTRATOR, NEXT_HOP, 1, HighRam)
+        .unwrap();
+    let send = |router: &mut NwkLayer<MockMac>| {
+        block_on(router.nlde_data_request(CONCENTRATOR, 30, &[1], false, true)).map(drop)
+    };
+    router.mac.set_busy_channel(1);
+    assert_eq!(send(&mut router), Err(NwkStatus::ChannelAccessFailure));
+    assert!(router.mac.tx_history().is_empty());
+    assert_eq!(router.routing.next_hop(CONCENTRATOR), Some(NEXT_HOP));
+    assert!(router.pending_route_errors.is_empty());
+
+    assert_eq!(send(&mut router), Ok(()));
+    let types: heapless::Vec<u8, 4> = router
+        .mac
+        .tx_history()
+        .iter()
+        .map(|tx| {
+            NwkHeader::parse(tx.payload.as_slice())
+                .unwrap()
+                .0
+                .frame_control
+                .frame_type
+        })
+        .collect();
+    assert_eq!(
+        types.as_slice(),
+        &[NwkFrameType::Command as u8, NwkFrameType::Data as u8]
+    );
+}
+
 #[test]
 #[cfg(feature = "router")]
 fn a_broadcast_nobody_will_relay_is_not_retransmitted() {

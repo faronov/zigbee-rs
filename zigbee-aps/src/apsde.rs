@@ -875,7 +875,7 @@ pub(crate) fn nwk_status_to_aps(nwk_err: NwkStatus) -> ApsStatus {
         NwkStatus::FrameTooLong => ApsStatus::AsduTooLong,
         NwkStatus::InvalidRequest => ApsStatus::IllegalRequest,
         NwkStatus::RouteDiscoveryFailed => ApsStatus::RouteDiscoveryFailed,
-        NwkStatus::RouteError => ApsStatus::RouteError,
+        NwkStatus::RouteError | NwkStatus::ChannelAccessFailure => ApsStatus::RouteError,
         _ => ApsStatus::NoAck,
     }
 }

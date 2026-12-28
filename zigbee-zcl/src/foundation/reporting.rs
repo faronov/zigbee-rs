@@ -472,6 +472,24 @@ impl ReportingEngine {
         }
     }
 
+    /// A report was lost after it was collected, and it is not known which
+    /// one: every value reported before becomes due again once its minimum
+    /// interval has elapsed from now, as after a new configuration.
+    ///
+    /// Not one reported within this second: the loss is older than that. And
+    /// not one that is due again already, or its interval would never end.
+    pub fn report_again(&mut self) {
+        for state in self.states.iter_mut() {
+            if state.config.direction == ReportDirection::Send
+                && state.elapsed != 0
+                && state.last_value.is_some()
+            {
+                state.elapsed = 0;
+                state.last_value = None;
+            }
+        }
+    }
+
     /// Check all configured reports and generate a `ReportAttributes` payload
     /// if any reports are due.
     pub fn check_and_report<const N: usize>(
@@ -874,6 +892,28 @@ mod tests {
             engine.tick(u16::MAX);
             assert!(!reports_due(&mut engine, &store, dynamic));
             engine.tick(1);
+            assert!(!reports_due(&mut engine, &store, dynamic));
+        }
+    }
+
+    #[test]
+    fn a_lost_value_is_reported_again_after_the_minimum_interval() {
+        for dynamic in [false, true] {
+            let (mut engine, store) = fixture(30, 0);
+            engine.tick(30);
+            assert!(reports_due(&mut engine, &store, dynamic));
+            // Reported just now: not the lost one.
+            engine.report_again();
+            engine.tick(30);
+            assert!(!reports_due(&mut engine, &store, dynamic));
+
+            engine.report_again();
+            engine.tick(29);
+            assert!(!reports_due(&mut engine, &store, dynamic));
+            // Another loss does not put it off.
+            engine.report_again();
+            engine.tick(1);
+            assert!(reports_due(&mut engine, &store, dynamic));
             assert!(!reports_due(&mut engine, &store, dynamic));
         }
     }

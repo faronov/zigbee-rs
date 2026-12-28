@@ -3776,6 +3776,155 @@ fn unacknowledged_reports_never_confirm_the_image() {
     assert_eq!(calls.get(), 0);
 }
 
+/// What [`report_on_a_busy_channel`] saw, in seconds since the channel became
+/// busy.
+struct BusyReports {
+    /// When an attempt started.
+    attempts: Vec<u32>,
+    /// When the value went on air.
+    on_air: Vec<u32>,
+    /// Share of the busy time spent waiting for an ACK.
+    waiting_percent: u32,
+}
+
+/// A sensor with a constant value has to report it on a channel that is busy
+/// for `busy_secs`.
+fn report_on_a_busy_channel(min_secs: u16, busy_secs: u32, steps: usize) -> BusyReports {
+    static POLICY: SensorPolicy = SensorPolicy {
+        slow_poll_ms: 5_000,
+        fast_poll_ms: 250,
+        recovery: sensor_sed_app::RecoveryPolicy {
+            report_aps_ack: true,
+            ..DETERMINISTIC_RECOVERY
+        },
+        ..BASE_POLICY
+    };
+    let profile = DeviceProfile::new(
+        1,
+        0x0104,
+        DeviceId::TEMPERATURE_SENSOR,
+        TemperatureHumidityBattery::new(
+            TemperatureRange {
+                min_centi_celsius: -4_000,
+                max_centi_celsius: 12_500,
+            },
+            BatteryDescriptor {
+                size: 4,
+                quantity: 2,
+                rated_voltage_100mv: 15,
+            },
+            EnvironmentalReporting {
+                temperature_min_secs: min_secs,
+                temperature_max_secs: 0xFFFE,
+                humidity_max_secs: 0xFFFF,
+                battery_max_secs: 0xFFFF,
+                ..EnvironmentalReporting::default()
+            },
+        ),
+    );
+    let start = Cell::new(0);
+    let (mut attempts, mut on_air) = (Vec::new(), Vec::new());
+    let (mut last_ms, mut was_pending, mut waited_ms) = (0, false, 0);
+    // The 32-bit clock wraps after 71 minutes: nothing is noted once it is free.
+    let mut free = false;
+    run_bounded(
+        &POLICY,
+        profile,
+        NoOta,
+        |device| {
+            start.set(device.mac().monotonic_micros());
+            for counter in 0..=u8::MAX {
+                device.aps_mut().confirm_ack(0x0000, counter);
+            }
+            device.mac_mut().clear_tx_history();
+            device.mac_mut().set_busy_channel(u32::MAX);
+            device.reporting_mut().force_all_due();
+        },
+        steps,
+        |_, device| {
+            let ms = device.mac().monotonic_micros().wrapping_sub(start.get()) / 1_000;
+            let pending = device.aps().has_pending_ack();
+            if ms <= busy_secs * 1_000 && !free {
+                if was_pending {
+                    waited_ms += ms - last_ms;
+                }
+                if pending && !was_pending {
+                    attempts.push(last_ms / 1_000);
+                }
+                (last_ms, was_pending) = (ms, pending);
+            } else {
+                free = true;
+                device.mac_mut().set_busy_channel(0);
+            }
+            let values = device
+                .mac()
+                .tx_history()
+                .iter()
+                .filter_map(|tx| transmitted_aps(tx.payload.as_slice()))
+                .filter(|(header, zcl)| {
+                    header.cluster_id == Some(ClusterId::TEMPERATURE.0)
+                        && zcl.ends_with(&2_125i16.to_le_bytes())
+                })
+                .count();
+            on_air.extend(std::iter::repeat_n(ms / 1_000, values));
+            device.mac_mut().clear_tx_history();
+        },
+    );
+    BusyReports {
+        attempts,
+        on_air,
+        waiting_percent: waited_ms / (busy_secs * 10),
+    }
+}
+
+/// The channel is free again after ten seconds, longer than the first attempt
+/// takes with its retries: the value still arrives, soon after that.
+#[test]
+fn a_value_that_a_busy_channel_kept_off_the_air_is_reported_later() {
+    let run = report_on_a_busy_channel(1, 10, 200);
+    assert_eq!(run.attempts.first(), Some(&0), "{:?}", run.attempts);
+    let first = *run.on_air.first().expect("the value arrives");
+    assert!((10..=20).contains(&first), "{:?}", run.on_air);
+}
+
+/// A channel that is busy for an hour: one attempt at a time and the minimum
+/// interval after each, so the device still sleeps.
+#[test]
+fn an_hour_of_a_busy_channel_is_no_loop_of_reports() {
+    for (min_secs, most, waiting) in [(0, 340, 60), (1, 340, 60), (60, 56, 10), (600, 7, 2)] {
+        let run = report_on_a_busy_channel(min_secs, 3_600, 40_000);
+        let attempts = run.attempts;
+        assert!(attempts.len() <= most, "{min_secs}: {}", attempts.len());
+        assert!(attempts.len() > 3, "{min_secs}: it does not give up");
+        assert!(run.waiting_percent <= waiting, "{}", run.waiting_percent);
+        for pair in attempts.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= u32::from(min_secs).max(6),
+                "{min_secs}: {pair:?}"
+            );
+        }
+        assert!(!run.on_air.is_empty(), "{min_secs}: it arrives at last");
+    }
+}
+
+/// Reports that a busy channel kept off the air were not delivered either.
+#[test]
+fn reports_on_a_busy_channel_never_confirm_the_image() {
+    let calls = Cell::new(0);
+    run_bounded(
+        &MISSED_REPORT_POLICY,
+        fast_reporting_profile(),
+        ConfirmOta {
+            calls: &calls,
+            failures: 0,
+        },
+        |_| {},
+        2_000,
+        |_, device| device.mac_mut().set_busy_channel(u32::MAX),
+    );
+    assert_eq!(calls.get(), 0);
+}
+
 /// Reports that go only to a group cannot confirm the image; staying on the
 /// network does.
 #[test]
