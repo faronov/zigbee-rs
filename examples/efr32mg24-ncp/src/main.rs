@@ -263,7 +263,7 @@ async fn main(_spawner: Spawner) {
     );
     static NCP: StaticCell<ncp_coordinator_app::Ncp<LOG_RECORDS>> = StaticCell::new();
     let ncp = setup::new_ncp(NCP.uninit(), ncp_identity, cookie, Clock::now_us());
-    let mut platform = Mg24Platform;
+    let mut platform = Mg24Platform::default();
     match NcpLoop::new(ncp, host, port, &mut platform, &LOG)
         .run(&mut Hooks)
         .await {}

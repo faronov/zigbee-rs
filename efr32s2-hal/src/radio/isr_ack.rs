@@ -95,11 +95,11 @@ use super::{
     AckFilter, AckStats, BUF_CMD, BUF_CMD_CLEAR, BUF_OFFSET_MASK, BUF_READOFFSET, BUF_STATUS,
     BUF_STATUS_BYTES, BUF_WRITEDATA, CLR, FP_TABLE_LEN, FRC_CMD, FRC_CMD_RXABORT, FRC_IEN, FRC_IF,
     FRC_IF_RXDONE, FRC_IF_RXOF, FRC_IF_TXABORTED, FRC_IF_TXDONE, FRC_IF_TXUF, FpAddress, FpError,
-    L, MAX_FRAME, NVIC_ISER1, RAC_CMD, RAC_CMD_CLEARRXOVERFLOW, RAC_CMD_CLEARTXEN, RAC_CMD_RXDIS,
-    RAC_CMD_TXDIS, RAC_CMD_TXEN, RAC_RXENSRCEN, RAC_SWRXEN, RX_TRAILER_LEN, RacState, Radio,
-    SYNTH_CMD, SYNTH_CMD_STOP, WARM_SETTLE_US, Warm, apply_state, buf, chip, enter_warm, needs_ack,
-    rac_state_raw, read, release_warm, rx_ram_byte, rx_ram_runs, service_sequencer, start_synth,
-    tx_power_down, wait_off_releasing, write,
+    L, MAX_FRAME, NVIC_ISER1, RAC_CMD, RAC_CMD_CLEARTXEN, RAC_CMD_RXDIS, RAC_CMD_TXDIS,
+    RAC_CMD_TXEN, RAC_RXENSRCEN, RAC_SWRXEN, RX_TRAILER_LEN, RacState, Radio, SYNTH_CMD,
+    SYNTH_CMD_STOP, WARM_SETTLE_US, Warm, apply_state, buf, chip, enter_warm, leave_overflow,
+    needs_ack, rac_state_raw, read, release_warm, rx_ram_byte, rx_ram_runs, service_sequencer,
+    start_synth, tx_power_down, wait_off_releasing, write,
 };
 use crate::delay::{Deadline, alarm, cycles, cycles_to_us, us_to_cycles};
 
@@ -678,12 +678,7 @@ pub(super) fn on_frc_interrupt() {
         if flags & FRC_IF_RXOF != 0 || rac_state_raw() == RacState::RxOverflow {
             // Same recovery as `Radio::service_overflow`; the receiver
             // stays enabled through `RXENSRCEN`.
-            unsafe {
-                write(L.frc + FRC_CMD, FRC_CMD_RXABORT);
-                write(buf(1) + BUF_CMD, BUF_CMD_CLEAR);
-                write(L.rac + RAC_CMD, RAC_CMD_CLEARRXOVERFLOW);
-                write(L.frc + FRC_IF + CLR, FRC_IF_RXOF);
-            }
+            leave_overflow();
             s.stats.overflows = s.stats.overflows.wrapping_add(1);
         }
         examine(s, entry, flags & FRC_IF_RXDONE != 0);

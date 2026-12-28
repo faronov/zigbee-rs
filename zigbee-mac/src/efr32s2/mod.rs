@@ -76,6 +76,8 @@ pub struct Efr32s2RadioPhy<const DEFAULT_TX_DBM: i8 = 0> {
     asleep: bool,
     /// Most recent HAL error other than `NoAck`/`ChannelBusy` (diagnostics).
     last_error: Option<RadioError>,
+    /// `RxRecoveries::restarts` that were logged.
+    rx_restarts: u32,
     /// Hardware AES engine ([`Efr32s2RadioPhy::install_aes_engine`]); the
     /// only AES this PHY provides.
     #[cfg(all(feature = "efr32mg22", target_arch = "arm", target_os = "none"))]
@@ -132,6 +134,7 @@ impl<const D: i8> Efr32s2RadioPhy<D> {
             rx_on_when_idle: false,
             asleep: false,
             last_error: None,
+            rx_restarts: 0,
             #[cfg(all(feature = "efr32mg22", target_arch = "arm", target_os = "none"))]
             aes: None,
         })
@@ -182,6 +185,11 @@ impl<const D: i8> Efr32s2RadioPhy<D> {
 
     /// Drop out of RX after an operation unless `macRxOnWhenIdle` is set.
     fn settle(&mut self) {
+        let restarts = radio::rx_recoveries().restarts;
+        if restarts != self.rx_restarts {
+            self.rx_restarts = restarts;
+            log::warn!("efr32s2: receiver hung, started again ({})", restarts);
+        }
         if !self.rx_on_when_idle {
             self.radio.idle();
         }
