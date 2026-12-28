@@ -163,3 +163,38 @@ fn a_scan_reads_every_slot_once() {
     assert_eq!(store.load(), Ok(Some(nth(0))));
     assert_eq!(store.storage.reads, 2 * SLOTS + 1);
 }
+
+/// The caller writes the same table again until it is stored. It is, after the
+/// first time, whatever the check has said.
+#[test]
+fn a_write_whose_check_fails_is_not_repeated_in_the_next_slot() {
+    // In the middle of a sector, and right after a rollover.
+    for stores in [2, SLOTS] {
+        let mut store = journal_after(stores);
+        store.storage.commits = 0;
+        store.storage.bad_checks = 3;
+        assert_eq!(store.store(&nth(100)), Err(ChildStoreError::Hardware));
+        assert_eq!(store.store(&nth(100)), Ok(()));
+        assert_eq!(store.storage.commits, 1);
+        store.storage.bad_checks = 0;
+
+        // Another table is another record, also if the last check has failed.
+        store.store(&nth(101)).unwrap();
+        store.storage.bad_checks = 1;
+        assert_eq!(store.store(&nth(102)), Err(ChildStoreError::Hardware));
+        store.store(&nth(103)).unwrap();
+        assert_eq!(store.storage.commits, 4);
+        assert_eq!(after_restart(store), Ok(Some(nth(103))));
+    }
+}
+
+/// A record that did not get into the flash is no reason to write nothing.
+#[test]
+fn a_write_that_is_not_in_the_flash_is_repeated() {
+    let mut store = journal_after(2);
+    let bad = slot_start(0, 2) + RECORD_ENCODED_OFFSET + 12;
+    store.storage.drop_program_at = Some(bad);
+    assert_eq!(store.store(&nth(100)), Err(ChildStoreError::Hardware));
+    store.store(&nth(100)).unwrap();
+    assert_eq!(after_restart(store), Ok(Some(nth(100))));
+}

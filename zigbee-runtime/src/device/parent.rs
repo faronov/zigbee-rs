@@ -6,6 +6,10 @@
 use crate::*;
 use zigbee_nwk::neighbor::ChildTxn;
 
+/// The pause after a departure that could not be reported. Each attempt takes
+/// an APS frame counter, and the counters are reserved in the flash.
+const DEPARTURE_PAUSE_SECS: u8 = 3;
+
 /// Parent-only operational API, available only on a router/parent-role device.
 ///
 /// These operations are meaningless on a leaf end device, so they live behind
@@ -107,6 +111,7 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         state.child_table_persisted = true;
         state.delivered_child_leave = None;
         state.child_leave_cascade = None;
+        state.departure_pause_secs = 0;
         Ok(())
     }
 
@@ -358,6 +363,9 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
     /// A failed completion write leaves the live table dirty, so retries within
     /// this boot only repeat the journal write; reboot may repeat submission.
     ///
+    /// After an attempt that failed the next one waits, for this departure and
+    /// the others: they all go to the same Trust Center.
+    ///
     /// A device that is back, but not authenticated yet, is not reported: its
     /// authentication ends the departure, its removal brings it here again.
     pub async fn service_pending_child_departure<S: child_store::ChildTableStore>(
@@ -395,11 +403,21 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
                             short_address,
                         });
                     }
-                    Err(error) => Err(error),
+                    // Nothing was sent: no pause.
+                    Err(error) => {
+                        return Ok(child_store::ChildDepartureOutcome::Retry {
+                            child_address,
+                            short_address,
+                            error,
+                        });
+                    }
                 }
             }
             TrustCenterMode::Centralized => {
                 let _ = offered;
+                if R::parent_state(&self.role_state).departure_pause_secs != 0 {
+                    return Ok(child_store::ChildDepartureOutcome::Paused);
+                }
                 self.bdb
                     .zdo_mut()
                     .aps_mut()
@@ -408,6 +426,7 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
             }
         };
         if let Err(error) = result {
+            R::parent_state_mut(&mut self.role_state).departure_pause_secs = DEPARTURE_PAUSE_SECS;
             return Ok(child_store::ChildDepartureOutcome::Retry {
                 child_address,
                 short_address,

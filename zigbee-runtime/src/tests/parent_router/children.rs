@@ -551,7 +551,20 @@ fn child_departure_submission_failure_keeps_durable_intent_for_retry() {
     ));
     assert!(store.load().unwrap().unwrap().pending_departure().is_some());
 
+    // The steps right after it send nothing.
     device.mac_mut().set_tx_failures(0);
+    device.mac_mut().clear_tx_history();
+    for _ in 0..2 {
+        for _ in 0..50 {
+            assert_eq!(
+                block_on(device.service_pending_child_departure(&mut store)),
+                Ok(ChildDepartureOutcome::Paused)
+            );
+        }
+        block_on(device.tick(1, &mut []));
+    }
+    assert!(device.mac().tx_history().is_empty());
+    block_on(device.tick(1, &mut []));
     assert_eq!(
         block_on(device.service_pending_child_departure(&mut store)).unwrap(),
         ChildDepartureOutcome::Completed {

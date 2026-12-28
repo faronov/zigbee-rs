@@ -165,6 +165,8 @@ pub struct ParentState {
     /// A parent-directed remove-children Leave is being carried out. The value
     /// is its rejoin bit. Part of the child journal.
     pub(crate) child_leave_cascade: Option<bool>,
+    /// Seconds until a departure that could not be reported is tried again.
+    pub(crate) departure_pause_secs: u8,
     /// MAC parent-command servicing handled at least one event since
     /// [`ZigbeeDevice::take_parent_rx_activity`] last read it.
     pub(crate) rx_activity: bool,
@@ -182,6 +184,7 @@ impl RoleState for ParentState {
             child_table_persisted: false,
             delivered_child_leave: None,
             child_leave_cascade: None,
+            departure_pause_secs: 0,
             rx_activity: false,
         }
     }
@@ -866,6 +869,8 @@ impl DeviceRole for Router {
         // Announce — matching the historical sequence exactly.
         #[cfg(feature = "router")]
         {
+            let pause = &mut Self::parent_state_mut(&mut device.role_state).departure_pause_secs;
+            *pause = pause.saturating_sub(elapsed_secs.min(255) as u8);
             device.run_parent_nwk_maintenance(elapsed_secs).await;
             device.service_due_parent_annce(elapsed_secs).await;
         }
