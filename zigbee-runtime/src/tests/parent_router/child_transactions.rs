@@ -587,3 +587,28 @@ fn a_child_that_pairs_again_is_not_removed_any_more() {
         assert_eq!(stored.pending_removal(), None);
     }
 }
+
+/// A device asks again from another address: nobody else gets its first
+/// answer, or the parent would take that for its return.
+#[test]
+fn a_repeated_rejoin_takes_the_first_answer_back() {
+    let answer = zigbee_nwk::IndirectFrameKind::RejoinResponse;
+    for sleepy in [false, true] {
+        let (mut device, mut store) = staged_remote_departure();
+        rejoin(&mut device, CHILD_IEEE, CHILD, true).unwrap();
+        let nwk = device.bdb().zdo().nwk();
+        assert!(nwk.has_pending_indirect_kind(CHILD, answer));
+        let elsewhere = ShortAddress(0x1234);
+        let now = capabilities(sleepy, false);
+        block_on(device.handle_child_rejoin_request(elsewhere, CHILD_IEEE, now, true));
+        let nwk = device.bdb().zdo().nwk();
+        assert!(!nwk.has_pending_indirect_kind(CHILD, answer));
+        assert_eq!(nwk.has_pending_indirect_kind(elsewhere, answer), sleepy);
+        // Another device polls from the first address.
+        poll(&mut device, CHILD);
+        assert_saved(&mut device, &mut store);
+        let stored = store.load().unwrap().unwrap();
+        let departure = stored.child(&CHILD_IEEE).unwrap().departure_pending;
+        assert_eq!(departure, sleepy, "only its own poll ends it");
+    }
+}
