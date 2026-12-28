@@ -46,8 +46,11 @@ def prepare(
     results: dict[str, str],
     releases: Path,
     vendor: Path,
+    firmware_revision: str = "",
 ) -> None:
-    if re.fullmatch(r"[0-9a-f]{40}", revision) is None or run_id <= 0:
+    # The sensor firmware's commit, when it is not of the site's (`flasher_site.py resolve`).
+    firmware_revision = firmware_revision or revision
+    if any(re.fullmatch(r"[0-9a-f]{40}", r) is None for r in (revision, firmware_revision)) or run_id <= 0:
         raise ValueError("expected a full commit SHA and positive workflow run ID")
     if set(results) != {"esp32c6", "esp32h2", "bl702"}:
         raise ValueError("all three firmware job results are required")
@@ -78,7 +81,7 @@ def prepare(
         '<span data-i18n="sen.unavailable">Prebuilt firmware is unavailable: required firmware checks did not all pass.</span>'
     )
     status += (
-        f' <span data-i18n="sen.revision">Revision</span> <code>{revision[:7]}</code>. '
+        f' <span data-i18n="sen.revision">Revision</span> <code>{firmware_revision[:7]}</code>. '
         f'<a href="{run_url}" data-i18n="sen.ci_results">View CI results</a>. '
         '<span data-i18n="sen.not_hw">Build checks do not replace hardware qualification.</span>'
     )
@@ -93,7 +96,7 @@ def prepare(
     template = replace_slot(template, "PREBUILT_STATUS", status)
     manifest = {
         "name": "Zigbee-RS Sensor Firmware",
-        "version": revision,
+        "version": firmware_revision,
         "builds": [
             {"chipFamily": chip, "parts": [{"path": f"./firmware/{name}", "offset": 0}]}
             for chip, name in zip(CHIPS, files)
@@ -101,6 +104,7 @@ def prepare(
     }
     metadata = {
         "revision": revision,
+        "firmware_revision": firmware_revision,
         "workflow_run": run_url,
         "firmware_available": available,
         "firmware_jobs": results,
@@ -139,6 +143,7 @@ def main() -> None:
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--run-id", type=int, required=True)
+    parser.add_argument("--firmware-revision", default="")
     for chip in ("esp32c6", "esp32h2", "bl702"):
         parser.add_argument(f"--{chip}-result", choices=RESULTS, required=True)
     args = parser.parse_args()
@@ -147,7 +152,7 @@ def main() -> None:
             args.book, args.flasher, args.firmware, args.output,
             args.revision, args.run_id,
             {chip: getattr(args, f"{chip}_result") for chip in ("esp32c6", "esp32h2", "bl702")},
-            args.releases, args.vendor,
+            args.releases, args.vendor, args.firmware_revision,
         )
     except (OSError, ValueError) as error:
         parser.exit(1, f"Cannot assemble Pages site: {error}\n")
