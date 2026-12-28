@@ -702,7 +702,8 @@ The rejoin procedure:
    candidate first, moving on to the next suitable parent on failure
 4. Broadcast `Device_annce`
 5. On a centralized network whose parents were heard but refused the secured
-   rejoin, try a Trust Center rejoin
+   rejoin, try a Trust Center rejoin, with the next suitable parent when one
+   accepts it but no network key arrives within 5 s (at most three of them)
 6. If rejoin fails, fall back to full Network Steering
 
 ### Rejoin parent selection (R22 §3.6.1.4.2)

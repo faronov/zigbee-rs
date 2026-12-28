@@ -84,7 +84,11 @@ let networks = nwk.nlme_network_discovery(
 **What happens internally:**
 
 1. Sets `macAutoRequest = false` (don't auto-request data during scan)
-2. Sends an **Active Scan** via MAC — beacon requests on each channel
+2. Sends an **Active Scan** via MAC — beacon requests on each channel. The list
+   holds 16 routers. When it is full, a new beacon displaces one that is not
+   Zigbee PRO, else the worst one of the network with the most entries: closed,
+   then without capacity, then with the lowest LQI. So one large network cannot
+   hide another
 3. Restores `macAutoRequest = true`
 4. Filters the collected `PanDescriptor`s for Zigbee PRO beacons
    (`protocol_id == 0`, `stack_profile == 2`)

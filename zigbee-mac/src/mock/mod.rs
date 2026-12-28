@@ -52,6 +52,8 @@ pub struct MockMac {
     scan_energy: Vec<EdValue, MAX_ED_VALUES>,
     associate_response: Option<MlmeAssociateConfirm>,
     poll_queue: Vec<MacFrame, 8>,
+    /// See [`Self::enqueue_reply`].
+    replies: Vec<MacFrame, 4>,
 
     // Recorded calls for assertions
     tx_history: Vec<TxRecord, 16>,
@@ -168,6 +170,7 @@ impl MockMac {
             scan_energy: Vec::new(),
             associate_response: None,
             poll_queue: Vec::new(),
+            replies: Vec::new(),
             tx_history: Vec::new(),
             tx_history_before_reset: Vec::new(),
             beacon_responses: Vec::new(),
@@ -344,6 +347,12 @@ impl MockMac {
     /// Enqueue a frame that will be returned by the next MLME-POLL.
     pub fn enqueue_poll_response(&mut self, frame: MacFrame) {
         let _ = self.poll_queue.push(frame);
+    }
+
+    /// Queue `frame` as the poll response that a transmission brings: the
+    /// first one for the next transmission, the second one for the one after.
+    pub fn enqueue_reply(&mut self, frame: MacFrame) {
+        let _ = self.replies.push(frame);
     }
 
     /// Frames still queued for later MLME-POLLs (see
@@ -839,6 +848,9 @@ impl MacDriver for MockMac {
         if self.tx_failures > 0 {
             self.tx_failures -= 1;
             return Err(MacError::NoAck);
+        }
+        if !self.replies.is_empty() {
+            let _ = self.poll_queue.push(self.replies.remove(0));
         }
         let record = TxRecord {
             dst: req.dst_address,

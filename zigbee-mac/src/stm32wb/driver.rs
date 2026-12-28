@@ -1172,5 +1172,5 @@ fn collect_beacon(list: &mut PanDescriptorList, beacon: &BeaconNotify) {
         }
         return;
     }
-    let _ = list.push(descriptor);
+    crate::primitives::add_pan_descriptor(list, descriptor);
 }

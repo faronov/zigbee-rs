@@ -498,6 +498,8 @@ impl<M: MacDriver> NwkLayer<M> {
             .mlme_set(PibAttribute::MacAutoRequest, PibValue::Bool(false))
             .await;
 
+        // `map_err` before the binding: the result then shares its place in this
+        // future with the finished scan, instead of 700 B of its own.
         let scan_result = self
             .mac
             .mlme_scan(MlmeScanRequest {
@@ -506,13 +508,14 @@ impl<M: MacDriver> NwkLayer<M> {
                 scan_duration,
             })
             .await
-            .map_err(|_| NwkStatus::NoNetworks)?;
+            .map_err(|_| NwkStatus::NoNetworks);
 
         // Restore macAutoRequest
         let _ = self
             .mac
             .mlme_set(PibAttribute::MacAutoRequest, PibValue::Bool(true))
             .await;
+        let scan_result = scan_result?;
 
         nwk_diag!(
             "[NWK] discovery found {} PAN descriptors",
@@ -902,7 +905,7 @@ impl<M: MacDriver> NwkLayer<M> {
             child_txn: crate::neighbor::ChildTxn::None,
             active: true,
         };
-        let _ = self.neighbors.add_or_update(parent);
+        self.neighbors.replace_parent(parent);
 
         self.joined = true;
 
@@ -1401,7 +1404,7 @@ impl<M: MacDriver> NwkLayer<M> {
                         child_txn: crate::neighbor::ChildTxn::None,
                         active: true,
                     };
-                    let _ = self.neighbors.add_or_update(parent);
+                    self.neighbors.replace_parent(parent);
                     self.joined = true;
                     return Ok(ShortAddress(new_addr));
                 } else {
@@ -1836,6 +1839,28 @@ mod tests {
             router_address: ShortAddress(router_address),
             depth: 1,
         }
+    }
+
+    /// A scan that hears nobody is an error in the MAC. The automatic data
+    /// requests, off during the scan, are on again afterwards all the same.
+    #[test]
+    fn a_scan_that_fails_turns_the_automatic_data_requests_on_again() {
+        fn block_on<F: core::future::Future>(future: F) -> F::Output {
+            let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+            let mut future = core::pin::pin!(future);
+            loop {
+                if let core::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                    return output;
+                }
+            }
+        }
+        let mac = MockMac::new([0x11; 8]);
+        let mut nwk = NwkLayer::new(mac, DeviceType::EndDevice);
+        assert!(block_on(nwk.nlme_network_discovery(ChannelMask(1 << 15), 3)).is_err());
+        assert!(matches!(
+            block_on(nwk.mac.mlme_get(PibAttribute::MacAutoRequest)),
+            Ok(PibValue::Bool(true))
+        ));
     }
 
     #[test]
@@ -2893,6 +2918,8 @@ mod tests {
             block_on(nwk.nlme_join(&network, JoinMethod::Rejoin)).unwrap(),
             NEW_ADDRESS
         );
+        let parent = nwk.neighbors.parent().unwrap();
+        assert_eq!(parent.network_address, NEW_PARENT_ADDRESS);
         // The new parent replaced the earliest-admitted floor (the former
         // parent, now an ordinary neighbour) and is authoritative.
         assert!(!nwk.security().check_frame_counter(&NEW_PARENT_IEEE, 77));

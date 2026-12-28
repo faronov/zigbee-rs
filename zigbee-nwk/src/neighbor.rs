@@ -742,6 +742,18 @@ impl NeighborTable {
         }
     }
 
+    /// Enter the device this one has just joined or rejoined through. There is
+    /// one parent (R22 Table 3-63 relationship 0x00): the former one becomes an
+    /// ordinary neighbor, whose entry may be reused.
+    pub fn replace_parent(&mut self, parent: NeighborEntry) {
+        for entry in self.iter_mut_all() {
+            if entry.relationship == Relationship::Parent {
+                entry.relationship = Relationship::Sibling;
+            }
+        }
+        let _ = self.add_or_update(parent);
+    }
+
     /// Remove a neighbor by short address.
     pub fn remove(&mut self, addr: ShortAddress) {
         if let Some(entry) = self
@@ -1077,5 +1089,23 @@ mod tests {
             assert_eq!(left, rest);
         }
         assert!(!table.has_child_slot());
+    }
+
+    /// A device that has had more parents than the table has places: the last
+    /// one is the parent, and it is in the table.
+    #[test]
+    fn there_is_one_parent_however_often_a_device_moves() {
+        let mut table = NeighborTable::new();
+        for index in 1..=MAX_NEIGHBORS as u16 + 3 {
+            let address = ShortAddress(index);
+            let mut parent = NeighborEntry::new_from_annce(address, [index as u8; 8]);
+            parent.relationship = Relationship::Parent;
+            table.replace_parent(parent);
+            assert_eq!(table.parent().unwrap().network_address, address);
+            let parents = table
+                .iter()
+                .filter(|entry| entry.relationship == Relationship::Parent);
+            assert_eq!(parents.count(), 1);
+        }
     }
 }
