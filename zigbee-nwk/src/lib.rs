@@ -948,6 +948,19 @@ impl<M: MacDriver> NwkLayer<M> {
             .or_else(|| self.address_map.ieee_of(short))
     }
 
+    /// Whether `address`, which was the one of `owner`, belongs to another
+    /// device now, or to nobody because `owner` is known at another one. What
+    /// was for `owner` must not go there any more. `false` as long as nothing
+    /// speaks against it: a device that moved to another parent keeps its
+    /// address.
+    #[cfg(feature = "router")]
+    pub fn address_was_given_up(&self, address: ShortAddress, owner: &IeeeAddress) -> bool {
+        match self.find_ieee_by_short(address) {
+            Some(present) => present != *owner,
+            None => self.find_short_by_ieee(owner).is_some(),
+        }
+    }
+
     /// Record an IEEE ↔ short pairing in the NWK address map.
     ///
     /// This is the right sink for identity learned about a device that may be

@@ -529,6 +529,10 @@ struct PendingApsAckEntry {
     aps_counter: u8,
     /// Destination short address
     dst_addr: u16,
+    /// Whose address that was when the frame was sent. Nothing is repeated to
+    /// another owner. `None`: not known.
+    #[cfg(feature = "router")]
+    owner: Option<zigbee_types::IeeeAddress>,
     /// Whether an ACK has been received
     confirmed: bool,
     /// Never evicted for another transaction ([`ApsLayer::set_pin_next_ack`]):
@@ -1188,6 +1192,10 @@ impl<M: MacDriver> ApsLayer<M> {
         }
         let now = self.nwk.mac().monotonic_micros();
         let pinned = self.pin_next_ack;
+        #[cfg(feature = "router")]
+        let owner = self
+            .nwk
+            .find_ieee_by_short(zigbee_types::ShortAddress(dst_addr));
         #[cfg(feature = "adaptive-indirect")]
         let wait_us = self.ack_wait_us(dst_addr);
         #[cfg(feature = "adaptive-indirect")]
@@ -1204,6 +1212,8 @@ impl<M: MacDriver> ApsLayer<M> {
                     generation,
                     aps_counter,
                     dst_addr,
+                    #[cfg(feature = "router")]
+                    owner,
                     confirmed: false,
                     pinned,
                     retries: 3,
@@ -1229,6 +1239,8 @@ impl<M: MacDriver> ApsLayer<M> {
             generation,
             aps_counter,
             dst_addr,
+            #[cfg(feature = "router")]
+            owner,
             confirmed: false,
             pinned,
             retries: 3,
@@ -1308,6 +1320,8 @@ impl<M: MacDriver> ApsLayer<M> {
             generation,
             aps_counter,
             dst_addr,
+            #[cfg(feature = "router")]
+            owner,
             confirmed: false,
             pinned,
             retries: 3,
@@ -1606,6 +1620,11 @@ impl<M: MacDriver> ApsLayer<M> {
     /// entry is gone, or its durable counter reservation is exhausted, the
     /// retry is dropped and the entry released rather than sent with stale
     /// security.
+    ///
+    /// Nor is a frame repeated once its destination address was given up by
+    /// the device it was for (an address conflict, a new pairing): the next
+    /// owner of the address must not get it. The transaction ends without an
+    /// ACK then, when its retry is due.
     pub fn age_ack_table(&mut self) -> heapless::Vec<ApsRetransmission, APS_ACK_TABLE_SIZE> {
         let now = self.nwk.mac().monotonic_micros();
         let mut due = heapless::Vec::<usize, APS_ACK_TABLE_SIZE>::new();
@@ -1644,6 +1663,28 @@ impl<M: MacDriver> ApsLayer<M> {
             #[cfg(not(feature = "adaptive-indirect"))]
             let lost = false;
             if !lost && now.wrapping_sub(entry.waiting_since_us) < entry.wait_us() {
+                continue;
+            }
+            // The address of a device that has another one now. Its host is
+            // told that there was no ACK, but no route is at fault.
+            #[cfg(feature = "router")]
+            if let Some(owner) = &entry.owner
+                && self
+                    .nwk
+                    .address_was_given_up(zigbee_types::ShortAddress(entry.dst_addr), owner)
+            {
+                log::warn!(
+                    "[APS] 0x{:04X} was given up, counter={} ends",
+                    entry.dst_addr,
+                    entry.aps_counter,
+                );
+                entry.active = false;
+                entry.original_frame.clear();
+                #[cfg(feature = "adaptive-indirect")]
+                self.nwk.drop_held_unicast(
+                    zigbee_types::ShortAddress(entry.dst_addr),
+                    entry.aps_counter,
+                );
                 continue;
             }
             if entry.retries == 0 {
