@@ -188,6 +188,8 @@ pub enum ChildDepartureOutcome {
         short_address: u16,
         error: zigbee_aps::ApsStatus,
     },
+    /// The last attempt failed a moment ago; the next one is not due yet.
+    Paused,
     /// Local notification handling or remote command submission completed,
     /// and the departure record was removed from the child journal.
     /// Remote submission is not proof of Trust Center receipt.
@@ -659,6 +661,19 @@ impl<'a> EncodedChildTable<'a> {
         }
     }
 
+    /// Whether this is `table`, child by child.
+    fn is_same(&self, table: &PersistentChildTable) -> bool {
+        self.extended_pan_id == table.extended_pan_id
+            && self.leave_cascade_pending() == table.leave_cascade_pending
+            && self.leave_cascade_rejoin() == table.leave_cascade_rejoin
+            && self.entries.len() == table.children.len() * self.entry_len()
+            && table
+                .children
+                .iter()
+                .enumerate()
+                .all(|(index, child)| self.child(index).as_ref() == Ok(child))
+    }
+
     fn to_table(&self) -> Result<PersistentChildTable, ChildStoreError> {
         let mut table = PersistentChildTable::new(self.extended_pan_id);
         table.leave_cascade_pending = self.leave_cascade_pending();
@@ -971,6 +986,14 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ChildTableJournal<S, SECTOR_SIZE> {
     }
 
     #[inline(never)]
+    fn holds(&mut self, located: LocatedRecord, table: &PersistentChildTable) -> bool {
+        let mut record = [0u8; CHILD_JOURNAL_SLOT_SIZE];
+        self.read_slot(located.sector, located.slot, &mut record)
+            .is_ok()
+            && Self::record_table(&record).is_some_and(|(_, stored)| stored.is_same(table))
+    }
+
+    #[inline(never)]
     fn read_table(
         &mut self,
         located: LocatedRecord,
@@ -1105,7 +1128,16 @@ impl<S: NorFlash, const SECTOR_SIZE: usize> ChildTableStore for ChildTableJourna
     }
 
     fn store(&mut self, table: &PersistentChildTable) -> Result<(), ChildStoreError> {
+        let scanned = self.scanned;
         let mut current = self.current()?;
+        // A write that failed only in its check is there, and its repetition
+        // would take the next slot, and so on while the checks fail.
+        if !scanned
+            && let Some(located) = current
+            && self.holds(located, table)
+        {
+            return Ok(());
+        }
         let free_slot = match current {
             Some(current) => self.first_erased_slot(current.sector)?,
             None => None,
@@ -1322,6 +1354,10 @@ mod tests {
         fail_reads: bool,
         /// So many of the next reads fail.
         bad_reads: usize,
+        /// The check of so many of the next records fails.
+        bad_checks: usize,
+        /// Records committed.
+        commits: usize,
         /// Read calls.
         reads: usize,
         /// This absolute byte silently keeps its old value when programmed
@@ -1338,6 +1374,8 @@ mod tests {
                 programs_before_failure: None,
                 fail_reads: false,
                 bad_reads: 0,
+                bad_checks: 0,
+                commits: 0,
                 reads: 0,
                 drop_program_at: None,
                 erases: 0,
@@ -1406,6 +1444,13 @@ mod tests {
                 }
                 if self.drop_program_at != Some(start + position) {
                     *old &= *new;
+                }
+            }
+            if data == RECORD_COMMIT {
+                self.commits += 1;
+                if self.bad_checks != 0 {
+                    self.bad_checks -= 1;
+                    self.bad_reads = 1;
                 }
             }
             Ok(())

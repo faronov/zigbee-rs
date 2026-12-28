@@ -470,7 +470,9 @@ A parent's `Update-Device(DeviceLeft)` intent is durable before submission.
 Child replay retirement must finish before sending; successful submission
 allows the child-journal intent to be retired without a peer response. If that
 completion write fails, a volatile marker suppresses same-process resubmission;
-after reboot the still-durable intent can be submitted again. New live child
+after reboot the still-durable intent can be submitted again. A submission
+that fails is repeated after 3 s, not in every step: each attempt takes an APS
+frame counter. New live child
 membership supersedes an unsent departure. A local TC indication instead waits
 for explicit durable consumption by the composition root.
 Once the TC has a bound parent/address for a device, a DeviceLeft report for
