@@ -46,9 +46,9 @@ aps-restore=(restore_aps_tables|ApsTableJournal<.*>::(newest|ensure_scanned|load
 --chain-budget
 aps-persist=(persist_aps_tables_if_dirty|save_aps_tables|clear_persisted_aps_tables|clear_stale_before_fresh|ApsTableJournal<.*>::(store|write_record|clear))=10496
 --chain-budget
-child-restore=^<zigbee_runtime::child_store::ChildTableJournal<.*>::(load|ensure_scanned|scan_into_cache|cache_result)=11776
+child-restore=^<zigbee_runtime::child_store::ChildTableJournal<.*>::(load|current|find_current|read_again|read_table)=11776
 --chain-budget
-child-persist=(persist_children_if_dirty|clear_persisted_child_table|^<zigbee_runtime::child_store::ChildTableJournal<.*>::(store|write_record|clear))=11264
+child-persist=(persist_children_if_dirty|clear_persisted_child_table|^<zigbee_runtime::child_store::ChildTableJournal<.*>::(store|write_record|confirm_current|is_unchanged))=11264
 --chain-budget
 security-replay-cache=^<zigbee_runtime::security_journal::SecurityStateJournal<=11776
 --chain-budget

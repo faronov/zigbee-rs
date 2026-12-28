@@ -9,8 +9,10 @@
 //! and prints the first sequence of every kind of failure.
 
 use super::*;
+use embedded_storage::nor_flash::{ErrorType, NorFlash, NorFlashErrorKind, ReadNorFlash};
 use zigbee_mac::{CapabilityInfo, MlmeAssociateIndication};
 use zigbee_nwk::neighbor::{ChildTxn, NeighborEntry, Relationship};
+use zigbee_runtime::child_store::ChildTableJournal;
 
 const DEVICES: usize = 5;
 /// Places for children, fewer than there are devices.
@@ -74,13 +76,97 @@ struct StoreState {
     fail: Option<bool>,
 }
 
-/// Validates like the real journal.
-#[derive(Debug, Clone, Default)]
-struct ModelStore(Rc<RefCell<StoreState>>);
+const SECTOR: usize = zigbee_runtime::child_store::CHILD_JOURNAL_SECTOR_SIZE;
+
+/// The flash under the journal; its clones are the same flash.
+#[derive(Clone)]
+struct ModelFlash(Rc<RefCell<FlashState>>);
+
+struct FlashState {
+    data: Vec<u8>,
+    /// Programs of this store: the record, then its commit marker.
+    programs: u32,
+    /// `StoreState::fail`: the reads after the commit fail, or the commit.
+    fail: Option<bool>,
+}
+
+impl ErrorType for ModelFlash {
+    type Error = NorFlashErrorKind;
+}
+
+impl ReadNorFlash for ModelFlash {
+    const READ_SIZE: usize = 1;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        let flash = self.0.borrow();
+        if flash.fail == Some(true) && flash.programs == 2 {
+            return Err(NorFlashErrorKind::Other);
+        }
+        let start = offset as usize;
+        bytes.copy_from_slice(&flash.data[start..start + bytes.len()]);
+        Ok(())
+    }
+
+    fn capacity(&self) -> usize {
+        2 * SECTOR
+    }
+}
+
+impl NorFlash for ModelFlash {
+    const WRITE_SIZE: usize = 1;
+    const ERASE_SIZE: usize = SECTOR;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+        self.0.borrow_mut().data[from as usize..to as usize].fill(0xFF);
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+        let mut flash = self.0.borrow_mut();
+        flash.programs += 1;
+        if flash.fail == Some(false) && flash.programs == 2 {
+            return Err(NorFlashErrorKind::Other);
+        }
+        let start = offset as usize;
+        for (old, new) in flash.data[start..].iter_mut().zip(bytes) {
+            *old &= new;
+        }
+        Ok(())
+    }
+}
+
+/// The real journal. What it has to hold is in the state beside it.
+struct ModelStore(Rc<RefCell<StoreState>>, ChildTableJournal<ModelFlash>);
+
+impl ModelStore {
+    fn new() -> Self {
+        let flash = FlashState {
+            data: vec![0xFF; 2 * SECTOR],
+            programs: 0,
+            fail: None,
+        };
+        Self::on(Rc::default(), ModelFlash(Rc::new(RefCell::new(flash))))
+    }
+
+    fn on(state: Rc<RefCell<StoreState>>, flash: ModelFlash) -> Self {
+        Self(state, ChildTableJournal::new(flash, 0, SECTOR as u32))
+    }
+
+    /// The journal of the next start: the same flash, and nothing in RAM.
+    fn restarted(&self) -> Self {
+        Self::on(self.0.clone(), self.1.storage().clone())
+    }
+}
 
 impl ChildTableStore for ModelStore {
     fn load(&mut self) -> Result<Option<PersistentChildTable>, ChildStoreError> {
-        Ok(self.0.borrow().table.clone())
+        let table = self.1.load()?;
+        assert_eq!(
+            table,
+            self.0.borrow().table,
+            "the journal has another table"
+        );
+        Ok(table)
     }
 
     fn store(&mut self, table: &PersistentChildTable) -> Result<(), ChildStoreError> {
@@ -88,14 +174,19 @@ impl ChildTableStore for ModelStore {
         let mut state = self.0.borrow_mut();
         state.attempts += 1;
         let fail = state.fail.take();
+        {
+            let mut flash = self.1.storage().0.borrow_mut();
+            flash.programs = 0;
+            flash.fail = fail;
+        }
+        let result = self.1.store(table);
+        self.1.storage().0.borrow_mut().fail = None;
+        assert_eq!(result.is_err(), fail.is_some(), "{result:?}");
         if fail != Some(false) {
             state.table = Some(table.clone());
             state.stored.push(table.clone());
         }
-        match fail {
-            Some(_) => Err(ChildStoreError::Hardware),
-            None => Ok(()),
-        }
+        result
     }
 }
 
@@ -872,7 +963,7 @@ fn run(seed: u64, trace: &mut Vec<String>) -> Result<(), Failure> {
             state: State::Out,
             wants_in: false,
         }),
-        store: ModelStore::default(),
+        store: ModelStore::new(),
         security: security_store(false),
         counter: 60,
         fill: random.one_in(2),
@@ -896,7 +987,7 @@ fn run(seed: u64, trace: &mut Vec<String>) -> Result<(), Failure> {
             ))
             .unwrap();
     }
-    world.store.0.borrow_mut().table = Some(table);
+    world.store.store(&table).unwrap();
     let mut security = core::mem::take(&mut world.security);
     let result = run_boots(&mut world, &mut random, &mut security);
     *trace = world.trace;
@@ -918,7 +1009,7 @@ fn run_boots(
         let node = ZigbeeNode::new(&mut device, security, &mut test_profile);
         let mut app: App<'_> = ParentRouterApp::new(
             node,
-            PersistentChildren::new(world.store.clone()),
+            PersistentChildren::new(world.store.restarted()),
             &POLICY,
             RouterParts::new(NoStatus, TestSupervisor::default(), NoDiagnostics),
         )
