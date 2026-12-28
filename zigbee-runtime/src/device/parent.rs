@@ -1486,6 +1486,17 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 secured,
             )
         };
+        // The answer to its request before this one: another device that polls
+        // from that address would take it, and count as this one.
+        let updates = &mut R::parent_state_mut(&mut self.role_state).pending_child_updates;
+        if let Some(index) = updates
+            .iter()
+            .position(|update| update.device_address == device_address)
+        {
+            let earlier = updates.swap_remove(index);
+            let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
+            let _ = nwk.cancel_indirect_rejoin_response(earlier.poll_address);
+        }
         let (assigned_address, rejoin_status) = match admission {
             Ok(address) => (address, 0x00),
             Err(zigbee_nwk::NwkStatus::NeighborTableFull) => (ShortAddress(0xFFFF), 0x01),
