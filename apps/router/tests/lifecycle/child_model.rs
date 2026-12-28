@@ -56,6 +56,10 @@ struct Device {
     state: State,
     /// It rejoins if it is off the network.
     wants_in: bool,
+    /// It takes no new address that it did not ask for.
+    stubborn: bool,
+    /// It has a new address, and has not said so yet.
+    announces: bool,
 }
 
 impl Device {
@@ -114,6 +118,7 @@ type App<'a> = ParentRouterApp<
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Known {
     address: u16,
+    sleepy: bool,
     authenticated: bool,
     txn: ChildTxn,
     departed: bool,
@@ -144,6 +149,7 @@ fn known(app: &App<'_>, ieee: &[u8; 8]) -> Option<Known> {
         .find(|entry| entry.ieee_address == *ieee)?;
     Some(Known {
         address: entry.network_address.0,
+        sleepy: !entry.rx_on_when_idle,
         authenticated: entry.relationship == Relationship::Child,
         txn: entry.txn(),
         departed: entry.relationship == Relationship::PreviousChild,
@@ -242,9 +248,13 @@ struct World {
     security: RamSecurityStateStore,
     counter: u32,
     fill: bool,
-    /// The device took its new address right before a power cut, so the
-    /// parent does not know that.
-    ahead: [bool; DEVICES],
+    /// What reaches a joined device in this step is acknowledged by its radio,
+    /// but never gets to its stack.
+    deaf: bool,
+    /// So many of the frames of this step are not acknowledged, but arrive.
+    lost_acks: usize,
+    /// Its answer was one of them: the parent may not take it for a child.
+    unsure: [bool; DEVICES],
     /// The devices whose answer was queued at the address they asked from.
     asked: Vec<(usize, u16)>,
     /// The addresses of the routers the parent knows.
@@ -253,6 +263,8 @@ struct World {
     answered: [bool; DEVICES],
     /// It was paired again in this step.
     paired: [bool; DEVICES],
+    /// It was joined when this step began.
+    was_joined: [bool; DEVICES],
     /// The answer to its rejoin went to another device on that address.
     misled: [bool; DEVICES],
     trace: Vec<String>,
@@ -381,16 +393,26 @@ impl World {
             .filter(|entry| entry.relationship == Relationship::Sibling)
             .map(|entry| entry.network_address.0)
             .collect();
-        let was_joined = self.devices.map(|device| device.joined());
+        let addresses = self.devices.map(|device| device.address);
+        // The devices whose new address the parent knows somebody else at.
+        let taken: [bool; DEVICES] = core::array::from_fn(|index| {
+            let nwk = app.node().device().bdb().zdo().nwk();
+            let new = before[index].and_then(|known| known.moving_to());
+            new.and_then(|new| nwk.find_ieee_by_short(ShortAddress(new)))
+                .is_some_and(|ieee| ieee != self.devices[index].ieee)
+        });
+        self.was_joined = self.devices.map(|device| device.joined());
         let frame = self.frame(event);
         let poll_address = poller.map(|index| self.devices[index].address);
         self.store.0.borrow_mut().stored.clear();
         self.answered = [false; DEVICES];
         self.paired = [false; DEVICES];
+        self.unsure = [false; DEVICES];
         self.misled = [false; DEVICES];
         let fault = self.store.0.borrow().fail.is_some();
         let mac = app.node_mut().device_mut().mac_mut();
         mac.clear_tx_history();
+        mac.set_lost_acks(self.lost_acks as u32);
         mac.set_rx_delay_us(u32::MAX);
         if let Some((source, payload)) = frame {
             mac.set_rx_delay_us(0);
@@ -423,12 +445,13 @@ impl World {
                 .get(paired)
             && response.status == AssociationStatus::Success
         {
-            // Nothing meant for it before is for it now. One whose removal was
-            // done in this step gets an address by chance.
+            // Nothing meant for it before is for it now. One whose removal, or
+            // address change, was done in this step before it asked can get
+            // that address by chance.
             let address = response.short_address.0;
             ensure!(
                 before[index].is_none_or(|known| {
-                    !known.authenticated || known.removing() || known.address != address
+                    !known.authenticated || known.txn != ChildTxn::None || known.address != address
                 }),
                 "a device that pairs again has its former address: {:?}",
                 before[index]
@@ -459,19 +482,24 @@ impl World {
         let sent: Vec<_> = mac
             .tx_history()
             .iter()
-            .filter_map(|record| {
+            .enumerate()
+            .filter_map(|(index, record)| {
                 let (header, payload) = decrypt_outbound_nwk(&record.payload)?;
-                Some((record.indirect, header, payload))
+                let acknowledged = index >= self.lost_acks;
+                Some((record.indirect, acknowledged, header, payload))
             })
             .collect();
-        for (indirect, header, payload) in &sent {
+        // Not one that has another address with this step.
+        let table = app.node().device().bdb().zdo().nwk().neighbor_table();
+        self.routers
+            .retain(|&router| table.find_by_short(ShortAddress(router)).is_some());
+        for (indirect, acknowledged, header, payload) in &sent {
             let receivers: Vec<usize> = if *indirect {
                 poller.into_iter().collect()
             } else {
                 self.device_at(header.dst_addr.0)
                     .filter(|&index| match self.devices[index].state {
                         State::Out => false,
-                        // A frame that is sent is one that is acknowledged.
                         State::Joined { .. } => true,
                         // Its receiver is on right after the request.
                         State::Rejoining { .. } => {
@@ -482,6 +510,11 @@ impl World {
                     .collect()
             };
             for index in receivers {
+                if self.paired[index] {
+                    // A frame of this step from before that. It was on no
+                    // network then.
+                    continue;
+                }
                 let removed = event == Event::Remove(index)
                     || before[index].is_none_or(|known| known.departed || known.removing());
                 // Two devices can poll from one address, because one of them
@@ -502,9 +535,42 @@ impl World {
                     || child_there(known(app, &self.devices[index].ieee))
                     || (answer_waits[index] && !replaced);
                 let shared = !indirect || !expected;
-                let way = (*indirect, shared);
-                self.receive(index, header, payload, way, removed, &journal)?;
+                let moving = before[index].and_then(|known| known.moving_to()).is_some();
+                self.receive(index, header, payload, shared, (removed, moving), &journal)?;
+                self.unsure[index] |= self.answered[index] && !acknowledged;
             }
+        }
+
+        // A poll does not say who polls: the parent takes one from the new
+        // address of a child for the child, if it knows nobody else there.
+        // The child is still at its old address, where its next poll finds no
+        // parent.
+        for (index, before) in before.iter().enumerate() {
+            let device = &mut self.devices[index];
+            if let Some(new) = before.and_then(|known| known.moving_to())
+                && device.joined()
+                && device.address != new
+                && addresses[index] != new
+                && known(app, &device.ieee).is_some_and(|known| known.address == new)
+            {
+                ensure!(
+                    poller != Some(index) && poll_address == Some(new) && !taken[index],
+                    "a change is done that is not: {device:?}"
+                );
+                device.state = State::Out;
+                device.wants_in = true;
+            }
+        }
+
+        // It took its new address, and is removed before it was heard there:
+        // its next poll finds no parent.
+        if let Event::Remove(index) = event
+            && let device = &mut self.devices[index]
+            && before[index].and_then(|known| known.moving_to()) == Some(device.address)
+            && device.joined()
+        {
+            device.state = State::Out;
+            device.wants_in = false;
         }
 
         // At an address that is somebody else's nothing waits for it, nor if
@@ -602,21 +668,6 @@ impl World {
             "the journal has an unknown record: {table:?}"
         );
 
-        for index in 0..DEVICES {
-            let address = self.devices[index].address;
-            if let Some(known) = known(app, &self.devices[index].ieee)
-                && self.ahead[index]
-                && known.moving_to() != Some(address)
-            {
-                // The change is done, or given up: then it finds no parent
-                // at its new address.
-                self.ahead[index] = false;
-                if known.address != address && self.devices[index].joined() {
-                    self.devices[index].state = State::Out;
-                }
-            }
-        }
-
         // The answer that reached a device is true now, not only when it was
         // queued.
         for (index, device) in self.devices.iter().enumerate() {
@@ -625,20 +676,37 @@ impl World {
             let known = known(app, &device.ieee).filter(|known| !known.departed);
             ensure!(
                 !self.answered[index]
+                    || self.unsure[index]
                     || leaves
                     || !device.joined()
-                    || known.is_some_and(|known| known.address == device.address),
+                    || known.is_some_and(|known| {
+                        // Its answer may be a response of its address change.
+                        known.address == device.address || known.moving_to() == Some(device.address)
+                    }),
                 "an outdated answer: {known:?}, {device:?}"
             );
         }
 
-        // Each child has the address the parent knows, and one of its own.
+        // Its next poll or keepalive finds no parent at its address.
         for index in 0..DEVICES {
+            let device = &mut self.devices[index];
+            let known = known(app, &device.ieee).filter(|known| !known.departed);
+            if self.unsure[index]
+                && device.joined()
+                && known.is_none_or(|known| known.address != device.address)
+            {
+                device.state = State::Out;
+                device.wants_in = true;
+            }
+        }
+
+        // Each child has the address the parent knows, and one of its own.
+        for (index, &was) in before.iter().enumerate() {
             let device = self.devices[index];
             let Some(known) = known(app, &device.ieee).filter(|known| !known.departed) else {
                 if device.joined() {
                     // Its next poll is answered by a Leave with rejoin.
-                    ensure!(!was_joined[index] || before[index].is_none(), "forgotten");
+                    ensure!(!self.was_joined[index] || was.is_none(), "forgotten");
                     self.devices[index].state = State::Out;
                 }
                 continue;
@@ -677,8 +745,8 @@ impl World {
         index: usize,
         header: &NwkHeader,
         payload: &[u8],
-        (indirect, shared): (bool, bool),
-        removed: bool,
+        shared: bool,
+        (removed, moving): (bool, bool),
         journal: &[PersistentChildTable],
     ) -> Result<(), Failure> {
         let device = &mut self.devices[index];
@@ -691,28 +759,29 @@ impl World {
         }
         if let Some(ieee) = header.dst_ieee.filter(|ieee| *ieee != device.ieee) {
             ensure!(shared, "a frame of another device for {device:?}");
-            // The parent believes that its child took its address. The child
-            // does not know, and finds no parent at its old one.
-            if indirect
-                && payload[0] == NwkCommandId::RejoinResponse as u8
+            // The parent believes that the other one has its answer.
+            if payload[0] == NwkCommandId::RejoinResponse as u8
                 && let Some(other) = self.devices.iter().position(|other| other.ieee == ieee)
             {
-                self.misled[other] = true;
-                if self.devices[other].joined() {
-                    self.devices[other].state = State::Out;
-                }
+                // Also if it has asked again in this step.
+                self.misled[other] = !(self.was_joined[other] && self.devices[other].joined());
             }
             return Ok(());
         }
         if payload[0] == NwkCommandId::Leave as u8 {
+            let rejoin = LeaveCommand::parse(&payload[1..]).unwrap().rejoin;
             ensure!(
-                removed || shared,
+                removed || shared || (moving && rejoin),
                 "a Leave of another device for {device:?}"
             );
+            ensure!(
+                shared || moving || !rejoin,
+                "a removed child is asked to come back: {device:?}"
+            );
             // One that waits for an answer is on no network to leave.
-            if device.joined() {
+            if device.joined() && !self.deaf {
                 device.state = State::Out;
-                device.wants_in = LeaveCommand::parse(&payload[1..]).unwrap().rejoin;
+                device.wants_in = rejoin;
             }
         } else if payload[0] == NwkCommandId::RejoinResponse as u8 {
             let address = u16::from_le_bytes([payload[1], payload[2]]);
@@ -740,6 +809,10 @@ impl World {
                         !self.routers.contains(&address),
                         "a new address that a router has: {address:04x}, {device:?}"
                     );
+                    if self.deaf || device.stubborn {
+                        return Ok(());
+                    }
+                    device.announces = true;
                 }
                 // Its address may not be stored yet. If the power fails now,
                 // it is asked to rejoin.
@@ -765,27 +838,24 @@ impl World {
                 device.state = State::Out;
             }
         }
-        let flags = self.ahead.iter_mut().zip(self.answered);
-        for (device, (ahead, answered)) in self.devices.iter_mut().zip(flags) {
-            let was_ahead = core::mem::take(ahead);
+        for (device, answered) in self.devices.iter_mut().zip(self.answered) {
             if !device.joined() {
                 continue;
             }
             match table.child(&device.ieee) {
-                Some(child)
-                    if !child.departure_pending
-                        && !((was_ahead || answered)
-                            && child.reassignment_address.is_none()
-                            && child.short_address != device.address) =>
-                {
-                    *ahead = child.short_address != device.address;
+                Some(child) if !child.departure_pending => {
+                    let there = child.short_address == device.address
+                        || child.reassignment_address == Some(device.address);
                     ensure!(
-                        !*ahead || child.reassignment_address == Some(device.address),
+                        there || answered,
                         "after a restart parent and child differ: {child:?}, {device:?}"
                     );
+                    if !there {
+                        // Its answer was not stored yet: its next poll is
+                        // answered by a Leave with rejoin.
+                        device.state = State::Out;
+                    }
                 }
-                // Not stored yet, or its change was given up: its next poll is
-                // answered by a Leave with rejoin.
                 _ => device.state = State::Out,
             }
         }
@@ -808,6 +878,9 @@ impl World {
     fn random_event(&self, random: &mut Random) -> Event {
         let device = random.below(DEVICES);
         let joined = self.devices[device].joined();
+        if let Some(device) = (0..DEVICES).find(|&index| self.devices[index].announces) {
+            return Event::Speak(device);
+        }
         match random.below(20) {
             0..=3 if joined => Event::Conflict(self.devices[device].address),
             4 => Event::Conflict(self.any_address(random)),
@@ -871,17 +944,22 @@ fn run(seed: u64, trace: &mut Vec<String>) -> Result<(), Failure> {
             sleepy: true,
             state: State::Out,
             wants_in: false,
+            stubborn: random.one_in(3),
+            announces: false,
         }),
         store: ModelStore::default(),
         security: security_store(false),
         counter: 60,
         fill: random.one_in(2),
-        ahead: [false; DEVICES],
+        deaf: false,
+        lost_acks: 0,
+        unsure: [false; DEVICES],
         asked: Vec::new(),
         routers: Vec::new(),
         answered: [false; DEVICES],
         paired: [false; DEVICES],
         misled: [false; DEVICES],
+        was_joined: [false; DEVICES],
         trace: Vec::new(),
     };
     let mut table = PersistentChildTable::new(EXTENDED_PAN_ID);
@@ -949,6 +1027,8 @@ fn run_boots(
                 } else {
                     0
                 });
+                world.lost_acks = random.below(8).saturating_sub(5);
+                world.deaf = random.one_in(6);
                 if random.one_in(8) {
                     let seconds = 1 + random.below(9) as u32;
                     world.trace.push(format!("{seconds} s pass"));
@@ -975,6 +1055,15 @@ fn run_boots(
                     }
                 }
                 let event = world.random_event(random);
+                // Its announcement may be lost.
+                let heard = !random.one_in(3);
+                for device in &mut world.devices {
+                    device.announces = false;
+                }
+                let event = match event {
+                    Event::Speak(_) if !heard => Event::Nothing,
+                    event => event,
+                };
                 (
                     event,
                     Some(random.below(DEVICES)).filter(|_| !random.one_in(3)),
@@ -984,6 +1073,8 @@ fn run_boots(
                 // on the network again.
                 quiet += 1;
                 mac.set_tx_failures(0);
+                world.lost_acks = 0;
+                world.deaf = false;
                 block_on(mac.delay_micros(700_000));
                 world.store.0.borrow_mut().fail = None;
                 let index = quiet % DEVICES;
@@ -991,14 +1082,26 @@ fn run_boots(
                 let unsettled = world.unsettled(&app, index);
                 let event = match device.state {
                     State::Joined { .. } if !unsettled => Event::Nothing,
-                    State::Joined { proved: false } => Event::Speak(index),
-                    // It does not hear the parent at its address.
-                    State::Joined { .. } if quiet % 32 < DEVICES => Event::Rejoin {
-                        device: index,
-                        address: device.address,
-                        secured: true,
-                        sleepy: device.sleepy,
-                    },
+                    // The parent has lost what it said of itself with its last
+                    // rejoin: they do not hear each other.
+                    State::Joined { .. }
+                        if quiet % 32 < DEVICES
+                            && known(&app, &device.ieee)
+                                .is_some_and(|known| known.sleepy != device.sleepy) =>
+                    {
+                        Event::Rejoin {
+                            device: index,
+                            address: device.address,
+                            secured: true,
+                            sleepy: device.sleepy,
+                        }
+                    }
+                    // Every device sends something now and then.
+                    State::Joined { proved }
+                        if !proved || !device.sleepy || quiet % 64 < DEVICES =>
+                    {
+                        Event::Speak(index)
+                    }
                     // The parent may have missed its Leave, or was off.
                     State::Out if !device.wants_in => {
                         let parent = known(&app, &device.ieee);
@@ -1031,8 +1134,10 @@ fn run_boots(
                 device.sleepy && device.state != State::Out && !acts
             });
             world.trace.push(format!(
-                "{event:?}, poll of {:04x?}",
-                poller.map(|index| (index, world.devices[index].address))
+                "{event:?}, poll of {:04x?}, {} ACKs lost{}",
+                poller.map(|index| (index, world.devices[index].address)),
+                world.lost_acks,
+                if world.deaf { ", deaf" } else { "" }
             ));
             if !world.step(&mut app, event, poller)? {
                 break true;

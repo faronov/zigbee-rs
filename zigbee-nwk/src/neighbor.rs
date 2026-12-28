@@ -36,8 +36,9 @@ pub enum Relationship {
 pub enum ChildTxn {
     #[default]
     None,
-    /// The address is in conflict: tell the child its new one.
-    Move { new: ShortAddress },
+    /// The address is in conflict: tell the child its new one. It has that
+    /// address once it is heard there; until then it is at one of the two.
+    Move { new: ShortAddress, told: Told },
     /// Ask it to leave, then evict it. `report`: its end is a departure the
     /// Trust Center has to hear of (a remove-children Leave of the parent).
     Remove { attempts: u8, report: bool },
@@ -46,6 +47,78 @@ pub enum ChildTxn {
     /// or the device is back and not admitted for good yet. `offered`: the
     /// local Trust Center was told, and has not stored it yet.
     Left { short: ShortAddress, offered: bool },
+}
+
+/// How far a child is told its new address ([`ChildTxn::Move`]). Volatile: a
+/// parent that has restarted does not know, and tells the child again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Told(u8);
+
+impl Told {
+    /// Responses the child took and stayed, before it is asked to rejoin.
+    pub const RESPONSES: u8 = 3;
+
+    const TAKEN: u8 = 0x07;
+    /// The child may be at its new address.
+    const SENT: u8 = 0x08;
+    /// A child that listens is not told again before it is heard at its old
+    /// address.
+    const SILENT: u8 = 0x10;
+    /// Seconds left for the child to move. Polls of the same burst do not
+    /// count as "it stayed".
+    const PAUSE: u8 = 0xE0;
+    #[cfg(feature = "router")]
+    const PAUSE_ONE: u8 = 0x20;
+
+    /// After a restart of the parent.
+    pub const RESTORED: Self = Self(Self::SENT);
+
+    /// Messages the child took: the responses, then the Leave.
+    pub fn taken(self) -> u8 {
+        self.0 & Self::TAKEN
+    }
+
+    pub fn may_have_moved(self) -> bool {
+        self.0 & Self::SENT != 0
+    }
+
+    pub fn is_silent(self) -> bool {
+        self.0 & Self::SILENT != 0
+    }
+
+    pub fn is_paused(self) -> bool {
+        self.0 & Self::PAUSE != 0
+    }
+
+    /// The child was sent a message. An ACK says that it took it, not that it
+    /// has moved; without an ACK it may have, too.
+    #[must_use]
+    fn sent(self, acknowledged: bool) -> Self {
+        let taken = (self.taken() + u8::from(acknowledged)).min(Self::TAKEN);
+        Self(taken | Self::SENT | Self::SILENT | Self::PAUSE)
+    }
+
+    /// The child was heard at its old address. A poll does not say who polls,
+    /// so it is told again, but its new address is not given up for that
+    /// (`proved`: an authenticated frame).
+    #[cfg(feature = "router")]
+    #[must_use]
+    fn stayed(self, proved: bool) -> Self {
+        if self.is_paused() {
+            self
+        } else if proved {
+            Self(self.taken())
+        } else {
+            Self(self.0 & !Self::SILENT)
+        }
+    }
+
+    #[cfg(feature = "router")]
+    fn age(&mut self) {
+        if self.is_paused() {
+            self.0 -= Self::PAUSE_ONE;
+        }
+    }
 }
 
 /// Device type of a neighbor
@@ -674,7 +747,7 @@ impl NeighborTable {
                 && e.ieee_address != *ieee_address
                 && (e.network_address == address
                     || match e.txn() {
-                        ChildTxn::Move { new } => new == address,
+                        ChildTxn::Move { new, .. } => new == address,
                         ChildTxn::Left { short, .. } => short == address,
                         _ => false,
                     })
@@ -690,6 +763,38 @@ impl NeighborTable {
             .filter(|entry| entry.relationship == Relationship::Child)
         {
             entry.authenticated();
+        }
+    }
+
+    /// The child `ieee_address` was heard at `address`, one of its two during
+    /// an address change. `true`: it is the new one.
+    #[cfg(feature = "router")]
+    pub(crate) fn child_moved(
+        &mut self,
+        address: ShortAddress,
+        ieee: &IeeeAddress,
+        proved: bool,
+    ) -> bool {
+        if let Some(entry) = self.find_by_ieee_mut(ieee)
+            && let ChildTxn::Move { new, told } = entry.txn()
+        {
+            if entry.network_address == address {
+                let told = told.stayed(proved);
+                entry.set_txn(ChildTxn::Move { new, told });
+            }
+            return new == address;
+        }
+        false
+    }
+
+    /// A frame of its address change goes to the child at `address`, or was
+    /// acknowledged by it.
+    pub fn child_told(&mut self, address: ShortAddress, acknowledged: bool) {
+        if let Some(entry) = self.find_by_short_mut(address)
+            && let ChildTxn::Move { new, told } = entry.txn()
+        {
+            let told = told.sent(acknowledged);
+            entry.set_txn(ChildTxn::Move { new, told });
         }
     }
 
@@ -757,6 +862,10 @@ impl NeighborTable {
     pub fn age_tick(&mut self) {
         for entry in self.entries.iter_mut().filter(|e| e.active) {
             entry.age = entry.age.saturating_add(1);
+            #[cfg(feature = "router")]
+            if let ChildTxn::Move { told, .. } = &mut entry.child_txn {
+                told.age();
+            }
         }
     }
 

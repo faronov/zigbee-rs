@@ -721,13 +721,19 @@ impl<M: MacDriver> NwkLayer<M> {
         {
             if let Some(security_source) = payload.security_source()
                 && !is_rejoin_request
-                && self.find_ieee_by_short(src) == Some(security_source)
-                && self.authorize_child(src)
             {
-                log::info!(
-                    "[NWK] Child 0x{:04X} proved possession of the network key",
-                    src.0
-                );
+                let sender = header.src_ieee.unwrap_or(security_source);
+                if header.src_ieee.is_some() || prev_hop.unwrap_or(src) == src {
+                    self.note_child_heard(src, &sender, true);
+                }
+                if self.find_ieee_by_short(src) == Some(security_source)
+                    && self.authorize_child(src)
+                {
+                    log::info!(
+                        "[NWK] Child 0x{:04X} proved possession of the network key",
+                        src.0
+                    );
+                }
             }
         }
         if self.nib.parent_link_provisional

@@ -82,6 +82,7 @@ pub struct MockMac {
     early_receive_ends: u8,
     random_state: u32,
     tx_failures: u32,
+    lost_acks: u32,
     busy_channels: u32,
     poll_failures: u32,
     busy_polls: u32,
@@ -189,6 +190,7 @@ impl MockMac {
             early_receive_ends: 0,
             random_state: random_state.max(1),
             tx_failures: 0,
+            lost_acks: 0,
             busy_channels: 0,
             poll_failures: 0,
             busy_polls: 0,
@@ -363,6 +365,12 @@ impl MockMac {
     /// their bounded transmit-failure recovery without hardware.
     pub fn set_tx_failures(&mut self, count: u32) {
         self.tx_failures = count;
+    }
+
+    /// The next `count` MCPS-DATA transmissions arrive (they are in
+    /// [`Self::tx_history`]), but return `MacError::NoAck`.
+    pub fn set_lost_acks(&mut self, count: u32) {
+        self.lost_acks = count;
     }
 
     /// Fail the next `count` MCPS-DATA transmissions with
@@ -852,6 +860,10 @@ impl MacDriver for MockMac {
         let _ = self.tx_history.push(record);
 
         self.dsn = self.dsn.wrapping_add(1);
+        if self.lost_acks > 0 {
+            self.lost_acks -= 1;
+            return Err(MacError::NoAck);
+        }
 
         Ok(McpsDataConfirm {
             msdu_handle: req.msdu_handle,

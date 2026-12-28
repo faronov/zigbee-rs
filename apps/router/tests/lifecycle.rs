@@ -3288,9 +3288,16 @@ fn child_reassignment_store_failure_reboots_without_releasing_response() {
         outbound_nwk_command_count(rebooted.node().device().mac(), NwkCommandId::RejoinResponse),
         1
     );
+    let told = child_store.table().unwrap();
+    let child = told.child(&CHILD_IEEE).unwrap();
+    assert_eq!(child.short_address, CHILD_SHORT);
+    let new = child.reassignment_address.unwrap();
+    let mac = rebooted.node_mut().device_mut().mac_mut();
+    mac.enqueue_command_event(data_request(new));
+    block_on(rebooted.step()).unwrap();
     let committed = child_store.table().unwrap();
     let child = committed.child(&CHILD_IEEE).unwrap();
-    assert_ne!(child.short_address, CHILD_SHORT);
+    assert_eq!(child.short_address, new);
     assert!(child.reassignment_address.is_none());
     drop(rebooted);
     assert_eq!(nwk_replay_count(&mut security), 0);
@@ -3350,7 +3357,8 @@ fn secured_reassignment_response_follows_durable_intent_with_a_ram_replay_floor(
             .table()
             .unwrap()
             .pending_reassignment()
-            .is_none()
+            .is_some(),
+        "it is not done before the child is heard at its new address"
     );
 
     // Same boot: the RAM floor rejects a replay of the accepted frame.
@@ -3380,7 +3388,7 @@ fn secured_reassignment_response_follows_durable_intent_with_a_ram_replay_floor(
 }
 
 #[test]
-fn sleepy_child_reassignment_commits_only_after_poll_delivery() {
+fn sleepy_child_reassignment_commits_only_once_it_polls_from_its_new_address() {
     const CHILD_IEEE: [u8; 8] = [0x64; 8];
     const CHILD_SHORT: u16 = 0x5644;
 
@@ -3474,6 +3482,14 @@ fn sleepy_child_reassignment_commits_only_after_poll_delivery() {
         outbound_nwk_command_count(app.node().device().mac(), NwkCommandId::RejoinResponse),
         1
     );
+    let told = child_store.table().unwrap();
+    assert_eq!(told, staged, "the child may not have taken it");
+
+    app.node_mut()
+        .device_mut()
+        .mac_mut()
+        .enqueue_command_event(data_request(replacement));
+    block_on(app.step()).unwrap();
     let committed = child_store.table().unwrap();
     assert!(committed.pending_reassignment().is_none());
     assert_eq!(
@@ -3729,9 +3745,6 @@ struct SleepyChild {
 enum ChildEnd {
     /// All three agree on an address and nothing is pending.
     Here { moved: bool },
-    /// The child took its new address, and the power failed before that was
-    /// written: the pending change names the address it has.
-    Moving,
     /// Neither the journal nor the parent knows it.
     Gone,
     /// Its departure is still to be reported.
@@ -3760,7 +3773,6 @@ fn a_power_cut_at_any_write_does_not_change_the_end_of_a_child_transaction() {
             runs.push(vec![(0, first), (1, second)]);
         }
     }
-    let mut cut_after_delivery = 0;
     for events in runs {
         let (ends, _) = run_child_events(&events, None);
         for (index, end) in ends.iter().enumerate() {
@@ -3791,23 +3803,15 @@ fn a_power_cut_at_any_write_does_not_change_the_end_of_a_child_transaction() {
                     assert_eq!(cut_ends, ends, "{events:?}");
                     break;
                 }
-                for (cut_end, end) in cut_ends.iter().zip(ends) {
-                    if *cut_end == ChildEnd::Moving {
-                        assert_eq!(end, ChildEnd::Here { moved: true });
-                        cut_after_delivery += 1;
-                    } else {
-                        assert_eq!(
-                            *cut_end, end,
-                            "{events:?}, write {write}, after commit: {after_commit}"
-                        );
-                    }
-                }
+                assert_eq!(
+                    cut_ends, ends,
+                    "{events:?}, write {write}, after commit: {after_commit}"
+                );
                 write += 1;
             }
             assert!(write >= 1, "{events:?}: nothing was written");
         }
     }
-    assert!(cut_after_delivery >= 1, "no cut right after a delivery");
 }
 
 /// Work off `events` of two sleepy children, with a power cut at one write
@@ -3899,9 +3903,6 @@ fn run_child_events(
                         ChildEnd::Unreported
                     }
                     Some(stored) if child.left || stored.removal_pending => ChildEnd::Other,
-                    Some(stored) if stored.reassignment_address == Some(child.address) => {
-                        ChildEnd::Moving
-                    }
                     Some(stored)
                         if stored.reassignment_address.is_none()
                             && stored.short_address == child.address
@@ -3925,8 +3926,8 @@ fn run_child_events(
                 return (ends, cut.is_some() && !store.failure_pending());
             }
             if event.is_none() && round % 2 == 0 {
-                for (child, known) in children.iter().zip(known) {
-                    if !child.left && known == Some(child.address) {
+                for child in children {
+                    if !child.left {
                         let mac = app.node_mut().device_mut().mac_mut();
                         mac.enqueue_command_event(data_request(child.address));
                     }

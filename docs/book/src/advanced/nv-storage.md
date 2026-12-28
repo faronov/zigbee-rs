@@ -299,7 +299,9 @@ reboot retries the same durable transaction, with bounded local eviction after
 three attempts.
 
 Address reassignment commits the replacement before sending the unsolicited
-Rejoin Response and reuses it after reboot. A departed child is no longer
+Rejoin Response and reuses it after reboot. The record holds both addresses
+until the child is heard at the new one, which is the second and last write.
+A departed child is no longer
 restored as live, but its DeviceLeft record remains until a local Trust Center
 indication is durably consumed or a remote
 `Update-Device(DeviceLeft)` is successfully submitted to the lower layer and

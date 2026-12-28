@@ -602,7 +602,7 @@ impl<M: MacDriver> NwkLayer<M> {
 
         if indirect {
             let kind = match self.neighbors.find_by_ieee(&child_ieee).map(|e| e.txn()) {
-                Some(crate::neighbor::ChildTxn::Move { new }) if new == assigned_address => {
+                Some(crate::neighbor::ChildTxn::Move { new, .. }) if new == assigned_address => {
                     IndirectFrameKind::AddressChange
                 }
                 _ => IndirectFrameKind::RejoinResponse,

@@ -7,7 +7,10 @@ use crate::child_store::{
     MAX_PERSISTED_CHILDREN, PersistentChild,
 };
 use zigbee_aps::apsme::{ApsUpdateDeviceStatus, ApsmeSecurityIndication};
+use zigbee_nwk::IndirectFrameKind;
+use zigbee_nwk::frames::{LeaveCommand, NwkCommandId, NwkHeader};
 use zigbee_nwk::neighbor::{ChildTxn, NeighborEntry};
+use zigbee_nwk::security::NwkSecurityHeader;
 
 type Device = ZigbeeDevice<MockMac, Router>;
 
@@ -86,41 +89,37 @@ fn assert_saved(device: &mut Device, store: &mut FailingChildStore) {
     assert_eq!(table.len(), records);
 }
 
-/// The answer to a child's own rejoin gives it the address it has: only the
-/// response with the new address completes an address change.
+/// The answer to a child's own rejoin gives it the address it has: a change
+/// that comes after it is told on its own. One that waits already is part of
+/// the answer.
 #[test]
-fn the_answer_to_a_rejoin_does_not_complete_an_address_change() {
+fn the_answer_to_a_rejoin_carries_only_an_address_change_before_it() {
     for conflict_first in [false, true] {
         let mut device = centralized_router();
         let mut store = FailingChildStore::default();
-        assert_eq!(rejoin(&mut device, CHILD_IEEE, CHILD, true), Some(CHILD));
-        poll(&mut device, CHILD);
-        block_on(device.service_pending_child_reassignment(&mut store)).unwrap();
         if conflict_first {
-            block_on(device.reassign_conflicting_child(CHILD, CHILD_IEEE));
-            block_on(device.service_pending_child_reassignment(&mut store)).unwrap();
+            let new = moving(&mut device, &mut store, true);
+            service(&mut device, &mut store);
+            assert_eq!(rejoin(&mut device, CHILD_IEEE, CHILD, true), Some(new));
+            assert!(!queued(&device, CHILD, IndirectFrameKind::AddressChange));
+            assert!(queued(&device, CHILD, IndirectFrameKind::RejoinResponse));
+            assert_saved(&mut device, &mut store);
+            poll(&mut device, CHILD);
+            continue;
         }
-        // The child rejoins, and polls once.
         assert_eq!(rejoin(&mut device, CHILD_IEEE, CHILD, true), Some(CHILD));
         poll(&mut device, CHILD);
-        if !conflict_first {
-            block_on(device.reassign_conflicting_child(CHILD, CHILD_IEEE));
-        }
-
-        let outcome = block_on(device.service_pending_child_reassignment(&mut store)).unwrap();
-        let ChildReassignmentOutcome::Pending {
-            new_short_address, ..
-        } = outcome
-        else {
-            panic!("the child does not have the new address yet: {outcome:?}");
-        };
-        let known = device.bdb().zdo().nwk().known_child_by_ieee(&CHILD_IEEE);
-        assert_eq!(known, Some(CHILD));
-
+        service(&mut device, &mut store);
+        block_on(device.reassign_conflicting_child(CHILD, CHILD_IEEE));
+        service(&mut device, &mut store);
+        let new = new_address(&mut store);
+        assert_eq!(known(&device), Some(CHILD));
         poll(&mut device, CHILD);
-        block_on(device.service_pending_child_reassignment(&mut store)).unwrap();
-        let known = device.bdb().zdo().nwk().known_child_by_ieee(&CHILD_IEEE);
-        assert_eq!(known, Some(ShortAddress(new_short_address)));
+        service(&mut device, &mut store);
+        assert_eq!(known(&device), Some(CHILD), "it has not been heard there");
+        poll(&mut device, new);
+        assert_eq!(known(&device), Some(new));
+        assert_saved(&mut device, &mut store);
     }
 }
 
@@ -501,7 +500,7 @@ fn an_address_change_without_room_does_not_hold_up_the_others() {
     let outcome = block_on(device.service_pending_child_reassignment(&mut store)).unwrap();
     assert!(matches!(
         outcome,
-        ChildReassignmentOutcome::Completed { child_address, .. } if child_address == listening_ieee
+        ChildReassignmentOutcome::Pending { child_address, .. } if child_address == listening_ieee
     ));
     let counter = device.bdb().zdo().nwk().nib().outgoing_frame_counter;
     for _ in 0..3 {
@@ -585,5 +584,402 @@ fn a_child_that_pairs_again_is_not_removed_any_more() {
         let stored = store.load().unwrap().unwrap();
         assert_eq!(stored.child(&CHILD_IEEE).unwrap().short_address, new.0);
         assert_eq!(stored.pending_removal(), None);
+    }
+}
+
+/// A child with an address change; its new address.
+fn moving(device: &mut Device, store: &mut FailingChildStore, sleepy: bool) -> ShortAddress {
+    let nwk = device.bdb_mut().zdo_mut().nwk_mut();
+    assert!(nwk.restore_child(CHILD_IEEE, CHILD, !sleepy, true, false, 8));
+    device.save_child_table(store).unwrap();
+    block_on(device.reassign_conflicting_child(CHILD, CHILD_IEEE));
+    assert_saved(device, store);
+    new_address(store)
+}
+
+fn new_address(store: &mut FailingChildStore) -> ShortAddress {
+    let table = store.load().unwrap().unwrap();
+    let new = table.child(&CHILD_IEEE).unwrap().reassignment_address;
+    ShortAddress(new.expect("an address change"))
+}
+
+fn service(device: &mut Device, store: &mut FailingChildStore) -> ChildReassignmentOutcome {
+    block_on(device.service_pending_child_reassignment(store)).unwrap()
+}
+
+fn known(device: &Device) -> Option<ShortAddress> {
+    device.bdb().zdo().nwk().known_child_by_ieee(&CHILD_IEEE)
+}
+
+/// An authenticated frame of the child.
+fn speak(device: &mut Device, short: ShortAddress, counter: u32) {
+    let no_route = [NwkCommandId::NetworkStatus as u8, 0x00, 0x00, 0x00];
+    let frame = child_secured_command(short, &no_route, counter);
+    block_on(device.process_incoming(&frame, &mut []));
+}
+
+/// The last NWK command the parent has sent.
+fn last_command(device: &Device) -> std::vec::Vec<u8> {
+    let sent = device.mac().tx_history().last().unwrap();
+    let frame = sent.payload.as_slice();
+    let (_, header_len) = NwkHeader::parse(frame).unwrap();
+    let (security, security_len) = NwkSecurityHeader::parse(&frame[header_len..]).unwrap();
+    let mut aad = frame[..header_len + security_len].to_vec();
+    aad[header_len] |= 0x05;
+    zigbee_nwk::security::NwkSecurity::new()
+        .decrypt(&aad, &frame[aad.len()..], &NETWORK_KEY, &security)
+        .unwrap()
+        .to_vec()
+}
+
+fn queued(device: &Device, short: ShortAddress, kind: IndirectFrameKind) -> bool {
+    let nwk = device.bdb().zdo().nwk();
+    nwk.has_pending_indirect_kind(short, kind)
+}
+
+fn pass(device: &mut Device, seconds: usize) {
+    let nwk = device.bdb_mut().zdo_mut().nwk_mut();
+    for _ in 0..seconds {
+        nwk.neighbor_table_mut().age_tick();
+    }
+}
+
+/// The new address is not free any more: a child that is still at its old one
+/// gets another, before it hears of the first or after that.
+#[test]
+fn a_taken_new_address_is_replaced_once_the_child_is_known_not_to_have_it() {
+    for told in [false, true] {
+        let mut device = centralized_router();
+        let mut store = FailingChildStore::default();
+        let new = moving(&mut device, &mut store, true);
+        service(&mut device, &mut store);
+        if told {
+            poll(&mut device, CHILD);
+        }
+        let nwk = device.bdb_mut().zdo_mut().nwk_mut();
+        nwk.update_neighbor_address(new, [0x33; 8]);
+        if told {
+            // It may be there: neither address is given up, nor for a poll,
+            // which can be somebody else's.
+            pass(&mut device, 60);
+            poll(&mut device, CHILD);
+            service(&mut device, &mut store);
+            assert_eq!(new_address(&mut store), new);
+            assert!(!device.bdb().zdo().nwk().indirect_queue().has_pending(CHILD));
+            speak(&mut device, CHILD, 1);
+        }
+        service(&mut device, &mut store);
+        service(&mut device, &mut store);
+        let other = new_address(&mut store);
+        assert!(other != new && other != CHILD);
+        assert_eq!(known(&device), Some(CHILD));
+        let nwk = device.bdb().zdo().nwk();
+        assert_eq!(nwk.indirect_queue().pending_count(CHILD), 1);
+        poll(&mut device, CHILD);
+        poll(&mut device, other);
+        assert_eq!(known(&device), Some(other));
+        assert_saved(&mut device, &mut store);
+    }
+}
+
+/// A listening child is told once, acknowledged or not, and then only if it
+/// is heard at its old address. Until then nothing is written either.
+#[test]
+fn a_listening_child_is_told_its_new_address_once_and_then_waited_for() {
+    for failures in [0, 1] {
+        let mut device = centralized_router();
+        let mut store = FailingChildStore::default();
+        let new = moving(&mut device, &mut store, false);
+        device.mac_mut().set_tx_failures(failures);
+        device.mac_mut().clear_tx_history();
+        store.fail_writes = true;
+        for _ in 0..100 {
+            service(&mut device, &mut store);
+            pass(&mut device, 60);
+        }
+        assert_eq!(device.mac().tx_history().len(), 1 - failures as usize);
+        assert!(!device.has_timed_work(), "waiting keeps nobody awake");
+        poll(&mut device, CHILD);
+        service(&mut device, &mut store);
+        assert_eq!(device.mac().tx_history().len(), 2 - failures as usize);
+        assert_eq!(known(&device), Some(CHILD));
+        store.fail_writes = false;
+        poll(&mut device, new);
+        assert_eq!(known(&device), Some(new));
+        assert_saved(&mut device, &mut store);
+        assert!(matches!(
+            service(&mut device, &mut store),
+            ChildReassignmentOutcome::None
+        ));
+    }
+}
+
+/// A child that takes the response and stays: after three of them it is asked
+/// to rejoin, and gets its new address with the answer. A burst of polls is
+/// not three times.
+#[test]
+fn a_child_that_ignores_its_new_address_is_asked_to_rejoin() {
+    let mut device = centralized_router();
+    let mut store = FailingChildStore::default();
+    let new = moving(&mut device, &mut store, true);
+    for _ in 0..3 {
+        service(&mut device, &mut store);
+        assert!(queued(&device, CHILD, IndirectFrameKind::AddressChange));
+        for _ in 0..10 {
+            poll(&mut device, CHILD);
+            service(&mut device, &mut store);
+            let nwk = device.bdb().zdo().nwk();
+            assert!(
+                !nwk.indirect_queue().has_pending(CHILD),
+                "it was told just now"
+            );
+        }
+        pass(&mut device, 10);
+    }
+    service(&mut device, &mut store);
+    let nwk = device.bdb_mut().zdo_mut().nwk_mut();
+    nwk.tick_router_maintenance(200);
+    assert!(queued(&device, CHILD, IndirectFrameKind::AddressChange));
+    device.mac_mut().clear_tx_history();
+    poll(&mut device, CHILD);
+    let leave = last_command(&device);
+    assert_eq!(leave[0], NwkCommandId::Leave as u8);
+    assert!(LeaveCommand::parse(&leave[1..]).unwrap().rejoin);
+    assert_eq!(known(&device), Some(CHILD), "it remains a child");
+    assert_eq!(new_address(&mut store), new);
+    assert_eq!(rejoin(&mut device, CHILD_IEEE, CHILD, true), Some(new));
+    poll(&mut device, CHILD);
+    assert_eq!(known(&device), Some(new));
+    assert_saved(&mut device, &mut store);
+}
+
+/// The Trust Center has it removed while that Leave waits: the one it gets
+/// does not ask it back.
+#[test]
+fn a_removal_replaces_a_leave_that_asks_to_rejoin() {
+    let mut device = centralized_router();
+    let mut store = FailingChildStore::default();
+    moving(&mut device, &mut store, true);
+    for _ in 0..3 {
+        service(&mut device, &mut store);
+        poll(&mut device, CHILD);
+        pass(&mut device, 10);
+    }
+    service(&mut device, &mut store);
+    assert!(queued(&device, CHILD, IndirectFrameKind::AddressChange));
+    device.stage_child_removal(&mut store, &CHILD_IEEE).unwrap();
+    assert!(!queued(&device, CHILD, IndirectFrameKind::AddressChange));
+    block_on(device.service_pending_child_removal(&mut store)).unwrap();
+    assert!(queued(&device, CHILD, IndirectFrameKind::Leave));
+}
+
+/// It does not rejoin either: the parent leaves it alone until the conflict is
+/// reported again.
+#[test]
+fn an_address_change_ends_after_the_leave() {
+    let mut device = centralized_router();
+    let mut store = FailingChildStore::default();
+    moving(&mut device, &mut store, true);
+    for _ in 0..4 {
+        service(&mut device, &mut store);
+        poll(&mut device, CHILD);
+        pass(&mut device, 10);
+        poll(&mut device, CHILD);
+    }
+    let outcome = service(&mut device, &mut store);
+    assert!(matches!(outcome, ChildReassignmentOutcome::Pending { .. }));
+    assert!(!device.bdb().zdo().nwk().indirect_queue().has_pending(CHILD));
+    speak(&mut device, CHILD, 1);
+    let outcome = service(&mut device, &mut store);
+    assert!(matches!(outcome, ChildReassignmentOutcome::None));
+    assert_eq!(known(&device), Some(CHILD));
+    assert_saved(&mut device, &mut store);
+}
+
+/// The child was told, and then not heard for hours, while its parent
+/// restarted twice: one record with both addresses, written once, and the
+/// child is found at either of them.
+#[test]
+fn a_child_not_heard_since_it_was_told_is_found_after_restarts() {
+    for sleepy in [false, true] {
+        for moved in [false, true] {
+            let mut device = centralized_router();
+            let mut store = FailingChildStore::default();
+            let new = moving(&mut device, &mut store, sleepy);
+            service(&mut device, &mut store);
+            if sleepy {
+                poll(&mut device, CHILD);
+            }
+            let stored = store.load().unwrap().unwrap();
+            store.fail_writes = true;
+            for _ in 0..3 {
+                pass(&mut device, 2 * 3600);
+                service(&mut device, &mut store);
+                assert_eq!(device.save_child_table_if_dirty(&mut store), Ok(false));
+                device = centralized_router();
+                assert_eq!(device.restore_child_table(&mut store), Ok(1));
+                service(&mut device, &mut store);
+            }
+            store.fail_writes = false;
+            assert_eq!(store.load().unwrap().unwrap(), stored);
+            assert_eq!(stored.len(), 1);
+            assert_eq!(new_address(&mut store), new);
+
+            if moved {
+                poll(&mut device, new);
+            } else {
+                poll(&mut device, CHILD);
+                service(&mut device, &mut store);
+                if sleepy {
+                    poll(&mut device, CHILD);
+                }
+                assert_eq!(known(&device), Some(CHILD));
+                poll(&mut device, new);
+            }
+            assert_eq!(known(&device), Some(new));
+            assert_saved(&mut device, &mut store);
+        }
+    }
+}
+
+/// A poll does not say who polls. At an address where somebody else is known
+/// it says nothing of the child.
+#[test]
+fn a_poll_of_a_known_device_does_not_complete_an_address_change() {
+    let mut device = centralized_router();
+    let mut store = FailingChildStore::default();
+    let new = moving(&mut device, &mut store, true);
+    service(&mut device, &mut store);
+    poll(&mut device, CHILD);
+    let nwk = device.bdb_mut().zdo_mut().nwk_mut();
+    nwk.update_neighbor_address(new, [0x33; 8]);
+    poll(&mut device, new);
+    assert_eq!(known(&device), Some(CHILD));
+    assert_eq!(new_address(&mut store), new);
+}
+
+/// Also a frame of the child says where it is.
+#[test]
+fn a_frame_of_the_child_completes_its_address_change() {
+    let mut device = centralized_router();
+    let mut store = FailingChildStore::default();
+    let new = moving(&mut device, &mut store, true);
+    service(&mut device, &mut store);
+    poll(&mut device, CHILD);
+    speak(&mut device, new, 1);
+    assert_eq!(known(&device), Some(new));
+    assert_saved(&mut device, &mut store);
+}
+
+/// Another device polls from the new address while the child is still at its
+/// old one: the parent takes that for the child. It heals as for any child
+/// that is lost (R22 §3.6.10.4), with its record kept, and the Trust Center
+/// does not hear that it left.
+#[test]
+fn a_change_completed_by_a_poll_of_a_stranger_heals() {
+    for told in [false, true] {
+        let mut device = centralized_router();
+        let mut store = FailingChildStore::default();
+        let new = moving(&mut device, &mut store, true);
+        service(&mut device, &mut store);
+        if told {
+            // Its radio acknowledged the response, that was all.
+            poll(&mut device, CHILD);
+        }
+        poll(&mut device, new);
+        assert_eq!(known(&device), Some(new));
+        assert_saved(&mut device, &mut store);
+        device.mac_mut().clear_tx_history();
+
+        let nwk = device.bdb_mut().zdo_mut().nwk_mut();
+        nwk.tick_router_maintenance(200);
+        let asked = (0..3).any(|_| {
+            poll(&mut device, CHILD);
+            !device.mac().tx_history().is_empty()
+        });
+        assert!(asked, "a poll without a parent is answered by a Leave");
+        let sent = device.mac().tx_history().last().unwrap();
+        assert!(sent.indirect && sent.dst == MacAddress::Short(PAN, CHILD));
+        assert_eq!(known(&device), Some(new), "the record is not touched");
+
+        assert_eq!(rejoin(&mut device, CHILD_IEEE, CHILD, true), Some(new));
+        poll(&mut device, CHILD);
+        poll(&mut device, new);
+        assert_eq!(known(&device), Some(new));
+        assert_eq!(device.pending_child_departure(), None);
+        let table = store.load().unwrap().unwrap();
+        assert_eq!((table.len(), table.pending_departure()), (1, None));
+        assert_saved(&mut device, &mut store);
+    }
+}
+
+/// A child that may have its new address is removed: at either address its
+/// next poll is answered by a Leave without rejoin.
+#[test]
+fn a_removal_reaches_a_child_at_its_new_address() {
+    let mut device = centralized_router();
+    let mut store = FailingChildStore::default();
+    let new = moving(&mut device, &mut store, true);
+    service(&mut device, &mut store);
+    poll(&mut device, CHILD);
+    device.stage_child_removal(&mut store, &CHILD_IEEE).unwrap();
+    assert_eq!(known(&device), Some(CHILD));
+    device.mac_mut().clear_tx_history();
+    let nwk = device.bdb_mut().zdo_mut().nwk_mut();
+    nwk.tick_router_maintenance(200);
+    for _ in 0..3 {
+        poll(&mut device, new);
+    }
+    let sent = device.mac().tx_history().last().unwrap();
+    assert_eq!(sent.dst, MacAddress::Short(PAN, new));
+    let leave = last_command(&device);
+    assert_eq!(leave[0], NwkCommandId::Leave as u8);
+    assert!(!LeaveCommand::parse(&leave[1..]).unwrap().rejoin);
+}
+
+/// Frames that keep coming for a child do not hold back its removal.
+#[test]
+fn other_frames_for_a_child_do_not_stop_its_removal() {
+    let mut device = centralized_router();
+    let mut store = FailingChildStore::default();
+    let nwk = device.bdb_mut().zdo_mut().nwk_mut();
+    assert!(nwk.restore_child(CHILD_IEEE, CHILD, false, true, false, 8));
+    device.stage_child_removal(&mut store, &CHILD_IEEE).unwrap();
+    for _ in 0..40 {
+        let nwk = device.bdb_mut().zdo_mut().nwk_mut();
+        if nwk.known_child_by_ieee(&CHILD_IEEE).is_none() {
+            break;
+        }
+        if nwk.indirect_queue().pending_count(CHILD) < 2 {
+            nwk.enqueue_indirect_for_child(CHILD, &[0xAA]).unwrap();
+        }
+        nwk.tick_router_maintenance(1);
+        block_on(device.service_pending_child_removal(&mut store)).unwrap();
+    }
+    assert_eq!(known(&device), None, "removed after three attempts");
+}
+
+/// A device asks again from another address: nobody else gets its first
+/// answer, or the parent would take that for its return.
+#[test]
+fn a_repeated_rejoin_takes_the_first_answer_back() {
+    for sleepy in [false, true] {
+        let (mut device, mut store) = staged_remote_departure();
+        rejoin(&mut device, CHILD_IEEE, CHILD, true).unwrap();
+        assert!(queued(&device, CHILD, IndirectFrameKind::RejoinResponse));
+        let elsewhere = ShortAddress(0x1234);
+        let sleepy_now = capabilities(sleepy, false);
+        block_on(device.handle_child_rejoin_request(elsewhere, CHILD_IEEE, sleepy_now, true));
+        assert!(!queued(&device, CHILD, IndirectFrameKind::RejoinResponse));
+        assert_eq!(
+            queued(&device, elsewhere, IndirectFrameKind::RejoinResponse),
+            sleepy
+        );
+        // Another device polls from the first address.
+        poll(&mut device, CHILD);
+        assert_saved(&mut device, &mut store);
+        let stored = store.load().unwrap().unwrap();
+        let departure = stored.child(&CHILD_IEEE).unwrap().departure_pending;
+        assert_eq!(departure, sleepy, "only its own poll ends it");
     }
 }

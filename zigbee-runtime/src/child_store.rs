@@ -147,27 +147,11 @@ pub enum ChildRemovalOutcome {
 pub enum ChildReassignmentOutcome {
     /// No durable reassignment transaction is pending.
     None,
-    /// A sleepy child's response is queued and awaits an actual poll delivery.
+    /// The child has not been heard at its new address yet.
     Pending {
         child_address: IeeeAddress,
         old_short_address: u16,
         new_short_address: u16,
-    },
-    /// The unsolicited Rejoin Response could not be sent; the intent remains
-    /// durable and will be retried.
-    Retry {
-        child_address: IeeeAddress,
-        old_short_address: u16,
-        new_short_address: u16,
-        error: zigbee_nwk::NwkStatus,
-    },
-    /// The response was accepted by the NWK delivery path and the new child
-    /// address was committed.
-    Completed {
-        child_address: IeeeAddress,
-        old_short_address: u16,
-        new_short_address: u16,
-        delivery: zigbee_nwk::RejoinResponseDelivery,
     },
 }
 

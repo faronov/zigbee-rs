@@ -277,11 +277,13 @@ fn child_reassignment_intent_survives_reboot_before_the_response() {
         "repeated service must not enqueue duplicate Rejoin Responses"
     );
 
-    rebooted
-        .mac_mut()
-        .enqueue_command_event(data_request(MacAddress::Short(PAN, CHILD)));
-    assert_eq!(block_on(rebooted.service_parent_commands()).processed, 1);
-    assert_eq!(rebooted.save_child_table_if_dirty(&mut store), Ok(true));
+    for (address, moved) in [(CHILD, false), (ShortAddress(replacement), true)] {
+        rebooted
+            .mac_mut()
+            .enqueue_command_event(data_request(MacAddress::Short(PAN, address)));
+        assert_eq!(block_on(rebooted.service_parent_commands()).processed, 1);
+        assert_eq!(rebooted.save_child_table_if_dirty(&mut store), Ok(moved));
+    }
     assert_eq!(
         block_on(rebooted.service_pending_child_reassignment(&mut store)).unwrap(),
         ChildReassignmentOutcome::None
@@ -356,73 +358,6 @@ fn what_is_pending_survives_an_upgrade_from_0_1_15_and_a_downgrade() {
     block_on(device.service_pending_child_removal(&mut store)).unwrap();
     let table = store.load().unwrap().unwrap();
     assert_eq!(table.pending_removal().unwrap().removal_attempts, 2);
-}
-
-/// Another device has the new address before the child heard of it: the child
-/// keeps its own, and is not told the other one any more.
-#[test]
-fn an_address_change_to_a_taken_address_is_withdrawn() {
-    use crate::child_store::ChildReassignmentOutcome;
-
-    const CHILD: ShortAddress = ShortAddress(0x89AB);
-    for saved_first in [false, true] {
-        let mut device = centralized_router();
-        admit(&mut device, 0x22, CHILD, true);
-        let mut store = FailingChildStore::default();
-        device.save_child_table(&mut store).unwrap();
-        block_on(device.reassign_conflicting_child(CHILD, CHILD_IEEE));
-        assert!(device.save_child_table_if_dirty(&mut store).unwrap());
-        let ChildReassignmentOutcome::Pending {
-            new_short_address, ..
-        } = block_on(device.service_pending_child_reassignment(&mut store)).unwrap()
-        else {
-            panic!("the response waits for the child's poll");
-        };
-        let new = ShortAddress(new_short_address);
-        let nwk = device.bdb_mut().zdo_mut().nwk_mut();
-        nwk.update_neighbor_address(new, [0x33; 8]);
-        if saved_first {
-            device.save_child_table(&mut store).unwrap();
-        }
-        assert_eq!(
-            block_on(device.service_pending_child_reassignment(&mut store)).unwrap(),
-            ChildReassignmentOutcome::None
-        );
-        let table = store.load().unwrap().unwrap();
-        assert_eq!(table.validate(), Ok(()));
-        assert!(table.pending_reassignment().is_none());
-        assert_eq!(table.child(&CHILD_IEEE).unwrap().short_address, CHILD.0);
-        let nwk = device.bdb().zdo().nwk();
-        assert_eq!(nwk.indirect_queue().pending_count(CHILD), 0);
-    }
-}
-
-/// A listening child that does not acknowledge is not sent to on every step.
-#[test]
-fn an_unacknowledged_address_change_is_withdrawn_until_the_next_report() {
-    use crate::child_store::ChildReassignmentOutcome;
-
-    const CHILD: ShortAddress = ShortAddress(0x89AB);
-    let mut device = centralized_router();
-    admit(&mut device, 0x22, CHILD, false);
-    let mut store = FailingChildStore::default();
-    device.save_child_table(&mut store).unwrap();
-    for failures in [1, 0] {
-        block_on(device.reassign_conflicting_child(CHILD, CHILD_IEEE));
-        assert!(device.save_child_table_if_dirty(&mut store).unwrap());
-        device.mac_mut().set_tx_failures(failures);
-        let outcome = block_on(device.service_pending_child_reassignment(&mut store)).unwrap();
-        assert_eq!(
-            matches!(outcome, ChildReassignmentOutcome::Completed { .. }),
-            failures == 0
-        );
-        let table = store.load().unwrap().unwrap();
-        assert!(table.pending_reassignment().is_none());
-        assert_eq!(
-            table.child(&CHILD_IEEE).unwrap().short_address == CHILD.0,
-            failures != 0
-        );
-    }
 }
 
 /// A child that left and is back, but not authenticated yet: its departure

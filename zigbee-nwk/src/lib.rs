@@ -204,8 +204,9 @@ pub enum IndirectFrameKind {
     ChildUpdate,
     /// A NWK Rejoin Response delivered only after the child polls.
     RejoinResponse,
-    /// An unsolicited NWK Rejoin Response that carries out
-    /// [`neighbor::ChildTxn::Move`]: the child has its new address with it.
+    /// An unsolicited NWK Rejoin Response, or a Leave that asks to rejoin, to
+    /// carry out [`neighbor::ChildTxn::Move`]. The child has its new address
+    /// once it is heard there, not when it takes this frame.
     AddressChange,
     Leave,
 }
@@ -1026,6 +1027,52 @@ impl<M: MacDriver> NwkLayer<M> {
         let mut entry = neighbor::NeighborEntry::new_from_annce(nwk_addr, ieee_addr);
         entry.active = true;
         let _ = self.neighbors.add_or_update(entry);
+    }
+
+    /// `ieee` was heard at `address`: during an address change that says where
+    /// the child is. `proved`: by an authenticated frame, not by a poll.
+    #[cfg(feature = "router")]
+    pub(crate) fn note_child_heard(
+        &mut self,
+        address: ShortAddress,
+        ieee: &IeeeAddress,
+        proved: bool,
+    ) {
+        if self.neighbors.child_moved(address, ieee, proved)
+            && let Some(old) = self.neighbors.find_by_ieee(ieee)
+        {
+            let old = old.network_address;
+            self.reassign_child_address(old, address, *ieee);
+        }
+    }
+
+    /// A poll from `address`. It does not say who polls: at the new address of
+    /// a child it counts only while nobody else is known there.
+    #[cfg(feature = "router")]
+    #[inline(never)]
+    fn note_child_poll(&mut self, address: ShortAddress) {
+        let there = self.neighbors.find_by_short(address);
+        let moving = there.or_else(|| {
+            self.neighbors.iter().find(|entry| {
+                matches!(entry.txn(), neighbor::ChildTxn::Move { new, .. } if new == address)
+                    && self
+                        .address_map
+                        .ieee_of(address)
+                        .is_none_or(|ieee| ieee == entry.ieee_address)
+            })
+        });
+        if let Some((ieee, txn)) = moving.map(|entry| (entry.ieee_address, entry.txn())) {
+            self.note_child_heard(address, &ieee, false);
+            // It is still at its old address, and must not learn one that is
+            // taken by now.
+            if let neighbor::ChildTxn::Move { new, .. } = txn
+                && new != address
+                && self.child_address_taken(new, &ieee)
+            {
+                let _ =
+                    self.cancel_pending_indirect_kind(address, IndirectFrameKind::AddressChange);
+            }
+        }
     }
 
     /// Commit a parent-selected replacement address while preserving the
@@ -2424,7 +2471,7 @@ impl<M: MacDriver> NwkLayer<M> {
             let (short, txn) = match (entry.relationship, entry.txn()) {
                 (_, ChildTxn::Left { short, .. }) => (short, (1, 0)),
                 (Relationship::Child, ChildTxn::None) => (entry.network_address, (0, 0)),
-                (Relationship::Child, ChildTxn::Move { new }) => {
+                (Relationship::Child, ChildTxn::Move { new, .. }) => {
                     (entry.network_address, (2, new.0))
                 }
                 (Relationship::Child, ChildTxn::Remove { attempts, .. }) => {
@@ -2504,6 +2551,13 @@ impl<M: MacDriver> NwkLayer<M> {
         frame: &[u8],
         kind: IndirectFrameKind,
     ) -> Result<usize, NwkStatus> {
+        let txn = self.neighbors.find_by_short(child).map(|entry| entry.txn());
+        let kind = match (kind, txn) {
+            (IndirectFrameKind::Leave, Some(neighbor::ChildTxn::Move { .. })) => {
+                IndirectFrameKind::AddressChange
+            }
+            _ => kind,
+        };
         let slot = self
             .indirect
             .enqueue_tagged_with_slot(child, frame, kind)
@@ -2518,6 +2572,11 @@ impl<M: MacDriver> NwkLayer<M> {
         if armed.is_err() {
             self.indirect.remove_slot(slot);
             return Err(NwkStatus::FrameNotBuffered);
+        }
+        if kind == IndirectFrameKind::AddressChange {
+            // It waits for the child, however rarely that polls: not queued
+            // and secured again and again.
+            self.indirect.set_ttl(slot, u8::MAX);
         }
         Ok(slot)
     }
@@ -2570,6 +2629,8 @@ impl<M: MacDriver> NwkLayer<M> {
         if pan_id != self.nib.pan_id {
             return Ok(ChildPollOutcome::UnknownChild);
         }
+        #[cfg(feature = "router")]
+        self.note_child_poll(child);
         let mut refreshed = [0u8; nlde::MAX_NWK_FRAME];
         let stray = self.known_child_short(&source).is_none() && !self.indirect.has_pending(child);
         let (kind, len) = if stray {
@@ -2616,6 +2677,9 @@ impl<M: MacDriver> NwkLayer<M> {
             (frame.kind(), len)
         };
         let more_pending = self.indirect.pending_count(child) > 1;
+        if kind == IndirectFrameKind::AddressChange {
+            self.neighbors.child_told(child, false);
+        }
 
         let result = self
             .mac
@@ -2637,6 +2701,9 @@ impl<M: MacDriver> NwkLayer<M> {
             return Err(error);
         }
 
+        if kind == IndirectFrameKind::AddressChange {
+            self.neighbors.child_told(child, true);
+        }
         #[cfg(feature = "router")]
         if stray {
             self.stray_polls.leave_sent(child);
@@ -2975,6 +3042,23 @@ impl<M: MacDriver> NwkLayer<M> {
                 return Err(NwkStatus::NeighborTableFull);
             }
 
+            // A child that is to have another address gets it now, instead of
+            // the one that is in conflict.
+            let mut existing_address = existing_address;
+            if let Some(neighbor::ChildTxn::Move { new, .. }) =
+                self.neighbors.find_by_ieee(&child_ieee).map(|e| e.txn())
+            {
+                if !self.child_address_taken(new, &child_ieee)
+                    && self.reassign_child_address(existing_address, new, child_ieee)
+                {
+                    existing_address = new;
+                } else if let Some(entry) = self.neighbors.find_by_ieee_mut(&child_ieee) {
+                    // Another one can be chosen: it waits for the answer.
+                    let told = neighbor::Told::default();
+                    entry.set_txn(neighbor::ChildTxn::Move { new, told });
+                }
+            }
+
             {
                 let entry = self
                     .neighbors
@@ -3000,7 +3084,7 @@ impl<M: MacDriver> NwkLayer<M> {
                 }
                 entry.keepalive_confirmed = secured;
             }
-            // It is told its old address now, and does not have to poll there.
+            // If it is told its old address now, it does not have to poll there.
             let _ = self
                 .cancel_pending_indirect_kind(existing_address, IndirectFrameKind::AddressChange);
             self.mark_child_countdowns();

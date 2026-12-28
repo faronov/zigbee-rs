@@ -762,7 +762,12 @@ released. Reboot restarts the full broadcast-delivery interval, and a failed
 broadcast or apply leaves the transition explicitly retryable. Child address
 reassignment follows the same side-effect-first rule: the chosen replacement
 is stored before the unsolicited Rejoin Response, and a reboot reuses that
-same address instead of selecting a second one.
+same address instead of selecting a second one. The parent keeps both
+addresses until it hears the child at the new one; the MAC acknowledgement of
+the response does not say that the child has moved. A child that is heard at
+its old address is told again, after three acknowledged responses it is asked
+to rejoin, and its rejoin gives it the new address. A silent child costs
+neither transmissions nor flash writes.
 
 Only routers and the coordinator process Network Report and Network Update, and
 only they announce another device's address conflict; a non-routing build keeps

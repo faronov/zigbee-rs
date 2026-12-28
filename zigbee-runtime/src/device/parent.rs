@@ -4,7 +4,18 @@
 //! the Trust Center, child rejoin, and NWK command outcomes.
 
 use crate::*;
-use zigbee_nwk::neighbor::ChildTxn;
+use zigbee_nwk::neighbor::{ChildTxn, Told};
+
+/// What an address change ([`ChildTxn::Move`]) needs next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddressChangeStep {
+    Tell,
+    AskToRejoin,
+    /// The new address is taken, and the child is still at its old one.
+    ChooseAnother,
+    GiveUp,
+    Wait,
+}
 
 /// Parent-only operational API, available only on a router/parent-role device.
 ///
@@ -132,10 +143,20 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         departed.next().map(|entry| entry.ieee_address)
     }
 
-    /// Whether anything is left to do for a child ([`ChildTxn`]).
+    /// Whether anything is left to do for a child ([`ChildTxn`]). An address
+    /// change that waits for a sign of life of its child is no work.
     pub(crate) fn child_transaction_pending(&self) -> bool {
         let table = self.bdb.zdo().nwk().neighbor_table();
-        table.departed().next().is_some() || table.iter().any(|entry| entry.txn() != ChildTxn::None)
+        table.departed().next().is_some()
+            || table.iter().any(|entry| match entry.txn() {
+                ChildTxn::None => false,
+                ChildTxn::Move { new, told } => {
+                    told.is_paused()
+                        || self.next_address_change_step(entry, new, told)
+                            != AddressChangeStep::Wait
+                }
+                _ => true,
+            })
     }
 
     /// The first authenticated child with such a transaction: its addresses,
@@ -207,41 +228,31 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
 
     /// Service one child-address conflict ([`ChildTxn::Move`]).
     ///
-    /// The journal contains the old and the new address before anything is
-    /// sent, so a reboot retries the same unsolicited Rejoin Response.
+    /// The journal has the old and the new address before anything is sent,
+    /// and until the child is heard at the new one: the NWK layer completes
+    /// the change then. Heard at the old one, the child is told again. While
+    /// nothing is heard nothing is sent, and nothing is written.
     pub async fn service_pending_child_reassignment<S: child_store::ChildTableStore>(
         &mut self,
         store: &mut S,
     ) -> Result<child_store::ChildReassignmentOutcome, child_store::ChildStoreError> {
-        if self.withdraw_blocked_address_changes() {
-            self.save_child_table_if_dirty(store)?;
-        }
         self.prune_pending_child_updates();
-        // One whose response waits, or finds no place, does not keep the others
-        // waiting.
-        let nwk = self.bdb.zdo().nwk();
-        let answers = &R::parent_state(&self.role_state).pending_child_updates;
-        let next = nwk
+        // One that waits does not keep the others waiting.
+        let next = self
+            .bdb
+            .zdo()
+            .nwk()
             .neighbor_table()
             .iter()
             .filter(|entry| entry.relationship == zigbee_nwk::neighbor::Relationship::Child)
             .filter_map(|entry| match entry.txn() {
-                ChildTxn::Move { new } => {
-                    let queued = |kind| nwk.has_pending_indirect_kind(entry.network_address, kind);
-                    let waits = !entry.rx_on_when_idle
-                        && (queued(zigbee_nwk::IndirectFrameKind::AddressChange)
-                            // The answer to a rejoin of the child goes first,
-                            // wherever it waits.
-                            || answers
-                                .iter()
-                                .any(|answer| answer.device_address == entry.ieee_address)
-                            || nwk.indirect_queue().is_full());
-                    Some((entry, new, waits))
+                ChildTxn::Move { new, told } => {
+                    Some((entry, new, self.next_address_change_step(entry, new, told)))
                 }
                 _ => None,
             })
-            .min_by_key(|(_, _, waits)| *waits);
-        let Some((entry, new, waits)) = next else {
+            .min_by_key(|(.., step)| *step == AddressChangeStep::Wait);
+        let Some((entry, new, step)) = next else {
             return Ok(child_store::ChildReassignmentOutcome::None);
         };
         let (child_address, old) = (entry.ieee_address, entry.network_address);
@@ -249,105 +260,143 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         self.save_child_table_if_dirty(store)?;
 
         let nwk = self.bdb.zdo_mut().nwk_mut();
-        let delivery = if old == new {
-            zigbee_nwk::RejoinResponseDelivery::Indirect
-        } else {
-            let pending = child_store::ChildReassignmentOutcome::Pending {
-                child_address,
-                old_short_address: old.0,
-                new_short_address: new.0,
-            };
-            if waits {
-                return Ok(pending);
+        let sent = match step {
+            AddressChangeStep::Wait => None,
+            AddressChangeStep::Tell => {
+                match nwk
+                    .send_rejoin_response(old, child_address, new, 0x00, true, rx_on_when_idle)
+                    .await
+                {
+                    // It counts once the child has taken it.
+                    Ok(zigbee_nwk::RejoinResponseDelivery::Indirect) => None,
+                    result => Some(result.is_ok()),
+                }
             }
-            match nwk
-                .send_rejoin_response(old, child_address, new, 0x00, true, rx_on_when_idle)
-                .await
-            {
-                Ok(zigbee_nwk::RejoinResponseDelivery::Indirect) => return Ok(pending),
-                Ok(delivery) => delivery,
-                // Sent four times by the MAC. Another attempt at every step
-                // would go on for as long as the child does not answer.
-                Err(_) if rx_on_when_idle => {
-                    return self.withdraw_child_reassignment(store, child_address, old);
+            AddressChangeStep::AskToRejoin => {
+                match nwk.send_leave_request(old, false, true).await {
+                    Ok(zigbee_nwk::LeaveRequestDelivery::Indirect) => None,
+                    result => Some(result.is_ok()),
                 }
-                Err(error) => {
-                    return Ok(child_store::ChildReassignmentOutcome::Retry {
-                        child_address,
-                        old_short_address: old.0,
-                        new_short_address: new.0,
-                        error,
-                    });
-                }
+            }
+            AddressChangeStep::ChooseAnother => {
+                self.withdraw_address_change(&child_address, old);
+                // It is stored before the child is told, by the next call.
+                self.stage_address_change(old, child_address);
+                None
+            }
+            AddressChangeStep::GiveUp => {
+                self.withdraw_address_change(&child_address, old);
+                self.save_child_table_if_dirty(store)?;
+                return Ok(child_store::ChildReassignmentOutcome::None);
             }
         };
-        if old == new {
-            self.set_child_txn(&child_address, ChildTxn::None);
-        } else {
-            let nwk = self.bdb.zdo_mut().nwk_mut();
-            if !nwk.reassign_child_address(old, new, child_address) {
-                return self.withdraw_child_reassignment(store, child_address, old);
-            }
+        if let Some(acknowledged) = sent {
+            let table = self.bdb.zdo_mut().nwk_mut().neighbor_table_mut();
+            table.child_told(old, acknowledged);
         }
-        self.save_child_table_if_dirty(store)?;
-        Ok(child_store::ChildReassignmentOutcome::Completed {
+        Ok(child_store::ChildReassignmentOutcome::Pending {
             child_address,
             old_short_address: old.0,
             new_short_address: new.0,
-            delivery,
         })
     }
 
-    /// End a reassignment that cannot be carried out: the child keeps its
-    /// address. A conflict that remains is reported, and staged, again.
-    fn withdraw_child_reassignment<S: child_store::ChildTableStore>(
-        &mut self,
-        store: &mut S,
-        child_address: IeeeAddress,
-        short: ShortAddress,
-    ) -> Result<child_store::ChildReassignmentOutcome, child_store::ChildStoreError> {
-        self.withdraw_address_change(&child_address, short);
-        self.save_child_table_if_dirty(store)?;
-        Ok(child_store::ChildReassignmentOutcome::None)
+    fn next_address_change_step(
+        &self,
+        entry: &zigbee_nwk::neighbor::NeighborEntry,
+        new: ShortAddress,
+        told: Told,
+    ) -> AddressChangeStep {
+        let nwk = self.bdb.zdo().nwk();
+        let old = entry.network_address;
+        let taken = nwk.child_address_taken(new, &entry.ieee_address);
+        if old == new {
+            return AddressChangeStep::GiveUp;
+        }
+        if !told.may_have_moved() {
+            if taken {
+                return AddressChangeStep::ChooseAnother;
+            }
+            // It neither moved nor rejoined.
+            if told.taken() > Told::RESPONSES {
+                return AddressChangeStep::GiveUp;
+            }
+        }
+        let answers = &R::parent_state(&self.role_state).pending_child_updates;
+        let waits = if entry.rx_on_when_idle {
+            told.is_silent()
+        } else {
+            nwk.has_pending_indirect_kind(old, zigbee_nwk::IndirectFrameKind::AddressChange)
+                // The answer to a rejoin of the child goes first, wherever it
+                // waits.
+                || answers
+                    .iter()
+                    .any(|answer| answer.device_address == entry.ieee_address)
+                || nwk.indirect_queue().is_full()
+        };
+        // Of an address that is taken the child does not hear any more, but it
+        // may be there: only its next sign of life tells.
+        if waits || taken || told.is_paused() || told.taken() > Told::RESPONSES {
+            AddressChangeStep::Wait
+        } else if told.taken() == Told::RESPONSES {
+            AddressChangeStep::AskToRejoin
+        } else {
+            AddressChangeStep::Tell
+        }
     }
 
+    /// End an address change, and take back what is queued for it. The child is
+    /// at its old address, or is asked to leave. If it may be at the new one,
+    /// it gets that Leave when it polls from there.
     fn withdraw_address_change(&mut self, child_address: &IeeeAddress, short: ShortAddress) {
         log::warn!(
             "[Runtime] Address change of child 0x{:04X} withdrawn",
             short.0
         );
-        self.set_child_txn(child_address, ChildTxn::None);
-        let _ = self
-            .bdb
-            .zdo_mut()
-            .nwk_mut()
-            .cancel_pending_indirect_kind(short, zigbee_nwk::IndirectFrameKind::AddressChange);
+        let nwk = self.bdb.zdo_mut().nwk_mut();
+        let _ =
+            nwk.cancel_pending_indirect_kind(short, zigbee_nwk::IndirectFrameKind::AddressChange);
+        if let Some(entry) = nwk.neighbor_table_mut().find_by_ieee_mut(child_address)
+            && let ChildTxn::Move { new, told } = entry.txn()
+        {
+            entry.set_txn(ChildTxn::None);
+            if told.may_have_moved() {
+                nwk.note_undelivered_removal(new);
+            }
+        }
     }
 
-    /// Withdraw every address change whose new address is not free any more,
-    /// together with its queued response: the child must not learn an address
-    /// that the journal does not have. Returns whether there was one.
-    fn withdraw_blocked_address_changes(&mut self) -> bool {
-        let mut withdrawn = false;
-        loop {
-            let nwk = self.bdb.zdo().nwk();
-            let Some((child_address, short)) =
-                nwk.neighbor_table()
-                    .iter()
-                    .find_map(|entry| match entry.txn() {
-                        ChildTxn::Move { new }
-                            if nwk.child_address_taken(new, &entry.ieee_address) =>
-                        {
-                            Some((entry.ieee_address, entry.network_address))
-                        }
-                        _ => None,
-                    })
-            else {
-                return withdrawn;
-            };
-            self.withdraw_address_change(&child_address, short);
-            withdrawn = true;
+    /// Choose a new address for a child, and record it. There may be none.
+    fn stage_address_change(&mut self, child: ShortAddress, ieee: IeeeAddress) {
+        let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
+        let mut assigned = child;
+        for _ in 0..32 {
+            let candidate = nwk.assign_child_address(&ieee);
+            if candidate != child && !nwk.child_address_taken(candidate, &ieee) {
+                assigned = candidate;
+                break;
+            }
         }
+        if assigned == child {
+            log::warn!(
+                "[Runtime] No alternative address for child 0x{:04X}",
+                child.0
+            );
+            return;
+        }
+        log::warn!(
+            "[Runtime] Reassigning conflicting child 0x{:04X} -> 0x{:04X}",
+            child.0,
+            assigned.0,
+        );
+        let told = Told::default();
+        self.set_child_txn(
+            &ieee,
+            ChildTxn::Move {
+                new: assigned,
+                told,
+            },
+        );
     }
 
     /// Notify the Trust Center of one child departure ([`ChildTxn::Left`]).
@@ -530,7 +579,7 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
 
         let short_address = short.0;
         let nwk = self.bdb.zdo_mut().nwk_mut();
-        if nwk.indirect_queue().has_pending(short) {
+        if nwk.has_pending_indirect_kind(short, zigbee_nwk::IndirectFrameKind::Leave) {
             return Ok(child_store::ChildRemovalOutcome::Pending {
                 child_address,
                 short_address,
@@ -628,7 +677,6 @@ impl<M: MacDriver, R: crate::role::ParentRole> ZigbeeDevice<M, R> {
         anyway: bool,
     ) -> Result<bool, child_store::ChildStoreError> {
         // What cannot be stored does not stay in the live table either.
-        self.withdraw_blocked_address_changes();
         if zigbee_nwk::neighbor::MAX_NEIGHBORS > child_store::MAX_PERSISTED_CHILDREN {
             self.bdb
                 .zdo_mut()
@@ -774,7 +822,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 // reports it to the host).
                 ChildTxn::None if !nwk.child_is_live(entry) => continue,
                 ChildTxn::None => {}
-                ChildTxn::Move { new } => child.reassignment_address = Some(new.0),
+                ChildTxn::Move { new, .. } => child.reassignment_address = Some(new.0),
                 ChildTxn::Remove { attempts, .. } => {
                     child.removal_pending = true;
                     child.removal_attempts = attempts;
@@ -858,6 +906,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 },
                 Some(new) => ChildTxn::Move {
                     new: ShortAddress(new),
+                    told: Told::RESTORED,
                 },
                 None => continue,
             };
@@ -1318,15 +1367,6 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                         zigbee_nwk::IndirectFrameKind::RejoinResponse => {
                             self.complete_pending_child_update(child).await?;
                         }
-                        zigbee_nwk::IndirectFrameKind::AddressChange => {
-                            let nwk = self.bdb.zdo_mut().nwk_mut();
-                            if let Some(entry) = nwk.neighbor_table().find_by_short(child)
-                                && let ChildTxn::Move { new } = entry.txn()
-                            {
-                                let ieee = entry.ieee_address;
-                                nwk.reassign_child_address(child, new, ieee);
-                            }
-                        }
                         zigbee_nwk::IndirectFrameKind::Leave => {
                             let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
                             let txn = nwk.neighbor_table().find_by_short(child).map(|e| e.txn());
@@ -1343,7 +1383,8 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                                     });
                             }
                         }
-                        zigbee_nwk::IndirectFrameKind::Data => {}
+                        zigbee_nwk::IndirectFrameKind::Data
+                        | zigbee_nwk::IndirectFrameKind::AddressChange => {}
                         #[cfg(feature = "router")]
                         zigbee_nwk::IndirectFrameKind::NetworkKeyUpdate(sequence) => {
                             self.complete_child_network_key_forwarding(child, sequence);
@@ -1486,6 +1527,17 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                 secured,
             )
         };
+        // The answer to its request before this one: another device that polls
+        // from that address would take it, and count as this one.
+        let updates = &mut R::parent_state_mut(&mut self.role_state).pending_child_updates;
+        if let Some(index) = updates
+            .iter()
+            .position(|update| update.device_address == device_address)
+        {
+            let earlier = updates.swap_remove(index);
+            let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
+            let _ = nwk.cancel_indirect_rejoin_response(earlier.poll_address);
+        }
         let (assigned_address, rejoin_status) = match admission {
             Ok(address) => (address, 0x00),
             Err(zigbee_nwk::NwkStatus::NeighborTableFull) => (ShortAddress(0xFFFF), 0x01),
@@ -1829,36 +1881,13 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
     ) where
         R: crate::role::ParentRole,
     {
-        let nwk = self.bdb.zdo_mut().aps_mut().nwk_mut();
-        let Some(entry) = nwk.neighbor_table().find_by_short(child) else {
-            return;
-        };
-        if entry.ieee_address != ieee
-            || entry.relationship != zigbee_nwk::neighbor::Relationship::Child
-            || entry.txn() != ChildTxn::None
-        {
-            return;
+        let table = self.bdb.zdo().nwk().neighbor_table();
+        if table.find_by_short(child).is_some_and(|entry| {
+            entry.ieee_address == ieee
+                && entry.relationship == zigbee_nwk::neighbor::Relationship::Child
+                && entry.txn() == ChildTxn::None
+        }) {
+            self.stage_address_change(child, ieee);
         }
-        let mut assigned = child;
-        for _ in 0..32 {
-            let candidate = nwk.assign_child_address(&ieee);
-            if candidate != child && !nwk.child_address_taken(candidate, &ieee) {
-                assigned = candidate;
-                break;
-            }
-        }
-        if assigned == child {
-            log::warn!(
-                "[Runtime] No alternative address for child 0x{:04X}",
-                child.0
-            );
-            return;
-        }
-        log::warn!(
-            "[Runtime] Reassigning conflicting child 0x{:04X} -> 0x{:04X}",
-            child.0,
-            assigned.0,
-        );
-        self.set_child_txn(&ieee, ChildTxn::Move { new: assigned });
     }
 }

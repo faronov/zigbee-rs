@@ -120,8 +120,7 @@ impl IndirectQueue {
             .map(|(index, _)| index)
     }
 
-    /// Override the lifetime of one queued transaction (`adaptive-indirect`).
-    #[cfg(feature = "adaptive-indirect")]
+    /// Override the lifetime of one queued transaction.
     pub(crate) fn set_ttl(&mut self, index: usize, ttl_secs: u8) {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.ttl = ttl_secs;
