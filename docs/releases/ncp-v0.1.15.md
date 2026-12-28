@@ -1,5 +1,15 @@
 # ZRHP NCP 0.1.15
 
+> **ESP32-H2 radios: update to
+> [NCP 0.1.16](https://github.com/faronov/zigbee-rs/releases/tag/ncp-v0.1.16) instead.**
+> With this version and older ones, an ESP32-H2 that has restarted itself, as at the end
+> of every update, can hardly hear weak devices any more, and its energy scan is wrong.
+> 0.1.16 cures that by itself, also when it is installed over this version in that state:
+> **after the update to 0.1.16 nothing has to be unplugged.** If you stay on 0.1.15,
+> unplug the hub for about 10 seconds after every update; the network and the devices are
+> kept. Found on 27 December, after the release
+> ([#227](https://github.com/faronov/zigbee-rs/issues/227)).
+
 Changes since `ncp-v0.1.14`. ZRHP stays at protocol 1.0, and hosts written for
 0.1.14 keep working. This release fixes a security fault that could stop the NCP
 from receiving. The rest is about reliability: battery devices, devices of other
