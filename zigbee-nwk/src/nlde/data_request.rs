@@ -346,7 +346,11 @@ impl<M: MacDriver> NwkLayer<M> {
         // relayed traffic when its final destination is our sleepy child.
         #[cfg(feature = "router")]
         if !has_source_route && next_hop == dst_addr && self.is_sleepy_child(next_hop) {
-            self.enqueue_tagged_indirect_for_child(next_hop, &nwk_buf[..total_len], kind)?;
+            let _slot =
+                self.enqueue_tagged_indirect_for_child(next_hop, &nwk_buf[..total_len], kind)?;
+            #[cfg(feature = "adaptive-indirect")]
+            self.indirect
+                .set_aps_counter(_slot, crate::acknowledged_unicast(payload));
             return Ok(NldeDataConfirm {
                 status: NwkStatus::Success,
                 nsdu_handle: seq,

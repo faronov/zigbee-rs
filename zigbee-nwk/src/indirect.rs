@@ -29,6 +29,9 @@ pub struct IndirectEntry {
     pub ttl: u8,
     order: u32,
     pub active: bool,
+    /// APS counter of an acknowledged unicast of this device.
+    #[cfg(feature = "adaptive-indirect")]
+    aps_counter: Option<u8>,
 }
 
 impl IndirectEntry {
@@ -41,6 +44,8 @@ impl IndirectEntry {
             ttl: 0,
             order: 0,
             active: false,
+            #[cfg(feature = "adaptive-indirect")]
+            aps_counter: None,
         }
     }
 }
@@ -103,6 +108,10 @@ impl IndirectQueue {
         entry.order = self.next_order;
         self.next_order = self.next_order.wrapping_add(1);
         entry.active = true;
+        #[cfg(feature = "adaptive-indirect")]
+        {
+            entry.aps_counter = None;
+        }
         Some(index)
     }
 
@@ -126,6 +135,41 @@ impl IndirectQueue {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.ttl = ttl_secs;
         }
+    }
+
+    /// Note the APS counter of the acknowledged unicast in one slot.
+    #[cfg(feature = "adaptive-indirect")]
+    pub(crate) fn set_aps_counter(&mut self, index: usize, counter: Option<u8>) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.aps_counter = counter;
+        }
+    }
+
+    /// The APS counter noted for the frame `child` gets next.
+    #[cfg(feature = "adaptive-indirect")]
+    pub(crate) fn next_aps_counter(&self, child: ShortAddress) -> Option<u8> {
+        self.entries[self.oldest_index(child)?].aps_counter
+    }
+
+    /// Whether an acknowledged unicast with this APS counter waits here.
+    #[cfg(feature = "adaptive-indirect")]
+    pub(crate) fn has_aps_counter(&self, counter: u8) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.active && entry.aps_counter == Some(counter))
+    }
+
+    /// Remove the copies of one acknowledged unicast. Whether there were any.
+    #[cfg(feature = "adaptive-indirect")]
+    pub(crate) fn remove_aps_counter(&mut self, child: ShortAddress, counter: u8) -> bool {
+        let mut removed = false;
+        for entry in self.entries.iter_mut().filter(|entry| {
+            entry.active && entry.dst_addr == child && entry.aps_counter == Some(counter)
+        }) {
+            entry.active = false;
+            removed = true;
+        }
+        removed
     }
 
     pub(crate) fn remove_slot(&mut self, index: usize) {
