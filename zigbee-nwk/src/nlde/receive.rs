@@ -653,6 +653,12 @@ impl<M: MacDriver> NwkLayer<M> {
         {
             self.activate_received_network_key(replay.key_sequence);
         }
+        let new_address = authenticated_replay
+            .filter(|_| is_for_us && is_command)
+            .and_then(|replay| {
+                let hop = prev_hop.unwrap_or(src);
+                self.new_address_from_parent(&header, hop, replay, payload.as_slice())
+            });
         let lifecycle_kind = if self.lifecycle_persistence_enabled {
             conflict_outcome
                 .as_ref()
@@ -667,6 +673,7 @@ impl<M: MacDriver> NwkLayer<M> {
                         .then(|| self.classify_lifecycle_command(&header, payload.as_slice()))
                         .flatten()
                 })
+                .or_else(|| new_address.map(|_| NwkLifecyclePersistence::SecurityState))
                 .or_else(|| (is_for_us && is_data).then_some(NwkLifecyclePersistence::LocalData))
                 .or_else(|| {
                     self.security
@@ -832,6 +839,10 @@ impl<M: MacDriver> NwkLayer<M> {
         // command never produces an NLDE-DATA indication; a lifecycle outcome
         // is parked for the caller to collect with `take_command_outcome`.
         if is_command {
+            if let Some(address) = new_address {
+                self.record_command_outcome(NwkCommandOutcome::NewAddress { address });
+                return None;
+            }
             // Hop-by-hop routing state is installed against the neighbour the
             // frame was received from, not against the NWK source, which for a
             // propagated Route Request is still the original originator many
