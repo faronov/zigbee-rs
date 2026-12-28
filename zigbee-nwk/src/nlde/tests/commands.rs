@@ -781,6 +781,38 @@ fn router_accepts_leave_requests_from_its_parent_or_the_coordinator() {
     }
 }
 
+/// A Leave request that names its device is for that one only. Another device
+/// with the same short address, which the frame reaches too, stays joined and
+/// takes it for the address conflict it shows.
+#[test]
+fn a_leave_request_that_names_another_device_is_not_obeyed() {
+    const OUR_IEEE: IeeeAddress = [0xA1; 8];
+    for device_type in [DeviceType::Router, DeviceType::EndDevice] {
+        for rejoin in [false, true] {
+            for (named, ours) in [(OUR_IEEE, true), ([0xB2; 8], false)] {
+                let mut nwk = node(device_type, OUR_ADDR);
+                nwk.nib.parent_address = PEER;
+                nwk.nib.ieee_address = OUR_IEEE;
+                let mut header = frame(NwkFrameType::Command, PEER, OUR_ADDR);
+                header.frame_control.dst_ieee_present = true;
+                header.dst_ieee = Some(named);
+                let (persistence, outcome) =
+                    deliver_leave_with(&mut nwk, &header, leave_request(rejoin));
+                assert_eq!(nwk.is_joined(), !ours);
+                assert_eq!(persistence.is_some(), ours);
+                assert_eq!(
+                    matches!(outcome, Some(NwkCommandOutcome::LeaveRequested { .. })),
+                    ours
+                );
+                assert_eq!(
+                    matches!(outcome, Some(NwkCommandOutcome::AddressConflict { .. })),
+                    !ours
+                );
+            }
+        }
+    }
+}
+
 /// Only the parent may ask an end device to leave (R22 §3.6.1.10.3.1),
 /// and no device honours a Leave request from an unrelated router.
 #[test]

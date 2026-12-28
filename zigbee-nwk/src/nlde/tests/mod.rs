@@ -588,15 +588,19 @@ fn deliver_leave(
     dst: ShortAddress,
     leave: crate::frames::LeaveCommand,
 ) -> (Option<NwkLifecyclePersistence>, Option<NwkCommandOutcome>) {
+    deliver_leave_with(nwk, &frame(NwkFrameType::Command, src, dst), leave)
+}
+
+fn deliver_leave_with(
+    nwk: &mut NwkLayer<MockMac>,
+    header: &NwkHeader,
+    leave: crate::frames::LeaveCommand,
+) -> (Option<NwkLifecyclePersistence>, Option<NwkCommandOutcome>) {
     let mut payload = [0u8; 32];
     let payload_len = command_payload(NwkCommandId::Leave, &[leave.serialize()], &mut payload);
-    let persistence = nwk.classify_lifecycle_command(src, dst, &payload[..payload_len]);
+    let persistence = nwk.classify_lifecycle_command(header, &payload[..payload_len]);
     let mut buf = [0u8; 128];
-    let len = encode(
-        &frame(NwkFrameType::Command, src, dst),
-        &payload[..payload_len],
-        &mut buf,
-    );
+    let len = encode(header, &payload[..payload_len], &mut buf);
     assert!(block_on(nwk.process_incoming_nwk_frame(&buf[..len], 42)).is_none());
     (persistence, nwk.take_command_outcome())
 }

@@ -66,7 +66,7 @@ impl<M: MacDriver> NwkLayer<M> {
                 });
                 #[cfg(not(feature = "router"))]
                 let from_owner = true;
-                return self.handle_nwk_leave(src, dst, from_owner, cmd_payload);
+                return self.handle_nwk_leave(header, from_owner, cmd_payload);
             }
             #[cfg(feature = "router")]
             Some(NwkCommandId::RouteRequest) => {
@@ -141,10 +141,10 @@ impl<M: MacDriver> NwkLayer<M> {
 
     pub(super) fn classify_lifecycle_command(
         &self,
-        src: ShortAddress,
-        dst: ShortAddress,
+        header: &NwkHeader,
         payload: &[u8],
     ) -> Option<NwkLifecyclePersistence> {
+        let src = header.src_addr;
         let command = NwkCommandId::from_u8(*payload.first()?)?;
         match command {
             NwkCommandId::NetworkReport | NwkCommandId::NetworkUpdate => {
@@ -153,7 +153,7 @@ impl<M: MacDriver> NwkLayer<M> {
             NwkCommandId::Leave => {
                 let leave = crate::frames::LeaveCommand::parse(payload.get(1..)?)?;
                 if leave.request {
-                    self.leave_request_authorized(src, dst).then_some(
+                    self.leave_request_authorized(header).then_some(
                         if leave.remove_children && self.can_route() {
                             NwkLifecyclePersistence::ChildState
                         } else {
@@ -579,8 +579,18 @@ impl<M: MacDriver> NwkLayer<M> {
     /// parent it joined through or the coordinator, which is the Trust
     /// Center of a centralized network. The parent counts only while it is
     /// a unicast address: a router whose parent left has none.
-    fn leave_request_authorized(&self, src: ShortAddress, dst: ShortAddress) -> bool {
-        if self.device_type == DeviceType::Coordinator || dst != self.nib.network_address {
+    ///
+    /// The request may name its device by the IEEE address, too (R22 §3.4.4.2).
+    /// One for another device at the same short address is not ours; that both
+    /// have it is an address conflict and is dealt with as such.
+    fn leave_request_authorized(&self, header: &NwkHeader) -> bool {
+        let src = header.src_addr;
+        if self.device_type == DeviceType::Coordinator
+            || header.dst_addr != self.nib.network_address
+            || header
+                .dst_ieee
+                .is_some_and(|ieee| ieee != self.nib.ieee_address)
+        {
             return false;
         }
         let parent = self.nib.parent_address;
@@ -613,11 +623,11 @@ impl<M: MacDriver> NwkLayer<M> {
     /// to the rx-on-when-idle broadcast address.
     fn handle_nwk_leave(
         &mut self,
-        src: ShortAddress,
-        dst: ShortAddress,
+        header: &NwkHeader,
         from_owner: bool,
         payload: &[u8],
     ) -> Option<NwkCommandOutcome> {
+        let (src, dst) = (header.src_addr, header.dst_addr);
         let Some(leave) = crate::frames::LeaveCommand::parse(payload) else {
             log::warn!("[NWK] Malformed Leave command from 0x{:04X}", src.0);
             return None;
@@ -632,7 +642,7 @@ impl<M: MacDriver> NwkLayer<M> {
         );
 
         if leave.request {
-            if !self.leave_request_authorized(src, dst) {
+            if !self.leave_request_authorized(header) {
                 log::warn!(
                     "[NWK] Ignoring unauthorized leave request src=0x{:04X} dst=0x{:04X}",
                     src.0,
