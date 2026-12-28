@@ -79,6 +79,13 @@ replay table (`zigbee_nwk::security`, `MAX_FRAME_COUNTER_ENTRIES`: 64 in
 - floors for a key sequence are dropped only when that key is removed or its
   material is replaced. A key update whose snapshot fails to commit keeps the
   active key's floors and fences further receive until the snapshot commits;
+- a Trust Center drops the NWK floors of a device that joined through another
+  parent once its first Verify-Key proves the link key drawn for that
+  membership: an erased device counts from 0 again (R22 §4.3.4). Its APS
+  floors stay. Two kinds of device keep the old floor: one without the
+  link-key exchange, and an erased router in the coordinator's own range,
+  whose Request-Key or Verify-Key can come directly and is then refused
+  before it proves anything;
 - a reboot forgets every NWK floor.
 
 This is the same trade-off as EmberZNet, ZBOSS and Z-Stack, which keep
