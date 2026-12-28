@@ -156,7 +156,8 @@ An `FW_*` update to an older version is refused, as before. Use an upload in the
 
 Images built from the source of this version, without the release signature, on three
 boards. Two have a test network of their own, the third is in daily use. The images for
-the ZBBridge-PR2 were signed with a test key.
+the ZBBridge-PR2 were signed with a test key. The signed release was tested after it was
+published; that is the first point below the table.
 
 | | EFR32MG24, BRD4187 | ESP32-H2, ZBBridge-PR2 | ESP32-H2, Thread BR board |
 |---|---|---|---|
@@ -173,10 +174,20 @@ the ZBBridge-PR2 were signed with a test key.
 (1) with the source before #230, #231 and the change of the network management. The
 EFR32MG24's radio driver and the format of the stored data are the same as now.
 
-- **Weak signals on the Thread BR board:** after the update, after three restarts of its own
-  and after one by its pin it acknowledged 88 to 90 of 90 frames of a weak sender, and two
-  or three networks below -70 dBm were heard each time. A remote control in daily use was
-  heard with this version. This board had no fault with 0.1.15.
+- **The signed release, installed through the hub on the signed 0.1.15.** Network, keys and
+  devices were kept, and the counters only went up. Frames of a weak sender that were
+  acknowledged, of 90 each time:
+
+  | | Before, with 0.1.15 | Right after the update | After one more restart |
+  |---|---|---|---|
+  | ZBBridge-PR2, 3 updates | 0, 0 and 43 | 88, 90 and 88 | 90, 90 and 90 |
+  | Thread BR board, 1 update | 90 | 90 | not run |
+
+  The remote control in daily use was heard on the Thread BR board after it.
+- **Weak signals on the Thread BR board, before the release:** after the update, after
+  three restarts of its own and after one by its pin it acknowledged 88 to 90 of 90 frames
+  of a weak sender, and two or three networks below -70 dBm were heard each time. A remote
+  control in daily use was heard with this version. This board had no fault with 0.1.15.
 - **A device removed and paired again right away (#231), EFR32MG24:** stayed in 3 of 3
   rounds. With 0.1.15 it was thrown out in 3 of 3.
 - **Address conflict of a battery device:** new address, still paired, 4 of 4 reads. Also
@@ -202,8 +213,6 @@ EFR32MG24's radio driver and the format of the stored data are the same as now.
 
 ### Not run on this version
 
-- **The update from the released, signed 0.1.15.** It was tested with a build of the same
-  source; the signed one follows right after the release.
 - **A bought device in an address conflict;** only sensors with this stack.
 - A mesh with more than eight routers, long messages of a device of another maker, an
   R23 device.
