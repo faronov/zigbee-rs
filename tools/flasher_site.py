@@ -58,6 +58,10 @@ left out, the release stays, `passport_error` says why); each board gets its ima
 (`passport`), which the page shows before the install; releases without one say so. `resolve` decides
 whether the site must be rebuilt (the release set changed) and on which base
 (the revision and CI run of the live site); `live` prints the live base.
+The CI sensor firmware comes from the live site's run while that has it. A run started again loses its
+artifacts until its jobs are done, and artifacts expire: then `resolve` takes the newest run on master that
+has them, finished or not, without a failed job, and says why. With no such run the site goes out without
+that firmware: a release does not wait for it.
 
 **Two manifests** (zigbee-rs-hub from 0.7.1): a signed `release-manifest.json`
 that names `release-manifest-full.json` in `extra_files` (role `full release
@@ -108,6 +112,15 @@ API = "https://api.github.com"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 CHIP_FAMILIES = {"ESP32", "ESP32-C2", "ESP32-C3", "ESP32-C5", "ESP32-C6", "ESP32-H2", "ESP32-S2", "ESP32-S3"}
 SENSOR_JOBS = ("esp32c6", "esp32h2", "bl702")
+# The CI sensor firmware of one run of ci.yml: per result above, its job's name and the artifact it uploads
+# (.github/workflows/ci.yml; tools/test_flasher_site.py checks the names).
+SENSOR_ARTIFACTS = {
+    "esp32c6": ("Build ESP32-C6 sensor", "esp32c6-sensor-firmware"),
+    "esp32h2": ("Build ESP32-H2 sensor", "esp32h2-sensor-firmware"),
+    "bl702": ("Build BL702 sensor", "bl702-sensor-firmware"),
+}
+SENSOR_REPO = "faronov/zigbee-rs"
+SENSOR_RUNS = 20
 # Repositories and tag prefixes the flasher serves, and how many releases of each.
 DEFAULT_REPOS = ["faronov/zigbee-rs:ncp-v", "faronov/zigbee-rs-hub:hub-v"]
 DEFAULT_KEEP = 5
@@ -888,6 +901,67 @@ def live_fingerprint(site: str) -> str | None:
         return None
 
 
+def api_items(path: str, key: str) -> list[dict]:
+    items: list[dict] = []
+    for page in range(1, 11):
+        sep = "&" if "?" in path else "?"
+        batch = json.loads(http_get(f"{API}/repos/{SENSOR_REPO}/actions/{path}{sep}per_page=100&page={page}", api=True))[key]
+        items += batch
+        if len(batch) < 100:
+            break
+    return items
+
+
+def missing_firmware(run_id: str) -> str | None:
+    """Why the site cannot take the sensor firmware of this CI run now (its latest attempt), or None."""
+    have = {a["name"] for a in api_items(f"runs/{run_id}/artifacts", "artifacts") if not a["expired"]}
+    lacks = [name for _, name in SENSOR_ARTIFACTS.values() if name not in have]
+    if lacks:
+        return "has no " + ", ".join(lacks)
+    jobs = api_items(f"runs/{run_id}/jobs?filter=latest", "jobs")
+    results = {job["name"]: job["conclusion"] or job["status"] for job in jobs}
+    for name, _ in SENSOR_ARTIFACTS.values():
+        if results.get(name) != "success":
+            return f"{name}: {results.get(name, 'not in the run')}"
+    return None
+
+
+def failed_job(run_id: str) -> str | None:
+    for job in api_items(f"runs/{run_id}/jobs?filter=latest", "jobs"):
+        if job["conclusion"] in ("failure", "timed_out"):
+            return job["name"]
+    return None
+
+
+def pick_firmware(live_run: str) -> tuple[str, str]:
+    """The CI run whose sensor firmware the site takes, and its commit ("" for the live site's own run);
+    ("0", "") when there is none. The log says why."""
+    if live_run != "0":
+        try:
+            why = missing_firmware(live_run)
+        except SiteError as error:
+            why = str(error)
+        if why is None:
+            print(f"sensor firmware: run {live_run}, as on the live site")
+            return live_run, ""
+        print(f"sensor firmware: not run {live_run} (the live site's): {why}")
+    runs = json.loads(http_get(f"{API}/repos/{SENSOR_REPO}/actions/workflows/ci.yml/runs"
+                               f"?branch=master&event=push&per_page={SENSOR_RUNS}", api=True))["workflow_runs"]
+    for run in runs:
+        run_id, state = str(run["id"]), run["conclusion"] or run["status"]
+        if run_id == live_run:
+            continue
+        why = missing_firmware(run_id)
+        if why is None and (failed := failed_job(run_id)):
+            why = f"failed: {failed}"
+        if why is None:
+            print(f"sensor firmware: run {run_id} ({state}, {run['head_sha'][:8]}), the newest on master that has it")
+            return run_id, run["head_sha"]
+        print(f"sensor firmware: not run {run_id} ({state}, {run['head_sha'][:8]}): {why}")
+    print(f"::warning::none of the last {len(runs)} CI runs on master has the sensor firmware: the site goes out without it")
+    return "0", ""
+
+
 def cmd_live(args: argparse.Namespace) -> None:
     status = live_status(args.site) or {}
     print(status.get("revision", ""))
@@ -896,12 +970,14 @@ def cmd_live(args: argparse.Namespace) -> None:
 def cmd_resolve(args: argparse.Namespace) -> None:
     status = live_status(args.site)
     revision, run_id, jobs = "", "0", dict.fromkeys(SENSOR_JOBS, "skipped")
+    firmware_revision = ""
     if status and re.fullmatch(r"[0-9a-f]{40}", status.get("revision", "")):
         revision = status["revision"]
         match = re.search(r"/actions/runs/(\d+)", status.get("workflow_run", ""))
         if match and status.get("firmware_available"):
             run_id = match.group(1)
             jobs.update({k: v for k, v in status.get("firmware_jobs", {}).items() if k in jobs})
+            firmware_revision = status.get("firmware_revision", revision)
     if args.revision:
         revision = args.revision
     if not revision:
@@ -911,7 +987,17 @@ def cmd_resolve(args: argparse.Namespace) -> None:
     wanted = fingerprint(entries)
     live = live_fingerprint(args.site)
     changed = args.force or live != wanted
-    outputs = {"revision": revision, "sensor_run_id": run_id, **{f"{k}_result": v for k, v in jobs.items()},
+    if changed:
+        try:
+            picked, commit = pick_firmware(run_id)
+        except SiteError as error:
+            picked, commit = run_id, ""
+            print(f"::warning::sensor firmware: {error}; staying with run {run_id}")
+        if picked != run_id:
+            run_id, firmware_revision = picked, commit
+            jobs = dict.fromkeys(SENSOR_JOBS, "success" if picked != "0" else "skipped")
+    outputs = {"revision": revision, "sensor_run_id": run_id,
+               "firmware_revision": firmware_revision or revision, **{f"{k}_result": v for k, v in jobs.items()},
                "changed": str(changed).lower(), "fingerprint": wanted}
     print(json.dumps({**outputs, "live_fingerprint": live}, indent=2))
     if os.environ.get("GITHUB_OUTPUT"):

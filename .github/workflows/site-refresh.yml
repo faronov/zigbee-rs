@@ -1,7 +1,10 @@
 name: Site refresh
 
 # Rebuilds the Pages site when the set of published releases changes, on the
-# base (book revision, CI sensor artifacts) the live site already has.
+# base (book revision, CI sensor artifacts) the live site already has. When
+# that CI run has lost its artifacts (started again, expired), it takes the
+# newest run on master that has them, else none (tools/flasher_site.py
+# resolve; its log says why).
 #
 # Triggers:
 #   - ncp-release.yml in this repository dispatches it after publishing
@@ -127,6 +130,7 @@ jobs:
               with:
                   revision: ${{ steps.resolve.outputs.revision }}
                   sensor_run_id: ${{ steps.resolve.outputs.sensor_run_id }}
+                  firmware_revision: ${{ steps.resolve.outputs.firmware_revision }}
                   esp32c6_result: ${{ steps.resolve.outputs.esp32c6_result }}
                   esp32h2_result: ${{ steps.resolve.outputs.esp32h2_result }}
                   bl702_result: ${{ steps.resolve.outputs.bl702_result }}

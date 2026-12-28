@@ -699,5 +699,10 @@ The Pages build copies them onto the site instead:
   `site.yml` uses too) therefore run with the deploy's rights (`pages: write`,
   `id-token: write`), from `master` only and for a commit of `master` only.
   The previews of pull requests build without them.
+- A refresh takes the CI sensor firmware from the run the live site names. When
+  that run no longer has it (it was started again, or the artifacts expired),
+  the newest run on master that has it is taken, finished or not, unless one of
+  its jobs failed; with none, the site goes out without that firmware. The
+  refresh's log says why, and the sensor page names the firmware's own commit.
 - A refresh keeps CI's deploy waiting until it is done, so it never replaces a
   newer one.

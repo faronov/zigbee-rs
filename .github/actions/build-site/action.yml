@@ -12,6 +12,9 @@ inputs:
     sensor_run_id:
         description: CI run holding the sensor firmware artifacts (0 = none)
         required: true
+    firmware_revision:
+        description: Commit of that firmware, when it is not the site's
+        default: ''
     esp32c6_result:
         default: skipped
     esp32h2_result:
@@ -63,6 +66,24 @@ runs:
               run-id: ${{ inputs.sensor_run_id }}
               github-token: ${{ github.token }}
 
+        # A download that matches no artifact succeeds. An earlier run can lose
+        # its artifacts after it was chosen (it was started again): then the
+        # site goes out without the sensor firmware. The own run's must be there.
+        - name: Is the earlier run's firmware there?
+          id: sensor-files
+          if: steps.sensor.outcome == 'success'
+          shell: bash
+          env:
+              SENSOR_RUN_ID: ${{ inputs.sensor_run_id }}
+          run: |
+              for chip in esp32c6 esp32h2; do
+                if [ ! -s "$RUNNER_TEMP/pages-firmware/$chip-sensor.bin" ]; then
+                  echo "::warning::run $SENSOR_RUN_ID no longer has $chip-sensor.bin: the site goes out without the sensor firmware"
+                  echo "missing=true" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              done
+
         - name: Release images
           shell: bash
           working-directory: site-src
@@ -100,21 +121,30 @@ runs:
           shell: bash
           working-directory: site-src
           env:
-              C6_RESULT: ${{ steps.sensor.outcome == 'failure' && 'skipped' || inputs.esp32c6_result }}
-              H2_RESULT: ${{ steps.sensor.outcome == 'failure' && 'skipped' || inputs.esp32h2_result }}
-              BL702_RESULT: ${{ steps.sensor.outcome == 'failure' && 'skipped' || inputs.bl702_result }}
+              C6_RESULT: ${{ (steps.sensor.outcome == 'failure' || steps.sensor-files.outputs.missing) && 'skipped' || inputs.esp32c6_result }}
+              H2_RESULT: ${{ (steps.sensor.outcome == 'failure' || steps.sensor-files.outputs.missing) && 'skipped' || inputs.esp32h2_result }}
+              BL702_RESULT: ${{ (steps.sensor.outcome == 'failure' || steps.sensor-files.outputs.missing) && 'skipped' || inputs.bl702_result }}
               SENSOR_RUN_ID: ${{ inputs.sensor_run_id }}
               REVISION: ${{ inputs.revision }}
+              FIRMWARE_REVISION: ${{ inputs.firmware_revision }}
           run: |
               run_id="$SENSOR_RUN_ID"
               [ "$run_id" = 0 ] && run_id="$GITHUB_RUN_ID"
+              # The tools are the site's revision: one from before this option cannot
+              # name another commit's firmware, so it publishes none.
+              firmware=()
+              if grep -q -- --firmware-revision tools/prepare-pages.py; then
+                firmware=(--firmware-revision "$FIRMWARE_REVISION")
+              elif [ -n "$FIRMWARE_REVISION" ] && [ "$FIRMWARE_REVISION" != "$REVISION" ]; then
+                C6_RESULT=skipped H2_RESULT=skipped BL702_RESULT=skipped
+              fi
               python3 tools/prepare-pages.py \
                 --book docs/book/book --flasher docs/flasher \
                 --firmware "$RUNNER_TEMP/pages-firmware" --output _site \
                 --releases "$RUNNER_TEMP/releases" --vendor "$RUNNER_TEMP/vendor" \
                 --revision "$REVISION" --run-id "$run_id" \
                 --esp32c6-result "$C6_RESULT" --esp32h2-result "$H2_RESULT" \
-                --bl702-result "$BL702_RESULT"
+                --bl702-result "$BL702_RESULT" "${firmware[@]}"
               python3 tools/flasher_site.py check _site/flasher
               du -sh _site _site/flasher
 

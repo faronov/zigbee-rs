@@ -42,6 +42,17 @@ class PagesTests(unittest.TestCase):
             self.releases, self.vendor,
         )
 
+    def test_firmware_of_another_commit_names_it(self):
+        output = self.root / "site-other"
+        PAGES.prepare(self.book, self.template, self.firmware, output, REVISION, 123,
+                      dict.fromkeys(("esp32c6", "esp32h2", "bl702"), "success"), self.releases, self.vendor, "b" * 40)
+        sensor = output / "flasher" / "sensor"
+        status = json.loads((sensor / "status.json").read_text())
+        self.assertEqual((status["revision"], status["firmware_revision"]), (REVISION, "b" * 40))
+        self.assertEqual(json.loads((sensor / "manifest.json").read_text())["version"], "b" * 40)
+        self.assertIn("b" * 7, (sensor / "index.html").read_text())
+        self.assertIn(REVISION, (output / "flasher" / "index.html").read_text())
+
     def test_all_result_combinations_fail_closed(self):
         for index, values in enumerate(itertools.product(PAGES.RESULTS, repeat=3)):
             results = dict(zip(("esp32c6", "esp32h2", "bl702"), values))

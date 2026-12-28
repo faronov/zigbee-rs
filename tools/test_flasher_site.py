@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import subprocess
 import importlib.util
 import json
@@ -758,6 +760,104 @@ def openssl_has_ed25519():
 
 @unittest.skipUnless(os.environ.get("ZRH_REQUIRE_ED25519") == "1" or openssl_has_ed25519(),
                      "OpenSSL with Ed25519 (3.x) needed")
+class FakeActions:
+    """CI runs on master, newest first: id -> (commit, conclusion or None, {job: conclusion}, {artifact: expired})."""
+
+    def __init__(self, runs):
+        self.runs = runs
+
+    def get(self, url, *, api=False, attempts=4):
+        path = url.removeprefix(f"{SITE.API}/repos/{SITE.SENSOR_REPO}/actions/")
+        if path.startswith("workflows/ci.yml/runs?branch=master&event=push"):
+            return json.dumps({"workflow_runs": [
+                {"id": int(i), "head_sha": sha, "conclusion": end, "status": "completed" if end else "in_progress"}
+                for i, (sha, end, _, _) in self.runs.items()]}).encode()
+        _, run_id, what = path.split("?")[0].split("/")
+        if run_id not in self.runs:
+            raise SITE.SiteError(f"GET {url}: HTTP 404")
+        _, _, jobs, artifacts = self.runs[run_id]
+        items = ([{"name": n, "conclusion": c, "status": "completed" if c else "queued"} for n, c in jobs.items()]
+                 if what == "jobs" else [{"name": n, "expired": e} for n, e in artifacts.items()])
+        page = int(url.rsplit("page=", 1)[1])
+        return json.dumps({what: items[(page - 1) * 100:page * 100]}).encode()
+
+
+class SensorFirmwareTests(unittest.TestCase):
+    """Which CI run the sensor firmware of a refreshed site comes from."""
+
+    JOBS = {job: "success" for job, _ in SITE.SENSOR_ARTIFACTS.values()}
+    FILES = {name: False for _, name in SITE.SENSOR_ARTIFACTS.values()}
+    GOOD = ("b" * 40, "success", JOBS, FILES)
+
+    def pick(self, live, runs):
+        log = io.StringIO()
+        with mock.patch.object(SITE, "http_get", FakeActions(runs).get), contextlib.redirect_stdout(log):
+            return (*SITE.pick_firmware(live), log.getvalue())
+
+    def test_live_run_is_kept_while_it_has_the_firmware(self):
+        newer = ("c" * 40, "success", self.JOBS, self.FILES)
+        self.assertEqual(self.pick("7", {"8": newer, "7": self.GOOD})[:2], ("7", ""))
+
+    def test_live_run_started_again_gives_way_to_an_older_one(self):
+        # hub-v0.7.9: the live site's run was cancelled and started again just before the refresh.
+        again = ("c" * 40, None, dict.fromkeys(self.JOBS), {"nrf52840-radio-lab": False})
+        cancelled = ("d" * 40, "cancelled", dict.fromkeys(self.JOBS, "cancelled"), {})
+        run, commit, log = self.pick("9", {"9": again, "8": cancelled, "7": self.GOOD})
+        self.assertEqual((run, commit), ("7", "b" * 40))
+        self.assertIn("not run 9 (the live site's): has no esp32c6-sensor-firmware", log)
+        self.assertIn("not run 8 (cancelled", log)
+
+    def test_unfinished_run_with_the_firmware_is_taken(self):
+        many = {f"job {n}": None for n in range(150)}
+        running = ("c" * 40, None, {**many, **self.JOBS}, self.FILES)
+        self.assertEqual(self.pick("9", {"8": running, "7": self.GOOD})[:2], ("8", "c" * 40))
+
+    def test_failed_expired_and_half_done_runs_are_passed_over(self):
+        failed = ("c" * 40, None, {**self.JOBS, "Test": "failure"}, self.FILES)
+        expired = ("d" * 40, "success", self.JOBS, {**self.FILES, "bl702-sensor-firmware": True})
+        uploaded_then_failed = ("e" * 40, "cancelled", {**self.JOBS, "Build ESP32-H2 sensor": "cancelled"}, self.FILES)
+        run, _, log = self.pick("0", {"9": failed, "8": expired, "7": uploaded_then_failed, "6": self.GOOD})
+        self.assertEqual(run, "6")
+        for reason in ("failed: Test", "has no bl702-sensor-firmware", "Build ESP32-H2 sensor: cancelled"):
+            self.assertIn(reason, log)
+
+    def test_no_run_has_it(self):
+        run, commit, log = self.pick("9", {"8": ("c" * 40, "cancelled", {}, {})})
+        self.assertEqual((run, commit), ("0", ""))
+        self.assertIn("the site goes out without it", log)
+
+    def resolve(self, runs, status):
+        out = Path(self.enterContext(tempfile.TemporaryDirectory())) / "out"
+        args = mock.Mock(site="https://site", repo=["o/r:x"], keep=5, force=True, revision="")
+        with mock.patch.object(SITE, "http_get", FakeActions(runs).get), \
+                mock.patch.object(SITE, "live_status", return_value=status), \
+                mock.patch.object(SITE, "live_fingerprint", return_value="old"), \
+                mock.patch.object(SITE, "collect", return_value=[]), \
+                mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            SITE.cmd_resolve(args)
+        return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+    def test_outputs_keep_the_sites_revision_and_name_the_firmwares(self):
+        status = {"revision": "a" * 40, "firmware_available": True, "workflow_run": "https://x/actions/runs/9",
+                  "firmware_jobs": dict.fromkeys(SITE.SENSOR_JOBS, "success")}
+        got = self.resolve({"7": self.GOOD}, status)
+        self.assertEqual((got["revision"], got["sensor_run_id"], got["firmware_revision"]), ("a" * 40, "7", "b" * 40))
+        self.assertEqual(got["esp32h2_result"], "success")
+        # The next refresh: the live site names the firmware's own commit, and keeps it.
+        status.update(workflow_run="https://x/actions/runs/7", firmware_revision="b" * 40)
+        got = self.resolve({"8": ("c" * 40, "success", self.JOBS, self.FILES), "7": self.GOOD}, status)
+        self.assertEqual((got["sensor_run_id"], got["firmware_revision"]), ("7", "b" * 40))
+        got = self.resolve({}, status)
+        self.assertEqual((got["sensor_run_id"], got["firmware_revision"], got["bl702_result"]), ("0", "a" * 40, "skipped"))
+
+    def test_job_and_artifact_names_are_those_of_ci(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        for job, name in SITE.SENSOR_ARTIFACTS.values():
+            self.assertIn(f"\n    name: {job}\n", ci)
+            self.assertIn(f"\n          name: {name}\n", ci)
+
+
 class SignatureTests(unittest.TestCase):
     """The site build checks signatures against the committed keys; throwaway keys made here only."""
 
