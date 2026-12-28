@@ -107,8 +107,10 @@ let resp = process_write_dyn(cluster.attributes_mut(), &req);
 The runtime instead uses `WriteAttributesRequest::parse_checked()`, which
 returns a `WriteAttributesParseOutcome` holding the decodable records plus
 per-record `INVALID_DATA_TYPE` / `INVALID_VALUE` failures; these are merged back
-in request order with `merge_in_request_order()`. An empty payload is rejected
-as malformed.
+in request order with `merge_in_request_order()`. A type this stack has no value
+for, such as `map24`, costs its own record only: its width is in its tag. A
+payload that is empty, truncated or uses an undefined type is answered with
+`MALFORMED_COMMAND`. Configure Reporting does the same.
 
 **Write Attributes Undivided** (0x03) provides all-or-nothing semantics — every record is first preflighted with `validate_write_undivided_dyn()` (via `AttributeStoreMutAccess::validate_set()`); if any single attribute write would fail, none are applied:
 

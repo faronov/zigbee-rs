@@ -1,5 +1,5 @@
 [English](foundation.md) | **Русский**
-<!-- source: foundation.md sha256:d6f8bcabc45d -->
+<!-- source: foundation.md sha256:17af1ee1aa44 -->
 
 # Базовые команды ZCL (Foundation)
 
@@ -109,7 +109,10 @@ let resp = process_write_dyn(cluster.attributes_mut(), &req);
 `WriteAttributesRequest::parse_checked()`. Он возвращает `WriteAttributesParseOutcome`
 с декодируемыми записями и ошибками `INVALID_DATA_TYPE` / `INVALID_VALUE` для
 отдельных записей; затем они объединяются в порядке запроса через
-`merge_in_request_order()`. Пустая полезная нагрузка отклоняется как некорректная.
+`merge_in_request_order()`. Тип, для которого у этого стека нет значения,
+например `map24`, стоит только своей записи: его ширина указана в его теге. На
+пустую, обрезанную или использующую неопределённый тип полезную нагрузку
+отвечает `MALFORMED_COMMAND`. Так же работает Configure Reporting.
 
 **Write Attributes Undivided** (0x03) работает по принципу «всё или ничего»: каждая запись сначала проходит предварительную проверку через `validate_write_undivided_dyn()` (с помощью `AttributeStoreMutAccess::validate_set()`). Если запись хотя бы одного атрибута завершилась бы ошибкой, не применяется ни одна:
 

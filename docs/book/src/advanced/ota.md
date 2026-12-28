@@ -146,6 +146,15 @@ fast-poll window after the boot. The boot log shows
 `[OTA] Resumable download <version> at offset <n>`, and the first offer of
 the same file continues with `[OTA] Resuming download at offset <n>`.
 
+## A server that postpones the upgrade
+
+An Upgrade End Response with upgrade time `0xFFFFFFFF` means "wait for my
+signal". The device then waits for a second Upgrade End Response, which may be
+for all manufacturers, image types and versions (`0xFFFF`, `0xFFFF`,
+`0xFFFFFFFF`, ZCL r8 §11.13.9.6). It repeats its Upgrade End Request every hour
+in case the signal was lost. A server that does not answer it within the
+response timeout ends the session, and the device can query again.
+
 ## Reaching a sleepy device
 
 ZHA (zigpy) serves an image only while `update.install` is running. That

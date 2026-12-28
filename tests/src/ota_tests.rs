@@ -1744,3 +1744,62 @@ fn ota_manager_without_an_interval_restarts_after_a_reset_body() {
     let mgr = resume_manager_with(mgr.into_writer(), true);
     assert!(!mgr.is_suspended());
 }
+
+/// A server that answers "wait for my signal" (ZCL r8 §11.13.9.6, §11.16): one
+/// wildcard command starts all waiting devices, a device asks again every
+/// hour, and when the server does not answer any more it is free for another.
+#[test]
+fn ota_waits_for_the_signal_of_the_server_but_not_for_ever() {
+    use zigbee_runtime::event_loop::StackEvent;
+
+    let file = build_ota_file(RESUME_MFG, RESUME_TYPE, 2, &resume_firmware(0));
+    let respond = |manufacturer: u16, image_type: u16, version: u32, upgrade_time: u32| {
+        let mut response = [0u8; 16];
+        response[0..2].copy_from_slice(&manufacturer.to_le_bytes());
+        response[2..4].copy_from_slice(&image_type.to_le_bytes());
+        response[4..8].copy_from_slice(&version.to_le_bytes());
+        response[12..16].copy_from_slice(&upgrade_time.to_le_bytes());
+        response
+    };
+    let waiting = || {
+        let mut mgr = resume_manager(true);
+        resume_start_session(&mut mgr, 2, file.len() as u32);
+        resume_serve_blocks(&mut mgr, &file, 2, u32::MAX);
+        assert_eq!(mgr.state(), OtaState::WaitingActivate);
+        assert!(mgr.take_pending_frame().is_some());
+        let wait = respond(RESUME_MFG, RESUME_TYPE, 2, u32::MAX);
+        mgr.handle_incoming(CMD_UPGRADE_END_RESPONSE.0, &wait, None);
+        assert_eq!(mgr.state(), OtaState::WaitingUpgradeCommand);
+        mgr
+    };
+
+    let mut mgr = waiting();
+    for (manufacturer, image_type, version, started) in [
+        (0x4321, 0xFFFF, u32::MAX, false),
+        (0xFFFF, 0x0002, u32::MAX, false),
+        (0xFFFF, 0xFFFF, 3, false),
+        (0xFFFF, 0xFFFF, u32::MAX, true),
+    ] {
+        let now = respond(manufacturer, image_type, version, 0);
+        let event = mgr.handle_incoming(CMD_UPGRADE_END_RESPONSE.0, &now, None);
+        assert_eq!(matches!(event, Some(StackEvent::OtaComplete)), started);
+    }
+
+    let mut mgr = waiting();
+    assert!(mgr.tick(3599).is_none());
+    assert!(mgr.take_pending_frame().is_none());
+    assert!(mgr.tick(1).is_none());
+    let request = mgr.take_pending_frame().expect("the server is asked again");
+    assert_eq!(request.zcl_data[2], CMD_UPGRADE_END_REQUEST.0);
+    let wait = respond(RESUME_MFG, RESUME_TYPE, 2, u32::MAX);
+    mgr.handle_incoming(CMD_UPGRADE_END_RESPONSE.0, &wait, None);
+    assert_eq!(mgr.state(), OtaState::WaitingUpgradeCommand);
+
+    mgr.tick(3600);
+    let failed = (0..100).any(|_| {
+        let _ = mgr.take_pending_frame();
+        matches!(mgr.tick(10), Some(StackEvent::OtaFailed))
+    });
+    assert!(failed);
+    assert_eq!(mgr.state(), OtaState::Idle);
+}

@@ -156,7 +156,17 @@ pub(crate) fn parse_configure_reporting_record(
         zigbee_zcl::AttributeId(u16::from_le_bytes([*payload.get(i)?, *payload.get(i + 1)?]));
     i += 2;
     let cfg = if direction == ReportDirection::Send {
-        let data_type = ZclDataType::from_u8(*payload.get(i)?)?;
+        let tag = *payload.get(i)?;
+        // The caller refuses a type this stack does not know, as NoData, for
+        // its record only.
+        let (data_type, unknown_size) = match ZclDataType::from_u8(tag) {
+            Some(data_type) => (data_type, 0),
+            None => {
+                let size = data_types::unknown_type_size(tag)?;
+                // Of these only the integers are analog.
+                (ZclDataType::NoData, if tag >= 0x20 { size } else { 0 })
+            }
+        };
         let min_interval = u16::from_le_bytes([*payload.get(i + 1)?, *payload.get(i + 2)?]);
         let max_interval = u16::from_le_bytes([*payload.get(i + 3)?, *payload.get(i + 4)?]);
         i += 5;
@@ -174,6 +184,10 @@ pub(crate) fn parse_configure_reporting_record(
                 None
             }
         } else {
+            if i + unknown_size > payload.len() {
+                return None;
+            }
+            i += unknown_size;
             None
         };
         ReportingConfig {
