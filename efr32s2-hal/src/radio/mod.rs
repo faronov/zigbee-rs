@@ -54,6 +54,7 @@ mod chip;
 #[cfg(feature = "efr32mg22")]
 #[path = "xg22.rs"]
 mod chip;
+mod energy;
 #[cfg(feature = "isr-ack")]
 mod isr_ack;
 #[cfg(all(feature = "isr-ack", target_arch = "arm", target_os = "none"))]
@@ -64,7 +65,7 @@ compile_error!("efr32s2-hal: `isr-ack` firmware needs the `rt` feature");
 
 use core::cell::UnsafeCell;
 
-use crate::delay::{Deadline, spin_cycles, us_to_cycles};
+use crate::delay::{Deadline, cycles, spin_cycles, us_to_cycles};
 
 /// Maximum PSDU length including the 2-byte FCS.
 pub const MAX_PSDU: usize = 127;
@@ -738,32 +739,33 @@ impl Radio {
     }
 
     radio_op! {
-        /// Peak RSSI over `duration_us` (receiver must be on). Used for both
-        /// energy detection and CCA.
+        /// The energy of the channel in dBm: the highest average over 8
+        /// symbols within `duration_us` (`energy.rs`), at least one. `None`
+        /// when the AGC had no valid value. Used for both energy detection
+        /// and CCA.
         pub fn energy_detect(&mut self, duration_us: u32) -> Result<Option<i8>, RadioError> {
             self.rx_on()?;
             let deadline = Deadline::after_us(duration_us);
-            let mut peak: Option<i8> = None;
+            let mut energy = energy::Energy::new(us_to_cycles(CCA_US));
             loop {
                 service_sequencer();
-                if let Some(rssi) = self.rssi_dbm() {
-                    peak = Some(peak.map_or(rssi, |p| p.max(rssi)));
-                }
-                if deadline.expired() {
-                    return Ok(peak);
+                energy.reading(cycles(), self.rssi_dbm());
+                if deadline.expired() && !energy.in_window() {
+                    return Ok(energy.peak_dbm());
                 }
             }
         }
     }
 
     radio_op! {
-        /// Energy-above-threshold CCA over 8 symbols. `true` = channel clear.
+        /// CCA mode 1: the average energy of 8 symbols against the threshold.
+        /// `true` = channel clear.
         pub fn cca(&mut self) -> Result<bool, RadioError> {
             // The AGC needs a few us after RX entry before RSSI is valid.
             let deadline = Deadline::after_us(CCA_US * 2);
             loop {
                 match self.energy_detect(CCA_US)? {
-                    Some(peak) => return Ok(peak < self.cca_threshold_dbm),
+                    Some(level) => return Ok(level < self.cca_threshold_dbm),
                     None if deadline.expired() => return Ok(false),
                     None => {}
                 }
