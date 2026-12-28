@@ -1637,10 +1637,33 @@ the NCP's indirect queue. The NCP learns each child's poll interval from its
 MAC Data Requests (the largest interval seen in the last 10 minutes) and
 keeps the child's data frames queued until its next expected poll: interval
 + 25 % + 1 s, at least 8 s (the default `macTransactionPersistenceTime`),
-at most 64 s and never longer than the child's End Device Timeout. Each APS
-ACK wait for such a child is `apscAckWaitDuration` (1.5 s) plus that hold, so
-an APS retry is only sent once the previous copy was delivered or expired,
-never queued beside it. This applies with or without `tx_options` bit5.
+at most 64 s and never longer than the child's End Device Timeout.
+
+The APS ACK wait for such a child has two parts:
+
+1. **The frame waits for the child's poll.** The wait is
+   `apscAckWaitDuration` (1.5 s) plus the hold, counted from the moment the
+   frame is queued. So a retry is only queued once the previous copy was
+   taken or expired, never beside it.
+2. **The child took the frame:** it polled, and its radio acknowledged the
+   frame. From here the plain `apscAckWaitDuration` counts, whatever was left
+   of the hold. If no APS ACK arrives, a retry may be queued after 1.5 s; it
+   goes out at the child's next poll. Up to NCP 0.1.16 the first part went
+   on: the retry was queued after 9.5 s, and in the first 10 minutes after a
+   reboot (below) after up to 65.5 s.
+
+Each retry starts again with part 1, with the hold the child has then. There
+are three retries as before, however often the child polls. Only the frame
+the child took changes to part 2, found by its APS counter; another frame
+queued for the same child keeps its wait. An APS ACK that arrives when the
+retry is already queued takes the retry back. The NCP does not use an APS
+counter again while a transaction with it is open. Fragmented messages, and
+frames that the NCP relays to the child for another device, are not part of
+this. A radio that takes the frames over before the child
+polls (STM32WB; no NCP image today) does not report the moment the child takes
+them, so part 1 counts there to its end. All this applies with or without
+`tx_options` bit5.
+
 The estimates are kept in RAM only. After an NCP reboot, each sleepy child
 restored from the child journal is held at the conservative bound, up to its
 End Device Timeout (at most 64 s). This lasts until a poll interval longer
@@ -1649,9 +1672,11 @@ must poll within its End Device Timeout or be aged out, so the bound is
 safe. Without it, frames to a long-polling child after a reboot expired
 after 8 s, and a Leave failed with NO_ACK after about 38 s. Fast-poll bursts
 do not replace the bound. With bit5, a sleepy destination that is not a child of the NCP gets the
-default 7.68 s indirect hold of its own parent added to each ACK wait. A
-confirm can therefore take up to 4 × (hold + 1.5 s); `elapsed_ms` saturates
-at 65535.
+default 7.68 s indirect hold of its own parent added to each ACK wait: the NCP
+does not see when it takes the frame. A confirm can therefore take up to
+4 × (hold + 1.5 s) when the child does not poll. For a child that polls every
+second and never sends its APS ACK it takes about 10 s. `elapsed_ms`
+saturates at 65535.
 
 `EVT_APS_DATA_INDICATION` (`0x0280`):
 

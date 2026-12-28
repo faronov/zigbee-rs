@@ -562,6 +562,10 @@ struct PendingApsAckEntry {
     /// `wait_us` allows for the queue this node keeps for a sleepy child.
     #[cfg(feature = "adaptive-indirect")]
     queued_here: bool,
+    /// The child took this transmission out of that queue at
+    /// `waiting_since_us` ([`ApsLayer::note_child_poll_serviced`]).
+    #[cfg(feature = "adaptive-indirect")]
+    fetched: bool,
 }
 
 impl PendingApsAckEntry {
@@ -569,7 +573,11 @@ impl PendingApsAckEntry {
     const fn wait_us(&self) -> u32 {
         #[cfg(feature = "adaptive-indirect")]
         {
-            self.wait_us
+            if self.fetched {
+                APS_ACK_WAIT_DURATION_US
+            } else {
+                self.wait_us
+            }
         }
         #[cfg(not(feature = "adaptive-indirect"))]
         {
@@ -816,6 +824,17 @@ impl<M: MacDriver> ApsLayer<M> {
             let now = self.nwk.mac().monotonic_micros();
             zigbee_nwk::routing::routing_random_sample(now) as u8
         });
+        // A transaction with a sleepy child can outlast 255 other frames.
+        #[cfg(feature = "adaptive-indirect")]
+        let counter = (0..=u8::MAX)
+            .map(|step| counter.wrapping_add(step))
+            .find(|&counter| {
+                !self.nwk.holds_unicast(counter)
+                    && !self.ack_table.iter().any(|entry| {
+                        entry.active && !entry.confirmed && entry.aps_counter == counter
+                    })
+            })
+            .unwrap_or(counter);
         self.aps_counter = Some(counter.wrapping_add(1));
         counter
     }
@@ -1196,6 +1215,8 @@ impl<M: MacDriver> ApsLayer<M> {
                     wait_us,
                     #[cfg(feature = "adaptive-indirect")]
                     queued_here,
+                    #[cfg(feature = "adaptive-indirect")]
+                    fetched: false,
                 };
                 let _ = entry.original_frame.extend_from_slice(frame_bytes);
                 return Some(i);
@@ -1219,6 +1240,8 @@ impl<M: MacDriver> ApsLayer<M> {
             wait_us,
             #[cfg(feature = "adaptive-indirect")]
             queued_here,
+            #[cfg(feature = "adaptive-indirect")]
+            fetched: false,
         };
         let _ = new_entry.original_frame.extend_from_slice(frame_bytes);
         if self.ack_table.push(new_entry).is_ok() {
@@ -1296,6 +1319,8 @@ impl<M: MacDriver> ApsLayer<M> {
             wait_us,
             #[cfg(feature = "adaptive-indirect")]
             queued_here,
+            #[cfg(feature = "adaptive-indirect")]
+            fetched: false,
         };
         let _ = entry.original_frame.extend_from_slice(frame_bytes);
         Some(idx)
@@ -1341,7 +1366,8 @@ impl<M: MacDriver> ApsLayer<M> {
     /// (`adaptive-indirect`): `apscAckWaitDuration`, plus
     /// - for a sleepy child of this node, the time its frame stays in the
     ///   indirect queue — a retry is only sent once the previous copy was
-    ///   delivered or expired, never queued beside it;
+    ///   delivered or expired, never queued beside it. From the delivery on
+    ///   the plain wait counts ([`Self::note_child_poll_serviced`]);
     /// - for another sleepy destination (`set_extended_timeout`), the
     ///   default transaction persistence of its parent (7.68 s).
     #[cfg(feature = "adaptive-indirect")]
@@ -1356,6 +1382,28 @@ impl<M: MacDriver> ApsLayer<M> {
             None => 0,
         };
         APS_ACK_WAIT_DURATION_US + hold_us
+    }
+
+    /// A child's poll was serviced (`service_child_data_request`), whatever the
+    /// outcome. If the child took an acknowledged unicast of this node
+    /// (`take_fetched_unicast`: unfragmented, and its radio acknowledged it),
+    /// `apscAckWaitDuration` starts now for that transaction: the rest of the
+    /// hold was for a child that had not polled yet. One whose frame is still
+    /// queued keeps its wait. Does nothing without `adaptive-indirect`.
+    pub fn note_child_poll_serviced(&mut self) {
+        #[cfg(feature = "adaptive-indirect")]
+        if let Some((child, counter)) = self.nwk.take_fetched_unicast() {
+            let now = self.nwk.mac().monotonic_micros();
+            if let Some(entry) = self.ack_table.iter_mut().find(|entry| {
+                entry.active
+                    && !entry.confirmed
+                    && entry.dst_addr == child.0
+                    && entry.aps_counter == counter
+            }) {
+                entry.fetched = true;
+                entry.waiting_since_us = now;
+            }
+        }
     }
 
     pub fn consecutive_ack_failures(&self) -> u8 {
@@ -1438,6 +1486,10 @@ impl<M: MacDriver> ApsLayer<M> {
                     return false;
                 }
                 entry.confirmed = true;
+                // Its repeat may wait for the child's next poll.
+                #[cfg(feature = "adaptive-indirect")]
+                self.nwk
+                    .drop_held_unicast(zigbee_types::ShortAddress(src_addr), aps_counter);
                 self.consecutive_ack_failures = 0;
                 let handle = ApsAckHandle::new(src_addr, aps_counter, entry.generation);
                 if !self.ack_completions.contains(&handle) {
@@ -1574,15 +1626,18 @@ impl<M: MacDriver> ApsLayer<M> {
             // Wrapping subtraction: the monotonic microsecond clock rolls over
             // every ~71.6 minutes, and only the difference matters.
             // A frame queued for a child that is no longer ours went with the
-            // queue: send it again at once, the way the child has now.
+            // queue: send it again at once, the way the child has now. One
+            // the child had taken before it left waits for its ACK.
             #[cfg(feature = "adaptive-indirect")]
-            let lost = entry.queued_here
+            let left = entry.queued_here
                 && self
                     .nwk
                     .sleepy_child_hold_secs(zigbee_types::ShortAddress(entry.dst_addr))
                     .is_none();
             #[cfg(feature = "adaptive-indirect")]
-            if lost {
+            let lost = left && !entry.fetched;
+            #[cfg(feature = "adaptive-indirect")]
+            if left {
                 entry.queued_here = false;
                 entry.wait_us = APS_ACK_WAIT_DURATION_US + REMOTE_INDIRECT_HOLD_US;
             }
@@ -1599,6 +1654,11 @@ impl<M: MacDriver> ApsLayer<M> {
                 );
                 entry.active = false;
                 entry.original_frame.clear();
+                #[cfg(feature = "adaptive-indirect")]
+                self.nwk.drop_held_unicast(
+                    zigbee_types::ShortAddress(entry.dst_addr),
+                    entry.aps_counter,
+                );
                 self.consecutive_ack_failures = self.consecutive_ack_failures.saturating_add(1);
                 // A concentrator repairs many-to-one routes on it.
                 self.nwk
@@ -1606,6 +1666,18 @@ impl<M: MacDriver> ApsLayer<M> {
             } else {
                 entry.retries = entry.retries.saturating_sub(1);
                 entry.waiting_since_us = now;
+                // The repeat is queued with the hold the child has now.
+                #[cfg(feature = "adaptive-indirect")]
+                {
+                    entry.fetched = false;
+                    if let Some(hold_secs) = self
+                        .nwk
+                        .sleepy_child_hold_secs(zigbee_types::ShortAddress(entry.dst_addr))
+                    {
+                        entry.queued_here = true;
+                        entry.wait_us = APS_ACK_WAIT_DURATION_US + u32::from(hold_secs) * 1_000_000;
+                    }
+                }
                 if !entry.original_frame.is_empty() {
                     log::debug!(
                         "[APS] Retransmit counter={} dst=0x{:04X} retries_left={}",

@@ -121,6 +121,19 @@ pub struct ParentAnnceOutcome {
     pub dropped: heapless::Vec<ShortAddress, { neighbor::MAX_NEIGHBORS }>,
 }
 
+/// The APS counter in `payload` if it is an unfragmented APS unicast that asks
+/// for an acknowledgement (R22 §2.2.5.1: frame control, destination endpoint,
+/// cluster, profile, source endpoint, counter).
+#[cfg(feature = "adaptive-indirect")]
+fn acknowledged_unicast(payload: &[u8]) -> Option<u8> {
+    // Frame type, delivery mode, ACK request, extended header.
+    const FIELDS: u8 = 0b1100_1111;
+    const ACK_REQUEST: u8 = 0b0100_0000;
+    (payload.first()? & FIELDS == ACK_REQUEST)
+        .then(|| payload.get(7).copied())
+        .flatten()
+}
+
 /// One physical MAC Data Request from a possible child, as the MAC reported
 /// it ([`zigbee_mac::MlmeDataRequestIndication`]), or a [`Self::handoff`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,6 +457,9 @@ pub struct NwkLayer<M: MacDriver> {
     /// Observed poll intervals of sleepy children (indirect hold).
     #[cfg(feature = "adaptive-indirect")]
     poll_estimates: poll_estimate::PollEstimates,
+    /// [`Self::take_fetched_unicast`].
+    #[cfg(feature = "adaptive-indirect")]
+    fetched_unicast: Option<(ShortAddress, u8)>,
     /// Devices that poll this parent without being its children.
     #[cfg(feature = "router")]
     stray_polls: stray_poll::StrayPolls,
@@ -562,6 +578,8 @@ impl<M: MacDriver> NwkLayer<M> {
             indirect: indirect::IndirectQueue::new(),
             #[cfg(feature = "adaptive-indirect")]
             poll_estimates: poll_estimate::PollEstimates::new(),
+            #[cfg(feature = "adaptive-indirect")]
+            fetched_unicast: None,
             #[cfg(feature = "router")]
             stray_polls: stray_poll::StrayPolls::new(),
             link_status_counter: 0,
@@ -652,6 +670,8 @@ impl<M: MacDriver> NwkLayer<M> {
                 core::ptr::addr_of_mut!((*slot).poll_estimates),
                 poll_estimate::PollEstimates::new,
             );
+            #[cfg(feature = "adaptive-indirect")]
+            core::ptr::addr_of_mut!((*slot).fetched_unicast).write(None);
             #[cfg(feature = "router")]
             core::ptr::addr_of_mut!((*slot).stray_polls).write(stray_poll::StrayPolls::new());
             core::ptr::addr_of_mut!((*slot).link_status_counter).write(0);
@@ -2468,6 +2488,7 @@ impl<M: MacDriver> NwkLayer<M> {
         frame: &[u8],
     ) -> Result<(), NwkStatus> {
         self.enqueue_tagged_indirect_for_child(child, frame, IndirectFrameKind::Data)
+            .map(|_| ())
     }
 
     pub(crate) fn enqueue_tagged_indirect_for_child(
@@ -2475,7 +2496,7 @@ impl<M: MacDriver> NwkLayer<M> {
         child: ShortAddress,
         frame: &[u8],
         kind: IndirectFrameKind,
-    ) -> Result<(), NwkStatus> {
+    ) -> Result<usize, NwkStatus> {
         let is_sleepy_child = self.neighbors.find_by_short(child).is_some_and(|entry| {
             !entry.rx_on_when_idle
                 && matches!(
@@ -2486,12 +2507,12 @@ impl<M: MacDriver> NwkLayer<M> {
         if !is_sleepy_child {
             return Err(NwkStatus::UnknownDevice);
         }
-        let _slot = self.queue_indirect(child, frame, kind)?;
+        let slot = self.queue_indirect(child, frame, kind)?;
         #[cfg(feature = "adaptive-indirect")]
         if let Some(hold) = self.sleepy_child_hold_secs(child) {
-            self.indirect.set_ttl(_slot, hold);
+            self.indirect.set_ttl(slot, hold);
         }
-        Ok(())
+        Ok(slot)
     }
 
     /// Queue `frame` until `child` polls and set the MAC's Frame Pending for
@@ -2540,6 +2561,35 @@ impl<M: MacDriver> NwkLayer<M> {
         Some(self.poll_estimates.hold_secs(child, timeout_secs))
     }
 
+    /// The child and the APS counter of the frame it took with the poll just
+    /// serviced, when that is an unfragmented, acknowledged APS unicast of this
+    /// device and the child's radio acknowledged it. `None` for anything else:
+    /// a frame relayed for another device, a NWK command, a frame that was only
+    /// handed on ([`ChildPoll::handoff`]), a failed transmission.
+    #[cfg(feature = "adaptive-indirect")]
+    pub fn take_fetched_unicast(&mut self) -> Option<(ShortAddress, u8)> {
+        self.fetched_unicast.take()
+    }
+
+    /// Whether an acknowledged APS unicast of this device with `counter` waits
+    /// for the poll of a child.
+    #[cfg(feature = "adaptive-indirect")]
+    pub fn holds_unicast(&self, counter: u8) -> bool {
+        self.indirect.has_aps_counter(counter)
+    }
+
+    /// Drop the copy of an acknowledged APS unicast that still waits for the
+    /// poll of `child`: its transaction is over.
+    #[cfg(feature = "adaptive-indirect")]
+    pub fn drop_held_unicast(&mut self, child: ShortAddress, counter: u8) {
+        if self.indirect.remove_aps_counter(child, counter) && !self.indirect.has_pending(child) {
+            // Should it fail, the child polls once for nothing.
+            let _ = self
+                .mac
+                .set_indirect_data_pending(MacAddress::Short(self.nib.pan_id, child), false);
+        }
+    }
+
     /// Service at most one queued transaction for one physical child poll.
     ///
     /// Extended-source Data Requests are left to the MAC's retained
@@ -2556,6 +2606,10 @@ impl<M: MacDriver> NwkLayer<M> {
         poll: impl Into<ChildPoll>,
     ) -> Result<ChildPollOutcome, MacError> {
         let poll = poll.into();
+        #[cfg(feature = "adaptive-indirect")]
+        {
+            self.fetched_unicast = None;
+        }
         let ChildPoll {
             source,
             acked_without_frame_pending,
@@ -2640,6 +2694,11 @@ impl<M: MacDriver> NwkLayer<M> {
         #[cfg(feature = "router")]
         if stray {
             self.stray_polls.leave_sent(child);
+        }
+        #[cfg(feature = "adaptive-indirect")]
+        if !poll.handoff {
+            let counter = self.indirect.next_aps_counter(child);
+            self.fetched_unicast = counter.map(|counter| (child, counter));
         }
         let remaining_pending = self.indirect.complete_one(child).unwrap_or(false);
         debug_assert_eq!(remaining_pending, more_pending);

@@ -2742,3 +2742,60 @@ fn a_new_child_address_leaves_nothing_queued_at_the_old_one() {
     assert!(!parent.indirect.has_pending(ORIGIN));
     assert!(!parent.mac.frame_pending(MacAddress::Short(PAN, ORIGIN)));
 }
+
+/// Only an acknowledged APS unicast of this device whose reception the child's
+/// radio acknowledged is reported as taken, with or without NWK security: not
+/// one relayed for another device, not a fragment or a frame without an ACK
+/// request, not one its MAC took over before the poll.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn only_an_own_unicast_the_child_acknowledged_is_reported_as_taken() {
+    // Frame control, endpoint, cluster, profile, endpoint, counter.
+    let unicast = |control| [control, 1, 6, 0, 4, 1, 1, 0x5A, 9];
+    let poll = crate::ChildPoll::from(MacAddress::Short(PAN, ORIGIN));
+    let handoff = crate::ChildPoll::handoff(MacAddress::Short(PAN, ORIGIN));
+    let taken = Some((ORIGIN, 0x5A));
+    for (control, secured, request, expected) in [
+        (0x40, true, poll, taken),
+        (0x40, false, poll, taken),
+        (0x60, true, poll, taken), // APS security
+        (0x40, true, handoff, None),
+        (0x00, true, poll, None), // no ACK request
+        (0xC0, true, poll, None), // extended header
+        (0x48, true, poll, None), // broadcast
+        (0x42, true, poll, None), // an APS ACK
+    ] {
+        let mut parent = parent_with_sleepy_child();
+        block_on(parent.nlde_data_request(ORIGIN, 1, &unicast(control), secured, false)).unwrap();
+        assert!(matches!(
+            block_on(parent.service_child_data_request(request)).unwrap(),
+            crate::ChildPollOutcome::Delivered { .. }
+        ));
+        assert_eq!(parent.take_fetched_unicast(), expected, "0x{control:02X}");
+        assert_eq!(parent.take_fetched_unicast(), None, "reported once");
+    }
+
+    // Relayed: the counter is the originator's.
+    let mut parent = parent_with_sleepy_child();
+    let mut data = [0u8; MAX_NWK_FRAME];
+    let len = encode(
+        &frame(NwkFrameType::Data, FAR, ORIGIN),
+        &unicast(0x40),
+        &mut data,
+    );
+    parent
+        .enqueue_indirect_for_child(ORIGIN, &data[..len])
+        .unwrap();
+    block_on(parent.service_child_data_request(poll)).unwrap();
+    assert_eq!(parent.take_fetched_unicast(), None);
+
+    // Not acknowledged by the child's radio: reported with the poll that
+    // succeeds, also when Frame Pending cannot be cleared then.
+    block_on(parent.nlde_data_request(ORIGIN, 1, &unicast(0x40), true, false)).unwrap();
+    parent.mac.set_tx_failures(1);
+    assert!(block_on(parent.service_child_data_request(poll)).is_err());
+    assert_eq!(parent.take_fetched_unicast(), None);
+    parent.mac.set_frame_pending_clear_failures(1);
+    assert!(block_on(parent.service_child_data_request(poll)).is_err());
+    assert_eq!(parent.take_fetched_unicast(), taken);
+}

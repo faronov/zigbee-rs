@@ -1172,6 +1172,46 @@ fn a_long_polling_sleepy_child_is_reached_at_its_next_poll() {
     assert_eq!(done.confirm.flags, DataConfirm::FLAG_ACK_RECEIVED);
 }
 
+/// Spec 7.3, sleepy children: once the child took the frame, the plain
+/// `apscAckWaitDuration` counts, also in the first minutes after a restart,
+/// when a frame that waits is held for up to 64 s. The host waited over four
+/// minutes for the outcome before.
+#[test]
+fn the_outcome_is_known_soon_after_a_sleepy_child_took_the_frame() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let child = sleepy_child(&mut port, 0x3344, [0xB1; 8]);
+    let sent = sent_to(&mut port, child);
+    let request = DataRequest {
+        req_tid: 7,
+        dst: Destination::Nwk(child.0),
+        dst_ep: 1,
+        src_ep: 1,
+        profile: PROFILE_HOME_AUTOMATION,
+        cluster: 0x0000,
+        tx_options: 0x21,
+        radius: 0,
+        asdu: heapless::Vec::from_slice(&[0x00, 0x01, 0x00, 0x04, 0x00]).unwrap(),
+    };
+    assert!(pollster::block_on(port.send(&request)).unwrap().deferred());
+    // It polls every second, and none of its APS ACKs arrives.
+    let mut done = None;
+    let mut secs = 0;
+    while done.is_none() && secs < 30 {
+        child_polled(&mut port, child, None);
+        run_seconds(&mut port, 1);
+        done = port.take_data_confirm();
+        secs += 1;
+    }
+    assert_eq!(done.expect("the outcome").confirm.zb_status, 0xA7, "NO_ACK");
+    assert!(secs <= 13, "after {secs} s");
+    assert_eq!(
+        sent_to(&mut port, child),
+        sent + 4,
+        "one frame, three repeats"
+    );
+}
+
 // ── The host side (ZRHP over an in-memory pipe) ────────────────────
 
 #[derive(Default)]

@@ -322,6 +322,312 @@ fn a_frame_for_a_child_that_moved_is_sent_again_at_once() {
     assert_eq!(aps.age_ack_table().len(), 1);
 }
 
+/// A router with the sleepy child `SLEEPY` as a restart leaves it: its frames
+/// are held for `MAX_HOLD_SECS`, however often it polls.
+#[cfg(feature = "adaptive-indirect")]
+fn parent_of_a_sleepy_child() -> ApsLayer<MockMac> {
+    let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+    assert!(
+        aps.nwk_mut()
+            .restore_child([0x60; 8], SLEEPY, false, true, false, 8)
+    );
+    aps
+}
+
+#[cfg(feature = "adaptive-indirect")]
+const SLEEPY: ShortAddress = ShortAddress(0x3D7A);
+
+/// An acknowledged unicast to `SLEEPY`; its APS counter.
+#[cfg(feature = "adaptive-indirect")]
+fn send_to_sleepy(aps: &mut ApsLayer<MockMac>) -> u8 {
+    let mut request = secured_request(
+        ApsAddressMode::Short,
+        ApsAddress::Short(SLEEPY),
+        &SECURED_PAYLOAD,
+    );
+    request.tx_options.security_enabled = false;
+    block_on(aps.apsde_data_request(&request))
+        .expect("queued for the child")
+        .aps_counter
+}
+
+/// A poll of `SLEEPY` (or its MAC taking the next frame), handled as by the
+/// runtime. Whether it got a frame.
+#[cfg(feature = "adaptive-indirect")]
+fn sleepy_polls(aps: &mut ApsLayer<MockMac>, poll: impl Into<zigbee_nwk::ChildPoll>) -> bool {
+    let outcome = block_on(aps.nwk_mut().service_child_data_request(poll));
+    aps.note_child_poll_serviced();
+    matches!(outcome, Ok(zigbee_nwk::ChildPollOutcome::Delivered { .. }))
+}
+
+/// `secs` seconds of the runtime: the NWK queue ages, due frames are queued
+/// again. There is never a second copy of a frame. The repeats queued.
+#[cfg(feature = "adaptive-indirect")]
+fn seconds_pass(aps: &mut ApsLayer<MockMac>, secs: u32) -> usize {
+    let mut repeats = 0;
+    for _ in 0..secs {
+        advance_aps_clock(aps, 1_000_000);
+        aps.nwk_mut().tick_router_maintenance(1);
+        repeats += repeat_due(aps).len();
+        assert!(aps.nwk().indirect_queue().pending_count(SLEEPY) <= 1);
+    }
+    repeats
+}
+
+/// The runtime's APS maintenance: queue what is due again. The APS counters.
+#[cfg(feature = "adaptive-indirect")]
+fn repeat_due(aps: &mut ApsLayer<MockMac>) -> heapless::Vec<u8, 8> {
+    let mut counters = heapless::Vec::new();
+    for retry in aps.age_ack_table() {
+        let (header, _) = ApsHeader::parse(&retry.frame).unwrap();
+        counters.push(header.aps_counter).unwrap();
+        block_on(
+            aps.nwk_mut()
+                .nlde_data_request(retry.dst_addr, 5, &retry.frame, true, true),
+        )
+        .unwrap();
+    }
+    counters
+}
+
+#[cfg(feature = "adaptive-indirect")]
+const POLL: MacAddress = MacAddress::Short(TEST_PAN, SLEEPY);
+
+/// The hold is for a child that has not polled yet. Once it took the frame,
+/// its APS ACK is due within `apscAckWaitDuration`; the repeat is held again
+/// until it is taken, too. The transaction keeps its three repeats.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn the_ack_wait_starts_when_the_sleepy_child_takes_the_frame() {
+    let mut aps = parent_of_a_sleepy_child();
+    let counter = send_to_sleepy(&mut aps);
+    for copy in 0..4 {
+        advance_aps_clock(&mut aps, 20_000_000);
+        assert!(repeat_due(&mut aps).is_empty(), "copy {copy} is still held");
+        assert!(sleepy_polls(&mut aps, POLL));
+        advance_aps_clock(&mut aps, crate::APS_ACK_WAIT_DURATION_US - 1);
+        assert!(repeat_due(&mut aps).is_empty(), "copy {copy} waits");
+        assert_eq!(aps.consecutive_ack_failures(), 0);
+        advance_aps_clock(&mut aps, 1);
+        let due = repeat_due(&mut aps);
+        if copy < 3 {
+            assert_eq!(due.as_slice(), &[counter]);
+        } else {
+            assert!(due.is_empty());
+        }
+    }
+    assert_eq!(aps.consecutive_ack_failures(), 1);
+    assert!(!sleepy_polls(&mut aps, POLL), "nothing is left to take");
+}
+
+/// A child that goes on polling while its APS ACK is on the way gets no copy
+/// for that: at most the normal repeats, `apscAckWaitDuration` apart.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn a_child_that_polls_on_gets_only_the_normal_repeats() {
+    let mut aps = parent_of_a_sleepy_child();
+    send_to_sleepy(&mut aps);
+    let mut taken = heapless::Vec::<u32, 8>::new();
+    for poll in 0..80 {
+        if sleepy_polls(&mut aps, POLL) {
+            taken.push(poll * 250).unwrap();
+        }
+        advance_aps_clock(&mut aps, 250_000);
+        repeat_due(&mut aps);
+    }
+    assert_eq!(taken.as_slice(), &[0, 1_500, 3_000, 4_500], "milliseconds");
+}
+
+/// Two frames for one child: only the wait of the one it took starts anew.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn a_frame_still_queued_keeps_its_wait_when_another_is_taken() {
+    let mut aps = parent_of_a_sleepy_child();
+    let first = send_to_sleepy(&mut aps);
+    let second = send_to_sleepy(&mut aps);
+    assert!(sleepy_polls(&mut aps, POLL));
+
+    advance_aps_clock(&mut aps, crate::APS_ACK_WAIT_DURATION_US);
+    assert_eq!(repeat_due(&mut aps).as_slice(), &[first]);
+    assert_eq!(aps.nwk().indirect_queue().pending_count(SLEEPY), 2);
+
+    // The second frame, then the repeat of the first.
+    assert!(sleepy_polls(&mut aps, POLL));
+    advance_aps_clock(&mut aps, crate::APS_ACK_WAIT_DURATION_US);
+    assert_eq!(repeat_due(&mut aps).as_slice(), &[second]);
+}
+
+/// A MAC that keeps the frames for its children itself (STM32WB) takes one
+/// before the child polls: the hold goes on.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn a_handoff_does_not_start_the_ack_wait() {
+    let mut aps = parent_of_a_sleepy_child();
+    let counter = send_to_sleepy(&mut aps);
+    let handoff = zigbee_nwk::ChildPoll::handoff(POLL);
+    assert!(sleepy_polls(&mut aps, handoff));
+    let hold_us = u32::from(zigbee_nwk::poll_estimate::MAX_HOLD_SECS) * 1_000_000;
+    advance_aps_clock(&mut aps, hold_us + crate::APS_ACK_WAIT_DURATION_US - 1);
+    assert!(repeat_due(&mut aps).is_empty());
+    advance_aps_clock(&mut aps, 1);
+    assert_eq!(repeat_due(&mut aps).as_slice(), &[counter]);
+}
+
+/// A child that took the frame and is then no child any more (it moved): the
+/// frame did not go with the queue, so it waits for its ACK. The repeat then
+/// waits as for any sleepy device.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn a_frame_taken_before_the_child_left_waits_for_its_ack() {
+    let mut aps = parent_of_a_sleepy_child();
+    let counter = send_to_sleepy(&mut aps);
+    assert!(sleepy_polls(&mut aps, POLL));
+    assert!(aps.nwk_mut().remove_child_by_short(SLEEPY).is_some());
+
+    advance_aps_clock(&mut aps, crate::APS_ACK_WAIT_DURATION_US - 1);
+    assert!(aps.age_ack_table().is_empty());
+    advance_aps_clock(&mut aps, 1);
+    let due = aps.age_ack_table();
+    assert_eq!(due.len(), 1);
+    assert_eq!(
+        ApsHeader::parse(&due[0].frame).unwrap().0.aps_counter,
+        counter
+    );
+    let wait = crate::APS_ACK_WAIT_DURATION_US + crate::REMOTE_INDIRECT_HOLD_US;
+    advance_aps_clock(&mut aps, wait - 1);
+    assert!(aps.age_ack_table().is_empty());
+    advance_aps_clock(&mut aps, 1);
+    assert_eq!(aps.age_ack_table().len(), 1);
+}
+
+/// The parent learns at the delivery that the child polls seldom: the repeats
+/// are held longer from then on, and wait as long. None is queued beside
+/// another, and the transaction ends only after the last one was taken.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn a_repeat_waits_as_long_as_it_is_held_when_the_hold_grew() {
+    let mut aps = parent_of_a_sleepy_child();
+    sleepy_polls(&mut aps, POLL);
+    seconds_pass(&mut aps, 7);
+    sleepy_polls(&mut aps, POLL);
+    assert_eq!(aps.nwk().sleepy_child_hold_secs(SLEEPY), Some(9));
+
+    seconds_pass(&mut aps, 25);
+    send_to_sleepy(&mut aps);
+    assert_eq!(seconds_pass(&mut aps, 8), 0);
+    assert!(sleepy_polls(&mut aps, POLL));
+    assert_eq!(aps.nwk().sleepy_child_hold_secs(SLEEPY), Some(42));
+
+    // From here it polls every 33 s and never acknowledges.
+    for repeat in 1..=3 {
+        assert_eq!(seconds_pass(&mut aps, 33), 1, "repeat {repeat}");
+        assert_eq!(aps.consecutive_ack_failures(), 0);
+        assert!(sleepy_polls(&mut aps, POLL), "repeat {repeat} is taken");
+    }
+    assert_eq!(seconds_pass(&mut aps, 1), 0);
+    assert_eq!(aps.consecutive_ack_failures(), 0);
+    seconds_pass(&mut aps, 1);
+    assert_eq!(aps.consecutive_ack_failures(), 1);
+}
+
+/// The other way round: the repeats of a child that polls often again do not
+/// wait for the long hold of the first transmission.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn a_repeat_waits_only_as_long_as_it_is_held_when_the_hold_shrank() {
+    let mut aps = parent_of_a_sleepy_child();
+    sleepy_polls(&mut aps, POLL);
+    seconds_pass(&mut aps, 33);
+    for _ in 0..299 {
+        sleepy_polls(&mut aps, POLL);
+        seconds_pass(&mut aps, 2);
+    }
+    send_to_sleepy(&mut aps);
+    assert_eq!(aps.nwk().sleepy_child_hold_secs(SLEEPY), Some(42));
+    seconds_pass(&mut aps, 2);
+    // Ten minutes without a long pause.
+    assert!(sleepy_polls(&mut aps, POLL));
+    assert_eq!(aps.nwk().sleepy_child_hold_secs(SLEEPY), Some(8));
+
+    // It polls no more: 1.5 s, then three times 8 s in the queue and 1.5 s.
+    assert_eq!(seconds_pass(&mut aps, 29), 3);
+    assert_eq!(aps.consecutive_ack_failures(), 0);
+    seconds_pass(&mut aps, 4);
+    assert_eq!(aps.consecutive_ack_failures(), 1);
+}
+
+/// A child that left and came back while its frame was repeated: the repeat is
+/// held for it again, and waits as long.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn a_repeat_for_a_child_that_came_back_waits_as_long_as_it_is_held() {
+    let mut aps = parent_of_a_sleepy_child();
+    send_to_sleepy(&mut aps);
+    assert!(aps.nwk_mut().remove_child_by_short(SLEEPY).is_some());
+    // Sent the way the child has now.
+    assert_eq!(aps.age_ack_table().len(), 1);
+    assert!(
+        aps.nwk_mut()
+            .restore_child([0x60; 8], SLEEPY, false, true, false, 8)
+    );
+    assert_eq!(seconds_pass(&mut aps, 10), 1, "after the remote wait");
+    assert_eq!(seconds_pass(&mut aps, 60), 0, "it waits for a poll");
+    assert_eq!(aps.nwk().indirect_queue().pending_count(SLEEPY), 1);
+}
+
+/// The APS ACK comes when the repeat is already queued: the child gets nothing
+/// at its next poll, and is not told that something waits.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn a_late_ack_takes_the_queued_repeat_back() {
+    let mut aps = parent_of_a_sleepy_child();
+    let counter = send_to_sleepy(&mut aps);
+    assert!(sleepy_polls(&mut aps, POLL));
+    assert_eq!(seconds_pass(&mut aps, 2), 1);
+    assert!(aps.nwk().mac().frame_pending(POLL));
+
+    assert!(aps.confirm_ack(SLEEPY.0, counter));
+    assert!(!aps.nwk().mac().frame_pending(POLL));
+    assert!(!sleepy_polls(&mut aps, POLL));
+
+    // Only its own copy: another frame stays, and stays announced.
+    let first = send_to_sleepy(&mut aps);
+    send_to_sleepy(&mut aps);
+    assert!(aps.confirm_ack(SLEEPY.0, first));
+    assert!(aps.nwk().mac().frame_pending(POLL));
+    assert_eq!(aps.nwk().indirect_queue().pending_count(SLEEPY), 1);
+}
+
+/// An APS counter names a transaction: it is not given out again while a frame
+/// with it waits for its ACK or for the child's poll, however many frames go
+/// out meanwhile.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn the_counter_of_an_open_transaction_is_not_given_out_again() {
+    let mut aps = parent_of_a_sleepy_child();
+    let counter = send_to_sleepy(&mut aps);
+    let given_out =
+        |aps: &mut ApsLayer<MockMac>| (0..256).any(|_| aps.next_aps_counter() == counter);
+    assert!(!given_out(&mut aps), "queued");
+    assert!(sleepy_polls(&mut aps, POLL));
+    assert!(!given_out(&mut aps), "taken");
+    assert!(aps.confirm_ack(SLEEPY.0, counter));
+    assert!(given_out(&mut aps), "over");
+}
+
+/// The frame was taken, but the radio's Frame Pending could not be cleared:
+/// the wait for its ACK starts all the same.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn a_taken_frame_counts_when_frame_pending_cannot_be_cleared() {
+    let mut aps = parent_of_a_sleepy_child();
+    let counter = send_to_sleepy(&mut aps);
+    aps.nwk_mut().mac_mut().set_frame_pending_clear_failures(1);
+    assert!(!sleepy_polls(&mut aps, POLL), "an error is returned");
+    advance_aps_clock(&mut aps, crate::APS_ACK_WAIT_DURATION_US);
+    assert_eq!(repeat_due(&mut aps).as_slice(), &[counter]);
+}
+
 /// `adaptive-indirect`: an extended-timeout send (ZRHP `tx_options` bit5)
 /// to a sleepy device behind another parent waits that parent's default
 /// 7.68 s transaction lifetime longer; the flag covers one transaction.

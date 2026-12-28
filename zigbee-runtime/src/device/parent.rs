@@ -1322,13 +1322,10 @@ impl<M: MacDriver, R: crate::role::DeviceRole> ZigbeeDevice<M, R> {
                     }
                     _ => return Ok(()),
                 };
-                let outcome = self
-                    .bdb
-                    .zdo_mut()
-                    .aps_mut()
-                    .nwk_mut()
-                    .service_child_data_request(poll)
-                    .await?;
+                let aps = self.bdb.zdo_mut().aps_mut();
+                let outcome = aps.nwk_mut().service_child_data_request(poll).await;
+                aps.note_child_poll_serviced();
+                let outcome = outcome?;
                 if let zigbee_nwk::ChildPollOutcome::Delivered { child, kind, .. } = outcome {
                     match kind {
                         zigbee_nwk::IndirectFrameKind::ChildUpdate => {
