@@ -14,6 +14,8 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             .table
             .device(&address)
             .ok_or(TrustCenterError::DeviceNotFound)?;
+        let local_ieee = device.aps().nwk().nib().ieee_address;
+        let mut joined_elsewhere = false;
         let state = live_mut(&mut self.state, self.live)?;
         let stored = state
             .device_mut(&address)
@@ -26,6 +28,13 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
                         TrustCenterError::RequestNotPermitted,
                     ));
                 }
+                // An association takes the verified key away, so this is the
+                // first proof of a new member. (A key that was sent and never
+                // proved stays the same over an association.)
+                joined_elsewhere = stored.device.key_attributes
+                    != zigbee_bdb::trust_center::TrustCenterKeyAttributes::Verified
+                    && stored.device.parent_address != [0; 8]
+                    && stored.device.parent_address != local_ieee;
                 stored.device = table_device;
                 #[cfg(not(feature = "global-aps-counter"))]
                 {
@@ -48,6 +57,17 @@ impl<S: TrustCenterDeviceStore> TrustCenterRuntime<S> {
             stored.network_key_pending = false;
         }
         stored.confirm_key_pending = Some(status);
+        if joined_elsewhere {
+            // Its NWK frame counter may have started again, and this device,
+            // which was near it in its former membership, would refuse it.
+            // Its other parent does not tell. Only this proof is new for
+            // certain: the key would not wait for it, had it been heard
+            // before. Any other frame can be an old one, repeated through that
+            // parent. Before the commit: when that fails, the record can have
+            // been written all the same, and the next proof is not the first.
+            let nwk = device.aps_mut().nwk_mut();
+            nwk.security_mut().clear_frame_counters_for_source(&address);
+        }
         if let Err(error) = self.commit() {
             // Verify-Key mutates the policy table first.
             self.realign_after_failed_commit(device, &address);

@@ -2,6 +2,7 @@
 //! application keys.
 
 use super::*;
+use zigbee_bdb::attributes::TrustCenterLinkKeyRequestPolicy;
 
 /// The field failure (a SONOFF SNZB-01 on Z-Stack HA 1.2 behind a Tuya
 /// router): a legacy device never requests a key. With
@@ -1423,4 +1424,237 @@ fn a_device_that_ignores_the_resend_is_removed_when_the_exchange_is_required() {
             .device(&CHILD_A)
             .is_none_or(|stored| stored.removal_pending && stored.pending_link_key.is_none())
     );
+}
+
+/// Whether a frame of `address` with this NWK counter is refused under the
+/// network key `sequence`.
+fn refused(
+    device: &ZigbeeDevice<MockMac>,
+    address: &IeeeAddress,
+    sequence: u8,
+    counter: u32,
+) -> bool {
+    let security = device.aps().nwk().security();
+    !security.check_frame_counter_for_key(address, sequence, counter)
+}
+
+fn heard(device: &mut ZigbeeDevice<MockMac>, address: &IeeeAddress, sequence: u8, counter: u32) {
+    let security = device.aps_mut().nwk_mut().security_mut();
+    assert!(security.commit_frame_counter_for_key(address, sequence, counter));
+}
+
+fn network_key_sequence(device: &ZigbeeDevice<MockMac>) -> u8 {
+    let security = device.aps().nwk().security();
+    security.active_key().unwrap().seq_number
+}
+
+/// `CHILD_B`, last heard here with the NWK counter 5000, joins again through
+/// the listening router `CHILD_A` and asks for its link key. Returns the key
+/// it has to prove.
+fn a_former_child_joins_through_a_router<S: TrustCenterDeviceStore>(
+    runtime: &mut TrustCenterRuntime<S>,
+    device: &mut ZigbeeDevice<MockMac>,
+) -> [u8; 16] {
+    let nwk = device.aps_mut().nwk_mut();
+    let router = nwk.handle_child_association(CHILD_A, 0x8E).unwrap();
+    block_on(runtime.initialize(device)).unwrap();
+    join(runtime, device, CHILD_A, router);
+    let sequence = network_key_sequence(device);
+    heard(device, &CHILD_B, sequence, 5000);
+    // Update-Device, the network key, and its Device_annce.
+    join_through_router(runtime, device);
+    requested_key(runtime, device, CHILD_B)
+}
+
+fn requested_key<S: TrustCenterDeviceStore>(
+    runtime: &mut TrustCenterRuntime<S>,
+    device: &mut ZigbeeDevice<MockMac>,
+    address: IeeeAddress,
+) -> [u8; 16] {
+    let request = ApsmeSecurityIndication::RequestKey(ApsmeRequestKeyIndication {
+        source_address: address,
+        key_type: ApsRequestKeyType::TrustCenterLink,
+        partner_address: None,
+    });
+    block_on(runtime.handle_indication(device, request)).unwrap();
+    assert_eq!(runtime.last_transport_error(), None, "the key was sent");
+    let stored = runtime.live_state().unwrap().device(&address).unwrap();
+    stored.pending_link_key.unwrap().key
+}
+
+/// A device that was near this coordinator, was erased and joins again through
+/// a router: its NWK counter starts again. It is heard again as soon as it
+/// has proved the key drawn for its new membership, and not before: anything
+/// else can be repeated from its former one.
+#[test]
+fn a_new_member_behind_a_router_may_start_its_nwk_counter_again() {
+    let mut device = coordinator();
+    let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+    let sequence = network_key_sequence(&device);
+    let staged = sequence.wrapping_add(1);
+    let nwk = device.aps_mut().nwk_mut();
+    assert!(nwk.security_mut().stage_network_key([0x77; 16], staged));
+    heard(&mut device, &CHILD_B, staged, 6000);
+    // Its APS floors: of an application key, and of the global key.
+    let application = zigbee_aps::security::ApsLinkKeyEntry::new(
+        CHILD_B,
+        [0x5D; 16],
+        ApsKeyType::ApplicationLinkKey,
+        0,
+        0,
+        40,
+        true,
+    );
+    let global = |counter| zigbee_aps::security::ApsReplayCounter {
+        origin: zigbee_aps::security::ApsReplayOrigin::PreconfiguredGlobal { source: CHILD_B },
+        key_fingerprint: 0,
+        counter,
+    };
+    let aps = device.aps_mut().security_mut();
+    aps.add_key(application).unwrap();
+    aps.commit_replay_counter(global(50));
+
+    let key = a_former_child_joins_through_a_router(&mut runtime, &mut device);
+    heard(&mut device, &CHILD_A, sequence, 100);
+    assert!(refused(&device, &CHILD_B, sequence, 3));
+    let proof =
+        |address, key: [u8; 16]| ApsmeSecurityIndication::VerifyKey(verify_key(address, &key));
+    let wrong = proof(CHILD_B, DEFAULT_TC_LINK_KEY);
+    block_on(runtime.handle_indication(&mut device, wrong)).unwrap();
+    assert!(refused(&device, &CHILD_B, sequence, 3));
+    let right = proof(CHILD_B, key);
+    block_on(runtime.handle_indication(&mut device, right)).unwrap();
+    assert!(!refused(&device, &CHILD_B, sequence, 3));
+    assert!(!refused(&device, &CHILD_B, staged, 3), "under every key");
+    assert!(refused(&device, &CHILD_A, sequence, 100), "nobody else's");
+    let aps = device.aps().security();
+    assert!(!aps.check_frame_counter(&CHILD_B, ApsKeyType::ApplicationLinkKey, 40));
+    assert!(!aps.check_replay_counter(&global(50)));
+
+    // The same proof again, a rejoin, and a new key of the member it is now.
+    heard(&mut device, &CHILD_B, sequence, 7);
+    block_on(runtime.handle_indication(&mut device, right)).unwrap();
+    assert!(refused(&device, &CHILD_B, sequence, 7));
+    for status in [
+        ApsUpdateDeviceStatus::StandardDeviceSecuredRejoin,
+        ApsUpdateDeviceStatus::StandardDeviceTrustCenterRejoin,
+    ] {
+        let rejoin = ApsmeSecurityIndication::UpdateDevice(ApsmeUpdateDeviceIndication {
+            source_address: CHILD_A,
+            device_address: CHILD_B,
+            device_short_address: ShortAddress(0x23DA),
+            status,
+        });
+        block_on(runtime.handle_indication(&mut device, rejoin)).unwrap();
+        assert!(refused(&device, &CHILD_B, sequence, 7));
+    }
+    device
+        .bdb_mut()
+        .attributes_mut()
+        .trust_center_link_key_request_policy = TrustCenterLinkKeyRequestPolicy::AnyDevice;
+    // The router is a child of the coordinator itself: its counter is the
+    // present one.
+    for (address, counter) in [(CHILD_B, 7), (CHILD_A, 100)] {
+        let key = requested_key(&mut runtime, &mut device, address);
+        block_on(runtime.handle_indication(&mut device, proof(address, key))).unwrap();
+        assert!(refused(&device, &address, sequence, counter));
+    }
+}
+
+/// The write of the proven key fails, or it is written and only its check
+/// fails: the device is heard again in both cases, and its next proof does not
+/// open the door a second time.
+#[test]
+fn a_failed_write_of_the_first_proof_keeps_no_old_nwk_counter() {
+    for written in [false, true] {
+        let mut device = coordinator();
+        let mut runtime = TrustCenterRuntime::new(FailingStore::default());
+        let key = a_former_child_joins_through_a_router(&mut runtime, &mut device);
+        let sequence = network_key_sequence(&device);
+        runtime.store_mut().fail_next_store = !written;
+        runtime.store_mut().fail_next_check = written;
+        let proof = verify_key(CHILD_B, &key);
+        block_on(runtime.handle_verify_key(&mut device, proof)).unwrap_err();
+        block_on(runtime.handle_verify_key(&mut device, proof)).unwrap();
+        assert!(!refused(&device, &CHILD_B, sequence, 3), "{written}");
+        heard(&mut device, &CHILD_B, sequence, 7);
+        block_on(runtime.handle_verify_key(&mut device, proof)).unwrap();
+        assert!(refused(&device, &CHILD_B, sequence, 7), "{written}");
+    }
+}
+
+/// The whole way: it loses its router and asks the coordinator to take it, with
+/// a counter below that of its former membership.
+#[test]
+fn a_new_member_that_loses_its_router_can_rejoin_at_the_coordinator() {
+    use zigbee_nwk::frames::{NwkCommandId, NwkFrameControl, NwkFrameType, NwkHeader};
+    use zigbee_nwk::security::NwkSecurityHeader;
+
+    fn rejoin_request(device: &ZigbeeDevice<MockMac>, counter: u32) -> zigbee_mac::MacFrame {
+        let header = NwkHeader {
+            frame_control: NwkFrameControl {
+                frame_type: NwkFrameType::Command as u8,
+                protocol_version: 2,
+                discover_route: 0,
+                multicast: false,
+                security: true,
+                source_route: false,
+                dst_ieee_present: true,
+                src_ieee_present: true,
+                end_device_initiator: false,
+            },
+            dst_addr: ShortAddress::COORDINATOR,
+            src_addr: ShortAddress(0x23D9),
+            radius: 1,
+            seq_number: counter as u8,
+            dst_ieee: Some(TC),
+            src_ieee: Some(CHILD_B),
+            multicast_control: None,
+            source_route: None,
+        };
+        let security = device.aps().nwk().security();
+        let key = security.active_key().unwrap();
+        let auxiliary = NwkSecurityHeader {
+            security_control: NwkSecurityHeader::ZIGBEE_DEFAULT,
+            frame_counter: counter,
+            source_address: CHILD_B,
+            key_seq_number: key.seq_number,
+        };
+        let mut frame = [0u8; 96];
+        let header_len = header.serialize(&mut frame);
+        let aad_len = header_len + auxiliary.serialize(&mut frame[header_len..]);
+        let command = [NwkCommandId::RejoinRequest as u8, sleepy_capability()];
+        let ciphertext = security
+            .encrypt(&frame[..aad_len], &command, &key.key, &auxiliary)
+            .unwrap();
+        let len = aad_len + ciphertext.len();
+        frame[aad_len..len].copy_from_slice(&ciphertext);
+        frame[header_len] &= !0x07;
+        zigbee_mac::MacFrame::from_slice(&frame[..len]).unwrap()
+    }
+    fn asks(device: &mut ZigbeeDevice<MockMac>, counter: u32) -> bool {
+        let pan = device.aps().nwk().nib().pan_id;
+        let indication = zigbee_mac::McpsDataIndication {
+            src_address: zigbee_types::MacAddress::Short(pan, ShortAddress(0x23D9)),
+            dst_address: zigbee_types::MacAddress::Short(pan, ShortAddress::COORDINATOR),
+            lqi: 200,
+            payload: rejoin_request(device, counter),
+            security_use: false,
+        };
+        block_on(device.process_incoming(&indication, &mut []));
+        let neighbors = device.aps().nwk().neighbor_table();
+        neighbors
+            .find_by_ieee(&CHILD_B)
+            .is_some_and(|entry| entry.relationship == zigbee_nwk::neighbor::Relationship::Child)
+    }
+
+    let mut device = coordinator();
+    let mut runtime = TrustCenterRuntime::new(RamTrustCenterDeviceStore::new());
+    let key = a_former_child_joins_through_a_router(&mut runtime, &mut device);
+    assert!(!asks(&mut device, 3), "nothing is proved yet");
+    assert_eq!(device.nwk_rx_security_stats().replay_rejections, 1);
+    let proof = verify_key(CHILD_B, &key);
+    block_on(runtime.handle_verify_key(&mut device, proof)).unwrap();
+    assert!(asks(&mut device, 4));
+    assert_eq!(device.nwk_rx_security_stats().replay_rejections, 1);
 }
