@@ -514,12 +514,13 @@ impl World {
                 .get(paired)
             && response.status == AssociationStatus::Success
         {
-            // Nothing meant for it before is for it now. One whose removal was
-            // done in this step gets an address by chance.
+            // Nothing meant for it before is for it now. One whose removal or
+            // change of address was done in this step, before it was paired,
+            // gets an address by chance.
             let address = response.short_address.0;
             ensure!(
                 before[index].is_none_or(|known| {
-                    !known.authenticated || known.removing() || known.address != address
+                    !known.authenticated || known.txn != ChildTxn::None || known.address != address
                 }),
                 "a device that pairs again has its former address: {:?}",
                 before[index]
@@ -573,6 +574,13 @@ impl World {
                     .collect()
             };
             for index in receivers {
+                // By chance it was paired at its address of before, and this
+                // was sent there earlier in this step.
+                if self.paired[index]
+                    && before[index].is_some_and(|known| known.address == header.dst_addr.0)
+                {
+                    continue;
+                }
                 let removed = event == Event::Remove(index)
                     || before[index].is_none_or(|known| known.departed || known.removing());
                 // Two devices can poll from one address, because one of them
@@ -598,10 +606,17 @@ impl World {
             }
         }
 
+        // The answer to its request before this one is taken back.
+        if let Event::Rejoin { device, .. } = event {
+            self.asked.retain(|asked| asked.0 != device);
+        }
         // At an address that is somebody else's nothing waits for it, nor if
-        // there was no room for it.
+        // there was no room for it. One that listens has its answer at once.
         if let Event::Rejoin {
-            device, address, ..
+            device,
+            address,
+            sleepy: true,
+            ..
         } = event
             && known(app, &self.devices[device].ieee).is_some_and(|known| !known.departed)
             && !{
