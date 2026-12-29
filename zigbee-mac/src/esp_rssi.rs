@@ -1,5 +1,5 @@
-//! Received-frame RSSI of the ESP32-C6/H2/C5 802.15.4 radio, corrected the
-//! way ESP-IDF corrects it.
+//! Levels the ESP32-C6/H2/C5 802.15.4 radio measures (received frames and
+//! energy scans), corrected the way ESP-IDF corrects them.
 //!
 //! The radio overwrites the first FCS octet of every received frame with a
 //! signed RSSI byte. On the ESP32-H2 that byte is not the received power:
@@ -26,8 +26,11 @@
 //! the library at run time, so a chip the library does not compensate gets
 //! 0.
 //!
-//! The energy-detect result is not compensated: ESP-IDF reports
-//! `ieee802154_ll_get_ed_rss()` unchanged too.
+//! The energy-detect result has the same scale and needs the same correction;
+//! ESP-IDF adds it since v5.5.2 (`isr_handle_ed_done`,
+//! `IEEE802154_RSSI_COMPENSATION_VALUE`). Compared on an ESP32-H2 v1.2
+//! (compensation 0): a steady sender read -42 dBm in the energy windows and
+//! -42.6 dBm in the raw byte of its frames.
 
 /// Largest compensation accepted from the PHY library, in dB. The library
 /// computes it from a 16-bit table entry; anything above this is not a
@@ -45,10 +48,11 @@ pub(crate) const fn compensation_db(library_value: u32) -> Option<i8> {
     }
 }
 
-/// RSSI of a received frame in dBm: the radio's raw byte (written over the
-/// first FCS octet, signed) plus the chip's compensation, saturating.
-pub(crate) const fn frame_rssi_dbm(raw: u8, compensation_db: i8) -> i8 {
-    (raw as i8).saturating_add(compensation_db)
+/// A level in dBm: what the radio reports, in the byte written over the first
+/// FCS octet of a frame or as an energy-detect result, plus the chip's
+/// compensation, saturating.
+pub(crate) const fn level_dbm(raw: i8, compensation_db: i8) -> i8 {
+    raw.saturating_add(compensation_db)
 }
 
 #[cfg(test)]
@@ -75,24 +79,24 @@ mod tests {
     fn raw_byte_is_signed_and_compensated() {
         // Thread BR board H2 v0.1, hwlab 2026-11-27: a beacon sent at
         // 0 dBm by the nRF52840 radio lab read 0xC7 (-57 dBm) raw.
-        assert_eq!(frame_rssi_dbm(0xC7, 10), -47);
-        assert_eq!(frame_rssi_dbm(0xC7, 0), -57);
-        assert_eq!(frame_rssi_dbm(0x00, 10), 10);
-        assert_eq!(frame_rssi_dbm(0x80, 0), -128);
+        assert_eq!(level_dbm(0xC7u8 as i8, 10), -47);
+        assert_eq!(level_dbm(0xC7u8 as i8, 0), -57);
+        assert_eq!(level_dbm(0x00u8 as i8, 10), 10);
+        assert_eq!(level_dbm(0x80u8 as i8, 0), -128);
     }
 
     #[test]
     fn compensation_saturates_instead_of_wrapping() {
-        assert_eq!(frame_rssi_dbm(0x7F, 10), i8::MAX);
-        assert_eq!(frame_rssi_dbm(0x7A, 10), i8::MAX);
-        assert_eq!(frame_rssi_dbm(0x80, 10), -118);
+        assert_eq!(level_dbm(0x7Fu8 as i8, 10), i8::MAX);
+        assert_eq!(level_dbm(0x7Au8 as i8, 10), i8::MAX);
+        assert_eq!(level_dbm(0x80u8 as i8, 10), -118);
     }
 
     #[test]
     fn compensated_rssi_moves_the_stack_lqi_accordingly() {
         // -57 dBm raw -> LQI 137 (what the active scan reported before),
         // -47 dBm compensated -> LQI 168.
-        assert_eq!(crate::lqi::from_rssi_dbm(frame_rssi_dbm(0xC7, 0)), 137);
-        assert_eq!(crate::lqi::from_rssi_dbm(frame_rssi_dbm(0xC7, 10)), 168);
+        assert_eq!(crate::lqi::from_rssi_dbm(level_dbm(0xC7u8 as i8, 0)), 137);
+        assert_eq!(crate::lqi::from_rssi_dbm(level_dbm(0xC7u8 as i8, 10)), 168);
     }
 }

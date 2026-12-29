@@ -1028,13 +1028,13 @@ fn take_from_radio(
     if phr < 3 || phr >= raw.data.len() || late_beacon(&raw.data[1..], raw.channel, channel) {
         return RxTake::Discarded;
     }
-    // The raw RSSI byte needs the chip's compensation (10 dB on most
-    // ESP32-H2 parts, `crate::esp_rssi`) before it is a received power.
+    // The raw RSSI byte needs the chip's compensation (10 dB on some
+    // ESP32-H2 revisions, `crate::esp_rssi`) before it is a received power.
     // The radio's own LQI byte is on an undocumented small scale (about 7 at
     // -84 dBm, 9 at -70 dBm on the C6), but NWK link costs (and an end
     // device's rejoin parent selection) need the IEEE 0..=255 scale on every
     // role, so all images apply the stack-wide RSSI policy.
-    let rssi_dbm = crate::esp_rssi::frame_rssi_dbm(raw.data[phr - 1], rssi_compensation_db);
+    let rssi_dbm = crate::esp_rssi::level_dbm(raw.data[phr - 1] as i8, rssi_compensation_db);
     crate::rx_rssi!(frame, rssi_dbm);
     let lqi = crate::lqi::from_rssi_dbm(rssi_dbm);
     if frame.set(&raw.data[1..phr - 1], lqi).is_err() {
@@ -1476,8 +1476,8 @@ async fn energy_detect(phy: &mut EspRadioPhy<'_>, duration_us: u32) -> Result<u8
         Instant::now() + embassy_time::Duration::from_micros(u64::from(symbols) * 16 + 2_000);
     loop {
         if let Some(dbm) = phy.driver.take_energy_detect() {
-            let level = crate::lqi::ed_from_dbm(dbm);
-            return Ok(level);
+            let dbm = crate::esp_rssi::level_dbm(dbm, phy.rssi_compensation_db);
+            return Ok(crate::lqi::ed_from_dbm(dbm));
         }
         if Instant::now() >= deadline {
             phy.driver.cancel_energy_detect();
