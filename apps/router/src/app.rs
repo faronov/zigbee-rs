@@ -1678,6 +1678,20 @@ where
         self.pending_factory_reset.is_some()
     }
 
+    #[cfg(feature = "ota")]
+    async fn prepare_restart(&mut self) -> Result<crate::RestartPrepared, RouterAppError> {
+        if self.factory_reset_pending() {
+            return Err(RouterAppError::FactoryResetPending);
+        }
+        // As in a step: an unjoined parent must not overwrite its snapshot.
+        if self.node.device().is_joined() {
+            self.persist_children_if_dirty()?;
+            await_out_of_line!(self.persist_aps_tables_if_dirty())?;
+        }
+        self.checkpoint_security()?;
+        Ok(crate::RestartPrepared(()))
+    }
+
     #[cfg(feature = "idle-maintenance")]
     const fn maintenance_counters(&self) -> MaintenanceCounters {
         self.idle.counters
@@ -2645,6 +2659,16 @@ where
         self.core.step_deferred_factory_reset().await
     }
 
+    /// Save everything the next boot restores (child table, APS tables,
+    /// security state) before a restart into a staged image; pass the
+    /// result to [`RouterOta::restart`](crate::RouterOta::restart). After an
+    /// error do not restart: the image stays staged, and the call can be
+    /// repeated after a later step.
+    #[cfg(feature = "ota")]
+    pub async fn prepare_restart(&mut self) -> Result<crate::RestartPrepared, RouterAppError> {
+        self.core.prepare_restart().await
+    }
+
     pub async fn run(&mut self) -> ! {
         self.core.run().await
     }
@@ -2828,6 +2852,16 @@ where
 
     pub async fn step_deferred_factory_reset(&mut self) -> Result<StepEvents, RouterAppError> {
         self.core.step_deferred_factory_reset().await
+    }
+
+    /// Save everything the next boot restores (child table, APS tables,
+    /// security state) before a restart into a staged image; pass the
+    /// result to [`RouterOta::restart`](crate::RouterOta::restart). After an
+    /// error do not restart: the image stays staged, and the call can be
+    /// repeated after a later step.
+    #[cfg(feature = "ota")]
+    pub async fn prepare_restart(&mut self) -> Result<crate::RestartPrepared, RouterAppError> {
+        self.core.prepare_restart().await
     }
 
     pub async fn run(&mut self) -> ! {
@@ -3034,6 +3068,16 @@ where
 
     pub async fn step_deferred_factory_reset(&mut self) -> Result<StepEvents, RouterAppError> {
         self.core.step_deferred_factory_reset().await
+    }
+
+    /// Save everything the next boot restores (child table, APS tables,
+    /// security state) before a restart into a staged image; pass the
+    /// result to [`RouterOta::restart`](crate::RouterOta::restart). After an
+    /// error do not restart: the image stays staged, and the call can be
+    /// repeated after a later step.
+    #[cfg(feature = "ota")]
+    pub async fn prepare_restart(&mut self) -> Result<crate::RestartPrepared, RouterAppError> {
+        self.core.prepare_restart().await
     }
 
     pub async fn run(&mut self) -> ! {
@@ -4017,6 +4061,16 @@ where
 
     pub async fn step_deferred_factory_reset(&mut self) -> Result<StepEvents, RouterAppError> {
         self.core.step_deferred_factory_reset().await
+    }
+
+    /// Save everything the next boot restores (child table, APS tables,
+    /// security state) before a restart into a staged image; pass the
+    /// result to [`RouterOta::restart`](crate::RouterOta::restart). After an
+    /// error do not restart: the image stays staged, and the call can be
+    /// repeated after a later step.
+    #[cfg(feature = "ota")]
+    pub async fn prepare_restart(&mut self) -> Result<crate::RestartPrepared, RouterAppError> {
+        self.core.prepare_restart().await
     }
 
     pub async fn run(&mut self) -> ! {

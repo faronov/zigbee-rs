@@ -33,6 +33,10 @@ idle-maintenance = []
 # Maintenance rejoin requests through `RouterObserver::take_rejoin_request`.
 # Off by default so products that never request one carry no request path.
 rejoin-request = []
+# OTA client of an always-on device (`RouterOta`): an object of the
+# composition root, driven after each step. Off by default: images without it
+# are unchanged.
+ota = ["zigbee-runtime/ota"]
 # Green Power Proxy Basic: runs the runtime GP proxy on joined routers and
 # persists its Proxy Table through the store given to
 # `set_green_power_store`. Off by default: images without it are unchanged.
@@ -90,6 +94,10 @@ zigbee-gp = { path = "../../zigbee-gp", features = ["proxy"] }
 [[test]]
 name = "lifecycle"
 required-features = ["router"]
+
+[[test]]
+name = "ota"
+required-features = ["router", "ota"]
 
 [[test]]
 name = "idle_maintenance"

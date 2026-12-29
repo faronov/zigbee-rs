@@ -85,6 +85,11 @@ impl QuerySchedule {
     pub const fn remaining_secs(&self) -> u32 {
         self.remaining_secs
     }
+
+    /// Put the next query off by `secs`.
+    pub fn delay(&mut self, secs: u32) {
+        self.remaining_secs = self.remaining_secs.saturating_add(secs);
+    }
 }
 
 /// Result of one [`ImageOtaClient::handle_event`] or
@@ -130,6 +135,12 @@ impl ImageOtaClient {
 
     pub const fn schedule(&self) -> &QuerySchedule {
         &self.schedule
+    }
+
+    /// Put the next scheduled query off by `secs`, for example so that
+    /// devices that start together do not query together.
+    pub fn delay_next_query(&mut self, secs: u32) {
+        self.schedule.delay(secs);
     }
 
     fn log_status(status: Option<&StackEvent>) {

@@ -79,6 +79,8 @@ mod diagnostics;
 mod error;
 mod indication;
 mod observer;
+#[cfg(feature = "ota")]
+mod ota;
 mod parts;
 mod policy;
 
@@ -104,5 +106,7 @@ pub use indication::{Indication, IndicationStyle, Pattern, Rgb, StatusIndicator,
 #[cfg(feature = "rejoin-request")]
 pub use observer::RejoinRequest;
 pub use observer::{NoObserver, RouterObserver};
+#[cfg(feature = "ota")]
+pub use ota::{OtaStep, RestartPrepared, RouterOta, RouterOtaPolicy};
 pub use parts::RouterParts;
 pub use policy::{MAX_IDLE_MAINTENANCE_MS, RouterPolicy};
