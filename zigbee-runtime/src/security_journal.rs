@@ -81,6 +81,10 @@
 //! counters, a stale parent and possibly a stale network key. Reusing those
 //! reservations would replay NWK/APS frame counters. Recommission the device
 //! instead of downgrading.
+//!
+//! For reviews: accepting more in an existing version (a validity rule made
+//! wider, a new flag or code) is a format change too, because earlier firmware
+//! skips such a record in the same way. It needs a new version.
 
 use embedded_storage::nor_flash::NorFlash;
 

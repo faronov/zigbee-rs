@@ -421,9 +421,9 @@ forgets the network; zigpy/ZHA and Zigbee2MQTT can restore their network
 backup onto it, otherwise every device must be paired again. On the hub it
 loses Wi-Fi, the token and the device registry; the H2 keeps its network.
 
-Downgrading an NCP below the format of the stored network makes it start
-factory-new (the journal version check fails closed), so the host restores
-from its backup.
+Older NCP firmware may not read everything that newer firmware has stored. It
+then starts from an older state of the network. Before a downgrade take a
+network backup with the host, and restore it afterwards.
 
 ## Connecting
 
