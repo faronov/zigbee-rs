@@ -91,8 +91,39 @@ if ota.after_step(app.node_mut(), &events).await == OtaStep::RestartReady
   security state. `restart` takes its result, so an image cannot be activated
   without it. It refuses while a factory reset is pending.
 
+After an update the bootloader starts the new image on trial, and any reset
+before the confirmation brings the previous one back. A product whose boot
+check reports a trial calls `ota.begin_trial(ImageTrial::WINDOW_MS)` once and
+acts on the verdict after every step:
+
+```rust,ignore
+match ota.trial_verdict(product_works()) {
+    TrialVerdict::Wait => {}
+    TrialVerdict::Confirm => {
+        ota.confirm_image(app.node_mut()); // on a flash error: again later
+    }
+    TrialVerdict::RollBack => product::roll_back_and_reset(),
+}
+```
+
+| what happens | verdict |
+|---|---|
+| the OTA server answers a query of this device, with any status; a Default Response to any of its frames; a completed rejoin | confirm at once: sending, receiving, keys and routes work |
+| frames of the network are heard, but nobody answers | confirm after 15 minutes: an image that cannot transmit hears them too |
+| nothing is heard, or the network is lost and not found again | roll back after 15 minutes |
+| `product_works` is `false` | never confirm; roll back after 15 minutes |
+
+The device sends the query itself, 5 seconds after the start and then every
+minute until something proves the image. Until the confirmation nothing is
+staged, because the free slot may hold the previous image: an offer is
+declined, and the server has to make it again. Keep
+`RouterPolicy::secure_rejoin_failure_limit` at 0 on such products: with a
+limit the new image would erase the network state before the previous image
+returns. An image that hangs is not covered: the product needs a watchdog
+during the trial.
+
 Host-tested as an End Device and as a parent router over the mock MAC. No
-product image uses it yet, and nothing here confirms an image on trial.
+product image uses it yet.
 
 ## Profile pairing
 
@@ -112,6 +143,7 @@ OTA image into a differently described non-OTA device.
 | `OtaManager` | Zigbee OTA client state machine and image-header policy |
 | `OtaSession` | server lock, request/retry bookkeeping, APS delivery, session cleanup |
 | `ImageOtaClient` (`ota_client`) | query schedule, Image Notify, offer gating, activation and reset, confirmation; for every device role, knows nothing about sleep |
+| `ImageTrial` (`image_trial`) | when an image on trial is confirmed or rolled back; shared by `RouterOta` and the ESP32 sensors, which classify their own evidence |
 | `OtaLifecycle` | application-facing event/service/activation contract |
 | `FirmwareWriter` | erase, write, verify, activate, abort, and slot bounds |
 

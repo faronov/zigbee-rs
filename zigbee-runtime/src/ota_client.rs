@@ -19,6 +19,7 @@
 //! the installed loader can take images.
 
 use zigbee_mac::MacDriver;
+use zigbee_zcl::clusters::ota::CMD_IMAGE_NOTIFY;
 
 use crate::event_loop::{StackEvent, is_ota_event};
 use crate::firmware_writer::{FirmwareError, FirmwareWriter};
@@ -98,6 +99,9 @@ impl QuerySchedule {
 pub struct OtaClientOutcome {
     /// The call produced OTA traffic or a status change.
     pub progressed: bool,
+    /// The event was the server's answer to a request of this device: both
+    /// have heard each other.
+    pub answered: bool,
     /// A verified image waits for the application: checkpoint the security
     /// state, then call [`ImageOtaClient::activate`].
     pub activation_pending: bool,
@@ -131,6 +135,13 @@ impl ImageOtaClient {
 
     pub const fn accepts_images(&self) -> bool {
         self.accepts_images
+    }
+
+    /// Change whether images are accepted (see [`Self::new`]), for example
+    /// while the running image is on trial. Offers are then declined and the
+    /// schedule sends no query.
+    pub fn set_accepts_images(&mut self, accepts_images: bool) {
+        self.accepts_images = accepts_images;
     }
 
     pub const fn schedule(&self) -> &QuerySchedule {
@@ -187,6 +198,10 @@ impl ImageOtaClient {
             .session
             .handle_event(device, manager, self.policy.endpoint, event)
             .await;
+        // The session takes only a notify unasked.
+        let answered = matches!(outcome, OtaEventOutcome::Consumed(_))
+            && matches!(event, StackEvent::CommandReceived { command_id, .. }
+                if *command_id != CMD_IMAGE_NOTIFY.0);
         let progressed = match outcome {
             OtaEventOutcome::NotOta if !is_ota_event(event) => return None,
             // A status event the transport itself raised earlier.
@@ -213,6 +228,7 @@ impl ImageOtaClient {
 
         Some(OtaClientOutcome {
             progressed,
+            answered,
             activation_pending: self.session.activation_pending()
                 || matches!(event, StackEvent::OtaComplete),
         })
@@ -247,8 +263,30 @@ impl ImageOtaClient {
 
         OtaClientOutcome {
             progressed: queried || status.is_some(),
+            answered: false,
             activation_pending: self.session.activation_pending(),
         }
+    }
+
+    /// Query the server now, outside the schedule. Returns whether a session
+    /// is running afterwards.
+    pub async fn query_now<M, S, P, W, R>(
+        &mut self,
+        node: &mut ZigbeeNode<'_, M, S, WithOta<P, W>, R>,
+    ) -> bool
+    where
+        M: MacDriver,
+        S: SecurityStateStore,
+        P: ApplicationProfile,
+        W: FirmwareWriter,
+        R: DeviceRole,
+    {
+        let (device, profile) = node.device_and_profile_mut();
+        let manager = profile.ota_mut();
+        self.session
+            .query_next_image(device, manager, self.policy.server)
+            .await;
+        OtaSession::is_active(manager)
     }
 
     /// Activate the verified image and reset into the bootloader. The
@@ -437,7 +475,11 @@ mod tests {
                 CMD_QUERY_NEXT_IMAGE_RESPONSE.0,
                 &query_response_bytes(2, file.len() as u32),
             );
-            block_on(client.handle_event(node, &offer)).unwrap();
+            assert!(
+                block_on(client.handle_event(node, &offer))
+                    .unwrap()
+                    .answered
+            );
             for (index, chunk) in file.chunks(48).enumerate() {
                 let block = block_response_event(SERVER, ENDPOINT, 2, index as u32 * 48, chunk);
                 let outcome = block_on(client.handle_event(node, &block)).unwrap();
@@ -502,7 +544,9 @@ mod tests {
     fn an_aborted_session_is_idle_and_can_start_again() {
         with_node(router(), |node| {
             let mut client = ImageOtaClient::new(POLICY, true, reset);
-            block_on(client.handle_event(node, &image_notify(SERVER, ENDPOINT))).unwrap();
+            let notify = image_notify(SERVER, ENDPOINT);
+            let outcome = block_on(client.handle_event(node, &notify)).unwrap();
+            assert!(outcome.progressed && !outcome.answered);
             assert!(client.is_active(node.profile()));
             client.abort(node);
             assert!(!client.is_active(node.profile()));
