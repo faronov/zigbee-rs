@@ -77,6 +77,7 @@ OTA image into a differently described non-OTA device.
 |---|---|
 | `OtaManager` | Zigbee OTA client state machine and image-header policy |
 | `OtaSession` | server lock, request/retry bookkeeping, APS delivery, session cleanup |
+| `ImageOtaClient` (`ota_client`) | query schedule, Image Notify, offer gating, activation and reset, confirmation; for every device role, knows nothing about sleep |
 | `OtaLifecycle` | application-facing event/service/activation contract |
 | `FirmwareWriter` | erase, write, verify, activate, abort, and slot bounds |
 

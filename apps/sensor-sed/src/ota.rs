@@ -2,13 +2,13 @@
 
 use zigbee_mac::MacDriver;
 use zigbee_runtime::event_loop::StackEvent;
+pub use zigbee_runtime::event_loop::is_ota_event;
 use zigbee_runtime::node::ZigbeeNode;
 use zigbee_runtime::profile::{
     ApplicationProfile, DeviceProfile, PlantSensor, ProfileComponent, RangeExtender,
     TemperatureHumidityBattery, TemperatureHumidityPressureBattery,
 };
 use zigbee_runtime::security_store::SecurityStateStore;
-use zigbee_zcl::ClusterId;
 
 /// Explicit assertion that a profile component does not advertise OTA.
 ///
@@ -176,19 +176,4 @@ where
 
     /// Never active, so there is never a session to abort.
     fn abort(&mut self, _node: &mut ZigbeeNode<'_, M, S, P>) {}
-}
-
-pub const fn is_ota_event(event: &StackEvent) -> bool {
-    matches!(
-        event,
-        StackEvent::CommandReceived { cluster_id, .. }
-            if *cluster_id == ClusterId::OTA_UPGRADE.0
-    ) || matches!(
-        event,
-        StackEvent::OtaImageAvailable { .. }
-            | StackEvent::OtaProgress { .. }
-            | StackEvent::OtaComplete
-            | StackEvent::OtaFailed
-            | StackEvent::OtaDelayedActivation { .. }
-    )
 }

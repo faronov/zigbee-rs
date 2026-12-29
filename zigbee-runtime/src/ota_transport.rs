@@ -32,6 +32,7 @@ use crate::ZigbeeDevice;
 use crate::event_loop::StackEvent;
 use crate::firmware_writer::{FirmwareError, FirmwareWriter};
 use crate::ota::OtaManager;
+use crate::role::DeviceRole;
 use zigbee_mac::MacDriver;
 use zigbee_types::ShortAddress;
 use zigbee_zcl::ClusterId;
@@ -101,9 +102,9 @@ impl OtaSession {
     /// unanswered query is in flight, so a periodic query never interleaves
     /// into a running download. The server's response is then accepted by
     /// [`Self::handle_event`] exactly like one that follows an Image Notify.
-    pub async fn query_next_image<M: MacDriver, F: FirmwareWriter>(
+    pub async fn query_next_image<M: MacDriver, R: DeviceRole, F: FirmwareWriter>(
         &mut self,
-        device: &mut ZigbeeDevice<M>,
+        device: &mut ZigbeeDevice<M, R>,
         manager: &mut OtaManager<F>,
         server: (u16, u8),
     ) -> Option<StackEvent> {
@@ -133,9 +134,9 @@ impl OtaSession {
     /// if it offers exactly the same image again (see
     /// [`OtaManager::accept_ota`]). Returns `None` when no offer is pending
     /// or another server has started a transfer meanwhile.
-    pub async fn accept_offer<M: MacDriver, F: FirmwareWriter>(
+    pub async fn accept_offer<M: MacDriver, R: DeviceRole, F: FirmwareWriter>(
         &mut self,
-        device: &mut ZigbeeDevice<M>,
+        device: &mut ZigbeeDevice<M, R>,
         manager: &mut OtaManager<F>,
     ) -> Option<StackEvent> {
         let server = self.offer_server.take()?;
@@ -185,9 +186,9 @@ impl OtaSession {
     /// Returns [`OtaEventOutcome::NotOta`] if `event` was not addressed to
     /// the OTA Upgrade cluster at all, so the caller can keep matching on it
     /// for its own purposes.
-    pub async fn handle_event<M: MacDriver, F: FirmwareWriter>(
+    pub async fn handle_event<M: MacDriver, R: DeviceRole, F: FirmwareWriter>(
         &mut self,
-        device: &mut ZigbeeDevice<M>,
+        device: &mut ZigbeeDevice<M, R>,
         manager: &mut OtaManager<F>,
         endpoint: u8,
         event: &StackEvent,
@@ -259,9 +260,9 @@ impl OtaSession {
     /// status, if any, so the caller can react to it the same way as for
     /// [`Self::handle_event`] (a delayed activation counting down, or the
     /// upgrade completing, can both happen between incoming frames).
-    pub async fn service<M: MacDriver, F: FirmwareWriter>(
+    pub async fn service<M: MacDriver, R: DeviceRole, F: FirmwareWriter>(
         &mut self,
-        device: &mut ZigbeeDevice<M>,
+        device: &mut ZigbeeDevice<M, R>,
         manager: &mut OtaManager<F>,
         elapsed_secs: u16,
     ) -> Option<StackEvent> {
@@ -296,9 +297,9 @@ impl OtaSession {
         }
     }
 
-    async fn send_pending<M: MacDriver, F: FirmwareWriter>(
+    async fn send_pending<M: MacDriver, R: DeviceRole, F: FirmwareWriter>(
         &mut self,
-        device: &mut ZigbeeDevice<M>,
+        device: &mut ZigbeeDevice<M, R>,
         manager: &mut OtaManager<F>,
     ) {
         let pending = manager.take_pending_frame();
@@ -358,7 +359,7 @@ impl OtaSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::firmware_writer::MockFirmwareWriter;
     use crate::ota::OtaConfig;
@@ -377,8 +378,8 @@ mod tests {
         CMD_UPGRADE_END_RESPONSE,
     };
 
-    const ENDPOINT: u8 = 1;
-    const IEEE_ADDRESS: [u8; 8] = [0x02, 0x55, 0x4E, 0x33, 0x39, 0x36, 0x34, 0x46];
+    pub(crate) const ENDPOINT: u8 = 1;
+    pub(crate) const IEEE_ADDRESS: [u8; 8] = [0x02, 0x55, 0x4E, 0x33, 0x39, 0x36, 0x34, 0x46];
     const SERVER_A: (u16, u8) = (0x1111, 1);
     const SERVER_B: (u16, u8) = (0x2222, 1);
 
@@ -387,7 +388,7 @@ mod tests {
         fn wake(self: Arc<Self>) {}
     }
 
-    fn block_on<F: Future>(future: F) -> F::Output {
+    pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
         let waker = Waker::from(Arc::new(NoopWake));
         let mut context = Context::from_waker(&waker);
         let mut future = core::pin::pin!(future);
@@ -407,6 +408,13 @@ mod tests {
         let mut device = ZigbeeDevice::builder(MockMac::new(IEEE_ADDRESS))
             .device_type(DeviceType::EndDevice)
             .build();
+        let mut store = commissioned_store();
+        block_on(device.start_or_resume_with_security_store(&mut store)).unwrap();
+        assert!(device.is_joined(), "test harness device must be joined");
+        device
+    }
+
+    pub(crate) fn commissioned_store() -> RamSecurityStateStore {
         let mut state = PersistentSecurityState::empty();
         state.commissioned = true;
         state.extended_pan_id = [1; 8];
@@ -425,12 +433,10 @@ mod tests {
 
         let mut store = RamSecurityStateStore::new();
         store.store(&state).unwrap();
-        block_on(device.start_or_resume_with_security_store(&mut store)).unwrap();
-        assert!(device.is_joined(), "test harness device must be joined");
-        device
+        store
     }
 
-    fn manager(endpoint: u8) -> OtaManager<MockFirmwareWriter> {
+    pub(crate) fn manager(endpoint: u8) -> OtaManager<MockFirmwareWriter> {
         OtaManager::new(
             MockFirmwareWriter::new(4096),
             OtaConfig {
@@ -445,7 +451,7 @@ mod tests {
         )
     }
 
-    fn command_event(
+    pub(crate) fn command_event(
         server: (u16, u8),
         endpoint: u8,
         cluster_id: u16,
@@ -468,7 +474,7 @@ mod tests {
         }
     }
 
-    fn image_notify(server: (u16, u8), endpoint: u8) -> StackEvent {
+    pub(crate) fn image_notify(server: (u16, u8), endpoint: u8) -> StackEvent {
         // Payload type 0 (jitter only) always matches this device.
         command_event(
             server,
@@ -484,7 +490,7 @@ mod tests {
     /// total image size matches the file length, as the OTA manager now
     /// rejects images whose header disagrees with the advertised size or
     /// that carry an empty UpgradeImage element.
-    fn build_ota_file(mfg: u16, img_type: u16, version: u32) -> heapless::Vec<u8, 64> {
+    pub(crate) fn build_ota_file(mfg: u16, img_type: u16, version: u32) -> heapless::Vec<u8, 64> {
         let mut file = heapless::Vec::<u8, 64>::new();
         let push_bytes = |bytes: &[u8], file: &mut heapless::Vec<u8, 64>| {
             for &b in bytes {
@@ -793,7 +799,7 @@ mod tests {
 
     /// Build a Query Next Image Response advertising `total_size` bytes at
     /// `version`, ready to hand to [`command_event`].
-    fn query_response_bytes(version: u32, total_size: u32) -> [u8; 13] {
+    pub(crate) fn query_response_bytes(version: u32, total_size: u32) -> [u8; 13] {
         let mut resp = [0u8; 13];
         resp[0] = 0x00; // success
         resp[1..3].copy_from_slice(&0x1234u16.to_le_bytes());
@@ -810,7 +816,7 @@ mod tests {
     /// — exactly the limit real hardware runs into, which is why an OTA
     /// image header (56B) plus its sub-element header (6B) is always
     /// delivered across at least two block responses in practice.
-    fn block_response_event(
+    pub(crate) fn block_response_event(
         server: (u16, u8),
         endpoint: u8,
         version: u32,

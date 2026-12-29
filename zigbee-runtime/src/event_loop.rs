@@ -182,6 +182,23 @@ pub enum StackEvent {
     RejoinRequested,
 }
 
+/// Whether `event` belongs to the OTA client: a command of the OTA Upgrade
+/// cluster or one of the OTA status events.
+pub const fn is_ota_event(event: &StackEvent) -> bool {
+    matches!(
+        event,
+        StackEvent::CommandReceived { cluster_id, .. }
+            if *cluster_id == zigbee_zcl::ClusterId::OTA_UPGRADE.0
+    ) || matches!(
+        event,
+        StackEvent::OtaImageAvailable { .. }
+            | StackEvent::OtaProgress { .. }
+            | StackEvent::OtaComplete
+            | StackEvent::OtaFailed
+            | StackEvent::OtaDelayedActivation { .. }
+    )
+}
+
 /// Stack tick result — tells the application what to do next.
 #[derive(Debug)]
 pub enum TickResult {
