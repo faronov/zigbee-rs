@@ -135,7 +135,8 @@ sensor or router, not with this NCP.
 Images built from the source of this version, without the release signature, on three
 boards. Two have a test network of their own, the third is in daily use. The images for
 the ZBBridge-PR2 were signed with a test key. After these builds the source changed in one
-test file only.
+test file only. The signed release was tested after it was published; that is the first
+point below the table.
 
 | | ESP32-H2, ZBBridge-PR2 | EFR32MG24, BRD4187 | ESP32-H2, Thread BR board |
 |---|---|---|---|
@@ -149,6 +150,11 @@ test file only.
 | Host link under load for 30 minutes, with flash writes | 661,279 echo requests, none wrong or refused; 453 of 453 reads | not run | not run |
 | Quiet half hour with a battery device, one read a minute | 30 of 30, no restart | not run | not run |
 
+- **The signed release, installed through the hub on the signed 0.1.16,** on the ZBBridge-PR2
+  and on the Thread BR board, once each. The update took about a minute and the NCP confirmed
+  it. After it and after one more restart the network, keys and devices were the same, and
+  the counters only went up. On the ZBBridge-PR2 a router answered 5 of 5 reads; on the
+  Thread BR board a remote control in daily use was heard.
 - **A lost confirmation of a battery device (#247).** The test device lost it on purpose. Time
   until the radio sent the message again:
 
@@ -184,7 +190,6 @@ test file only.
 
 ### Not run on this version
 
-- **The signed release itself.** It can only be tested after it is published.
 - **A router that follows a channel change.** 0.1.16 passed that.
 - **Green Power during searches for networks.** The test could not start.
 - **Boards without a run:** CC2652P7, nRF52840, GTW360, ESP32-C6, C5 and S31, the ESP32-H2
