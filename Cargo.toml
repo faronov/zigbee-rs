@@ -86,6 +86,7 @@ exclude = [
     # not unify into the workspace test build: own manifest and lockfile.
     "apps/ncp-coordinator",
     "esp-serial-stream",
+    "esp-ota",
     "boards/esp-thread-br-h2",
     "examples/esp32-ncp",
     "products/nrf52840-sensor",

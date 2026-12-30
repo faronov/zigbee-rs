@@ -1,0 +1,42 @@
+[package]
+name = "esp-ota"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Zigbee OTA images for the ESP-IDF bootloader on the ESP32-C6/H2/C5/S31: two slots, signed envelopes, trial boot and rollback"
+repository = "https://github.com/faronov/zigbee-rs"
+publish = false
+
+# Knows the chip and the bootloader, never the product: flash addresses,
+# flash driver and trusted keys are passed in. The host build compiles and
+# tests everything except the flash and MMU access.
+[dependencies]
+embedded-storage = "0.3"
+log = "0.4"
+zigbee-runtime = { path = "../zigbee-runtime", default-features = false }
+mcuboot-image = { path = "../mcuboot-image", features = ["firmware-writer"], optional = true }
+
+[dev-dependencies]
+# Signs test envelopes.
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+
+# Version range: the C6/H2 images lock esp-hal 1.0.0 (`vendor/esp-hal`), the
+# C5 image 1.1.x and the S31 image 1.2.x. Those two images enable their chip
+# feature of esp-hal themselves, because 1.0.0 has none.
+[target.'cfg(target_os = "none")'.dependencies]
+critical-section = "1.2"
+esp-hal = { version = ">=1.0.0, <1.3", features = ["unstable"] }
+
+[features]
+default = ["signed"]
+# Updates in a signed MCUboot envelope (`signed_writer`).
+signed = ["dep:mcuboot-image"]
+# The chip, exactly one.
+esp32c6 = ["esp-hal/esp32c6"]
+esp32h2 = ["esp-hal/esp32h2"]
+esp32c5 = []
+esp32s31 = []
+
+# Same esp-hal as the products when this crate is the root (host tests).
+[patch.crates-io]
+esp-hal = { path = "../vendor/esp-hal" }

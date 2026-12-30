@@ -67,23 +67,16 @@ pub mod flash_size;
 pub mod fw;
 #[cfg(target_os = "none")]
 pub mod fw_flash;
+#[cfg(test)]
+mod gp_journal_tests;
 #[cfg(target_os = "none")]
 pub mod host;
 pub mod identity;
 pub mod layout;
 pub mod platform;
-pub mod radio;
-// The devkit product's MMU running-slot evidence, compiled against this
-// product's `crate::layout` (the NCP slot addresses). The file also carries
-// ESP32-C5 paths behind a feature this product does not have.
-#[cfg(test)]
-mod gp_journal_tests;
 #[cfg(feature = "pta")]
 pub mod pta;
-#[cfg(any(target_os = "none", test))]
-#[allow(dead_code, unexpected_cfgs)]
-#[path = "../../esp32-zigbee-devkit/src/running_image.rs"]
-mod running_image;
+pub mod radio;
 #[cfg(target_os = "none")]
 pub mod stores;
 #[cfg(test)]

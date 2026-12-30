@@ -1,9 +1,11 @@
 use super::*;
-use crate::layout::{FLASH_SIZE, ota_slot_offset};
+use crate::layout::{FLASH_SIZE, PARTITION_TABLE_OFFSET, otadata_sector_offset};
 use crate::test_support::*;
-use esp32_zigbee_devkit_product::otadata::{OtaSelectEntry, STATE_ABORTED, STATE_NEW};
-use esp32_zigbee_devkit_product::sha256::sha256;
+use esp_ota::otadata::{OtaSelectEntry, STATE_ABORTED, STATE_NEW};
+use esp_ota::sha256::sha256;
+use esp_ota::{BootCheck, BootCheckError, RunningImageError};
 use ncp_coordinator_app::platform::slot_state;
+use zigbee_runtime::firmware_writer::FirmwareError;
 
 /// `FW_FINISH` and `FW_ACTIVATE` run to completion as the NCP loop runs
 /// them: the request, then [`FwUpdate::step`] until it completed.
@@ -638,7 +640,7 @@ fn staging_from_ota_1_targets_ota_0() {
 /// `PENDING_VERIFY`. Each rewrite erases the otadata sector first
 /// (`write_otadata`). No valid entry and no factory app: `ota_0`.
 fn idf_rollback_bootloader(flash: &MockFlash) -> u8 {
-    use esp32_zigbee_devkit_product::otadata::STATE_PENDING_VERIFY;
+    use esp_ota::otadata::STATE_PENDING_VERIFY;
     let rewrite = |sector: u8, entry: OtaSelectEntry| {
         let base = otadata_sector_offset(sector);
         flash.put(base, &[0xFF; 4096]);

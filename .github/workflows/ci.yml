@@ -478,6 +478,7 @@ jobs:
           cargo fmt --manifest-path boards/esp32-zigbee-devkit/Cargo.toml -- --check
           cargo fmt --manifest-path products/esp32-zigbee-devkit/Cargo.toml -- --check
           cargo fmt --manifest-path esp-serial-stream/Cargo.toml -- --check
+          cargo fmt --manifest-path esp-ota/Cargo.toml -- --check
           cargo fmt --manifest-path boards/esp-thread-br-h2/Cargo.toml -- --check
           cargo fmt --manifest-path products/esp32-zigbee-ncp/Cargo.toml -- --check
           cargo fmt --manifest-path apps/ncp-coordinator/Cargo.toml -- --check
@@ -1441,9 +1442,12 @@ jobs:
           python3 products/esp32-zigbee-devkit/partitions/test_esp_app_image.py \
             --write-corpus "$ESP_OTA_PREFLIGHT_CORPUS" --chip esp32c6
           HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test --locked --manifest-path esp-ota/Cargo.toml \
+            --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32c6-ota-host" \
+            --features esp32c6 -- --include-ignored
           cargo test --locked --manifest-path products/esp32-zigbee-devkit/Cargo.toml \
             --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32c6-ota-host" \
-            --no-default-features --features esp32c6 -- --include-ignored
+            --no-default-features --features esp32c6
           ./tools/firmware-size-report.sh \
             esp32c6-sensor "${ELF}.app.bin" "${ELF}.size.json"
       - name: Check the MMU page layout of every ESP32-C6 image
@@ -1642,9 +1646,12 @@ jobs:
           python3 products/esp32-zigbee-devkit/partitions/test_esp_app_image.py \
             --write-corpus "$ESP_OTA_PREFLIGHT_CORPUS" --chip esp32h2
           HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test --locked --manifest-path esp-ota/Cargo.toml \
+            --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32h2-ota-host" \
+            --features esp32h2 -- --include-ignored
           cargo test --locked --manifest-path products/esp32-zigbee-devkit/Cargo.toml \
             --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32h2-ota-host" \
-            --no-default-features --features esp32h2 -- --include-ignored
+            --no-default-features --features esp32h2
           ./tools/firmware-size-report.sh \
             esp32h2-sensor "${ELF}.app.bin" "${ELF}.size.json"
       - name: Check the MMU page layout of every ESP32-H2 image
@@ -1930,9 +1937,12 @@ jobs:
           python3 products/esp32-zigbee-devkit/partitions/test_esp_app_image.py \
             --write-corpus "$ESP_OTA_PREFLIGHT_CORPUS" --chip esp32c5
           HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test --locked --manifest-path esp-ota/Cargo.toml \
+            --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32c5-ota-host" \
+            --features esp32c5 -- --include-ignored
           cargo test --locked --manifest-path products/esp32-zigbee-devkit/Cargo.toml \
             --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32c5-ota-host" \
-            --no-default-features --features esp32c5 -- --include-ignored
+            --no-default-features --features esp32c5
           for image in esp32c5-sensor esp32c5-router; do
             ./tools/firmware-size-report.sh \
               "$image" "$DIR/$image.app.bin" "$DIR/$image.size.json"
@@ -2051,9 +2061,12 @@ jobs:
           python3 products/esp32-zigbee-devkit/partitions/test_esp_app_image.py \
             --write-corpus "$ESP_OTA_PREFLIGHT_CORPUS" --chip esp32s31
           HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test --locked --manifest-path esp-ota/Cargo.toml \
+            --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32s31-ota-host" \
+            --features esp32s31 -- --include-ignored
           cargo test --locked --manifest-path products/esp32-zigbee-devkit/Cargo.toml \
             --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32s31-ota-host" \
-            --no-default-features --features esp32s31 -- --include-ignored
+            --no-default-features --features esp32s31
           for image in esp32s31-sensor esp32s31-router; do
             ./tools/firmware-size-report.sh \
               "$image" "$DIR/$image.app.bin" "$DIR/$image.size.json"
@@ -2136,9 +2149,12 @@ jobs:
           python3 products/esp32-zigbee-devkit/partitions/test_esp_app_image.py \
             --write-corpus "$ESP_OTA_PREFLIGHT_CORPUS" --chip "$CHIP"
           HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test --locked --manifest-path esp-ota/Cargo.toml \
+            --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/$CHIP-light-sleep-host" \
+            --features "$CHIP" -- --include-ignored
           cargo test --locked --manifest-path products/esp32-zigbee-devkit/Cargo.toml \
             --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/$CHIP-light-sleep-host" \
-            --no-default-features --features "$CHIP,light-sleep" -- --include-ignored
+            --no-default-features --features "$CHIP,light-sleep"
           if [[ "$CHIP" == esp32h2 ]]; then
             cargo test --locked --manifest-path products/esp32-zigbee-devkit/Cargo.toml \
               --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/$CHIP-light-sleep-host" \

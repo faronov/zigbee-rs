@@ -30,65 +30,6 @@ pub const PARTITION_TABLE_OFFSET: u32 = 0x0000_8000;
 /// Size of the ESP-IDF partition table binary.
 pub const PARTITION_TABLE_SIZE: u32 = 0x0000_0C00;
 
-/// Size of one ESP-IDF partition-table entry.
-pub(crate) const PARTITION_ENTRY_SIZE: usize = 32;
-
-#[derive(Clone, Copy)]
-pub(crate) struct PartitionSpec {
-    partition_type: u8,
-    subtype: u8,
-    offset: u32,
-    size: u32,
-    label: &'static [u8],
-}
-
-impl PartitionSpec {
-    const fn new(
-        partition_type: u8,
-        subtype: u8,
-        offset: u32,
-        size: u32,
-        label: &'static [u8],
-    ) -> Self {
-        Self {
-            partition_type,
-            subtype,
-            offset,
-            size,
-            label,
-        }
-    }
-
-    pub(crate) fn matches(self, entry: &[u8; PARTITION_ENTRY_SIZE]) -> bool {
-        if entry[..2] != [0xAA, 0x50]
-            || entry[2] != self.partition_type
-            || entry[3] != self.subtype
-            || entry[4..8] != self.offset.to_le_bytes()
-            || entry[8..12] != self.size.to_le_bytes()
-            || entry[28..32] != [0; 4]
-            || self.label.len() > 16
-        {
-            return false;
-        }
-
-        let mut label = [0u8; 16];
-        label[..self.label.len()].copy_from_slice(self.label);
-        entry[12..28] == label
-    }
-
-    #[cfg(test)]
-    pub(crate) fn encode(self) -> [u8; PARTITION_ENTRY_SIZE] {
-        let mut entry = [0u8; PARTITION_ENTRY_SIZE];
-        entry[..2].copy_from_slice(&[0xAA, 0x50]);
-        entry[2] = self.partition_type;
-        entry[3] = self.subtype;
-        entry[4..8].copy_from_slice(&self.offset.to_le_bytes());
-        entry[8..12].copy_from_slice(&self.size.to_le_bytes());
-        entry[12..12 + self.label.len()].copy_from_slice(self.label);
-        entry
-    }
-}
-
 /// `otadata` — two redundant sectors of boot-slot selection entries.
 pub const OTADATA_OFFSET: u32 = 0x0000_9000;
 /// Size of `otadata` (two sectors).
@@ -102,9 +43,6 @@ pub const OTA_1_OFFSET: u32 = 0x0020_0000;
 
 /// Size of each application slot.
 pub const OTA_SLOT_SIZE: u32 = 0x001F_0000;
-
-/// Number of application slots the bootloader alternates between.
-pub const OTA_SLOT_COUNT: u8 = 2;
 
 /// `zbnv` — data partition reserved for Zigbee persistence.
 pub const ZBNV_OFFSET: u32 = 0x003F_0000;
@@ -156,68 +94,28 @@ pub const GP_PROXY_TABLE_OFFSET: u32 = ANOMALY_OFFSET + ANOMALY_SIZE;
 /// Size of the GP Proxy Table journal (two 4 KiB sectors).
 pub const GP_PROXY_TABLE_SIZE: u32 = 2 * SECTOR_SIZE;
 
-/// Exact entries required by the OTA writer and the ESP-IDF bootloader.
-pub(crate) const EXPECTED_PARTITIONS: [PartitionSpec; 4] = [
-    PartitionSpec::new(0x01, 0x00, OTADATA_OFFSET, OTADATA_SIZE, b"otadata"),
-    PartitionSpec::new(0x00, 0x10, OTA_0_OFFSET, OTA_SLOT_SIZE, b"ota_0"),
-    PartitionSpec::new(0x00, 0x11, OTA_1_OFFSET, OTA_SLOT_SIZE, b"ota_1"),
-    PartitionSpec::new(0x01, 0x06, ZBNV_OFFSET, ZBNV_SIZE, b"zbnv"),
-];
+/// The table for the update code (`esp_ota`), which writes only `otadata` and
+/// the two slots and refuses a chip that carries another table.
+pub static OTA_LAYOUT: esp_ota::OtaLayout = esp_ota::OtaLayout::new(esp_ota::Partitions {
+    flash_size: FLASH_SIZE,
+    otadata_offset: OTADATA_OFFSET,
+    ota_0_offset: OTA_0_OFFSET,
+    ota_1_offset: OTA_1_OFFSET,
+    ota_slot_size: OTA_SLOT_SIZE,
+    data_offset: ZBNV_OFFSET,
+    data_size: ZBNV_SIZE,
+    data_label: "zbnv",
+});
 
 /// Offset of NV page A inside [`NV_OFFSET`].
 pub const NV_PAGE_A: u32 = 0;
 /// Offset of NV page B inside [`NV_OFFSET`].
 pub const NV_PAGE_B: u32 = SECTOR_SIZE;
 
-/// Base address of an application slot.
-pub const fn ota_slot_offset(slot: u8) -> u32 {
-    match slot {
-        0 => OTA_0_OFFSET,
-        _ => OTA_1_OFFSET,
-    }
-}
-
-/// Base address of an `otadata` sector (0 or 1).
-pub const fn otadata_sector_offset(sector: u8) -> u32 {
-    OTADATA_OFFSET + (sector as u32) * SECTOR_SIZE
-}
-
-/// Whether `[address, address + len)` may be erased or programmed by the OTA
-/// code.
-///
-/// Only the two application slots and `otadata` are writable. The bootloader,
-/// the partition table and the Zigbee NV pages must never be touched by an
-/// upgrade, so this is checked on every flash operation instead of trusting
-/// the offset arithmetic above it.
-pub fn is_ota_writable(address: u32, len: u32) -> bool {
-    let Some(end) = address.checked_add(len) else {
-        return false;
-    };
-    if len == 0 || end > FLASH_SIZE {
-        return false;
-    }
-    let windows = [
-        (OTADATA_OFFSET, OTADATA_OFFSET + OTADATA_SIZE),
-        (OTA_0_OFFSET, OTA_0_OFFSET + OTA_SLOT_SIZE),
-        (OTA_1_OFFSET, OTA_1_OFFSET + OTA_SLOT_SIZE),
-    ];
-    windows
-        .iter()
-        .any(|(start, stop)| address >= *start && end <= *stop)
-}
-
 // ── Layout invariants, checked at compile time ──────────────────────────────
 
-const _: () = assert!(PARTITION_TABLE_OFFSET + PARTITION_TABLE_SIZE <= OTADATA_OFFSET);
-const _: () = assert!(OTADATA_OFFSET.is_multiple_of(SECTOR_SIZE));
-const _: () = assert!(OTADATA_SIZE == 2 * SECTOR_SIZE);
-const _: () = assert!(OTADATA_OFFSET + OTADATA_SIZE <= OTA_0_OFFSET);
-// App partitions must start on a 64 KiB boundary (MMU page size).
-const _: () = assert!(OTA_0_OFFSET.is_multiple_of(0x1_0000));
-const _: () = assert!(OTA_1_OFFSET.is_multiple_of(0x1_0000));
-const _: () = assert!(OTA_SLOT_SIZE.is_multiple_of(SECTOR_SIZE));
-const _: () = assert!(OTA_0_OFFSET + OTA_SLOT_SIZE <= OTA_1_OFFSET);
-const _: () = assert!(OTA_1_OFFSET + OTA_SLOT_SIZE <= ZBNV_OFFSET);
+// The order, the alignment and the overlaps of the partitions are checked by
+// `OtaLayout::new`.
 const _: () = assert!(ZBNV_OFFSET + ZBNV_SIZE == FLASH_SIZE);
 // The NV pages must live inside `zbnv`, at its very end.
 const _: () = assert!(NV_OFFSET >= ZBNV_OFFSET);
@@ -324,18 +222,14 @@ mod tests {
             ("data", "undefined")
         );
         assert_eq!((rows[3].offset, rows[3].size), (ZBNV_OFFSET, ZBNV_SIZE));
-    }
 
-    #[test]
-    fn binary_partition_entries_match_the_expected_layout() {
-        for partition in EXPECTED_PARTITIONS {
-            let entry = partition.encode();
-            assert!(partition.matches(&entry));
+        // The update code gets the same addresses.
+        for (index, row) in rows.iter().enumerate() {
+            let entry = OTA_LAYOUT.partition_entry(index);
+            assert_eq!(entry[4..8], row.offset.to_le_bytes(), "{}", row.name);
+            assert_eq!(entry[8..12], row.size.to_le_bytes(), "{}", row.name);
+            assert_eq!(entry[12..12 + row.name.len()], *row.name.as_bytes());
         }
-
-        let mut wrong = EXPECTED_PARTITIONS[1].encode();
-        wrong[4] ^= 1;
-        assert!(!EXPECTED_PARTITIONS[1].matches(&wrong));
     }
 
     #[test]
@@ -376,7 +270,7 @@ mod tests {
         for (index, (start, size)) in windows.iter().enumerate() {
             assert!(*start >= ZBNV_OFFSET && start + size <= ZBNV_OFFSET + ZBNV_SIZE);
             assert_eq!(*size, 2 * SECTOR_SIZE);
-            assert!(!is_ota_writable(*start, *size));
+            assert!(!OTA_LAYOUT.is_writable(*start, *size));
             for (other_start, other_size) in &windows[index + 1..] {
                 assert!(start + size <= *other_start || other_start + other_size <= *start);
             }
@@ -397,39 +291,5 @@ mod tests {
                 0x003F_8000
             )
         );
-    }
-
-    #[test]
-    fn slot_helpers_agree_with_constants() {
-        assert_eq!(ota_slot_offset(0), OTA_0_OFFSET);
-        assert_eq!(ota_slot_offset(1), OTA_1_OFFSET);
-        assert_eq!(otadata_sector_offset(0), OTADATA_OFFSET);
-        assert_eq!(otadata_sector_offset(1), OTADATA_OFFSET + SECTOR_SIZE);
-    }
-
-    #[test]
-    fn only_otadata_and_the_app_slots_are_writable() {
-        assert!(is_ota_writable(OTADATA_OFFSET, OTADATA_SIZE));
-        assert!(is_ota_writable(OTA_0_OFFSET, OTA_SLOT_SIZE));
-        assert!(is_ota_writable(OTA_1_OFFSET, OTA_SLOT_SIZE));
-
-        // Bootloader, partition table, NV pages and the gap around them.
-        assert!(!is_ota_writable(0, SECTOR_SIZE));
-        assert!(!is_ota_writable(
-            PARTITION_TABLE_OFFSET,
-            PARTITION_TABLE_SIZE
-        ));
-        assert!(!is_ota_writable(NV_OFFSET, NV_SIZE));
-        assert!(!is_ota_writable(ZBNV_OFFSET, ZBNV_SIZE));
-
-        // Ranges that start inside a window but run past its end.
-        assert!(!is_ota_writable(OTADATA_OFFSET, OTADATA_SIZE + 4));
-        assert!(!is_ota_writable(
-            OTA_1_OFFSET + OTA_SLOT_SIZE - 4,
-            SECTOR_SIZE
-        ));
-        assert!(!is_ota_writable(FLASH_SIZE - 4, 8));
-        assert!(!is_ota_writable(OTA_0_OFFSET, 0));
-        assert!(!is_ota_writable(u32::MAX, 4));
     }
 }

@@ -72,32 +72,37 @@ pub const ACTIVE: Layout = LAYOUT_2MB;
 
 // ── Firmware update view of [`ACTIVE`] (spec 7.9) ──────────────────────
 //
-// The names below are the ones `products/esp32-zigbee-devkit/src/
-// running_image.rs` expects from `crate::layout`; this crate compiles that
-// file against the NCP layout (see `crate::fw_flash`).
+// `esp_ota` does the flash work with these addresses.
 
-/// Address of the ESP-IDF partition table.
-pub const PARTITION_TABLE_OFFSET: u32 = 0x8000;
-/// Flash program granularity of the staging writer.
-pub const WORD_SIZE: u32 = 4;
+pub use esp_ota::layout::{OTA_SLOT_COUNT, PARTITION_TABLE_OFFSET, WORD_SIZE};
+
+/// [`ACTIVE`] for the update code: it writes only `otadata` and the two
+/// slots and refuses a chip that carries another table.
+pub static OTA_LAYOUT: esp_ota::OtaLayout = OTA;
+const OTA: esp_ota::OtaLayout = esp_ota::OtaLayout::new(esp_ota::Partitions {
+    flash_size: ACTIVE.flash_size,
+    otadata_offset: ACTIVE.otadata_offset,
+    ota_0_offset: ACTIVE.ota_0_offset,
+    ota_1_offset: ACTIVE.ota_1_offset,
+    ota_slot_size: ACTIVE.ota_slot_size,
+    data_offset: ACTIVE.zbnv_offset,
+    data_size: ACTIVE.zbnv_size,
+    data_label: "zbnv",
+});
+const _: () = assert!(ACTIVE.otadata_size == esp_ota::layout::OTADATA_SIZE);
 /// Physical flash size the active partition table is made for.
 pub const FLASH_SIZE: u32 = ACTIVE.flash_size;
-/// Application slots the ESP-IDF bootloader alternates between.
-pub const OTA_SLOT_COUNT: u8 = 2;
 /// Size of each application slot of the active layout.
 pub const OTA_SLOT_SIZE: u32 = ACTIVE.ota_slot_size;
 
 /// Base address of application slot `slot` (0 = `ota_0`, else `ota_1`).
 pub const fn ota_slot_offset(slot: u8) -> u32 {
-    match slot {
-        0 => ACTIVE.ota_0_offset,
-        _ => ACTIVE.ota_1_offset,
-    }
+    OTA.slot_offset(slot)
 }
 
 /// Base address of `otadata` sector `sector` (0 or 1).
 pub const fn otadata_sector_offset(sector: u8) -> u32 {
-    ACTIVE.otadata_offset + sector as u32 * SECTOR_SIZE
+    OTA.otadata_sector_offset(sector)
 }
 
 /// Whether firmware staging may erase or program `[address, address +
@@ -106,34 +111,7 @@ pub const fn otadata_sector_offset(sector: u8) -> u32 {
 /// item) are outside, and this is checked on every flash operation of the
 /// staging path rather than trusting the offset arithmetic above it.
 pub const fn is_fw_writable(address: u32, len: u32) -> bool {
-    let Some(end) = address.checked_add(len) else {
-        return false;
-    };
-    if len == 0 {
-        return false;
-    }
-    let windows = [
-        (
-            ACTIVE.otadata_offset,
-            ACTIVE.otadata_offset + ACTIVE.otadata_size,
-        ),
-        (
-            ACTIVE.ota_0_offset,
-            ACTIVE.ota_0_offset + ACTIVE.ota_slot_size,
-        ),
-        (
-            ACTIVE.ota_1_offset,
-            ACTIVE.ota_1_offset + ACTIVE.ota_slot_size,
-        ),
-    ];
-    let mut index = 0;
-    while index < windows.len() {
-        if address >= windows[index].0 && end <= windows[index].1 {
-            return true;
-        }
-        index += 1;
-    }
-    false
+    OTA.is_writable(address, len)
 }
 
 /// `zbnv`-relative journal windows (136 KiB used, 56 KiB spare).

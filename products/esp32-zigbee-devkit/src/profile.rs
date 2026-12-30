@@ -42,25 +42,24 @@ pub fn base_profile() -> BaseSensorProfile {
     )
 }
 
-// `EspOtaFlash` wraps the board's ROM SPI flash driver, which only builds
+// `DevkitOtaFlash` wraps the board's ROM SPI flash driver, which only builds
 // for the Espressif target (see `esp32-zigbee-devkit::flash`); this module
-// is gated the same way. The chip-independent OTA writer logic underneath
-// it (`EspFirmwareWriter<MockFlash>`) is still exercised on the host by
-// `ota`'s own unit tests.
+// is gated the same way. The writer itself is tested on the host in `esp-ota`.
 #[cfg(target_os = "none")]
 mod with_ota {
     use super::{BaseSensorProfile, base_profile};
-    use crate::ota::{EspFirmwareWriter, EspOtaFlash, OtaInitError};
+    use crate::ota::{DevkitOtaFlash, OtaInitError, ota_flash};
     use crate::{ENDPOINT, OTA_HARDWARE_VERSION, OTA_IMAGE_TYPE, OTA_MANUFACTURER_CODE};
+    use esp_ota::EspFirmwareWriter;
     use zigbee_runtime::ota::{OtaConfig, OtaManager};
     use zigbee_runtime::profile::{ProfileError, WithOta};
 
     /// The OTA writer: the ESP image writer, behind the signed-envelope
     /// check with feature `signed-ota`.
     #[cfg(not(feature = "signed-ota"))]
-    pub type OtaWriter = EspFirmwareWriter<EspOtaFlash>;
+    pub type OtaWriter = EspFirmwareWriter<DevkitOtaFlash>;
     #[cfg(feature = "signed-ota")]
-    pub type OtaWriter = crate::signed_ota::SignedEspWriter<EspOtaFlash>;
+    pub type OtaWriter = esp_ota::SignedEspWriter<DevkitOtaFlash>;
 
     /// The ESP32 profile: the shared base profile plus the mandatory OTA
     /// Upgrade client cluster.
@@ -70,17 +69,20 @@ mod with_ota {
     /// (with `signed-ota`, also the oldest envelope version accepted).
     #[cfg_attr(not(feature = "signed-ota"), allow(unused_variables))]
     pub fn ota_writer(firmware_version: u32, reset: fn() -> !) -> Result<OtaWriter, OtaInitError> {
-        let writer = EspFirmwareWriter::new(EspOtaFlash::new(), reset)?;
+        #[cfg(not(feature = "signed-ota"))]
+        let writer = esp_ota::unsigned_writer(ota_flash(), reset);
         #[cfg(feature = "signed-ota")]
-        let writer = crate::signed_ota::signed_writer(
-            writer,
-            crate::signed_ota::image_version(firmware_version),
+        let writer = esp_ota::signed_writer(
+            ota_flash(),
+            reset,
+            mcuboot_image::KeySet::new(&crate::signed_ota::TRUSTED_KEYS),
+            esp_ota::image_version(firmware_version),
         );
-        Ok(writer)
+        writer
     }
 
     /// The ESP image writer inside [`OtaWriter`].
-    fn esp_writer(writer: &OtaWriter) -> &EspFirmwareWriter<EspOtaFlash> {
+    fn esp_writer(writer: &OtaWriter) -> &EspFirmwareWriter<DevkitOtaFlash> {
         #[cfg(feature = "signed-ota")]
         let writer = writer.inner();
         writer

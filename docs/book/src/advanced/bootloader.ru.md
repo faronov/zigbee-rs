@@ -1,5 +1,5 @@
 [English](bootloader.md) | **Русский**
-<!-- source: bootloader.md sha256:d87c8db618d1 -->
+<!-- source: bootloader.md sha256:7ea352226f9e -->
 
 > Сокращённый перевод; нормативный текст — английская версия: [bootloader.md](bootloader.md).
 

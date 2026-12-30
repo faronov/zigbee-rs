@@ -4,21 +4,21 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use esp32_zigbee_devkit_product::esp_image::{
+use esp_ota::esp_image::{
     APP_DESC_MAGIC, APP_DESC_SIZE, EXPECTED_CHIP_ID, HEADER_SIZE, IMAGE_MAGIC, ImageCompatibility,
     SEGMENT_HEADER_SIZE,
 };
-use esp32_zigbee_devkit_product::ota::{OtaFlash, RunningImageError};
-use esp32_zigbee_devkit_product::otadata::{ENTRY_SIZE, OtaData};
-use esp32_zigbee_devkit_product::sha256::sha256;
+use esp_ota::otadata::{ENTRY_SIZE, OtaData};
+use esp_ota::sha256::sha256;
+use esp_ota::{OtaFlash, RunningImageError};
 use mcuboot_image::{KeySet, TrustedKey};
 use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::ecdsa::{Signature, SigningKey};
 use zigbee_runtime::firmware_writer::FirmwareError;
 
-use crate::fw::{FwPolicy, partition_entry};
+use crate::fw::FwPolicy;
 use crate::layout::{
-    FLASH_SIZE, PARTITION_TABLE_OFFSET, SECTOR_SIZE, WORD_SIZE, is_fw_writable,
+    FLASH_SIZE, OTA_LAYOUT, PARTITION_TABLE_OFFSET, SECTOR_SIZE, WORD_SIZE, is_fw_writable,
     otadata_sector_offset,
 };
 
@@ -47,7 +47,8 @@ impl MockFlash {
         };
         for index in 0..4 {
             let start = PARTITION_TABLE_OFFSET as usize + index * 32;
-            flash.data.borrow_mut()[start..start + 32].copy_from_slice(&partition_entry(index));
+            flash.data.borrow_mut()[start..start + 32]
+                .copy_from_slice(&OTA_LAYOUT.partition_entry(index));
         }
         flash
     }
@@ -87,6 +88,10 @@ impl MockFlash {
 }
 
 impl OtaFlash for MockFlash {
+    fn layout(&self) -> &'static esp_ota::OtaLayout {
+        &OTA_LAYOUT
+    }
+
     fn running_slot(&mut self) -> Result<u8, RunningImageError> {
         self.running.get()
     }

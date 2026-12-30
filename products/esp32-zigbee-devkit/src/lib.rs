@@ -21,12 +21,9 @@
 //! writer:
 //!
 //! * [`layout`] — the 4 MiB partition table these boards are flashed with.
-//! * [`otadata`] — ESP-IDF boot-slot selection records.
-//! * [`esp_image`] — ESP application image header/chip-ID validation.
-//! * [`sha256`] — SHA-256, used to verify a staged image before activation.
-//! * [`ota`] — [`zigbee_runtime::firmware_writer::FirmwareWriter`] that stages
-//!   an OTA payload into the inactive application slot, plus the
-//!   pending-verification boot check, confirmation and rollback.
+//! * `ota` — this product's flash and partition table for the crate
+//!   [`esp_ota`], which stages an update, selects its slot, and confirms it or
+//!   goes back.
 //! * [`ota_boot`] — when a freshly installed image counts as proven on the
 //!   network, and the deadline after which it is rolled back.
 //! * [`firmware`] — firmware version helpers shared by the OTA and Basic
@@ -143,13 +140,6 @@ mod radio_energy_tests;
     feature = "esp32c5",
     feature = "esp32s31"
 ))]
-pub mod esp_image;
-#[cfg(any(
-    feature = "esp32c6",
-    feature = "esp32h2",
-    feature = "esp32c5",
-    feature = "esp32s31"
-))]
 pub mod firmware;
 #[cfg(any(
     feature = "esp32c6",
@@ -158,12 +148,7 @@ pub mod firmware;
     feature = "esp32s31"
 ))]
 pub mod layout;
-#[cfg(any(
-    feature = "esp32c6",
-    feature = "esp32h2",
-    feature = "esp32c5",
-    feature = "esp32s31"
-))]
+#[cfg(target_os = "none")]
 pub mod ota;
 #[cfg(all(
     feature = "sed",
@@ -185,20 +170,6 @@ pub mod ota_boot;
     )
 ))]
 pub mod ota_transport;
-#[cfg(any(
-    feature = "esp32c6",
-    feature = "esp32h2",
-    feature = "esp32c5",
-    feature = "esp32s31"
-))]
-pub mod otadata;
-#[cfg(any(
-    feature = "esp32c6",
-    feature = "esp32h2",
-    feature = "esp32c5",
-    feature = "esp32s31"
-))]
-pub mod sha256;
 #[cfg(all(
     feature = "signed-ota",
     any(

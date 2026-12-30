@@ -698,7 +698,7 @@ It does not erase:
 
 A second abort is a no-op. If the erase itself fails, `abort()` reports
 `EraseFailed`, and a verify failure keeps its own error. Host-tested
-(`products/esp32-zigbee-devkit/src/ota.rs` and
+(`esp-ota/src/writer.rs` and
 `mcuboot-image/src/envelope_tests.rs`); not yet rerun on hardware. Size:
 +390 B flash on the default C6 sensor, +388 B on the default H2 sensor and
 +84 B on the quiet H2 thermometers, with no bss change.

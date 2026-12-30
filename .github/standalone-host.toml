@@ -148,6 +148,30 @@ workspace = "boards/esp32-zigbee-devkit"
 features = "esp32h2,status-led"
 
 [[include]]
+name = "ESP OTA (ESP32-C6)"
+manifest = "esp-ota/Cargo.toml"
+workspace = "esp-ota"
+features = "esp32c6,signed"
+
+[[include]]
+name = "ESP OTA (ESP32-H2)"
+manifest = "esp-ota/Cargo.toml"
+workspace = "esp-ota"
+features = "esp32h2,signed"
+
+[[include]]
+name = "ESP OTA (ESP32-C5)"
+manifest = "esp-ota/Cargo.toml"
+workspace = "esp-ota"
+features = "esp32c5,signed"
+
+[[include]]
+name = "ESP OTA (ESP32-S31)"
+manifest = "esp-ota/Cargo.toml"
+workspace = "esp-ota"
+features = "esp32s31,signed"
+
+[[include]]
 name = "ESP serial stream (USJ/UART transports)"
 manifest = "esp-serial-stream/Cargo.toml"
 workspace = "esp-serial-stream"

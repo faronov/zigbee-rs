@@ -36,7 +36,7 @@
 //! over ZRHP; the ESP-IDF bootloader itself boots whatever is in the slot
 //! (no secure boot), so UART/ROM-bootloader flashing bypasses it.
 
-use esp32_zigbee_devkit_product::ota::{BootCheck, BootCheckError, OtaFlash};
+use esp_ota::{BootCheck, BootCheckError, OtaFlash};
 use ncp_coordinator_app::platform::{
     FwBegin, FwImage, FwProgress, FwSlot, FwStep, NcpPlatform, PlatformError,
 };
@@ -486,7 +486,7 @@ pub fn boot(running_version: u32, now_ms: u64) -> (EspPlatform, BootOutcome) {
         return Platform::boot_without_fw(crate::stores::identity_store(), reason);
     }
     let (mut platform, outcome) = Platform::boot(
-        crate::fw_flash::NcpOtaFlash::new(),
+        crate::fw_flash::ncp_ota_flash(),
         crate::stores::identity_store(),
         product_policy(running_version),
         TRIAL_WINDOW_MS,
