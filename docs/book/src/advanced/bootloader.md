@@ -67,7 +67,7 @@ hardware-proven capability.
 | `bootloaders/phy62x2-boot` | PHY62x2 loader started by the boot ROM | Release-built, linted, ROM-boot image generated; **not run on hardware** |
 | `mcuboot-image::envelope` | Application-side verification of a signed MCUboot envelope (`EnvelopeWriter`) for chips whose ROM/SDK boot stays | Host-tested with imgtool vectors; ESP32 product tests; ESP32-H2 ZHA upgrade plus wrong-key and downgrade refusal on hardware ([results](#esp32-h2-signed-zha-ota-2026-11-10)); a C6 upgrade on hardware ([results](#esp32-c6-signed-zha-ota-2026-11-13)); Telink not run on hardware |
 | `mcuboot-image::staging` | Application side of a zigbee-rs loader: `LoaderChannel` (own / foreign / no loader), `shared_keys` (keys both the application and the installed loader trust) and `StagingFlash` (erase/write only in the secondary slot, write-only in the running image's trial log) | Host-tested |
-| `apps/sensor-sed` `ota_client` (feature `ota`) | `ImageOtaClient`: query schedule, Image Notify, offer gating on the loader channel, activation after the security checkpoint, reset, confirm through the writer | Host-tested (through the MG22 product tests) |
+| `zigbee-runtime` `ota_client` (feature `ota`; `apps/sensor-sed` re-exports it) | `ImageOtaClient`: query schedule, Image Notify, offer gating on the loader channel, activation after the security checkpoint, reset, confirm through the writer | Host-tested (as an End Device and a Router; through the MG22 product tests) |
 | `tools/zrs_boot_ota.py` | Signs a loader-linked application from its product `.layout` and the ELF's `ZRS_OTA_IDENTITY`; writes the signed image and the Zigbee OTA file; `check`, `key-xy`, zigpy `index` | Python unit tests; real imgtool 2.4.0 signing of the MG22 build (local and CI with an ephemeral key) |
 | `products/efr32mg22-sensor` `ota` (`sed,zrs-boot`) | MG22 identity, flash split, `SlotWriter` over `StagingFlash`, OTA profile and client | Host-tested and release-built. Confirm-after-rejoin of an SWD-staged 0.2.0 is **lab-tested on one BRD4183A** ([results](#mg22-ota-confirm-results-2026-11-09)); delivery over ZHA OTA is **lab-tested** (an upgrade and a wrong-key refusal, [results](#mg22-zha-ota-2026-11-10)) |
 
@@ -756,7 +756,8 @@ product-specific:
     - reads stop at the end of the higher slot;
     - erase and write are allowed only in the secondary slot;
     - in the running image's trial log, writes only (the confirm).
-- **`sensor_sed_app::ota_client::ImageOtaClient`** (shared, feature `ota`).
+- **`zigbee_runtime::ota_client::ImageOtaClient`** (shared, feature `ota`;
+  `sensor_sed_app::ota_client` re-exports it and pairs it with `SensorApp`).
   - Queries the coordinator 300 s after joining, then daily, and answers
     Image Notify.
   - Downloads through the runtime `OtaManager`.

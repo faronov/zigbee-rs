@@ -139,6 +139,8 @@ pub mod nv_storage;
 #[cfg(feature = "ota")]
 pub mod ota;
 #[cfg(feature = "ota")]
+pub mod ota_client;
+#[cfg(feature = "ota")]
 pub mod ota_transport;
 #[cfg(all(feature = "green-power", not(feature = "router")))]
 compile_error!("`green-power` implements the GP proxy of a router: enable `router` too");

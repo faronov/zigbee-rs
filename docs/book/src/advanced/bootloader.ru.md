@@ -1,5 +1,5 @@
 [English](bootloader.md) | **Русский**
-<!-- source: bootloader.md sha256:901cdd6725a6 -->
+<!-- source: bootloader.md sha256:d87c8db618d1 -->
 
 > Сокращённый перевод; нормативный текст — английская версия: [bootloader.md](bootloader.md).
 
@@ -56,7 +56,7 @@ ZBT-1](#результаты-zbt-1-2026-11-11)). Остальные **тольк
 | `bootloaders/phy62x2-boot` | Загрузчик PHY62x2 из boot ROM | Release-сборка, линт; **на железе не запускался** |
 | `mcuboot-image::envelope` | Проверка подписанного MCUboot-конверта в приложении (`EnvelopeWriter`) | Хост; на ESP32-H2 — обновление через ZHA и отказы ([результаты](#подписанный-zha-ota-на-esp32-h2-2026-11-10)); на C6 — обновление на железе ([результаты](#подписанный-zha-ota-на-esp32-c6-2026-11-13)); Telink на железе не запускался |
 | `mcuboot-image::staging` | `LoaderChannel`, `shared_keys`, `StagingFlash` | Хост |
-| `apps/sensor-sed` `ota_client` (feature `ota`) | `ImageOtaClient` | Хост (через тесты продукта MG22) |
+| `zigbee-runtime` `ota_client` (feature `ota`; `apps/sensor-sed` переэкспортирует) | `ImageOtaClient` | Хост (как End Device и Router; через тесты продукта MG22) |
 | `tools/zrs_boot_ota.py` | Подпись приложения под загрузчик и выпуск Zigbee OTA-файла | Unit-тесты Python; реальная подпись imgtool 2.4.0 |
 | `products/efr32mg22-sensor` `ota` (`sed,zrs-boot`) | Идентификация, разбиение flash, OTA-профиль и клиент MG22 | Хост, release-сборка; подтверждение образа, записанного по SWD, **проверено в лаборатории** ([результаты](#результаты-подтверждения-ota-на-mg22-2026-11-09)); доставка через ZHA OTA **проверена в лаборатории** (обновление и отказ для чужого ключа, [результаты](#zha-ota-на-mg22-2026-11-10)) |
 
