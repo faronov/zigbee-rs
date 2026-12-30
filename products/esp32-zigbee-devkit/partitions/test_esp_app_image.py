@@ -455,7 +455,7 @@ class OtaBuildTests(unittest.TestCase):
                     ):
                         self.assertEqual(OTA.main(), 0)
                     build.assert_called_once_with(
-                        7, OTA.CHIPS[chip].example_dir, "nightly-2026-08-01", features, "",
+                        7, OTA.CHIPS[chip].example_dir, "nightly-2026-08-01", features, "", True,
                     )
                     container = Path(directory) / f"{chip}-sensor-v7.ota"
                     self.assertEqual(OTA.parse_container(container.read_bytes())["file_version"], 7)
@@ -472,6 +472,33 @@ class OtaBuildTests(unittest.TestCase):
                 )
             self.assertEqual(run.call_args.args[0][-4:],
                              ["--bin", "esp32h2-thermometer", "--features", "thermometer"])
+
+    def test_the_end_device_is_a_role_and_an_image_type_of_its_own(self):
+        config = OTA.select_config("esp32c6", "end-device")
+        # `END_DEVICE_OTA_IMAGE_TYPE` in products/esp32-zigbee-devkit/src/lib.rs.
+        self.assertEqual(config.image_type, 0x00E0 | OTA.CHIPS["esp32c6"].image_type)
+        self.assertIs(OTA.known_configs()[config.image_type].bin_name, config.bin_name)
+        with tempfile.TemporaryDirectory() as directory:
+            example = Path(directory) / "esp32c6-sensor"
+            elf = example / "target" / OTA.DEFAULT_TARGET / "release" / config.bin_name
+            elf.parent.mkdir(parents=True)
+            elf.touch()
+            with mock.patch.object(OTA, "run") as run:
+                OTA.build_elf(7, example, "", "ed-ota,signed-ota", config.bin_name,
+                              config.default_features)
+            self.assertEqual(run.call_args.args[0][-5:],
+                             ["--bin", "esp32c6-ed", "--no-default-features",
+                              "--features", "ed-ota,signed-ota"])
+        # The firmware takes signed images only, and it is a C6 image.
+        for chip, arguments in (("esp32c6", []), ("esp32h2", ["--sign-key", "key.pem"])):
+            argv = ["create-ota.py", "7", "--chip", chip, "--variant", "end-device", *arguments]
+            with (
+                self.subTest(chip=chip),
+                mock.patch.object(sys, "argv", argv),
+                mock.patch("sys.stderr"),
+                self.assertRaises(SystemExit),
+            ):
+                OTA.main()
 
     def test_signed_thermometer_packaging(self):
         image = application("esp32h2")
@@ -492,7 +519,7 @@ class OtaBuildTests(unittest.TestCase):
                 self.assertEqual(OTA.main(), 0)
             build.assert_called_once_with(
                 0x00020001, thermometer.example_dir, "",
-                "thermometer,light-sleep,signed-ota", "esp32h2-thermometer",
+                "thermometer,light-sleep,signed-ota", "esp32h2-thermometer", True,
             )
             self.assertFalse(sign.call_args.kwargs["untrusted_key"])
             container = Path(directory) / "esp32h2-thermometer-v131073-signed.ota"

@@ -31,6 +31,8 @@ firmware trusts (`products/esp32-zigbee-devkit/boot/app-verify.conf`, or its
 
 `--variant thermometer` packages the ESP32-H2 `esp32h2-thermometer` binary;
 its model and OTA image type come from `examples/esp32h2-sensor/thermometer.toml`.
+`--variant end-device` packages the ESP32-C6 always-on End Device
+(`esp32c6-ed`, feature `ed-ota`), which takes signed images only.
 
 The container steps use only the Python standard library; signing needs
 imgtool (`pip install imgtool==2.4.0`).
@@ -98,6 +100,8 @@ class ChipConfig:
     example_name: str
     bin_name: str = ""
     features: str = ""
+    # Cargo's default features select another role.
+    default_features: bool = True
 
     @property
     def example_dir(self) -> pathlib.Path:
@@ -139,6 +143,20 @@ def thermometer_config() -> ChipConfig:
     )
 
 
+def end_device_config() -> ChipConfig:
+    """The ESP32-C6 always-on End Device (`END_DEVICE_OTA_IMAGE_TYPE`)."""
+    return ChipConfig(
+        chip_id=CHIP_IDS["esp32c6"],
+        image_type=0x00E1,
+        model_name="ESP32-C6-ED",
+        header_string="zigbee-rs ESP32-C6 end device",
+        example_name="esp32c6-sensor",
+        bin_name="esp32c6-ed",
+        features="ed-ota",
+        default_features=False,
+    )
+
+
 CHIPS = {
     "esp32c6": ChipConfig(
         chip_id=CHIP_IDS["esp32c6"],
@@ -169,13 +187,17 @@ CHIPS = {
         example_name="esp32s31-sensor",
     ),
 }
-VARIANTS = {"sensor": None, "thermometer": ("esp32h2", thermometer_config)}
+VARIANTS = {
+    "sensor": None,
+    "thermometer": ("esp32h2", thermometer_config),
+    "end-device": ("esp32c6", end_device_config),
+}
 
 
 def known_configs() -> dict[int, ChipConfig]:
     configs = {config.image_type: config for config in CHIPS.values()}
-    thermometer = thermometer_config()
-    configs[thermometer.image_type] = thermometer
+    for config in (thermometer_config(), end_device_config()):
+        configs[config.image_type] = config
     return configs
 
 
@@ -202,7 +224,7 @@ def run(command: list[str], *, cwd: pathlib.Path, env: dict | None = None) -> No
 
 def build_elf(
     version: int, example_dir: pathlib.Path, toolchain: str, features: str = "",
-    bin_name: str = "",
+    bin_name: str = "", default_features: bool = True,
 ) -> pathlib.Path:
     env = dict(os.environ, ESP32_OTA_VERSION=str(version))
     command = ["cargo"]
@@ -211,6 +233,8 @@ def build_elf(
     command += ["build", "--release", "--locked", "-Z", "build-std=core,alloc"]
     if bin_name:
         command += ["--bin", bin_name]
+    if not default_features:
+        command += ["--no-default-features"]
     if example_dir.name == "esp32c6-sensor" and "light-sleep" in features.split(","):
         # The C6 sensor's default Identify LED (RMT) is not combined with
         # retained light sleep: that image is built from `sed` alone.
@@ -475,7 +499,8 @@ def main() -> int:
     )
     parser.add_argument("--chip", default="esp32c6", choices=sorted(CHIPS))
     parser.add_argument("--variant", default="sensor", choices=sorted(VARIANTS),
-                        help="image to package (thermometer: ESP32-H2 only)")
+                        help="image to package (thermometer: ESP32-H2 only, "
+                             "end-device: ESP32-C6 only)")
     parser.add_argument("--sign-key", help="P-256 PEM: build `signed-ota` and sign")
     parser.add_argument("--imgtool", help="imgtool executable (default: on PATH)")
     parser.add_argument(
@@ -507,6 +532,8 @@ def main() -> int:
     example_dir = config.example_dir
     if args.test_only_untrusted_key and not args.sign_key:
         parser.error("--test-only-untrusted-key needs --sign-key")
+    if "ed-ota" in config.features and not args.sign_key:
+        parser.error("this image accepts signed updates only: --sign-key is needed")
     features = ",".join(f for f in (config.features, args.features,
                                     "signed-ota" if args.sign_key else "") if f)
     output_dir = pathlib.Path(args.output_dir)
@@ -517,7 +544,8 @@ def main() -> int:
     elf = (
         pathlib.Path(args.elf).resolve()
         if args.elf
-        else build_elf(version, example_dir, args.toolchain, features, config.bin_name)
+        else build_elf(version, example_dir, args.toolchain, features, config.bin_name,
+                       config.default_features)
     )
 
     manufacturer = LEGACY_MANUFACTURER_CODE if args.legacy_manufacturer else MANUFACTURER_CODE

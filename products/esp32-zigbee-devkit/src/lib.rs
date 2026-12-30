@@ -249,5 +249,8 @@ pub const OTA_IMAGE_TYPE: u16 = 0x0003;
 /// Image type: 0x0004 = ESP32-S31 sensor.
 #[cfg(feature = "esp32s31")]
 pub const OTA_IMAGE_TYPE: u16 = 0x0004;
+/// Image type of the always-on End Device: another firmware than the sensor on
+/// the same board, so it must never be offered to one.
+pub const END_DEVICE_OTA_IMAGE_TYPE: u16 = 0x00E0 | OTA_IMAGE_TYPE;
 /// Hardware version reported to the OTA server.
 pub const OTA_HARDWARE_VERSION: u16 = 1;

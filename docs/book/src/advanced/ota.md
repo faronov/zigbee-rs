@@ -120,10 +120,11 @@ declined, and the server has to make it again. Keep
 `RouterPolicy::secure_rejoin_failure_limit` at 0 on such products: with a
 limit the new image would erase the network state before the previous image
 returns. An image that hangs is not covered: the product needs a watchdog
-during the trial.
+during the trial. A panic has to restart the chip, not stop it.
 
-Host-tested as an End Device and as a parent router over the mock MAC. No
-product image uses it yet.
+Host-tested as an End Device and as a parent router over the mock MAC; on
+hardware only as an End Device. The first image with it is the [ESP32-C6 always-on End
+Device](../platform-guides/esp32.md#always-on-end-device-with-updates).
 
 ## Profile pairing
 
@@ -270,6 +271,7 @@ device following the reset.
 |---|---|---|
 | ESP32-C6 | same product writer/layout as H2; optional `signed-ota` | signed sensor (TEST-ONLY): ZHA upgrade 0.2.0→0.2.1 (about 43 min, two parent-loss rejoins during the download) activated, rebooted into `ota_1`, confirmed and kept its NWK address with forward-only frame counters ([results](./bootloader.md#esp32-c6-signed-zha-ota-2026-11-13)). Refusal runs were done on the H2 only. Default builds have no signature check and no exact-image OTA run. |
 | ESP32-H2 | same product writer/layout; optional `signed-ota` (`SignedEspWriter`: MCUboot envelope, ECDSA P-256, version check against the container) | prior H2 run demonstrated v1→v2 activation/reboot/network retention. Signed thermometer (TEST-ONLY): ZHA upgrade 0.2.0→0.2.1 (about 44 min) activated, rebooted, confirmed and kept its network; wrong-key and disguised-downgrade images were downloaded and refused at verify, `otadata` unchanged ([results](./bootloader.md#esp32-h2-signed-zha-ota-2026-11-10)). Default builds have no signature check. |
+| ESP32-C6 always-on End Device (`ed-ota`) | `esp-ota` with `SignedEspWriter`, `RouterOta` for the download, the trial and the restart | update, refusal of a wrong key, and the way back from a broken image done on hardware ([results](../platform-guides/esp32.md#always-on-end-device-with-updates)) |
 | EFR32MG1 | Gecko Bootloader storage slot 0 through `BootloaderFlashAccess` | writer implemented; real Zigbee download/install/reboot open |
 | nRF52840/52833 | no writer in current products | `NoOta` |
 | EFR32MG22 devkit (`sed,zrs-boot`) | `efr32s2-boot` loader (ECDSA P-256, trial boot, confirm after rejoin); download into the secondary slot `0x40000..0x7C000` | ZHA upgrade 0.2.0→0.2.1 (about 25 min) booted, confirmed and kept its network; wrong-key and disguised-downgrade images were downloaded and refused at verify, with no install request ([results](./bootloader.md#mg22-zha-ota-2026-11-10)). Default shipped builds have no OTA. |
@@ -293,6 +295,7 @@ and the hardware-version range.
 | ESP32-C5 devkit sensor | `0x0003` |
 | ESP32-S31 devkit sensor (build-tested only) | `0x0004` |
 | ESP32-H2 thermometer (`thermometer.toml`) | `0x0012` |
+| ESP32-C6 always-on End Device (`ed-ota`; `0x00E2`..`0x00E4` reserved for the H2, C5 and S31) | `0x00E1` |
 | EFR32MG22 sensor (`zrs-boot`) | `0x0022` |
 | BL702 XT-ZB1 sensor | `0x0702` |
 | HA Connect ZBT-1 router (`zrs-boot`) | `0x2101` |

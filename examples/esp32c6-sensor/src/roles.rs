@@ -348,8 +348,13 @@ pub fn parts(status_pins: StatusPins) -> Parts {
     RouterParts::new(status(status_pins), ResetSupervisor, LogDiagnostics)
 }
 
-/// Stop; the console keeps the reason.
+/// Stop; the console keeps the reason. An image on trial restarts instead:
+/// the boot check then brings the previous one back.
 pub fn halt() -> ! {
+    #[cfg(feature = "ed-ota")]
+    if crate::ed_ota::on_trial() {
+        esp_hal::system::software_reset()
+    }
     loop {
         core::hint::spin_loop();
     }

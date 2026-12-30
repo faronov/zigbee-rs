@@ -1,7 +1,9 @@
 //! The product's side of [`esp_ota`]: its flash driver with its partition
 //! table. Staging, slot selection, trial boot and rollback are in that crate.
 
-pub use esp_ota::{BootCheck, BootCheckError, OtaInitError, RunningImageError};
+pub use esp_ota::{
+    BootCheck, BootCheckError, OtaInitError, RunningImageError, check_boot, roll_back,
+};
 
 /// The board's whole-chip flash with this product's partition table.
 pub type DevkitOtaFlash = esp_ota::EspOtaFlash<esp32_zigbee_devkit::flash::RawFlash>;
