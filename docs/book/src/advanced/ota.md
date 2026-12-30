@@ -355,6 +355,9 @@ product, also one outside this repository, passes in:
   key, and without a key there is no writer. An update without a signature
   needs `unsigned_writer`, which is meant for development.
 
+Step by step, with the partition table, the key and the packaging:
+[OTA for your own ESP32 product](./ota-own-product.md).
+
 Package a new image from the selected example:
 
 ```bash

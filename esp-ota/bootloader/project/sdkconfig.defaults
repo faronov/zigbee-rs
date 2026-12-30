@@ -1,0 +1,14 @@
+# ESP-IDF v5.5.1 second-stage bootloader with rollback, for products that use
+# `esp-ota`. Everything else is the ESP-IDF default for the chip.
+#
+# An image selected as NEW boots once as PENDING_VERIFY. A later start that
+# still finds it PENDING_VERIFY marks it ABORTED and boots the previous slot.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# No anti-rollback in eFuses: `signed_writer` refuses older versions.
+# CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK is not set
+CONFIG_PARTITION_TABLE_OFFSET=0x8000
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# No build path, date or time in the binary: every build of the same sources
+# with the same compiler gives the same bytes.
+CONFIG_APP_REPRODUCIBLE_BUILD=y

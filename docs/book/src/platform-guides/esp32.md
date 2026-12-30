@@ -105,7 +105,8 @@ its `roles` feature; the SED-only modules (policy, wake, OTA) sit behind
 
 `examples/esp32c6-sensor` built with `--no-default-features --features ed-ota`
 takes updates over Zigbee, and only signed ones. It is also the example for a
-product outside this repository: all of its OTA code is in `src/ed_ota.rs`.
+product outside this repository: its OTA code is in `src/ed_ota.rs`, the writer
+and the OTA client in `products/esp32-zigbee-devkit/src/profile.rs`.
 
 | when | what the image does |
 |---|---|
@@ -116,9 +117,11 @@ product outside this repository: all of its OTA code is in `src/ed_ota.rs`.
 | a new image is downloaded and verified | saves the network state and restarts. A product decides here whether now is a good moment |
 | another partition table on the chip | stops at the start with the reason on the console |
 
-**What does not bring the previous image back:** an image that crashes or hangs
-before its own boot check, because the espflash bootloader starts it again. Try
-a new image on a board within reach first.
+**What does not bring the previous image back:** an image that hangs before its
+own boot check, and, with the bootloader of espflash, one that crashes there.
+[Another bootloader](../advanced/ota-own-product.md#5-the-first-installation-over-usb)
+covers the crash; it has to be there from the first installation. Try a new
+image on a board within reach first.
 
 ```bash
 tools/create-esp32-ota.py 0x25000200 --chip esp32c6 --variant end-device \

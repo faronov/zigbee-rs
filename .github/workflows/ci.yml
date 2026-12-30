@@ -102,6 +102,8 @@ jobs:
         run: python3 -m unittest discover -s tools -p 'test_firmware_size_report.py' -v
       - name: Test BL702 OTA release tooling
         run: python3 -m unittest discover -s tools -p 'test_bl702_ota.py' -v
+      - name: Test the ESP32 OTA packaging for products outside the repository
+        run: python3 -m unittest discover -s tools -p 'test_package_esp_ota.py' -v
       - name: Test zigbee-rs loader OTA release tooling
         run: python3 -m unittest discover -s tools -p 'test_zrs_boot_ota.py' -v
       - name: Test MAC footprint stack-frame analysis
