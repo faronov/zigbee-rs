@@ -1,5 +1,4 @@
 use super::*;
-use crate::layout::OTA_1_OFFSET;
 use crate::sha256::sha256;
 
 /// The address map of the chip this build is for.
@@ -8,6 +7,8 @@ const MAP: ChipMap = match chip_map(EXPECTED_CHIP_ID) {
     None => panic!("no map for the expected chip"),
 };
 const FLASH: u32 = MAP.flash_vaddr;
+/// Where the fixtures lie in flash (a 64 KiB boundary, as every slot).
+const BASE: u32 = 0x20_0000;
 const RAM: u32 = MAP.ram.0;
 const RTC: u32 = MAP.rtc_ram.0;
 
@@ -92,16 +93,11 @@ pub(crate) fn rehash(image: &mut [u8]) {
 }
 
 fn validate(image: &[u8]) -> Result<[u8; DIGEST_SIZE], ImageReadError<()>> {
-    verify_image(
-        image.len() as u32,
-        OTA_1_OFFSET,
-        compatibility(),
-        |offset, out| {
-            // Panics if the verifier ever reads beyond the declared image boundary.
-            out.copy_from_slice(&image[offset as usize..offset as usize + out.len()]);
-            Ok(())
-        },
-    )
+    verify_image(image.len() as u32, BASE, compatibility(), |offset, out| {
+        // Panics if the verifier ever reads beyond the declared image boundary.
+        out.copy_from_slice(&image[offset as usize..offset as usize + out.len()]);
+        Ok(())
+    })
 }
 
 fn rejects(mut image: Vec<u8>, expected: ImageError) {
@@ -279,7 +275,7 @@ fn rejects_bad_load_entry_mapping_and_overlapping_segments() {
 fn validate_for(chip_id: u16, image: &[u8]) -> Result<[u8; DIGEST_SIZE], ImageReadError<()>> {
     verify_image(
         image.len() as u32,
-        OTA_1_OFFSET,
+        BASE,
         ImageCompatibility {
             chip_id,
             chip_revision: 0,
@@ -411,9 +407,7 @@ fn esp32s31_map_bounds() {
 #[test]
 fn flash_read_errors_are_not_hidden() {
     assert_eq!(
-        verify_image(512, OTA_1_OFFSET, compatibility(), |_, _| Err(
-            "flash failed"
-        )),
+        verify_image(512, BASE, compatibility(), |_, _| Err("flash failed")),
         Err(ImageReadError::Read("flash failed"))
     );
 }
@@ -470,7 +464,7 @@ fn stepped_check_matches_the_one_shot_verification() {
     let image = append_segment(application(EXPECTED_CHIP_ID, 9000), RAM, &[0x5A; 3000]);
     let expected = validate(&image).unwrap();
     for budget in [1, 64, 300, 4096, u32::MAX] {
-        let mut check = ImageCheck::new(image.len() as u32, OTA_1_OFFSET, compatibility()).unwrap();
+        let mut check = ImageCheck::new(image.len() as u32, BASE, compatibility()).unwrap();
         let mut steps = 0;
         let digest = loop {
             let mut read_now = 0usize;
@@ -503,7 +497,7 @@ fn stepped_check_matches_the_one_shot_verification() {
     let mut broken = image.clone();
     let at = broken.len() - DIGEST_SIZE - 40;
     broken[at] ^= 1;
-    let mut check = ImageCheck::new(broken.len() as u32, OTA_1_OFFSET, compatibility()).unwrap();
+    let mut check = ImageCheck::new(broken.len() as u32, BASE, compatibility()).unwrap();
     let verdict = loop {
         match check.step(128, &mut |offset: u32, out: &mut [u8]| -> Result<(), ()> {
             out.copy_from_slice(&broken[offset as usize..offset as usize + out.len()]);

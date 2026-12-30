@@ -478,6 +478,8 @@ jobs:
           cargo fmt --manifest-path boards/esp32-zigbee-devkit/Cargo.toml -- --check
           cargo fmt --manifest-path products/esp32-zigbee-devkit/Cargo.toml -- --check
           cargo fmt --manifest-path esp-serial-stream/Cargo.toml -- --check
+          cargo fmt --manifest-path esp-ota/Cargo.toml -- --check
+          cargo fmt --manifest-path esp-ota/outside-consumer/Cargo.toml -- --check
           cargo fmt --manifest-path boards/esp-thread-br-h2/Cargo.toml -- --check
           cargo fmt --manifest-path products/esp32-zigbee-ncp/Cargo.toml -- --check
           cargo fmt --manifest-path apps/ncp-coordinator/Cargo.toml -- --check
@@ -511,6 +513,45 @@ jobs:
           key: ${{ matrix.target }}-zrhp-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo build -p zigbee-zrhp --target ${{ matrix.target }} --release --locked
       - run: cargo clippy -p zigbee-zrhp --target ${{ matrix.target }} --locked -- -D warnings
+
+  # A product outside this repository has its own esp-hal and none of this
+  # repository's [patch]: esp-ota must build for it with the oldest and the
+  # newest esp-hal it accepts.
+  esp-ota-outside:
+    name: ESP OTA outside the repository (esp-hal ${{ matrix.esp-hal }})
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.run), 'esp-ota-outside')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - esp-hal: "1.0"
+            lock: esp-hal-1.0.lock
+          - esp-hal: "1.2"
+            lock: Cargo.lock
+    defaults:
+      run:
+        working-directory: esp-ota/outside-consumer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb
+        with:
+          toolchain: ${{ env.ESP_PHY_RUST_TOOLCHAIN }}
+          targets: riscv32imac-unknown-none-elf
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: esp-ota/outside-consumer
+          key: ${{ matrix.lock }}-${{ env.ESP_PHY_RUST_TOOLCHAIN }}-${{ hashFiles('esp-ota/outside-consumer/*.lock') }}
+      - name: Check for the ESP32-C6 and ESP32-H2
+        run: |
+          if [[ "$LOCK" != Cargo.lock ]]; then cp "$LOCK" Cargo.lock; fi
+          for chip in esp32c6 esp32h2; do
+            cargo clippy --locked --target riscv32imac-unknown-none-elf --features "$chip" -- -D warnings
+          done
+        env:
+          LOCK: ${{ matrix.lock }}
 
   doc:
     name: Doc
@@ -1441,9 +1482,12 @@ jobs:
           python3 products/esp32-zigbee-devkit/partitions/test_esp_app_image.py \
             --write-corpus "$ESP_OTA_PREFLIGHT_CORPUS" --chip esp32c6
           HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test --locked --manifest-path esp-ota/Cargo.toml \
+            --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32c6-ota-host" \
+            --features esp32c6 -- --include-ignored
           cargo test --locked --manifest-path products/esp32-zigbee-devkit/Cargo.toml \
             --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32c6-ota-host" \
-            --no-default-features --features esp32c6 -- --include-ignored
+            --no-default-features --features esp32c6
           ./tools/firmware-size-report.sh \
             esp32c6-sensor "${ELF}.app.bin" "${ELF}.size.json"
       - name: Check the MMU page layout of every ESP32-C6 image
@@ -1642,9 +1686,12 @@ jobs:
           python3 products/esp32-zigbee-devkit/partitions/test_esp_app_image.py \
             --write-corpus "$ESP_OTA_PREFLIGHT_CORPUS" --chip esp32h2
           HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test --locked --manifest-path esp-ota/Cargo.toml \
+            --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32h2-ota-host" \
+            --features esp32h2 -- --include-ignored
           cargo test --locked --manifest-path products/esp32-zigbee-devkit/Cargo.toml \
             --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32h2-ota-host" \
-            --no-default-features --features esp32h2 -- --include-ignored
+            --no-default-features --features esp32h2
           ./tools/firmware-size-report.sh \
             esp32h2-sensor "${ELF}.app.bin" "${ELF}.size.json"
       - name: Check the MMU page layout of every ESP32-H2 image
@@ -1930,9 +1977,12 @@ jobs:
           python3 products/esp32-zigbee-devkit/partitions/test_esp_app_image.py \
             --write-corpus "$ESP_OTA_PREFLIGHT_CORPUS" --chip esp32c5
           HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test --locked --manifest-path esp-ota/Cargo.toml \
+            --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32c5-ota-host" \
+            --features esp32c5 -- --include-ignored
           cargo test --locked --manifest-path products/esp32-zigbee-devkit/Cargo.toml \
             --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32c5-ota-host" \
-            --no-default-features --features esp32c5 -- --include-ignored
+            --no-default-features --features esp32c5
           for image in esp32c5-sensor esp32c5-router; do
             ./tools/firmware-size-report.sh \
               "$image" "$DIR/$image.app.bin" "$DIR/$image.size.json"
@@ -2051,9 +2101,12 @@ jobs:
           python3 products/esp32-zigbee-devkit/partitions/test_esp_app_image.py \
             --write-corpus "$ESP_OTA_PREFLIGHT_CORPUS" --chip esp32s31
           HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test --locked --manifest-path esp-ota/Cargo.toml \
+            --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32s31-ota-host" \
+            --features esp32s31 -- --include-ignored
           cargo test --locked --manifest-path products/esp32-zigbee-devkit/Cargo.toml \
             --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/esp32s31-ota-host" \
-            --no-default-features --features esp32s31 -- --include-ignored
+            --no-default-features --features esp32s31
           for image in esp32s31-sensor esp32s31-router; do
             ./tools/firmware-size-report.sh \
               "$image" "$DIR/$image.app.bin" "$DIR/$image.size.json"
@@ -2136,9 +2189,12 @@ jobs:
           python3 products/esp32-zigbee-devkit/partitions/test_esp_app_image.py \
             --write-corpus "$ESP_OTA_PREFLIGHT_CORPUS" --chip "$CHIP"
           HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test --locked --manifest-path esp-ota/Cargo.toml \
+            --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/$CHIP-light-sleep-host" \
+            --features "$CHIP" -- --include-ignored
           cargo test --locked --manifest-path products/esp32-zigbee-devkit/Cargo.toml \
             --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/$CHIP-light-sleep-host" \
-            --no-default-features --features "$CHIP,light-sleep" -- --include-ignored
+            --no-default-features --features "$CHIP,light-sleep"
           if [[ "$CHIP" == esp32h2 ]]; then
             cargo test --locked --manifest-path products/esp32-zigbee-devkit/Cargo.toml \
               --target "$HOST_TARGET" --target-dir "$RUNNER_TEMP/$CHIP-light-sleep-host" \
@@ -3972,7 +4028,7 @@ jobs:
   # do not reach, so master is where such a failure shows.
   main-report:
     name: Report master's result (an issue while it fails)
-    needs: [changes, repo-checks, check, test, feature-graphs, standalone-host, clippy, fmt, zrhp-no-std, doc, build-nrf52840, build-nrf52840-always-on-end-device, build-nrf52833, build-nrf52-roles, build-nrf52840-radio-lab, build-esp32s31-radio-lab, check-esp-idf-radio, build-nrf52840-uf2, build-esp32c6, build-esp32h2, build-esp32-ncp, build-esp32s31-ncp, build-esp32c5, build-esp32s31, build-esp-light-sleep, build-bl702, build-cc2340, build-phy6222, build-pb03f, build-efr32mg1, build-efr32mg21, build-ha-connect-zbt1, build-cc26x2-dongle, build-cc26x2-ncp, build-nrf52840-ncp, build-efr32mg24, build-efr32mg22, build-efr32s2-boot, build-stm32wb, build-nucleo-wb55, deploy-site]
+    needs: [changes, repo-checks, check, test, feature-graphs, standalone-host, clippy, fmt, zrhp-no-std, esp-ota-outside, doc, build-nrf52840, build-nrf52840-always-on-end-device, build-nrf52833, build-nrf52-roles, build-nrf52840-radio-lab, build-esp32s31-radio-lab, check-esp-idf-radio, build-nrf52840-uf2, build-esp32c6, build-esp32h2, build-esp32-ncp, build-esp32s31-ncp, build-esp32c5, build-esp32s31, build-esp-light-sleep, build-bl702, build-cc2340, build-phy6222, build-pb03f, build-efr32mg1, build-efr32mg21, build-ha-connect-zbt1, build-cc26x2-dongle, build-cc26x2-ncp, build-nrf52840-ncp, build-efr32mg24, build-efr32mg22, build-efr32s2-boot, build-stm32wb, build-nucleo-wb55, deploy-site]
     if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     permissions:

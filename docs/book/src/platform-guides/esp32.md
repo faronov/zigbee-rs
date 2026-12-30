@@ -18,7 +18,9 @@ implementation, and the platform-independent sleepy-sensor lifecycle.
 ```text
 environmental OTA profile
         ↓
-products/esp32-zigbee-devkit (identity, policy, partitions, OTA)
+products/esp32-zigbee-devkit (identity, policy, partitions, OTA keys)
+        ↓
+esp-ota (staging, slot selection, trial boot and rollback)
         ↓
 boards/esp32-zigbee-devkit (physical flash resource)
         ↓
@@ -637,7 +639,7 @@ The writer:
 The espflash-bundled ESP-IDF bootloader is built without
 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`. It still honours the entry states
 and sequence numbers, so rollback is application-driven
-(`esp32_zigbee_devkit_product::ota::{check_boot, confirm_boot, roll_back}` and
+(`esp_ota::{check_boot, confirm_boot, roll_back}` and
 the `ota_boot` policy):
 
 1. Before persistence opens, `ota_boot::begin()` checks `otadata`. The first
@@ -660,8 +662,9 @@ Confirmation erases and rewrites the active sector. A power loss inside that
 window boots the previous image. Any deliberate reset before confirmation also
 rolls back.
 
-`EspFirmwareWriter::new()` returns an initialization error if its flash
-implementation cannot supply running-slot and image-compatibility evidence.
+`esp_ota::signed_writer()` and `unsigned_writer()` return an initialization
+error if the flash implementation cannot supply running-slot and
+image-compatibility evidence, or if the partition table is another one.
 The standard sensor profile propagates this error instead of guessing a slot.
 
 These checks cover unsigned plaintext image structure and integrity, not

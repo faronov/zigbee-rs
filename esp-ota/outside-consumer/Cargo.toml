@@ -1,0 +1,25 @@
+# A product outside this repository, as small as possible: esp-ota as a path
+# dependency, esp-hal from crates.io and none of this repository's [patch].
+# CI checks it with the oldest and the newest esp-hal that esp-ota accepts.
+[package]
+name = "esp-ota-outside-consumer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+embedded-storage = "0.3"
+esp-ota = { path = ".." }
+mcuboot-image = { path = "../../mcuboot-image" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+# The version comes from the lock file: Cargo.lock has the newest one,
+# esp-hal-1.0.lock the oldest.
+esp-hal = { version = ">=1.0.0, <1.3", features = ["unstable"] }
+
+[features]
+esp32c6 = ["esp-ota/esp32c6", "esp-hal/esp32c6"]
+esp32h2 = ["esp-ota/esp32h2", "esp-hal/esp32h2"]
+
+[workspace]

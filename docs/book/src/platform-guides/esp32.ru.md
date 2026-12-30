@@ -1,5 +1,5 @@
 [English](esp32.md) | **Русский**
-<!-- source: esp32.md sha256:7b8f75bf2907 -->
+<!-- source: esp32.md sha256:707d5edc8614 -->
 
 # ESP32-C6 / ESP32-H2 / ESP32-C5 / ESP32-S31
 
@@ -21,7 +21,9 @@ ESP32-S31 повторяет схему C5 на более новой линей
 ```text
 environmental OTA profile
         ↓
-products/esp32-zigbee-devkit (identity, policy, partitions, OTA)
+products/esp32-zigbee-devkit (identity, policy, partitions, OTA keys)
+        ↓
+esp-ota (staging, slot selection, trial boot and rollback)
         ↓
 boards/esp32-zigbee-devkit (physical flash resource)
         ↓
@@ -693,7 +695,7 @@ Diagnostics (`0x0000` = 5 и `0x0001` = `0xE008` до и после, значи�
 Загрузчик ESP-IDF из комплекта espflash собран без
 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`. Он всё равно учитывает состояния
 записей и порядковые номера, поэтому откатом управляет приложение
-(`esp32_zigbee_devkit_product::ota::{check_boot, confirm_boot, roll_back}` и
+(`esp_ota::{check_boot, confirm_boot, roll_back}` и
 политика `ota_boot`):
 
 1. До открытия хранилища состояния `ota_boot::begin()` проверяет `otadata`.
@@ -720,9 +722,9 @@ Diagnostics (`0x0000` = 5 и `0x0001` = `0xE008` до и после, значи�
 этом окне загружает предыдущий образ. Любой намеренный сброс до
 подтверждения тоже приводит к откату.
 
-`EspFirmwareWriter::new()` возвращает ошибку инициализации, если его
+`esp_ota::signed_writer()` и `unsigned_writer()` возвращают ошибку инициализации, если
 реализация флеш-памяти не может предоставить признаки запущенного слота и
-совместимости образа. Стандартный профиль датчика передаёт эту ошибку
+совместимости образа или если таблица разделов другая. Стандартный профиль датчика передаёт эту ошибку
 дальше, а не угадывает слот.
 
 Эти проверки покрывают структуру и целостность неподписанного

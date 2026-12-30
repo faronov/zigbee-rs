@@ -64,8 +64,8 @@
 //! nothing may have changed it since `FW_FINISH`) and then programs one
 //! `ESP_OTA_IMG_NEW` `otadata` entry into the spare sector. The bundled
 //! ESP-IDF bootloader has no rollback support of its own, so rollback is
-//! application driven, exactly as in the devkit product (`ota.rs`,
-//! `otadata.rs`): [`check_boot`] runs before the stack on every boot, marks
+//! application driven, as in every product on `esp_ota`:
+//! [`check_boot`] runs before the stack on every boot, marks
 //! the first boot of a new image (trial) and rolls back on a second boot
 //! without confirmation; [`confirm_boot`] (`FW_CONFIRM`) marks it valid;
 //! the platform rolls back with [`roll_back`] when the trial window expires.
@@ -74,17 +74,14 @@
 //! ([`crate::layout::is_fw_writable`]): never the bootloader, the partition
 //! table, the NV journals or the identity item.
 
-use esp32_zigbee_devkit_product::esp_image::{
+use esp_ota::esp_image::{
     APP_DESC_MAGIC, DIGEST_SIZE, EXPECTED_CHIP_ID, EspImageHeader, HEADER_SIZE, ImageCheck,
     ImageReadError, MIN_IMAGE_SIZE, SEGMENT_HEADER_SIZE,
 };
-use esp32_zigbee_devkit_product::ota::{BootCheck, BootCheckError, OtaFlash, RunningImageError};
-use esp32_zigbee_devkit_product::otadata::{
-    Activation, BOOT_MARK, BOOT_MARK_OFFSET, BootAction, ENTRY_SIZE, OtaData, OtaSelectEntry,
-    STATE_VALID,
-};
-use esp32_zigbee_devkit_product::sha256::Sha256;
-use esp32_zigbee_devkit_product::signed_ota::image_version;
+use esp_ota::sha256::Sha256;
+use esp_ota::writer::{check_partition_table, program_entry, read_otadata, running_slot};
+use esp_ota::{BootCheckError, OtaFlash, image_version};
+pub use esp_ota::{check_boot, confirm_boot, roll_back};
 use mcuboot_image::{
     ENVELOPE_HEADER_LEN, ImageError as EnvelopeError, ImageHeader, KeySet, parse_envelope_header,
     validate_envelope_prehashed,
@@ -95,8 +92,7 @@ use ncp_coordinator_app::platform::{
 use zigbee_runtime::firmware_writer::FirmwareError;
 
 use crate::layout::{
-    ACTIVE, OTA_SLOT_COUNT, OTA_SLOT_SIZE, PARTITION_TABLE_OFFSET, SECTOR_SIZE, WORD_SIZE,
-    ota_slot_offset, otadata_sector_offset,
+    OTA_LAYOUT, OTA_SLOT_COUNT, OTA_SLOT_SIZE, SECTOR_SIZE, WORD_SIZE, ota_slot_offset,
 };
 
 /// Largest `FW_WRITE` payload (`FW_BEGIN.max_chunk`).
@@ -114,7 +110,7 @@ pub const PASS_BUDGET_US: u32 = 16_000;
 /// a clock would otherwise take them all in one pass).
 pub const PASS_MAX_STEPS: u32 = 16;
 /// RAM kept for an envelope's TLVs (as the devkit's `signed-ota`).
-pub const TRAILER_CAPACITY: usize = esp32_zigbee_devkit_product::signed_ota::TRAILER_CAPACITY;
+pub const TRAILER_CAPACITY: usize = esp_ota::signed::TRAILER_CAPACITY;
 /// `FW_BEGIN.format` of an ESP application image, optionally in a signed
 /// MCUboot envelope. Format 2 (bare MCUboot) cannot be booted by the
 /// ESP-IDF bootloader and is refused.
@@ -175,179 +171,6 @@ pub struct FwPolicy {
     /// Development build (feature `dev-unsigned-fw`): unsigned images and
     /// (with `flags` bit0) downgrades are accepted.
     pub dev_build: bool,
-}
-
-// ── Partition table ────────────────────────────────────────────────────
-
-const PARTITION_ENTRY_SIZE: usize = 32;
-
-/// `(type, subtype, offset, size, label)` of the NCP table's four rows.
-const EXPECTED_PARTITIONS: [(u8, u8, u32, u32, &[u8]); 4] = [
-    (
-        0x01,
-        0x00,
-        ACTIVE.otadata_offset,
-        ACTIVE.otadata_size,
-        b"otadata",
-    ),
-    (
-        0x00,
-        0x10,
-        ACTIVE.ota_0_offset,
-        ACTIVE.ota_slot_size,
-        b"ota_0",
-    ),
-    (
-        0x00,
-        0x11,
-        ACTIVE.ota_1_offset,
-        ACTIVE.ota_slot_size,
-        b"ota_1",
-    ),
-    (0x01, 0x06, ACTIVE.zbnv_offset, ACTIVE.zbnv_size, b"zbnv"),
-];
-
-/// ESP-IDF partition-table entry for row `index` of the NCP table.
-pub fn partition_entry(index: usize) -> [u8; PARTITION_ENTRY_SIZE] {
-    let (kind, subtype, offset, size, label) = EXPECTED_PARTITIONS[index];
-    let mut entry = [0u8; PARTITION_ENTRY_SIZE];
-    entry[..2].copy_from_slice(&[0xAA, 0x50]);
-    entry[2] = kind;
-    entry[3] = subtype;
-    entry[4..8].copy_from_slice(&offset.to_le_bytes());
-    entry[8..12].copy_from_slice(&size.to_le_bytes());
-    entry[12..12 + label.len()].copy_from_slice(label);
-    entry
-}
-
-/// Check that the flashed partition table is the one every address here is
-/// derived from (a 2 MB table under a 4 MB image, or a devkit table, would
-/// otherwise make staging write into the wrong partitions).
-pub fn validate_partition_table<F: OtaFlash>(flash: &mut F) -> Result<(), FirmwareError> {
-    let mut entry = [0u8; PARTITION_ENTRY_SIZE];
-    for index in 0..EXPECTED_PARTITIONS.len() {
-        let address = PARTITION_TABLE_OFFSET + (index * PARTITION_ENTRY_SIZE) as u32;
-        flash.read(address, &mut entry)?;
-        if entry != partition_entry(index) {
-            log::error!("[FW] partition table row {} is not the NCP layout", index);
-            return Err(FirmwareError::HardwareError);
-        }
-    }
-    Ok(())
-}
-
-// ── otadata and boot verification (NCP addresses, devkit rules) ────────
-
-/// Read both redundant `otadata` entries.
-pub fn read_otadata<F: OtaFlash>(flash: &mut F) -> Result<OtaData, FirmwareError> {
-    let mut first = [0u8; ENTRY_SIZE];
-    let mut second = [0u8; ENTRY_SIZE];
-    flash.read(otadata_sector_offset(0), &mut first)?;
-    flash.read(otadata_sector_offset(1), &mut second)?;
-    Ok(OtaData::decode([&first, &second]))
-}
-
-/// Erase one `otadata` sector, program `activation` and read it back.
-fn program_entry<F: OtaFlash>(flash: &mut F, activation: &Activation) -> Result<(), FirmwareError> {
-    let address = otadata_sector_offset(activation.sector);
-    flash.erase_sector(address)?;
-    flash.write(address, &activation.entry.encode())?;
-    let mut readback = [0u8; ENTRY_SIZE];
-    flash.read(address, &mut readback)?;
-    if OtaSelectEntry::decode(&readback) != activation.entry {
-        return Err(FirmwareError::ActivateFailed);
-    }
-    Ok(())
-}
-
-fn running_slot<F: OtaFlash>(flash: &mut F) -> Result<u8, RunningImageError> {
-    let running = flash.running_slot()?;
-    if running >= OTA_SLOT_COUNT {
-        return Err(RunningImageError::OutsideOtaSlots);
-    }
-    Ok(running)
-}
-
-fn running_otadata<F: OtaFlash>(flash: &mut F) -> Result<(u8, OtaData), BootCheckError> {
-    let running = running_slot(flash)?;
-    validate_partition_table(flash)?;
-    Ok((running, read_otadata(flash)?))
-}
-
-/// Select the previous slot first (after which a power failure already
-/// boots it), then mark the abandoned entry `ABORTED`.
-fn apply_rollback<F: OtaFlash>(
-    flash: &mut F,
-    select: &Activation,
-    abandon: &Activation,
-) -> Result<u8, BootCheckError> {
-    program_entry(flash, select)?;
-    let slot = read_otadata(flash)?.active_slot();
-    let Some(slot) = slot.filter(|slot| select.entry.slot() == Some(*slot)) else {
-        return Err(FirmwareError::ActivateFailed.into());
-    };
-    if let Err(error) = program_entry(flash, abandon) {
-        log::warn!(
-            "[FW] could not mark the rolled-back image aborted: {:?}",
-            error
-        );
-    }
-    Ok(slot)
-}
-
-/// The once-per-boot pending-verification step (before the stack starts).
-/// [`BootCheck::RolledBack`] requires a reset; [`BootCheck::PendingVerify`]
-/// starts the trial window.
-pub fn check_boot<F: OtaFlash>(flash: &mut F) -> Result<BootCheck, BootCheckError> {
-    let (running, data) = running_otadata(flash)?;
-    match data.boot_action(running)? {
-        BootAction::None => Ok(BootCheck::Confirmed),
-        BootAction::MarkBootAttempt { sector } => {
-            // Only clears bits inside the unused `seq_label`; no erase.
-            flash.write(otadata_sector_offset(sector) + BOOT_MARK_OFFSET, &BOOT_MARK)?;
-            match read_otadata(flash)?.active_entry() {
-                Some((active, entry))
-                    if active == sector && entry.boot_attempted() && entry.is_unconfirmed() =>
-                {
-                    Ok(BootCheck::PendingVerify { slot: running })
-                }
-                _ => Err(FirmwareError::ActivateFailed.into()),
-            }
-        }
-        BootAction::RollBack { select, abandon } => {
-            let slot = apply_rollback(flash, &select, &abandon)?;
-            Ok(BootCheck::RolledBack { slot })
-        }
-        BootAction::AdoptRunning(adopt) => {
-            program_entry(flash, &adopt)?;
-            Ok(BootCheck::FallbackRecorded { slot: running })
-        }
-    }
-}
-
-/// Mark the running image `VALID`. `false` when nothing was pending.
-pub fn confirm_boot<F: OtaFlash>(flash: &mut F) -> Result<bool, BootCheckError> {
-    let (running, data) = running_otadata(flash)?;
-    let Some(confirmation) = data.confirmation(running) else {
-        return Ok(false);
-    };
-    program_entry(flash, &confirmation)?;
-    if read_otadata(flash)?.active_slot() != Some(running) {
-        return Err(FirmwareError::ActivateFailed.into());
-    }
-    Ok(true)
-}
-
-/// Abandon the running unconfirmed image and reselect the previous slot.
-/// `Some(slot)` requires a reset; `None` when nothing is on trial.
-pub fn roll_back<F: OtaFlash>(flash: &mut F) -> Result<Option<u8>, BootCheckError> {
-    let (running, data) = running_otadata(flash)?;
-    match data.rollback(running)? {
-        Some(BootAction::RollBack { select, abandon }) => {
-            apply_rollback(flash, &select, &abandon).map(Some)
-        }
-        _ => Ok(None),
-    }
 }
 
 // ── Cheap slot description (FW_GET_SLOTS) ──────────────────────────────
@@ -487,11 +310,16 @@ impl<F: OtaFlash> FwUpdate<F> {
     /// evidence or with a partition table that is not the NCP's: the
     /// product then reports no `FW_UPDATE` capability.
     pub fn new(mut flash: F, policy: FwPolicy) -> Result<Self, (F, BootCheckError)> {
+        // Staging takes the addresses from this product's layout, the checks
+        // below take them from the flash: they must be the same.
+        if flash.layout() != &OTA_LAYOUT {
+            return Err((flash, FirmwareError::HardwareError.into()));
+        }
         let running = match running_slot(&mut flash) {
             Ok(running) => running,
             Err(error) => return Err((flash, error.into())),
         };
-        if let Err(error) = validate_partition_table(&mut flash) {
+        if let Err(error) = check_partition_table(&mut flash) {
             return Err((flash, error.into()));
         }
         Ok(Self {
@@ -803,7 +631,7 @@ impl<F: OtaFlash> FwUpdate<F> {
     /// Decide plain image or envelope from the first 32 bytes.
     fn classify(&mut self) -> Result<(), PlatformError> {
         let size = self.image.image_size;
-        if self.prefix[0] == esp32_zigbee_devkit_product::esp_image::IMAGE_MAGIC {
+        if self.prefix[0] == esp_ota::esp_image::IMAGE_MAGIC {
             if size > OTA_SLOT_SIZE {
                 return Err(PlatformError::TooLarge);
             }
@@ -1181,7 +1009,7 @@ impl<F: OtaFlash> FwUpdate<F> {
         log::info!(
             "[FW] slot {} selected for a trial boot (otadata seq {}; checked again in {} ms, {} passes, longest {} us)",
             self.target,
-            activation.entry.seq,
+            activation.sequence(),
             self.timing.total_us / 1000,
             self.timing.passes,
             self.timing.longest_pass_us
@@ -1201,8 +1029,7 @@ impl<F: OtaFlash> FwUpdate<F> {
         }
         if self.stage == Stage::Activated {
             let data = read_otadata(&mut self.flash).map_err(storage)?;
-            let mut reselect = data.activation_for(self.running).map_err(storage)?;
-            reselect.entry = reselect.entry.with_state(STATE_VALID);
+            let reselect = data.selection_of_confirmed(self.running).map_err(storage)?;
             program_entry(&mut self.flash, &reselect).map_err(storage)?;
             if read_otadata(&mut self.flash)
                 .map_err(storage)?

@@ -23,7 +23,7 @@ an image that does not contain it:
 
 `--sign-key` builds with the `signed-ota` feature and wraps the application
 image in an `imgtool sign --header-size 0x20 --pad-header` envelope, which is
-what that firmware accepts (`products/esp32-zigbee-devkit/src/signed_ota.rs`).
+what that firmware accepts (`esp-ota/src/signed.rs`).
 The envelope version is the file version `0xMMmmrrrr` read as `MM.mm.rrrr`.
 The signature is checked with `imgtool verify`, and the key must be one the
 firmware trusts (`products/esp32-zigbee-devkit/boot/app-verify.conf`, or its

@@ -794,6 +794,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "911aadae41ec99104efa865bd0b6e486b4b735999f9b571963748a46d16495ab"
 
 [[package]]
+name = "esp-ota"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "embedded-storage",
+ "esp-hal",
+ "log",
+ "mcuboot-image",
+ "zigbee-runtime",
+]
+
+[[package]]
 name = "esp-phy"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -954,6 +966,7 @@ dependencies = [
  "embassy-time-queue-utils",
  "embedded-storage",
  "esp-hal",
+ "esp-ota",
  "esp-storage",
  "esp32-zigbee-devkit",
  "log",

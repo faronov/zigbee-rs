@@ -1,6 +1,6 @@
 """Shared preflight for unsigned, plaintext ESP32-C6/H2/C5/S31 application images.
 
-Mirrors products/esp32-zigbee-devkit/src/esp_image.rs, based on ESP-IDF
+Mirrors esp-ota/src/esp_image.rs, based on ESP-IDF
 v5.5.1 esp_image_format.c, bootloader_common_loader.c and C6/H2/C5 soc.h,
 and ESP-IDF v6.1.1 for the ESP32-S31 (soc.h, ext_mem_defs.h, esp_rom_caps.h).
 Both artifact sizing and Zigbee OTA packaging must use this validator. The

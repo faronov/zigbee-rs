@@ -14,12 +14,13 @@ publish = false
 [dependencies]
 embedded-storage = "0.3"
 log = "0.4"
-# Platform services (host-testable): the devkit product's ESP OTA pieces
-# (otadata rules, ESP image validation, SHA-256, `signed-ota` trusted keys),
-# the MCUboot envelope check, the identity journal and the platform trait.
-# The devkit product also provides the single-future executor and SYSTIMER
-# embassy time driver (layout-independent platform glue; candidates for a
-# shared ESP platform crate).
+# Platform services (host-testable): the ESP OTA pieces (partition table and
+# otadata rules, ESP image validation, SHA-256), the MCUboot envelope check,
+# the identity journal and the platform trait.
+esp-ota = { path = "../../esp-ota" }
+# The devkit product provides the `signed-ota` trusted keys, the single-future
+# executor and the SYSTIMER embassy time driver (layout-independent platform
+# glue; candidates for a shared ESP platform crate).
 esp32-zigbee-devkit-product = { path = "../esp32-zigbee-devkit", features = ["signed-ota"] }
 mcuboot-image = { path = "../../mcuboot-image" }
 zigbee-runtime = { path = "../../zigbee-runtime", default-features = false, features = [
@@ -75,6 +76,7 @@ router-app = { path = "../../apps/router", default-features = false, features = 
 default = []
 esp32h2 = [
     "esp-storage/esp32h2",
+    "esp-ota/esp32h2",
     "esp32-zigbee-devkit-product/esp32h2",
     "esp-serial-stream/esp32h2",
     "esp-hal/esp32h2",
@@ -84,6 +86,7 @@ esp32h2 = [
 # bring-up target with the 4 MB layout.
 esp32c6 = [
     "esp-storage/esp32c6",
+    "esp-ota/esp32c6",
     "esp32-zigbee-devkit-product/esp32c6",
     "esp-serial-stream/esp32c6",
     "esp-hal/esp32c6",
@@ -95,6 +98,7 @@ esp32c6 = [
 esp32s31 = [
     "dep:esp32-zigbee-devkit",
     "esp32-zigbee-devkit/esp32s31",
+    "esp-ota/esp32s31",
     "esp32-zigbee-devkit-product/esp32s31",
     "esp-serial-stream/esp32s31",
 ]

@@ -1,8 +1,9 @@
 use super::*;
-use crate::layout::{FLASH_SIZE, ota_slot_offset};
+use crate::layout::{FLASH_SIZE, PARTITION_TABLE_OFFSET, otadata_sector_offset};
 use crate::test_support::*;
-use esp32_zigbee_devkit_product::otadata::{OtaSelectEntry, STATE_ABORTED, STATE_NEW};
-use esp32_zigbee_devkit_product::sha256::sha256;
+use esp_ota::otadata::{OtaSelectEntry, STATE_ABORTED, STATE_NEW, STATE_VALID};
+use esp_ota::sha256::sha256;
+use esp_ota::{BootCheck, BootCheckError, RunningImageError};
 use ncp_coordinator_app::platform::slot_state;
 
 /// `FW_FINISH` and `FW_ACTIVATE` run to completion as the NCP loop runs
@@ -615,6 +616,51 @@ fn a_foreign_partition_table_or_missing_evidence_disables_fw() {
     ));
 }
 
+/// The transaction uses the addresses of this product's layout: a flash that
+/// names another one is refused before any access, also with its table on it.
+#[test]
+fn a_flash_with_another_layout_is_refused() {
+    static OTHER: esp_ota::OtaLayout = esp_ota::OtaLayout::new(esp_ota::Partitions {
+        flash_size: FLASH_SIZE,
+        otadata_offset: 0xD000,
+        ota_0_offset: 0x1_0000,
+        ota_1_offset: 0x9_0000,
+        ota_slot_size: 0x8_0000,
+        data_offset: 0x11_0000,
+        data_size: 0x1000,
+        data_label: "zbnv",
+    });
+    struct Other(MockFlash);
+    impl OtaFlash for Other {
+        fn layout(&self) -> &'static esp_ota::OtaLayout {
+            &OTHER
+        }
+        fn running_slot(&mut self) -> Result<u8, RunningImageError> {
+            self.0.running_slot()
+        }
+        fn read(&mut self, address: u32, buffer: &mut [u8]) -> Result<(), FirmwareError> {
+            self.0.read(address, buffer)
+        }
+        fn write(&mut self, _: u32, _: &[u8]) -> Result<(), FirmwareError> {
+            panic!("must never write");
+        }
+        fn erase_sector(&mut self, _: u32) -> Result<(), FirmwareError> {
+            panic!("must never erase");
+        }
+    }
+    let flash = MockFlash::new();
+    for index in 0..4 {
+        flash.put(
+            PARTITION_TABLE_OFFSET + index as u32 * 32,
+            &OTHER.partition_entry(index),
+        );
+    }
+    assert!(matches!(
+        FwUpdate::new(Other(flash), policy(false)),
+        Err((_, BootCheckError::Flash(FirmwareError::HardwareError)))
+    ));
+}
+
 #[test]
 fn staging_from_ota_1_targets_ota_0() {
     let flash = MockFlash::new();
@@ -638,7 +684,7 @@ fn staging_from_ota_1_targets_ota_0() {
 /// `PENDING_VERIFY`. Each rewrite erases the otadata sector first
 /// (`write_otadata`). No valid entry and no factory app: `ota_0`.
 fn idf_rollback_bootloader(flash: &MockFlash) -> u8 {
-    use esp32_zigbee_devkit_product::otadata::STATE_PENDING_VERIFY;
+    use esp_ota::otadata::STATE_PENDING_VERIFY;
     let rewrite = |sector: u8, entry: OtaSelectEntry| {
         let base = otadata_sector_offset(sector);
         flash.put(base, &[0xFF; 4096]);

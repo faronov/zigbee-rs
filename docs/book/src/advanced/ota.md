@@ -339,6 +339,19 @@ erases the slot's first sector, so a refused or partial image cannot be booted
 by a bootloader fallback; a suspended download keeps its data
 ([discard rules](./bootloader.md#application-side-verification-esp32-telink)).
 
+The writer, the slot selection, the trial boot and the rollback are in the
+crate `esp-ota`, which knows the chip and the bootloader but no product. A
+product, also one outside this repository, passes in:
+
+- its addresses as one `OtaLayout` constant. A layout with overlapping or
+  misaligned partitions does not compile, and the writer refuses a chip that
+  carries another partition table. The table must start with `otadata`,
+  `ota_0`, `ota_1` and one data partition, in this order;
+- its flash driver, any `embedded-storage` NOR flash with absolute addresses;
+- its public keys and its version for `signed_writer`. There is no default
+  key, and without a key there is no writer. An update without a signature
+  needs `unsigned_writer`, which is meant for development.
+
 Package a new image from the selected example:
 
 ```bash

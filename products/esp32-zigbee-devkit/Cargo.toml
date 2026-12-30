@@ -11,6 +11,7 @@ publish = false
 embedded-storage = "0.3"
 embassy-time-queue-utils = { version = "0.1", features = ["generic-queue-8"] }
 log = "0.4"
+esp-ota = { path = "../../esp-ota", default-features = false }
 router-app = { path = "../../apps/router", default-features = false, optional = true }
 sensor-sed-app = { path = "../../apps/sensor-sed", features = ["ota"], optional = true }
 zigbee-aps = { path = "../../zigbee-aps" }
@@ -21,16 +22,12 @@ zigbee-mac = { path = "../../zigbee-mac" }
 zigbee-runtime = { path = "../../zigbee-runtime", default-features = false }
 zigbee-zcl = { path = "../../zigbee-zcl" }
 esp32-zigbee-devkit = { path = "../../boards/esp32-zigbee-devkit" }
-# App-side envelope verification (feature `signed-ota`).
-mcuboot-image = { path = "../../mcuboot-image", features = ["firmware-writer"], optional = true }
+# The type of the trusted keys (feature `signed-ota`).
+mcuboot-image = { path = "../../mcuboot-image", optional = true }
 
 [build-dependencies]
 # Trusted keys for `signed-ota` from `boot/app-verify.conf`.
 zrs-boot-layout = { path = "../../bootloaders/layout", optional = true }
-
-[dev-dependencies]
-# Signs test envelopes (host tests of `signed-ota` only).
-p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
 # Only for naming the concrete flash error type that `esp32-zigbee-devkit`'s
 # `RawFlash` returns (`embedded_storage::nor_flash::ErrorType::Error`); all
@@ -123,9 +120,10 @@ reporting-persist = []
 # Persist the sleepy sensor's anomaly record (fired keep-awake limits) in
 # `zbnv`; written only when a limit fires.
 anomaly-record = ["sed"]
-esp32c6 = ["esp32-zigbee-devkit/esp32c6", "esp-hal/esp32c6", "zigbee-runtime/ota"]
+esp32c6 = ["esp32-zigbee-devkit/esp32c6", "esp-ota/esp32c6", "esp-hal/esp32c6", "zigbee-runtime/ota"]
 esp32h2 = [
     "esp32-zigbee-devkit/esp32h2",
+    "esp-ota/esp32h2",
     "esp-hal/esp32h2",
     "zigbee-runtime/ota",
     "dep:esp32h2-sleep",
@@ -134,16 +132,16 @@ esp32h2 = [
 # `boot/app-verify.conf`) that are not older than the running image. The
 # ESP-IDF bootloader still boots the native image unchecked; see
 # `signed_ota`.
-signed-ota = ["dep:mcuboot-image", "dep:zrs-boot-layout"]
+signed-ota = ["esp-ota/signed", "dep:mcuboot-image", "dep:zrs-boot-layout"]
 # ESP32-C5-DevKitC-1 (esp-hal 1.1 / esp-radio 0.18 train). No retained light
 # sleep (`light-sleep` is rejected): the C6/H2 sleep paths are chip-specific
 # ports that have not been done for the C5.
-esp32c5 = ["esp32-zigbee-devkit/esp32c5", "zigbee-runtime/ota"]
+esp32c5 = ["esp32-zigbee-devkit/esp32c5", "esp-ota/esp32c5", "zigbee-runtime/ota"]
 # ESP32-S31-Function-CoreBoard-1 (esp-hal 1.2 / esp-radio 1.0.0-beta.1
 # train; examples/esp32s31-sensor). As for the C5: no retained light sleep
 # (`light-sleep` is rejected) and no die temperature. Same 4 MiB partition
 # table on the 16 MiB flash. Single core: core 1 is never started.
-esp32s31 = ["esp32-zigbee-devkit/esp32s31", "zigbee-runtime/ota"]
+esp32s31 = ["esp32-zigbee-devkit/esp32s31", "esp-ota/esp32s31", "zigbee-runtime/ota"]
 # ESP32-H2 only, experimental: compile in the TOP/CPU/modem power-down
 # light sleep (`SleepMode::TopPowerDown`); the image selects it at runtime.
 h2-top-pd = ["esp32h2", "light-sleep", "esp32h2-sleep/top-pd"]

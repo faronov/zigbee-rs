@@ -9,7 +9,7 @@
 
 #![cfg(target_os = "none")]
 
-use embedded_storage::nor_flash::{ErrorType, NorFlash, ReadNorFlash};
+use embedded_storage::nor_flash::{ErrorType, MultiwriteNorFlash, NorFlash, ReadNorFlash};
 use esp_storage::FlashStorage;
 
 /// Total flash size fitted on the selected devkit.
@@ -267,3 +267,6 @@ impl NorFlash for RawFlash {
         self.flash.write(offset, bytes)
     }
 }
+
+/// As esp-storage: the ROM routines program a word again without an erase.
+impl MultiwriteNorFlash for RawFlash {}

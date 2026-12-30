@@ -38,7 +38,7 @@
 //! are unambiguous with MMU evidence (descriptor comparisons alone are not).
 
 #[cfg(any(target_os = "none", test))]
-use crate::layout::{FLASH_SIZE, OTA_SLOT_COUNT, OTA_SLOT_SIZE, ota_slot_offset};
+use crate::layout::OtaLayout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunningImageError {
@@ -93,7 +93,12 @@ fn entry_index(vaddr: u32, page_code: u8) -> Result<u32, RunningImageError> {
         not(any(feature = "esp32c5", feature = "esp32s31"))
     )
 ))]
-fn mapped_slot(vaddr: u32, page_code: u8, raw_entry: u32) -> Result<u8, RunningImageError> {
+fn mapped_slot(
+    layout: &OtaLayout,
+    vaddr: u32,
+    page_code: u8,
+    raw_entry: u32,
+) -> Result<u8, RunningImageError> {
     entry_index(vaddr, page_code)?;
     let shift = page_shift(page_code)?;
     if raw_entry & (1 << 9) == 0 || raw_entry & !0x7ff != 0 {
@@ -109,16 +114,12 @@ fn mapped_slot(vaddr: u32, page_code: u8, raw_entry: u32) -> Result<u8, RunningI
         return Err(RunningImageError::InvalidMapping);
     }
     let physical = (physical_page << shift) | (vaddr & ((1 << shift) - 1));
-    if physical >= FLASH_SIZE {
+    if physical >= layout.partitions().flash_size {
         return Err(RunningImageError::InvalidMapping);
     }
-    for slot in 0..OTA_SLOT_COUNT {
-        let base = ota_slot_offset(slot);
-        if (base..base + OTA_SLOT_SIZE).contains(&physical) {
-            return Ok(slot);
-        }
-    }
-    Err(RunningImageError::OutsideOtaSlots)
+    layout
+        .slot_of(physical)
+        .ok_or(RunningImageError::OutsideOtaSlots)
 }
 
 /// ESP32-C5 entry: flash-mapped vaddr, 64 KiB page, 512 entries.
@@ -135,7 +136,7 @@ fn c5_entry_index(vaddr: u32) -> Result<u32, RunningImageError> {
 }
 
 #[cfg(any(test, all(target_os = "none", feature = "esp32c5")))]
-fn c5_mapped_slot(vaddr: u32, raw_entry: u32) -> Result<u8, RunningImageError> {
+fn c5_mapped_slot(layout: &OtaLayout, vaddr: u32, raw_entry: u32) -> Result<u8, RunningImageError> {
     c5_entry_index(vaddr)?;
     // VALID = BIT(10); no bits above SENSITIVE = BIT(11).
     if raw_entry & (1 << 10) == 0 || raw_entry & !0xfff != 0 {
@@ -150,16 +151,12 @@ fn c5_mapped_slot(vaddr: u32, raw_entry: u32) -> Result<u8, RunningImageError> {
     }
     let physical_page = raw_entry & 0x1ff;
     let physical = (physical_page << C5_PAGE_SHIFT) | (vaddr & ((1 << C5_PAGE_SHIFT) - 1));
-    if physical >= FLASH_SIZE {
+    if physical >= layout.partitions().flash_size {
         return Err(RunningImageError::InvalidMapping);
     }
-    for slot in 0..OTA_SLOT_COUNT {
-        let base = ota_slot_offset(slot);
-        if (base..base + OTA_SLOT_SIZE).contains(&physical) {
-            return Ok(slot);
-        }
-    }
-    Err(RunningImageError::OutsideOtaSlots)
+    layout
+        .slot_of(physical)
+        .ok_or(RunningImageError::OutsideOtaSlots)
 }
 
 /// ESP32-S31 page shift for MMU_PAGE_SIZE `page_code` (256 KiB >> code).
@@ -183,7 +180,12 @@ fn s31_entry_index(vaddr: u32, page_code: u8) -> Result<u32, RunningImageError> 
 }
 
 #[cfg(any(test, all(target_os = "none", feature = "esp32s31")))]
-fn s31_mapped_slot(vaddr: u32, page_code: u8, raw_entry: u32) -> Result<u8, RunningImageError> {
+fn s31_mapped_slot(
+    layout: &OtaLayout,
+    vaddr: u32,
+    page_code: u8,
+    raw_entry: u32,
+) -> Result<u8, RunningImageError> {
     s31_entry_index(vaddr, page_code)?;
     let shift = s31_page_shift(page_code)?;
     // FLASH_VALID = BIT(12); bit 11 and everything above FLASH_SENSITIVE =
@@ -195,21 +197,16 @@ fn s31_mapped_slot(vaddr: u32, page_code: u8, raw_entry: u32) -> Result<u8, Runn
         return Err(RunningImageError::EncryptedFlash);
     }
     let physical_page = raw_entry & 0x7ff;
-    // A page outside the partition table's 4 MiB (the 16 MiB chip has
-    // more) is not application evidence. Computed in 64 bits: page 2047 at
+    // A page outside the partition table's flash (the chip may have more)
+    // is not application evidence. Computed in 64 bits: page 2047 at
     // 256 KiB pages lies past the 32-bit address range.
     let physical = (u64::from(physical_page) << shift) | u64::from(vaddr & ((1 << shift) - 1));
-    if physical >= u64::from(FLASH_SIZE) {
+    if physical >= u64::from(layout.partitions().flash_size) {
         return Err(RunningImageError::InvalidMapping);
     }
-    let physical = physical as u32;
-    for slot in 0..OTA_SLOT_COUNT {
-        let base = ota_slot_offset(slot);
-        if (base..base + OTA_SLOT_SIZE).contains(&physical) {
-            return Ok(slot);
-        }
-    }
-    Err(RunningImageError::OutsideOtaSlots)
+    layout
+        .slot_of(physical as u32)
+        .ok_or(RunningImageError::OutsideOtaSlots)
 }
 
 /// Uses the normal `.text` placement of this function as the current-image
@@ -220,8 +217,8 @@ fn s31_mapped_slot(vaddr: u32, page_code: u8, raw_entry: u32) -> Result<u8, Runn
     not(any(feature = "esp32c5", feature = "esp32s31"))
 ))]
 #[inline(never)]
-pub(super) fn detect() -> Result<u8, RunningImageError> {
-    if esp_hal::efuse::Efuse::flash_encryption() {
+pub fn detect(layout: &OtaLayout) -> Result<u8, RunningImageError> {
+    if crate::efuse::flash_encryption() {
         return Err(RunningImageError::EncryptedFlash);
     }
     let vaddr = detect as *const () as usize as u32;
@@ -245,7 +242,7 @@ pub(super) fn detect() -> Result<u8, RunningImageError> {
             selector.write_volatile(index);
             let raw = spi0.mmu_item_content().as_ptr().read_volatile();
             selector.write_volatile(saved);
-            mapped_slot(vaddr, page_code, raw)
+            mapped_slot(layout, vaddr, page_code, raw)
         }
     })
 }
@@ -254,7 +251,7 @@ pub(super) fn detect() -> Result<u8, RunningImageError> {
 /// the C5 entry format; esp-hal 1.1 `efuse::flash_encryption()`.
 #[cfg(all(target_os = "none", feature = "esp32c5"))]
 #[inline(never)]
-pub(super) fn detect() -> Result<u8, RunningImageError> {
+pub fn detect(layout: &OtaLayout) -> Result<u8, RunningImageError> {
     if esp_hal::efuse::flash_encryption() {
         return Err(RunningImageError::EncryptedFlash);
     }
@@ -275,7 +272,7 @@ pub(super) fn detect() -> Result<u8, RunningImageError> {
             selector.write_volatile(index);
             let raw = spi0.mmu_item_content().as_ptr().read_volatile();
             selector.write_volatile(saved);
-            c5_mapped_slot(vaddr, raw)
+            c5_mapped_slot(layout, vaddr, raw)
         }
     })
 }
@@ -290,7 +287,7 @@ pub(super) fn detect() -> Result<u8, RunningImageError> {
 /// other core reads the table through it.
 #[cfg(all(target_os = "none", feature = "esp32s31"))]
 #[inline(never)]
-pub(super) fn detect() -> Result<u8, RunningImageError> {
+pub fn detect(layout: &OtaLayout) -> Result<u8, RunningImageError> {
     if esp_hal::efuse::flash_encryption() {
         return Err(RunningImageError::EncryptedFlash);
     }
@@ -312,7 +309,7 @@ pub(super) fn detect() -> Result<u8, RunningImageError> {
             selector.write_volatile(index);
             let raw = spi0.mmu_item_content().as_ptr().read_volatile();
             selector.write_volatile(saved);
-            s31_mapped_slot(vaddr, page_code, raw)
+            s31_mapped_slot(layout, vaddr, page_code, raw)
         }
     })
 }
@@ -320,27 +317,34 @@ pub(super) fn detect() -> Result<u8, RunningImageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::OTA_SLOT_COUNT;
+    use crate::layout::tests::{LAYOUT, SMALL_LAYOUT};
 
     #[test]
     fn s31_translates_every_page_size_and_refuses_encrypted_and_reserved() {
+        check_s31(&LAYOUT);
+        check_s31(&SMALL_LAYOUT);
+    }
+
+    fn check_s31(layout: &OtaLayout) {
         for code in 0..=3 {
             let shift = s31_page_shift(code).unwrap();
             for slot in 0..OTA_SLOT_COUNT {
                 // Not entry zero: code may live many pages after the descriptor.
                 let offset = 0x3_0122;
                 let vaddr = 0x4000_0000 + offset;
-                let physical = ota_slot_offset(slot) + offset;
+                let physical = layout.slot_offset(slot) + offset;
                 let raw = (1 << 12) | (physical >> shift);
                 assert_eq!(s31_entry_index(vaddr, code), Ok(offset >> shift));
-                assert_eq!(s31_mapped_slot(vaddr, code, raw), Ok(slot));
+                assert_eq!(s31_mapped_slot(layout, vaddr, code, raw), Ok(slot));
                 assert_eq!(
-                    s31_mapped_slot(vaddr, code, raw | (1 << 13)),
+                    s31_mapped_slot(layout, vaddr, code, raw | (1 << 13)),
                     Err(RunningImageError::EncryptedFlash)
                 );
                 // Reserved bit 11 and bits 14.. are not a valid flash entry.
                 for reserved in [1 << 11, 1 << 14, 1 << 31] {
                     assert_eq!(
-                        s31_mapped_slot(vaddr, code, raw | reserved),
+                        s31_mapped_slot(layout, vaddr, code, raw | reserved),
                         Err(RunningImageError::InvalidMapping)
                     );
                 }
@@ -348,7 +352,7 @@ mod tests {
                 // valid on the S31.
                 for other_valid in [1 << 10, 1 << 9] {
                     assert_eq!(
-                        s31_mapped_slot(vaddr, code, other_valid | (physical >> shift)),
+                        s31_mapped_slot(layout, vaddr, code, other_valid | (physical >> shift)),
                         Err(RunningImageError::InvalidMapping)
                     );
                 }
@@ -364,57 +368,62 @@ mod tests {
         assert_eq!(s31_page_shift(4), Err(RunningImageError::InvalidMapping));
         // Measured on an ESP32-S31-Function-CoreBoard-1: an image at 0x10000
         // read page code 2 (64 KiB) and raw entry 0x1001.
-        assert_eq!(s31_mapped_slot(0x4000_0122, 2, 0x1001), Ok(0));
+        assert_eq!(s31_mapped_slot(layout, 0x4000_0122, 2, 0x1001), Ok(0));
         // SRAM, below the window and the C6/H2/C5 flash base: the C5/C6
         // window base 0x4200_0000 is inside the S31 window (entry 512 at
         // 64 KiB), not outside it.
         assert_eq!(
-            s31_mapped_slot(0x2F00_0000, 2, 0x1001),
+            s31_mapped_slot(layout, 0x2F00_0000, 2, 0x1001),
             Err(RunningImageError::NotFlashMapped)
         );
         assert_eq!(s31_entry_index(0x4200_0000, 2), Ok(512));
         // Page 0 is the bootloader / partition table, not an OTA slot.
         assert_eq!(
-            s31_mapped_slot(0x4000_0000, 2, 0x1000),
+            s31_mapped_slot(layout, 0x4000_0000, 2, 0x1000),
             Err(RunningImageError::OutsideOtaSlots)
         );
         // Beyond the 4 MiB partition table (the chip has 16 MiB) and the
         // largest page number at 256 KiB pages (past 32-bit addresses).
         assert_eq!(
-            s31_mapped_slot(0x4000_0000, 2, 0x1000 | 0x40),
+            s31_mapped_slot(layout, 0x4000_0000, 2, 0x1000 | 0x40),
             Err(RunningImageError::InvalidMapping)
         );
         assert_eq!(
-            s31_mapped_slot(0x4000_0000, 0, 0x1000 | 0x7ff),
+            s31_mapped_slot(layout, 0x4000_0000, 0, 0x1000 | 0x7ff),
             Err(RunningImageError::InvalidMapping)
         );
         assert_eq!(
-            s31_mapped_slot(0x4000_0122, 2, 0),
+            s31_mapped_slot(layout, 0x4000_0122, 2, 0),
             Err(RunningImageError::InvalidMapping)
         );
     }
 
     #[test]
     fn c5_translates_flash_pages_and_refuses_psram_encrypted_and_invalid() {
+        check_c5(&LAYOUT);
+        check_c5(&SMALL_LAYOUT);
+    }
+
+    fn check_c5(layout: &OtaLayout) {
         for slot in 0..OTA_SLOT_COUNT {
             let offset = 0x3_0122;
             let vaddr = 0x4200_0000 + offset;
-            let physical = ota_slot_offset(slot) + offset;
+            let physical = layout.slot_offset(slot) + offset;
             let raw = (1 << 10) | (physical >> C5_PAGE_SHIFT);
             assert_eq!(c5_entry_index(vaddr), Ok(offset >> C5_PAGE_SHIFT));
-            assert_eq!(c5_mapped_slot(vaddr, raw), Ok(slot));
+            assert_eq!(c5_mapped_slot(layout, vaddr, raw), Ok(slot));
             // The same page through PSRAM is not application flash.
             assert_eq!(
-                c5_mapped_slot(vaddr, raw | (1 << 9)),
+                c5_mapped_slot(layout, vaddr, raw | (1 << 9)),
                 Err(RunningImageError::InvalidMapping)
             );
             assert_eq!(
-                c5_mapped_slot(vaddr, raw | (1 << 11)),
+                c5_mapped_slot(layout, vaddr, raw | (1 << 11)),
                 Err(RunningImageError::EncryptedFlash)
             );
             // The C6/H2 valid bit (9) alone is not valid on the C5.
             assert_eq!(
-                c5_mapped_slot(vaddr, (1 << 9) | (physical >> C5_PAGE_SHIFT)),
+                c5_mapped_slot(layout, vaddr, (1 << 9) | (physical >> C5_PAGE_SHIFT)),
                 Err(RunningImageError::InvalidMapping)
             );
         }
@@ -425,28 +434,37 @@ mod tests {
         );
         assert_eq!(c5_entry_index(0x43FF_FFFF), Ok(511));
         assert_eq!(
-            c5_mapped_slot(0x4080_0000, 0x401),
+            c5_mapped_slot(layout, 0x4080_0000, 0x401),
             Err(RunningImageError::NotFlashMapped)
         );
         assert_eq!(
-            c5_mapped_slot(0x4200_0122, 0x1401),
+            c5_mapped_slot(layout, 0x4200_0122, 0x1401),
             Err(RunningImageError::InvalidMapping)
         );
         assert_eq!(
-            c5_mapped_slot(0x4200_0000, 0x400),
+            c5_mapped_slot(layout, 0x4200_0122, 0x440),
+            Err(RunningImageError::InvalidMapping)
+        );
+        assert_eq!(
+            c5_mapped_slot(layout, 0x4200_0000, 0x400),
             Err(RunningImageError::OutsideOtaSlots)
         );
     }
 
     #[test]
     fn translates_actual_code_page_with_documented_page_and_flash_bounds() {
+        check_c6_h2(&LAYOUT);
+        check_c6_h2(&SMALL_LAYOUT);
+    }
+
+    fn check_c6_h2(layout: &OtaLayout) {
         for code in 0..=3 {
             let shift = page_shift(code).unwrap();
             for slot in 0..OTA_SLOT_COUNT {
                 // Not entry zero: code may live many pages after the descriptor.
                 let offset = 0x3_0122;
                 let vaddr = 0x4200_0000 + offset;
-                let physical = ota_slot_offset(slot) + offset;
+                let physical = layout.slot_offset(slot) + offset;
                 let raw = (1 << 9) | (physical >> shift);
                 assert_eq!(entry_index(vaddr, code), Ok(offset >> shift));
                 let expected = if physical >> shift >= 256 {
@@ -456,51 +474,61 @@ mod tests {
                 } else {
                     Ok(slot)
                 };
-                assert_eq!(mapped_slot(vaddr, code, raw), expected);
+                assert_eq!(mapped_slot(layout, vaddr, code, raw), expected);
             }
         }
     }
 
     #[test]
     fn refuses_invalid_encrypted_out_of_range_and_non_application_evidence() {
+        check_c6_h2_refusals(&LAYOUT);
+        check_c6_h2_refusals(&SMALL_LAYOUT);
+    }
+
+    fn check_c6_h2_refusals(layout: &OtaLayout) {
         assert_eq!(
-            mapped_slot(0x4200_0122, 0, 0),
+            mapped_slot(layout, 0x4200_0122, 0, 0),
             Err(RunningImageError::InvalidMapping)
         );
         assert_eq!(
-            mapped_slot(0x4080_0000, 0, 0x201),
+            mapped_slot(layout, 0x4080_0000, 0, 0x201),
             Err(RunningImageError::NotFlashMapped)
         );
         assert_eq!(
-            mapped_slot(0x4000_0000, 0, 0x201),
+            mapped_slot(layout, 0x4000_0000, 0, 0x201),
             Err(RunningImageError::NotFlashMapped)
         );
         assert_eq!(
-            mapped_slot(0x4300_0000, 0, 0x201),
+            mapped_slot(layout, 0x4300_0000, 0, 0x201),
             Err(RunningImageError::NotFlashMapped)
         );
         assert_eq!(
-            mapped_slot(0x4200_0000, 3, 0x201),
+            mapped_slot(layout, 0x4200_0000, 3, 0x201),
             Err(RunningImageError::OutsideOtaSlots)
         );
         assert_eq!(
-            mapped_slot(0x4200_0122, 0, 0x601),
+            mapped_slot(layout, 0x4200_0122, 0, 0x601),
             Err(RunningImageError::EncryptedFlash)
         );
         assert_eq!(
-            mapped_slot(0x4200_0122, 0, 0x3ff),
+            mapped_slot(layout, 0x4200_0122, 0, 0x3ff),
+            Err(RunningImageError::InvalidMapping)
+        );
+        // A page behind the partition table's flash.
+        assert_eq!(
+            mapped_slot(layout, 0x4200_0122, 0, 0x240),
             Err(RunningImageError::InvalidMapping)
         );
         assert_eq!(
-            mapped_slot(0x4200_0122, 0, 0xa01),
+            mapped_slot(layout, 0x4200_0122, 0, 0xa01),
             Err(RunningImageError::InvalidMapping)
         );
         assert_eq!(
-            mapped_slot(0x4200_0122, 0, 0x200),
+            mapped_slot(layout, 0x4200_0122, 0, 0x200),
             Err(RunningImageError::OutsideOtaSlots)
         );
         assert_eq!(
-            mapped_slot(0x4200_0122, 4, 0x201),
+            mapped_slot(layout, 0x4200_0122, 4, 0x201),
             Err(RunningImageError::InvalidMapping)
         );
     }

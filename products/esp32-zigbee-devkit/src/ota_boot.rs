@@ -1,7 +1,7 @@
 //! Product policy for confirming or rolling back a freshly installed OTA
 //! image.
 //!
-//! [`crate::ota`] implements the flash protocol: an activated image boots as
+//! [`esp_ota`] implements the flash protocol: an activated image boots as
 //! `ESP_OTA_IMG_NEW`, the first boot records an attempt, a second boot without
 //! confirmation reselects the previous slot. This module decides *when* the
 //! running image has proven itself. The bundled espflash ESP-IDF bootloader
@@ -38,8 +38,8 @@ use sensor_sed_app::DiagnosticEvent;
 use zigbee_runtime::image_trial::{ImageTrial, TrialEvidence};
 
 /// What the caller must do with the running, unconfirmed image: confirm it
-/// with [`crate::ota::confirm_boot`], or go back with
-/// [`crate::ota::roll_back`] and reset.
+/// with [`esp_ota::confirm_boot`], or go back with
+/// [`esp_ota::roll_back`] and reset.
 pub use zigbee_runtime::image_trial::TrialVerdict as Verdict;
 
 /// How long an image that only resumed silently must run cleanly before it is
@@ -108,7 +108,8 @@ mod hardware {
     use sensor_sed_app::DiagnosticEvent;
 
     use super::{BootVerification, Verdict};
-    use crate::ota::{self, BootCheck, BootCheckError, EspOtaFlash};
+    use crate::ota::ota_flash;
+    use esp_ota::{BootCheck, BootCheckError};
 
     static PENDING: Mutex<Cell<Option<BootVerification>>> = Mutex::new(Cell::new(None));
 
@@ -124,7 +125,7 @@ mod hardware {
     /// evidence or a valid partition table no slot can be selected safely,
     /// and OTA initialization reports the same fault.
     pub fn begin() -> Result<BootCheck, BootCheckError> {
-        let check = ota::check_boot(&mut EspOtaFlash::new())?;
+        let check = esp_ota::check_boot(&mut ota_flash())?;
         if let BootCheck::PendingVerify { .. } = check {
             let verification = BootVerification::new(now_ms());
             critical_section::with(|cs| PENDING.borrow(cs).set(Some(verification)));
@@ -158,7 +159,7 @@ mod hardware {
     fn act(verdict: Verdict) {
         match verdict {
             Verdict::Wait => {}
-            Verdict::Confirm => match ota::confirm_boot(&mut EspOtaFlash::new()) {
+            Verdict::Confirm => match esp_ota::confirm_boot(&mut ota_flash()) {
                 Ok(_) => {
                     critical_section::with(|cs| PENDING.borrow(cs).set(None));
                     log::info!("[ESP OTA] running image confirmed");
@@ -167,7 +168,7 @@ mod hardware {
                 Err(error) => log::error!("[ESP OTA] confirmation failed: {:?}", error),
             },
             Verdict::RollBack => {
-                match ota::roll_back(&mut EspOtaFlash::new()) {
+                match esp_ota::roll_back(&mut ota_flash()) {
                     Ok(slot) => log::warn!("[ESP OTA] rolling back to slot {:?}", slot),
                     // The boot-attempt mark is already programmed, so the
                     // next boot's check rolls back if this write failed.
