@@ -348,6 +348,8 @@ jobs:
       - run: cargo clippy --manifest-path apps/ncp-coordinator/Cargo.toml --all-targets --features compact --locked -- -D warnings
       - run: cargo clippy -p router-app --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p router-app --no-default-features --locked -- -D warnings
+      # The always-on End Device with OTA, without the routing frontends.
+      - run: cargo clippy -p router-app --no-default-features --features ota --locked -- -D warnings
       - run: cargo clippy -p sensor-sed-app --all-targets --features ota --locked -- -D warnings
       - run: cargo clippy -p zigbee-gp --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p zigbee-gp --all-targets --no-default-features --locked -- -D warnings

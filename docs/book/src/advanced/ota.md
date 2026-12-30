@@ -60,6 +60,40 @@ with non-reused counters, an Image Notify answered with NO_IMAGE_AVAILABLE
 (no fast-poll tail), and OTA events that leave the interview window intact. These use a real `ZigbeeNode` with `MockMac` and an
 instrumented store; they do not qualify a physical flash writer or bootloader.
 
+## Always-on End Devices and routers
+
+`router-app` (feature `ota`) has `RouterOta`, an object of the composition
+root and not a part of the application type. `main` calls it after every step:
+
+```rust,ignore
+let events = app.step().await?;
+if ota.after_step(app.node_mut(), &events).await == OtaStep::RestartReady
+    && product_may_restart_now()
+{
+    let prepared = app.prepare_restart().await?;
+    let error = ota.restart(app.node_mut(), prepared); // returns only on failure
+}
+```
+
+- **Queries.** `RouterOtaPolicy::coordinator`: the first query 5 minutes after
+  joining plus up to 10 minutes, then daily. The extra delay is derived from
+  the IEEE address, because mains-powered devices start together after a power
+  failure. An Image Notify always reaches an always-on device and is answered
+  at once.
+- **Download.** The same client as on the sensors. The application goes on
+  with its work: every block is one application step.
+- **Restart.** A verified image waits until no joining is open and the stack
+  has no transaction for a child or a peer, at most `max_quiet_wait_secs`
+  (one hour). Then `OtaStep::RestartReady` is reported after every step until
+  the product restarts: a product that must not restart now simply does not
+  call `restart`. A new Image Notify does not disturb the waiting image.
+- **State.** `prepare_restart` saves the child table, the APS tables and the
+  security state. `restart` takes its result, so an image cannot be activated
+  without it. It refuses while a factory reset is pending.
+
+Host-tested as an End Device and as a parent router over the mock MAC. No
+product image uses it yet, and nothing here confirms an image on trial.
+
 ## Profile pairing
 
 `NoOta` implements `OtaLifecycle` only for `NonOtaProfile`. A profile owner

@@ -25,6 +25,10 @@ pub enum RouterAppError {
     },
     AlreadyInitialized,
     NotInitialized,
+    /// `prepare_restart` while a factory reset has yet to be carried out: a
+    /// restart would lose it.
+    #[cfg(feature = "ota")]
+    FactoryResetPending,
     InvalidRunAgainDelay {
         delay_ms: u32,
     },
