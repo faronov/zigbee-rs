@@ -25,11 +25,13 @@ Every image comes from a tagged GitHub release, never from a CI artifact:
 | ESP32-C6 DevKit | ZRHP NCP (USB-Serial-JTAG) | `ncp-v*` | the DevKit's "USB" port |
 | Espressif Thread Border Router board, H2 (4 MB or 2 MB, detected) | ZRHP NCP (UART 921 600, RTS/CTS on R19/R20): `h2-br` for the 4 MB H2 (`-H4S`), `h2-br-2mb` (feature `flash-2mb`) for the 2 MB one (`-H2S`) | `ncp-v*` (`h2-br-2mb` from 0.1.11) | one entry; the image follows the H2's flash size. Flash through the H2's own port USB1 |
 | SONOFF Zigbee Bridge Pro Gen2 (ZBBridge-PR2), H2 | ZRHP NCP for its 2 MB H2 (`h2-pr2`: the Thread BR board's UART pins, 921 600 with RTS/CTS on the PR2's spare lines, features `zbbridge-pr2,flash-2mb`) | `ncp-v*` | listed only (`web_install: false`): the H2 has no USB port; zigbee-rs-hub on the PR2's S3 writes it (Settings › Zigbee radio firmware), downloading the app from this site (`host_install`) |
-| Espressif Thread Border Router board, S3 (4 MB or 8 MB, detected) | `tbr-hub`: A/B production layout on 8 MB, dev layout without OTA on 4 MB | `hub-v*` (zigbee-rs-hub) | one entry; the image follows the chip's flash size |
-| Espressif Thread Border Router board, S3 (8 MB, detected): **Developer edition** | `tbr-hub` with feature `dev` (the web UI's developer tools always on), 8 MB layout | `hub-v*` (once built) | its own entry, labelled; same layout as the 8 MB image, so switching keeps the data |
+| Espressif Thread Border Router board, S3 (4 MB or 8 MB, detected) | `tbr-hub`: safeboot layout with online updates on both sizes | `hub-v*` (zigbee-rs-hub) | one entry; the image follows the chip's flash size |
+| Espressif Thread Border Router board, S3 (8 MB, detected): **Developer edition** | `tbr-hub` with feature `dev` (the web UI's developer tools always on), 8 MB layout | `hub-v*` | its own entry, labelled; same layout as the 8 MB image, so switching keeps the data |
 | SONOFF Zigbee Bridge Pro Gen2 (ZBBridge-PR2), S3 | `zrh-pr2`: zigbee-rs-hub for its ESP32-S3 (16 MB safeboot layout, octal PSRAM) | `hub-v*` (zigbee-rs-hub) | the full image with an erase, after the backup its page asks for |
 | SONOFF Zigbee Bridge Pro Gen2 (ZBBridge-PR2), S3, **with the Matter bridge** (experimental: Matter, test certificates; HA needs test-net DCL) | `zrh-pr2-matter`: `zrh-pr2` with the hub's Matter bridge, test attestation | `hub-v*` | its own entry, labelled (`edition: "matter"`); the same layout as `zrh-pr2`; its own update channel (board id `sonoff-zbbridge-pr2-matter`) |
 | SONOFF Dongle Max (experimental) | `zrh-donglem`: the hub on SONOFF's EmberZNet NCP, in `ota_1` of SONOFF's partition table | `hub-v*` (since 0.3.0) | **the page's own USB flow**, never ESP Web Tools: backup first (optional in its expert mode), no chip erase; another table gets the full install (below) |
+| HamGeek HMG-01 Plus, AVATTO GW90-TI, Egony S3-MG21, SONOFF Dongle-MP10 | zigbee-rs-hub's image for the board | `hub-v*` | the full image with an erase |
+| SONOFF Zigbee Bridge Pro, eWeLink ZB-GW03 | zigbee-rs-hub's image for the board | `hub-v*` | listed only (`web_install: false`): esptool, with the steps on the page |
 
 There is no ESP32-C5 NCP image (that port has router and sensor examples
 only). The ESP32-S31 NCP (`examples/esp32s31-ncp`, USB-Serial-JTAG) is
@@ -53,9 +55,9 @@ before anything is written:
   (a unit ran it, no complete checklist) or *HIL-qualified* (the release's
   hardware checklist passed), with the release it was seen on.
 - **Updates**: what the image's updater checks. An updater without the
-  release key installs releases unchecked (SHA-256 only), and an installed
-  updater is never updated in the field, so this is fixed by the USB
-  install; an unsigned release says so.
+  release key installs releases unchecked (SHA-256 only); a hub after 0.7.1
+  replaces its updater online, an older one needs the USB install. An
+  unsigned release says so.
 - **Ways back**: online through the updater, a local upload, USB, and the
   board's own warnings (a Dongle Max backup before any USB write).
 - **Release gates**: whether the commit's ZRHP version-skew check passed and
