@@ -125,6 +125,8 @@ pub mod event_loop;
 pub mod firmware_writer;
 #[cfg(test)]
 mod flash_source_guard;
+#[cfg(feature = "ota")]
+pub mod image_trial;
 pub mod log_nv;
 #[cfg(feature = "router")]
 mod network_key_forwarding;

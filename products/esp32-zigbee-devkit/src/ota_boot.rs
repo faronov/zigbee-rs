@@ -35,40 +35,21 @@
 //! observed with at most one slow-poll period of delay.
 
 use sensor_sed_app::DiagnosticEvent;
+use zigbee_runtime::image_trial::{ImageTrial, TrialEvidence};
+
+/// What the caller must do with the running, unconfirmed image: confirm it
+/// with [`crate::ota::confirm_boot`], or go back with
+/// [`crate::ota::roll_back`] and reset.
+pub use zigbee_runtime::image_trial::TrialVerdict as Verdict;
 
 /// How long an image that only resumed silently must run cleanly before it is
 /// confirmed, and how long an image without any network evidence may run
-/// before it is rolled back. Generous enough to cover several secure-rejoin
-/// attempts at the product's join retry interval.
-pub const CONFIRMATION_WINDOW_MS: u64 = 15 * 60 * 1_000;
+/// before it is rolled back.
+pub const CONFIRMATION_WINDOW_MS: u64 = ImageTrial::WINDOW_MS;
 
-/// What the caller must do with the running, unconfirmed image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    /// Keep waiting for evidence.
-    Wait,
-    /// The image has proven network operation: call [`crate::ota::confirm_boot`].
-    Confirm,
-    /// The image failed: call [`crate::ota::roll_back`] and reset.
-    RollBack,
-}
-
-/// Classification of one diagnostic event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Evidence {
-    /// A completed over-the-air exchange with the network.
-    Proven,
-    /// Network state restored without a radio exchange.
-    Resumed,
-    /// The network connection is failing; weak evidence is withdrawn.
-    Degraded,
-    /// The image cannot keep the previous image's network state.
-    Fatal,
-    Neutral,
-}
-
-fn classify(event: &DiagnosticEvent) -> Evidence {
-    match event {
+/// The evidence in one diagnostic event, if any.
+fn classify(event: &DiagnosticEvent) -> Option<TrialEvidence> {
+    Some(match event {
         DiagnosticEvent::Joined { .. }
         | DiagnosticEvent::SecureRejoinSucceeded { .. }
         | DiagnosticEvent::DefaultResponse { .. }
@@ -77,8 +58,9 @@ fn classify(event: &DiagnosticEvent) -> Evidence {
         | DiagnosticEvent::ReportingRejected { .. }
         | DiagnosticEvent::InterviewConfigurationComplete { .. }
         | DiagnosticEvent::UnhandledCommand { .. }
-        | DiagnosticEvent::Identify { .. } => Evidence::Proven,
-        DiagnosticEvent::JoinedOrResumed { .. } => Evidence::Resumed,
+        | DiagnosticEvent::Identify { .. } => TrialEvidence::Proven,
+        // Network state restored without a radio exchange.
+        DiagnosticEvent::JoinedOrResumed { .. } => TrialEvidence::Weak,
         DiagnosticEvent::ZigbeeInitializationFailed
         | DiagnosticEvent::CommissioningFailed { .. }
         | DiagnosticEvent::CommissioningComplete { success: false }
@@ -86,56 +68,35 @@ fn classify(event: &DiagnosticEvent) -> Evidence {
         | DiagnosticEvent::SecureRejoinFailed { .. }
         | DiagnosticEvent::SecureRejoinPending { .. }
         | DiagnosticEvent::Left
-        | DiagnosticEvent::WakeFailed => Evidence::Degraded,
+        | DiagnosticEvent::WakeFailed => TrialEvidence::Withdrawn,
         DiagnosticEvent::SecureRejoinLimitReached { .. } | DiagnosticEvent::SecurityFailure(_) => {
-            Evidence::Fatal
+            TrialEvidence::Fatal
         }
-        _ => Evidence::Neutral,
-    }
+        _ => return None,
+    })
 }
 
 /// Pending-verification state for one boot of an unconfirmed image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BootVerification {
-    deadline_ms: u64,
-    resumed: bool,
-}
+pub struct BootVerification(ImageTrial);
 
 impl BootVerification {
     /// Start the confirmation window at `now_ms`.
     pub const fn new(now_ms: u64) -> Self {
-        Self {
-            deadline_ms: now_ms.saturating_add(CONFIRMATION_WINDOW_MS),
-            resumed: false,
-        }
+        Self(ImageTrial::new(now_ms, CONFIRMATION_WINDOW_MS))
     }
 
     /// Account for one diagnostic event.
     pub fn observe(&mut self, event: &DiagnosticEvent) -> Verdict {
         match classify(event) {
-            Evidence::Proven => Verdict::Confirm,
-            Evidence::Resumed => {
-                self.resumed = true;
-                Verdict::Wait
-            }
-            Evidence::Degraded => {
-                self.resumed = false;
-                Verdict::Wait
-            }
-            Evidence::Fatal => Verdict::RollBack,
-            Evidence::Neutral => Verdict::Wait,
+            Some(evidence) => self.0.observe(evidence),
+            None => Verdict::Wait,
         }
     }
 
     /// Check the confirmation deadline.
     pub fn poll(&self, now_ms: u64) -> Verdict {
-        if now_ms < self.deadline_ms {
-            Verdict::Wait
-        } else if self.resumed {
-            Verdict::Confirm
-        } else {
-            Verdict::RollBack
-        }
+        self.0.poll(now_ms)
     }
 }
 

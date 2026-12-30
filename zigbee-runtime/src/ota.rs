@@ -377,6 +377,17 @@ impl<F: FirmwareWriter> OtaManager<F> {
         self.config.endpoint
     }
 
+    /// Whether an offer starts the download without the application.
+    pub const fn auto_accept(&self) -> bool {
+        self.config.auto_accept
+    }
+
+    /// Change [`OtaConfig::auto_accept`], for example while nothing may be
+    /// staged. A running download is not affected.
+    pub fn set_auto_accept(&mut self, auto_accept: bool) {
+        self.config.auto_accept = auto_accept;
+    }
+
     /// Borrow the platform firmware writer (staging slot state, diagnostics).
     pub fn writer(&self) -> &F {
         &self.writer

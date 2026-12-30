@@ -107,6 +107,6 @@ pub use indication::{Indication, IndicationStyle, Pattern, Rgb, StatusIndicator,
 pub use observer::RejoinRequest;
 pub use observer::{NoObserver, RouterObserver};
 #[cfg(feature = "ota")]
-pub use ota::{OtaStep, RestartPrepared, RouterOta, RouterOtaPolicy};
+pub use ota::{ImageTrial, OtaStep, RestartPrepared, RouterOta, RouterOtaPolicy, TrialVerdict};
 pub use parts::RouterParts;
 pub use policy::{MAX_IDLE_MAINTENANCE_MS, RouterPolicy};

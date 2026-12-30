@@ -8,8 +8,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use router_app::{
-    AlwaysOnEndDeviceApp, NoDiagnostics, NoStatus, NoSupervisor, OtaStep, ParentRouterApp,
-    PersistentChildren, RouterAppError, RouterOta, RouterOtaPolicy, RouterParts, RouterPolicy,
+    AlwaysOnEndDeviceApp, ImageTrial, NoDiagnostics, NoStatus, NoSupervisor, OtaStep,
+    ParentRouterApp, PersistentChildren, RouterAppError, RouterOta, RouterOtaPolicy, RouterParts,
+    RouterPolicy, TrialVerdict,
 };
 use zigbee_aps::PROFILE_HOME_AUTOMATION;
 use zigbee_aps::frames::{ApsFrameControl, ApsFrameType, ApsHeader};
@@ -81,6 +82,9 @@ fn reset() -> ! {
 struct Writer {
     slot: Box<MockFirmwareWriter>,
     fail_activation: Rc<Cell<bool>>,
+    /// Confirmations to refuse, and those done.
+    fail_confirm: bool,
+    confirmed: u32,
 }
 
 impl FirmwareWriter for Writer {
@@ -98,6 +102,13 @@ impl FirmwareWriter for Writer {
             return Err(FirmwareError::ActivateFailed);
         }
         self.slot.activate()
+    }
+    fn confirm_image(&mut self) -> Result<(), FirmwareError> {
+        if core::mem::take(&mut self.fail_confirm) {
+            return Err(FirmwareError::WriteFailed);
+        }
+        self.confirmed += 1;
+        Ok(())
     }
     fn slot_size(&self) -> u32 {
         self.slot.slot_size()
@@ -240,6 +251,8 @@ struct Server {
     /// Highest NWK frame counter the device used.
     device_counter: u32,
     lose_answers: u32,
+    /// The coordinator has no OTA server: it answers with Default Responses.
+    no_ota_server: bool,
 }
 
 impl Server {
@@ -249,10 +262,16 @@ impl Server {
             requests: Vec::new(),
             device_counter: 0,
             lose_answers: 0,
+            no_ota_server: false,
         }
     }
 
     fn send(&mut self, mac: &mut MockMac, sequence: u8, command: u8, payload: &[u8]) {
+        // Cluster-specific, server to client, no default response.
+        self.send_zcl(mac, &[&[0x19, sequence, command], payload].concat());
+    }
+
+    fn send_zcl(&mut self, mac: &mut MockMac, zcl: &[u8]) {
         let header = ApsHeader {
             frame_control: ApsFrameControl {
                 frame_type: ApsFrameType::Data as u8,
@@ -267,10 +286,8 @@ impl Server {
         };
         let mut aps = [0u8; 100];
         let len = header.serialize(&mut aps);
-        // Cluster-specific, server to client, no default response.
-        aps[len..len + 3].copy_from_slice(&[0x19, sequence, command]);
-        aps[len + 3..len + 3 + payload.len()].copy_from_slice(payload);
-        let end = len + 3 + payload.len();
+        let end = len + zcl.len();
+        aps[len..end].copy_from_slice(zcl);
         mac.enqueue_rx(secured(NwkFrameType::Data, self.counter, &aps[..end]));
         self.counter += 1;
     }
@@ -322,6 +339,11 @@ impl Server {
             self.lose_answers -= 1;
             return;
         }
+        if self.no_ota_server {
+            // Global Default Response: UNSUP_CLUSTER.
+            self.send_zcl(mac, &[0x18, sequence, 0x0B, command, 0xC3]);
+            return;
+        }
         let file = ota_file();
         let mut identity = Vec::new();
         identity.extend(0x1234u16.to_le_bytes());
@@ -369,6 +391,8 @@ fn profile(fail_activation: &Rc<Cell<bool>>) -> Profile {
     let writer = Writer {
         slot: Box::new(MockFirmwareWriter::new(4096)),
         fail_activation: fail_activation.clone(),
+        fail_confirm: false,
+        confirmed: 0,
     };
     WithOta::new(
         DeviceProfile::new(
@@ -675,4 +699,149 @@ fn a_device_without_a_network_or_a_loader_sends_nothing() {
             OtaStep::Idle
         );
     }
+}
+
+/// Steps (seconds) until the trial of `$app` has a verdict.
+macro_rules! step_until_verdict {
+    ($app:expr, $ota:expr, $server:expr, $works:expr) => {{
+        let mut steps = 0u32;
+        let works = $works;
+        loop {
+            step!($app, $ota, $server);
+            steps += 1;
+            assert!(steps < 1_000, "no verdict");
+            match $ota.trial_verdict(works(steps)) {
+                TrialVerdict::Wait => {}
+                verdict => break (verdict, steps),
+            }
+        }
+    }};
+}
+
+const WINDOW_SECS: core::ops::RangeInclusive<u32> = 899..=902;
+
+#[test]
+fn an_answer_of_the_server_confirms_an_image_on_trial() {
+    let store = Store::new(true);
+    router_app!(app, store);
+    let mut ota = RouterOta::new(OTA_POLICY, true, reset);
+    let mut server = Server::new();
+    assert_eq!(ota.trial_verdict(true), TrialVerdict::Wait);
+    ota.begin_trial(ImageTrial::WINDOW_MS);
+    let (verdict, secs) = step_until_verdict!(app, ota, server, |_| true);
+    assert_eq!(verdict, TrialVerdict::Confirm);
+    assert!((5..10).contains(&secs), "confirmed after {secs} s");
+
+    // A flash error: the trial goes on.
+    app.node_mut()
+        .profile_mut()
+        .ota_mut()
+        .writer_mut()
+        .fail_confirm = true;
+    assert!(!ota.confirm_image(app.node_mut()));
+    assert_eq!(ota.trial_verdict(true), TrialVerdict::Confirm);
+    assert!(ota.confirm_image(app.node_mut()));
+    assert_eq!(app.node().profile().ota().writer().confirmed, 1);
+    assert_eq!(ota.trial_verdict(true), TrialVerdict::Wait);
+}
+
+#[test]
+fn a_coordinator_without_an_ota_server_confirms_too() {
+    let store = Store::new(true);
+    end_device_app!(app, store, &Rc::default());
+    let mut ota = RouterOta::new(OTA_POLICY, true, reset);
+    let mut server = Server::new();
+    server.no_ota_server = true;
+    ota.begin_trial(ImageTrial::WINDOW_MS);
+    let (verdict, secs) = step_until_verdict!(app, ota, server, |_| true);
+    assert_eq!(verdict, TrialVerdict::Confirm);
+    assert!(secs < 10, "confirmed after {secs} s");
+}
+
+#[test]
+fn a_lost_answer_is_asked_for_again() {
+    let store = Store::new(true);
+    end_device_app!(app, store, &Rc::default());
+    let mut ota = RouterOta::new(OTA_POLICY, true, reset);
+    let mut server = Server::new();
+    server.lose_answers = 1;
+    ota.begin_trial(ImageTrial::WINDOW_MS);
+    let (verdict, secs) = step_until_verdict!(app, ota, server, |_| true);
+    assert_eq!(verdict, TrialVerdict::Confirm);
+    assert!((60..200).contains(&secs), "confirmed after {secs} s");
+}
+
+/// The free slot may hold the previous image.
+#[test]
+fn nothing_is_staged_during_a_trial() {
+    let store = Store::new(true);
+    end_device_app!(app, store, &Rc::default());
+    let mut ota = RouterOta::new(OTA_POLICY, true, reset);
+    let mut server = Server::new();
+    ota.begin_trial(ImageTrial::WINDOW_MS);
+    // The server offers an image at once; the product does not work yet.
+    for _ in 0..200 {
+        step!(app, ota, server);
+        assert_eq!(ota.trial_verdict(false), TrialVerdict::Wait);
+    }
+    server.notify(app.node_mut().device_mut().mac_mut());
+    for _ in 0..10 {
+        step!(app, ota, server);
+    }
+    assert!(server.count(QUERY) >= 2);
+    assert_eq!(server.count(BLOCK), 0);
+
+    assert_eq!(ota.trial_verdict(true), TrialVerdict::Confirm);
+    assert!(ota.confirm_image(app.node_mut()));
+    // The scheduled queries go on, and the offer is taken.
+    step_until!(OtaStep::RestartReady, app, ota, server);
+}
+
+/// An image that hears the network but whose frames reach nobody: only the
+/// whole window confirms it.
+#[test]
+fn hearing_the_network_is_no_proof() {
+    let store = Store::new(true);
+    router_app!(app, store);
+    let mut ota = RouterOta::new(OTA_POLICY, true, reset);
+    let mut server = Server::new();
+    server.lose_answers = u32::MAX;
+    // A frame the device did not ask for.
+    let mac = app.node_mut().device_mut().mac_mut();
+    server.send(mac, 7, 0x05, &[0x95]);
+    ota.begin_trial(ImageTrial::WINDOW_MS);
+    let (verdict, secs) = step_until_verdict!(app, ota, server, |_| true);
+    assert_eq!(verdict, TrialVerdict::Confirm);
+    assert!(WINDOW_SECS.contains(&secs), "after {secs} s");
+    assert!(server.count(QUERY) > 5, "it went on asking");
+}
+
+#[test]
+fn an_image_that_hears_nothing_is_rolled_back() {
+    let store = Store::new(true);
+    end_device_app!(app, store, &Rc::default());
+    let mut ota = RouterOta::new(OTA_POLICY, true, reset);
+    let mut server = Server::new();
+    server.lose_answers = u32::MAX;
+    ota.begin_trial(ImageTrial::WINDOW_MS);
+    let (verdict, secs) = step_until_verdict!(app, ota, server, |_| true);
+    assert_eq!(verdict, TrialVerdict::RollBack);
+    assert!(WINDOW_SECS.contains(&secs), "after {secs} s");
+}
+
+#[test]
+fn an_image_whose_product_does_not_work_is_not_confirmed() {
+    let store = Store::new(true);
+    end_device_app!(app, store, &Rc::default());
+    let mut ota = RouterOta::new(OTA_POLICY, true, reset);
+    let mut server = Server::new();
+    ota.begin_trial(ImageTrial::WINDOW_MS);
+    // The serial link comes up after a minute.
+    let (verdict, secs) = step_until_verdict!(app, ota, server, |secs| secs >= 60);
+    assert_eq!((verdict, secs), (TrialVerdict::Confirm, 60));
+
+    ota.begin_trial(ImageTrial::WINDOW_MS);
+    let (verdict, secs) = step_until_verdict!(app, ota, server, |_| false);
+    assert_eq!(verdict, TrialVerdict::RollBack);
+    assert!(WINDOW_SECS.contains(&secs), "after {secs} s");
 }
