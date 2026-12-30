@@ -662,8 +662,9 @@ Confirmation erases and rewrites the active sector. A power loss inside that
 window boots the previous image. Any deliberate reset before confirmation also
 rolls back.
 
-`esp_ota::signed_writer()` and `unsigned_writer()` return an initialization error if its flash
-implementation cannot supply running-slot and image-compatibility evidence.
+`esp_ota::signed_writer()` and `unsigned_writer()` return an initialization
+error if the flash implementation cannot supply running-slot and
+image-compatibility evidence, or if the partition table is another one.
 The standard sensor profile propagates this error instead of guessing a slot.
 
 These checks cover unsigned plaintext image structure and integrity, not

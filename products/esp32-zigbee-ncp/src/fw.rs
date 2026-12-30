@@ -78,7 +78,6 @@ use esp_ota::esp_image::{
     APP_DESC_MAGIC, DIGEST_SIZE, EXPECTED_CHIP_ID, EspImageHeader, HEADER_SIZE, ImageCheck,
     ImageReadError, MIN_IMAGE_SIZE, SEGMENT_HEADER_SIZE,
 };
-use esp_ota::otadata::STATE_VALID;
 use esp_ota::sha256::Sha256;
 use esp_ota::writer::{check_partition_table, program_entry, read_otadata, running_slot};
 use esp_ota::{BootCheckError, OtaFlash, image_version};
@@ -90,8 +89,11 @@ use mcuboot_image::{
 use ncp_coordinator_app::platform::{
     FwBegin, FwDone, FwImage, FwProgress, FwSlot, PlatformError, slot_state,
 };
+use zigbee_runtime::firmware_writer::FirmwareError;
 
-use crate::layout::{OTA_SLOT_COUNT, OTA_SLOT_SIZE, SECTOR_SIZE, WORD_SIZE, ota_slot_offset};
+use crate::layout::{
+    OTA_LAYOUT, OTA_SLOT_COUNT, OTA_SLOT_SIZE, SECTOR_SIZE, WORD_SIZE, ota_slot_offset,
+};
 
 /// Largest `FW_WRITE` payload (`FW_BEGIN.max_chunk`).
 pub const MAX_CHUNK: u16 = 1024;
@@ -308,6 +310,11 @@ impl<F: OtaFlash> FwUpdate<F> {
     /// evidence or with a partition table that is not the NCP's: the
     /// product then reports no `FW_UPDATE` capability.
     pub fn new(mut flash: F, policy: FwPolicy) -> Result<Self, (F, BootCheckError)> {
+        // Staging takes the addresses from this product's layout, the checks
+        // below take them from the flash: they must be the same.
+        if flash.layout() != &OTA_LAYOUT {
+            return Err((flash, FirmwareError::HardwareError.into()));
+        }
         let running = match running_slot(&mut flash) {
             Ok(running) => running,
             Err(error) => return Err((flash, error.into())),
@@ -1002,7 +1009,7 @@ impl<F: OtaFlash> FwUpdate<F> {
         log::info!(
             "[FW] slot {} selected for a trial boot (otadata seq {}; checked again in {} ms, {} passes, longest {} us)",
             self.target,
-            activation.entry.seq,
+            activation.sequence(),
             self.timing.total_us / 1000,
             self.timing.passes,
             self.timing.longest_pass_us
@@ -1022,8 +1029,7 @@ impl<F: OtaFlash> FwUpdate<F> {
         }
         if self.stage == Stage::Activated {
             let data = read_otadata(&mut self.flash).map_err(storage)?;
-            let mut reselect = data.activation_for(self.running).map_err(storage)?;
-            reselect.entry = reselect.entry.with_state(STATE_VALID);
+            let reselect = data.selection_of_confirmed(self.running).map_err(storage)?;
             program_entry(&mut self.flash, &reselect).map_err(storage)?;
             if read_otadata(&mut self.flash)
                 .map_err(storage)?

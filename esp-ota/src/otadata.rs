@@ -50,7 +50,7 @@
 //! rewrites of a rollback-enabled ESP-IDF bootloader, which copies the whole
 //! entry, so the same flow is correct with either bootloader.
 
-use crate::layout::{OTA_SLOT_COUNT, SECTOR_SIZE};
+use crate::layout::OTA_SLOT_COUNT;
 
 /// Size of one `esp_ota_select_entry_t`.
 pub const ENTRY_SIZE: usize = 32;
@@ -200,15 +200,21 @@ pub struct OtaData {
     pub entries: [OtaSelectEntry; SECTOR_COUNT],
 }
 
-/// A prepared activation: which sector to rewrite and with what.
+/// A prepared activation: which sector to rewrite and with what. Only
+/// [`OtaData`] makes one, so it never replaces the entry in use by accident.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Activation {
     /// `otadata` sector index (0 or 1) to erase and rewrite.
-    pub sector: u8,
-    /// Byte offset of that sector inside the `otadata` partition.
-    pub sector_offset: u32,
+    pub(crate) sector: u8,
     /// Entry to program.
-    pub entry: OtaSelectEntry,
+    pub(crate) entry: OtaSelectEntry,
+}
+
+impl Activation {
+    /// Boot sequence number of the new entry, for a log.
+    pub const fn sequence(&self) -> u32 {
+        self.entry.seq
+    }
 }
 
 /// What the application must do with `otadata` early in each boot.
@@ -300,6 +306,12 @@ impl OtaData {
         self.selection_for(slot, STATE_NEW)
     }
 
+    /// The entry that makes the bootloader select `slot` without a trial: for
+    /// going back to the image that is running and confirmed.
+    pub fn selection_of_confirmed(&self, slot: u8) -> Result<Activation, OtaDataError> {
+        self.selection_for(slot, STATE_VALID)
+    }
+
     /// Whether `running_slot` executes an image that still awaits
     /// confirmation. No new image may be staged over the rollback target
     /// while this holds.
@@ -364,11 +376,7 @@ impl OtaData {
     }
 
     fn rewrite(sector: u8, entry: OtaSelectEntry) -> Activation {
-        Activation {
-            sector,
-            sector_offset: sector as u32 * SECTOR_SIZE,
-            entry,
-        }
+        Activation { sector, entry }
     }
 
     fn selection_for(&self, slot: u8, state: u32) -> Result<Activation, OtaDataError> {
@@ -393,17 +401,11 @@ impl OtaData {
 
     /// The sector that may be overwritten without losing the active entry.
     fn spare_sector(&self) -> u8 {
-        match (self.entries[0].is_valid(), self.entries[1].is_valid()) {
-            (false, _) => 0,
-            (true, false) => 1,
-            // Both valid: overwrite the older one.
-            (true, true) => {
-                if self.entries[0].seq <= self.entries[1].seq {
-                    0
-                } else {
-                    1
-                }
-            }
+        // The one not in use: the older one, and with equal numbers (no
+        // writer makes them) the one that `active_sector` does not name.
+        match self.active_sector() {
+            Some(0) => 1,
+            _ => 0,
         }
     }
 }
@@ -465,7 +467,6 @@ mod tests {
 
         let activation = data.activation_for(1).unwrap();
         assert_eq!(activation.sector, 0);
-        assert_eq!(activation.sector_offset, 0);
         assert_eq!(activation.entry.seq, 2);
         assert_eq!(activation.entry.slot(), Some(1));
         assert_eq!(activation.entry.state, STATE_NEW);
@@ -513,7 +514,6 @@ mod tests {
 
         let activation = data.activation_for(1).unwrap();
         assert_eq!(activation.sector, 1, "must rewrite the stale sector");
-        assert_eq!(activation.sector_offset, SECTOR_SIZE);
         assert!(activation.entry.seq > data.max_seq().unwrap());
         assert_eq!(activation.entry.slot(), Some(1));
 
@@ -636,7 +636,6 @@ mod tests {
         let data = OtaData::decode([&previous, &marked(new)]);
         let confirm = data.confirmation(1).expect("pending image confirms");
         assert_eq!(confirm.sector, 1);
-        assert_eq!(confirm.sector_offset, SECTOR_SIZE);
         assert_eq!(confirm.entry.seq, 2);
         assert_eq!(confirm.entry.state, STATE_VALID);
         assert!(confirm.entry.boot_attempted(), "label is preserved");
@@ -731,5 +730,44 @@ mod tests {
         let valid_new = entry_bytes(2, STATE_VALID);
         let data = OtaData::decode([&previous, &valid_new]);
         assert_eq!(data.boot_action(0), Ok(BootAction::None));
+    }
+    /// Two valid entries with one number: the bootloader takes the first, so
+    /// every change goes to the second and the first survives it.
+    #[test]
+    fn equal_sequence_numbers_never_overwrite_the_entry_in_use() {
+        for running in 0..OTA_SLOT_COUNT {
+            let seq = 1 + running as u32;
+            for (first, second) in [
+                (STATE_VALID, STATE_VALID),
+                (STATE_NEW, STATE_VALID),
+                (STATE_VALID, STATE_NEW),
+                (STATE_NEW, STATE_NEW),
+                (STATE_PENDING_VERIFY, STATE_PENDING_VERIFY),
+            ] {
+                let mut entries = [
+                    OtaSelectEntry::new(seq, first),
+                    OtaSelectEntry::new(seq, second),
+                ];
+                let data = OtaData { entries };
+                assert_eq!(data.active_sector(), Some(0));
+                let other = 1 - running;
+                let staged = data.activation_for(other).unwrap();
+                assert_eq!(staged.sector, 1);
+                assert_eq!(staged.entry.seq, seq + 1);
+
+                let Some(BootAction::RollBack { select, abandon }) =
+                    data.rollback(running).unwrap()
+                else {
+                    assert!(!entries[0].is_unconfirmed());
+                    continue;
+                };
+                assert_eq!((select.sector, abandon.sector), (1, 0));
+                // Power cut after the first of the two writes, then complete.
+                entries[1] = select.entry;
+                assert_eq!(OtaData { entries }.active_slot(), Some(other));
+                entries[0] = abandon.entry;
+                assert_eq!(OtaData { entries }.active_slot(), Some(other));
+            }
+        }
     }
 }

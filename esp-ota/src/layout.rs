@@ -6,6 +6,14 @@
 //! [`check_partition_table`](crate::writer::check_partition_table) compares
 //! them with the table that is really on the chip before anything is written.
 
+use crate::esp_image::{EXPECTED_CHIP_ID, chip_map};
+
+/// Flash the chip can run code from: its MMU's pages of 64 KiB.
+const MAPPABLE_FLASH: u64 = match chip_map(EXPECTED_CHIP_ID) {
+    Some(map) => map.flash_pages as u64 * 0x1_0000,
+    None => panic!("no address map for the selected chip"),
+};
+
 /// Flash sector (erase) size.
 pub const SECTOR_SIZE: u32 = 4096;
 
@@ -61,8 +69,9 @@ pub struct OtaLayout(Partitions);
 impl OtaLayout {
     /// # Panics
     ///
-    /// When partitions overlap, are not aligned, reach past the flash or
-    /// cover the bootloader or the partition table.
+    /// When partitions overlap, are not aligned, reach past the flash, cover
+    /// the bootloader or the partition table, or when the chip cannot run an
+    /// image from a slot.
     pub const fn new(partitions: Partitions) -> Self {
         let Partitions {
             flash_size,
@@ -107,6 +116,10 @@ impl OtaLayout {
                 && ota_1_offset + ota_slot_size <= data_offset
                 && data_offset + data_size <= flash_size,
             "partitions overlap or are not in the order otadata, ota_0, ota_1, data"
+        );
+        assert!(
+            (ota_1_offset + ota_slot_size) as u64 <= MAPPABLE_FLASH,
+            "the chip cannot map the second slot"
         );
         Self(partitions)
     }
@@ -277,6 +290,23 @@ pub(crate) mod tests {
         let data = LAYOUT.partition_entry(3);
         assert_eq!(data[2..4], [0x01, 0x06]);
         assert_eq!(data[12..17], *b"zbnv\0");
+    }
+
+    /// 16 MiB on the C6, H2 and C5; the S31 maps more than a layout can have.
+    #[test]
+    fn a_slot_the_chip_cannot_map_is_refused() {
+        let far = |ota_1_offset| Partitions {
+            flash_size: 0x200_0000,
+            ota_1_offset,
+            data_offset: 0x1F0_0000,
+            ..TABLE
+        };
+        let _ = OtaLayout::new(far(0x100_0000 - TABLE.ota_slot_size));
+        let refused = std::panic::catch_unwind(|| {
+            OtaLayout::new(far(0x100_0000 - TABLE.ota_slot_size + 0x1_0000))
+        })
+        .is_err();
+        assert_eq!(refused, !cfg!(feature = "esp32s31"));
     }
 
     #[test]

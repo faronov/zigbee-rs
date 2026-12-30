@@ -22,7 +22,8 @@ p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
 # Version range: the C6/H2 images lock esp-hal 1.0.0 (`vendor/esp-hal`), the
 # C5 image 1.1.x and the S31 image 1.2.x. Those two images enable their chip
-# feature of esp-hal themselves, because 1.0.0 has none.
+# feature of esp-hal themselves, because 1.0.0 has none. A C6 or H2 product
+# elsewhere may lock any of them: `outside-consumer` is checked in CI.
 [target.'cfg(target_os = "none")'.dependencies]
 critical-section = "1.2"
 esp-hal = { version = ">=1.0.0, <1.3", features = ["unstable"] }

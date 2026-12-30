@@ -46,11 +46,11 @@ use zigbee_runtime::firmware_writer::{FirmwareError, FirmwareWriter};
 use crate::esp_image::{DIGEST_SIZE, ImageCompatibility, ImageReadError, verify_image};
 use crate::layout::{
     OTA_SLOT_COUNT, OtaLayout, PARTITION_COUNT, PARTITION_ENTRY_SIZE, PARTITION_TABLE_OFFSET,
-    SECTOR_SIZE, WORD_SIZE,
+    PARTITION_TABLE_SIZE, SECTOR_SIZE, WORD_SIZE,
 };
 use crate::otadata::{
     Activation, BOOT_MARK, BOOT_MARK_OFFSET, BootAction, ENTRY_SIZE, OtaData, OtaDataError,
-    OtaSelectEntry,
+    OtaSelectEntry, SECTOR_COUNT,
 };
 
 pub use crate::running_image::RunningImageError;
@@ -103,6 +103,9 @@ pub trait OtaFlash {
     fn read(&mut self, address: u32, buffer: &mut [u8]) -> Result<(), FirmwareError>;
 
     /// Program `data` at `address`. Both must be [`WORD_SIZE`] aligned.
+    ///
+    /// A word can be programmed again without an erase, to clear more of its
+    /// bits: [`check_boot`] marks the first boot of a new image that way.
     fn write(&mut self, address: u32, data: &[u8]) -> Result<(), FirmwareError>;
 
     /// Erase the 4 KiB sector starting at `address`.
@@ -166,6 +169,9 @@ impl<F: OtaFlash> EspFirmwareWriter<F> {
             finalized: false,
         };
         check_partition_table(&mut writer.flash)?;
+        // Without the chip's revisions no image can be accepted: now, and not
+        // after a download.
+        writer.flash.image_compatibility()?;
         Ok(writer)
     }
 
@@ -504,6 +510,19 @@ impl<F: OtaFlash> FirmwareWriter for EspFirmwareWriter<F> {
         }
         self.discard_staged()
     }
+
+    /// [`confirm_boot`]: the bootloader keeps the running image. The product
+    /// calls it once the image has proven itself; without it the next reset
+    /// goes back to the previous one.
+    fn confirm_image(&mut self) -> Result<(), FirmwareError> {
+        match confirm_boot(&mut self.flash) {
+            Ok(_) => Ok(()),
+            Err(BootCheckError::Flash(error)) => Err(error),
+            Err(BootCheckError::RunningImage(_) | BootCheckError::OtaData(_)) => {
+                Err(FirmwareError::HardwareError)
+            }
+        }
+    }
 }
 
 // ── otadata access and boot verification ───────────────────────────────────
@@ -521,6 +540,11 @@ pub fn read_otadata<F: OtaFlash>(flash: &mut F) -> Result<OtaData, FirmwareError
 /// Check that the flashed partition table is the product's [`OtaLayout`]:
 /// every `otadata` and slot address comes from there, so another table on the
 /// chip would send an update into the wrong partitions.
+///
+/// Further data partitions may follow the four. A further application
+/// partition or a second `otadata` may not: the bootloader computes the slot
+/// from the sequence number and the number of application slots, so it would
+/// start another one than the one selected here.
 pub fn check_partition_table<F: OtaFlash>(flash: &mut F) -> Result<(), FirmwareError> {
     let layout = flash.layout();
     let mut entry = [0u8; PARTITION_ENTRY_SIZE];
@@ -530,6 +554,21 @@ pub fn check_partition_table<F: OtaFlash>(flash: &mut F) -> Result<(), FirmwareE
         if entry != layout.partition_entry(index) {
             log::error!(
                 "[ESP OTA] partition table entry {} does not match the required OTA layout",
+                index
+            );
+            return Err(FirmwareError::HardwareError);
+        }
+    }
+    for index in PARTITION_COUNT..PARTITION_TABLE_SIZE as usize / PARTITION_ENTRY_SIZE {
+        let address = PARTITION_TABLE_OFFSET + (index * PARTITION_ENTRY_SIZE) as u32;
+        flash.read(address, &mut entry)?;
+        // The table ends with its MD5 row or erased flash.
+        if entry[..2] != layout.partition_entry(0)[..2] {
+            break;
+        }
+        if matches!(entry[2..4], [0x00, _] | [0x01, 0x00]) {
+            log::error!(
+                "[ESP OTA] partition table entry {} is another application or otadata",
                 index
             );
             return Err(FirmwareError::HardwareError);
@@ -546,6 +585,9 @@ pub fn program_entry<F: OtaFlash>(
     flash: &mut F,
     activation: &Activation,
 ) -> Result<(), FirmwareError> {
+    if usize::from(activation.sector) >= SECTOR_COUNT {
+        return Err(FirmwareError::OutOfRange);
+    }
     let address = flash.layout().otadata_sector_offset(activation.sector);
     flash.erase_sector(address)?;
     flash.write(address, &activation.entry.encode())?;
@@ -872,6 +914,71 @@ mod tests {
             EspFirmwareWriter::new(MockFlash::erased(), never_resets),
             Err(OtaInitError::Flash(FirmwareError::HardwareError))
         ));
+    }
+
+    /// A row of another table behind the four, `index` rows after them.
+    fn with_row(index: usize, magic: [u8; 2], kind: u8, subtype: u8) -> MockFlash {
+        let mut flash = MockFlash::new();
+        let start =
+            PARTITION_TABLE_OFFSET as usize + (PARTITION_COUNT + index) * PARTITION_ENTRY_SIZE;
+        flash.data[start..start + 4].copy_from_slice(&[magic[0], magic[1], kind, subtype]);
+        flash
+    }
+
+    /// With a third application slot the bootloader computes another slot
+    /// from the sequence number than this crate.
+    #[test]
+    fn refuses_a_further_application_partition() {
+        const ROW: [u8; 2] = [0xAA, 0x50];
+        const MD5: [u8; 2] = [0xEB, 0xEB];
+        for (kind, subtype) in [(0x00, 0x12), (0x00, 0x00), (0x00, 0x20), (0x01, 0x00)] {
+            let mut flash = with_row(0, ROW, kind, subtype);
+            assert_eq!(
+                check_partition_table(&mut flash),
+                Err(FirmwareError::HardwareError)
+            );
+            assert!(EspFirmwareWriter::new(flash, never_resets).is_err());
+        }
+        // Data partitions may follow, and an application behind them is found.
+        let mut flash = with_row(0, ROW, 0x01, 0x82);
+        assert_eq!(check_partition_table(&mut flash), Ok(()));
+        let start = PARTITION_TABLE_OFFSET as usize + (PARTITION_COUNT + 1) * PARTITION_ENTRY_SIZE;
+        flash.data[start..start + 4].copy_from_slice(&[ROW[0], ROW[1], 0x00, 0x12]);
+        assert_eq!(
+            check_partition_table(&mut flash),
+            Err(FirmwareError::HardwareError)
+        );
+        // The MD5 row ends the table: what follows it is not a row.
+        let mut flash = with_row(0, MD5, 0xFF, 0xFF);
+        flash.data[start..start + 4].copy_from_slice(&[ROW[0], ROW[1], 0x00, 0x12]);
+        assert_eq!(check_partition_table(&mut flash), Ok(()));
+        // A table without an end is read up to its last row and not further.
+        let mut flash = MockFlash::new();
+        let rows = PARTITION_TABLE_SIZE as usize / PARTITION_ENTRY_SIZE;
+        for index in PARTITION_COUNT..=rows {
+            let start = PARTITION_TABLE_OFFSET as usize + index * PARTITION_ENTRY_SIZE;
+            let kind = u8::from(index < rows);
+            flash.data[start..start + 4].copy_from_slice(&[ROW[0], ROW[1], kind, 0x82]);
+        }
+        assert_eq!(check_partition_table(&mut flash), Ok(()));
+    }
+
+    #[test]
+    fn an_entry_is_programmed_only_into_otadata() {
+        let mut flash = MockFlash::new();
+        // Sector 7 is where the first application begins.
+        for sector in [2, 7, u8::MAX] {
+            let activation = Activation {
+                sector,
+                entry: OtaSelectEntry::new(1, STATE_VALID),
+            };
+            assert_eq!(
+                program_entry(&mut flash, &activation),
+                Err(FirmwareError::OutOfRange)
+            );
+        }
+        assert!(flash.erased.is_empty());
+        assert!(flash.writes.is_empty());
     }
 
     #[test]
@@ -1368,6 +1475,29 @@ mod tests {
             EspFirmwareWriter::new(NoEvidence, never_resets),
             Err(OtaInitError::RunningImage(RunningImageError::Unavailable))
         ));
+        // Known slot, but the default without the chip's revisions.
+        struct NoRevisions(MockFlash);
+        impl OtaFlash for NoRevisions {
+            fn layout(&self) -> &'static OtaLayout {
+                &LAYOUT
+            }
+            fn running_slot(&mut self) -> Result<u8, RunningImageError> {
+                Ok(0)
+            }
+            fn read(&mut self, address: u32, buffer: &mut [u8]) -> Result<(), FirmwareError> {
+                self.0.read(address, buffer)
+            }
+            fn write(&mut self, _: u32, _: &[u8]) -> Result<(), FirmwareError> {
+                panic!("must never write");
+            }
+            fn erase_sector(&mut self, _: u32) -> Result<(), FirmwareError> {
+                panic!("must never erase");
+            }
+        }
+        assert!(matches!(
+            EspFirmwareWriter::new(NoRevisions(MockFlash::new()), never_resets),
+            Err(OtaInitError::Flash(_))
+        ));
         let mut flash = MockFlash::new();
         flash.running = Ok(2);
         assert!(matches!(
@@ -1551,6 +1681,42 @@ mod tests {
             let mut writer = new_writer(flash);
             assert_eq!(writer.erase_slot(), Ok(()));
         }
+    }
+
+    /// The path of a product without a policy of its own: the shared OTA
+    /// client confirms through the writer.
+    #[test]
+    fn the_writer_confirms_the_running_image() {
+        let mut writer = new_writer(MockFlash::new());
+        stage(&mut writer, &esp_image(EXPECTED_CHIP_ID, 4), 48).unwrap();
+        writer.stage_activation().unwrap();
+        let mut flash = writer.flash;
+        flash.running = Ok(1);
+        assert!(matches!(
+            check_boot(&mut flash),
+            Ok(BootCheck::PendingVerify { .. })
+        ));
+
+        let mut writer = new_writer(flash);
+        let sector = otadata_sector_offset(
+            read_otadata(&mut writer.flash)
+                .unwrap()
+                .active_sector()
+                .unwrap(),
+        );
+        writer.flash.fail_erase_at = Some(sector);
+        assert_eq!(writer.confirm_image(), Err(FirmwareError::EraseFailed));
+        writer.flash.fail_erase_at = None;
+        assert_eq!(writer.confirm_image(), Ok(()));
+        let erases = writer.flash.erased.len();
+        assert_eq!(writer.confirm_image(), Ok(()), "again: nothing to do");
+        assert_eq!(writer.flash.erased.len(), erases);
+
+        // The next reset keeps the image.
+        assert_eq!(check_boot(&mut writer.flash), Ok(BootCheck::Confirmed));
+
+        writer.flash.running = Err(RunningImageError::Unavailable);
+        assert_eq!(writer.confirm_image(), Err(FirmwareError::HardwareError));
     }
 
     #[test]

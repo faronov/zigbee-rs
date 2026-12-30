@@ -1,7 +1,7 @@
 //! [`OtaFlash`] on the chip: any NOR flash driver with absolute addresses,
 //! the running slot from the flash MMU and the chip revision from the eFuses.
 
-use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
+use embedded_storage::nor_flash::{MultiwriteNorFlash, NorFlash, ReadNorFlash};
 use zigbee_runtime::firmware_writer::FirmwareError;
 
 use crate::esp_image::{EXPECTED_CHIP_ID, ImageCompatibility};
@@ -13,16 +13,19 @@ use crate::writer::OtaFlash;
 /// to `otadata` and the two application slots of its [`OtaLayout`].
 ///
 /// `F` is the product's flash driver, for example `esp_storage::FlashStorage`
-/// with its features `bytewise-read` and `critical-section`. Only the
-/// `embedded-storage` NOR trait methods are called: `FlashStorage` also has
-/// inherent `read` and `write` methods, and that `write` rewrites whole
-/// sectors.
+/// with its features `bytewise-read` and `critical-section` (esp-storage 0.10
+/// also needs `embedded-storage`). Only the `embedded-storage` NOR trait
+/// methods are called: `FlashStorage` also has inherent `read` and `write`
+/// methods, and that `write` rewrites whole sectors.
+///
+/// The first boot of a new image clears bits of a word that is already
+/// programmed, hence `MultiwriteNorFlash`.
 pub struct EspOtaFlash<F> {
     flash: F,
     layout: &'static OtaLayout,
 }
 
-impl<F: NorFlash> EspOtaFlash<F> {
+impl<F: MultiwriteNorFlash> EspOtaFlash<F> {
     /// `flash` takes absolute chip addresses, `layout` is the product's.
     pub fn new(flash: F, layout: &'static OtaLayout) -> Self {
         const {
@@ -40,7 +43,7 @@ impl<F: NorFlash> EspOtaFlash<F> {
     }
 }
 
-impl<F: NorFlash> OtaFlash for EspOtaFlash<F> {
+impl<F: MultiwriteNorFlash> OtaFlash for EspOtaFlash<F> {
     fn layout(&self) -> &'static OtaLayout {
         self.layout
     }
@@ -51,17 +54,14 @@ impl<F: NorFlash> OtaFlash for EspOtaFlash<F> {
 
     #[cfg(not(any(feature = "esp32c5", feature = "esp32s31")))]
     fn image_compatibility(&mut self) -> Result<ImageCompatibility, FirmwareError> {
-        use esp_hal::efuse::Efuse;
-        let (major, minor) = Efuse::block_version();
         Ok(ImageCompatibility {
             chip_id: EXPECTED_CHIP_ID,
-            chip_revision: Efuse::chip_revision(),
-            efuse_block_revision: major as u16 * 100 + minor as u16,
+            chip_revision: crate::efuse::chip_revision(),
+            efuse_block_revision: crate::efuse::block_revision(),
         })
     }
 
-    /// esp-hal 1.1/1.2 (ESP32-C5/S31): free functions instead of `Efuse::`;
-    /// same `major * 100 + minor` encoding.
+    /// ESP32-C5/S31, from esp-hal 1.1 and 1.2: same `major * 100 + minor`.
     #[cfg(any(feature = "esp32c5", feature = "esp32s31"))]
     fn image_compatibility(&mut self) -> Result<ImageCompatibility, FirmwareError> {
         let (major, minor) = esp_hal::efuse::block_version();

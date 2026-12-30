@@ -8,7 +8,8 @@
 //! * its flash addresses, as one [`OtaLayout`] constant that agrees with its
 //!   partition table;
 //! * its flash driver, any `embedded-storage` NOR flash with absolute
-//!   addresses ([`EspOtaFlash`]);
+//!   addresses whose words can be programmed again to clear more bits
+//!   (`MultiwriteNorFlash`, as `esp_storage::FlashStorage`; [`EspOtaFlash`]);
 //! * the public keys it trusts and the version it runs ([`signed_writer`]).
 //!   **There is no default key.** Make your own, keep the private half out of
 //!   the repository, and build in a second public key as a spare: a device
@@ -62,6 +63,11 @@
 ))]
 compile_error!("select exactly one of the esp32c6, esp32h2, esp32c5 or esp32s31 features");
 
+#[cfg(all(
+    any(target_os = "none", test),
+    any(feature = "esp32c6", feature = "esp32h2")
+))]
+mod efuse;
 pub mod esp_image;
 #[cfg(target_os = "none")]
 mod flash;

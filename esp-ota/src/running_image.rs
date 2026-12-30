@@ -218,7 +218,7 @@ fn s31_mapped_slot(
 ))]
 #[inline(never)]
 pub fn detect(layout: &OtaLayout) -> Result<u8, RunningImageError> {
-    if esp_hal::efuse::Efuse::flash_encryption() {
+    if crate::efuse::flash_encryption() {
         return Err(RunningImageError::EncryptedFlash);
     }
     let vaddr = detect as *const () as usize as u32;
