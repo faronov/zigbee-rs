@@ -3047,10 +3047,11 @@ jobs:
       - name: Build CC2652P (ZBDongle-P) and CC2652P7 images (release)
         working-directory: examples/cc26x2-router
         run: |
-          cargo build --release --locked
+          # The CC2652P has 280 KiB for the application: `release-compact`.
+          cargo build --profile release-compact --locked
           cargo build --release --locked --no-default-features --features cc2652p7-dongle,info-log --target-dir target/p7
-      # Green Power Proxy Basic: the CC2652P image needs quiet logs and the
-      # immediate-abort `release-compact` profile to fit its 280 KiB window.
+      # Green Power Proxy Basic: the CC2652P image also needs quiet logs to
+      # fit its 280 KiB window.
       - name: Build CC26x2 Green Power router images
         working-directory: examples/cc26x2-router
         run: |
@@ -3061,25 +3062,31 @@ jobs:
       - name: Clippy CC26x2 images
         working-directory: examples/cc26x2-router
         run: |
-          cargo clippy --release --locked --target thumbv7em-none-eabihf -- -D warnings
+          cargo clippy --profile release-compact --locked --target thumbv7em-none-eabihf -- -D warnings
           cargo clippy --release --locked --target thumbv7em-none-eabihf \
             --no-default-features --features cc2652p7-dongle,info-log --target-dir target/p7 -- -D warnings
           cargo clippy --profile release-compact --locked --target thumbv7em-none-eabihf \
             --no-default-features --features zbdongle-p,green-power,quiet-log --target-dir target/gp -- -D warnings
-      - name: Layout, CCFG and role-symbol gates
+      - name: Layout, CCFG, size, stack and role-symbol gates
         run: |
           DIR=examples/cc26x2-router/target
+          P="$DIR/thumbv7em-none-eabihf/release-compact"
           NM=$(find "$(rustc --print sysroot)" -name llvm-nm -print -quit)
           OBJCOPY=$(find "$(rustc --print sysroot)" -name llvm-objcopy -print -quit)
           GP="$DIR/gp/thumbv7em-none-eabihf/release-compact"
           P7GP="$DIR/p7gp/thumbv7em-none-eabihf/release"
           for bin in cc26x2-router cc26x2-lab; do
-            python3 examples/cc26x2-router/tools/verify-layout.py --chip cc2652p "$DIR/thumbv7em-none-eabihf/release/$bin"
+            # 512 B of the CC2652P's window stay free, so that a fix still fits.
+            python3 examples/cc26x2-router/tools/verify-layout.py --chip cc2652p --min-headroom 512 "$P/$bin"
             python3 examples/cc26x2-router/tools/verify-layout.py --chip cc2652p7 "$DIR/p7/thumbv7em-none-eabihf/release/$bin"
-            python3 examples/cc26x2-router/tools/verify-layout.py --chip cc2652p "$GP/$bin"
+            python3 examples/cc26x2-router/tools/verify-layout.py --chip cc2652p --min-headroom 512 "$GP/$bin"
             python3 examples/cc26x2-router/tools/verify-layout.py --chip cc2652p7 "$P7GP/$bin"
           done
-          NM="$NM" ./tools/check-role-symbols.sh parent "$DIR/thumbv7em-none-eabihf/release/cc26x2-router" "$DIR/p7/thumbv7em-none-eabihf/release/cc26x2-router" "$GP/cc26x2-router" "$P7GP/cc26x2-router"
+          # Static stack budget of every router image.
+          for ELF in "$P/cc26x2-router" "$DIR/p7/thumbv7em-none-eabihf/release/cc26x2-router" "$GP/cc26x2-router" "$P7GP/cc26x2-router"; do
+            LLVM_BIN_DIR="$(dirname "$NM")" python3 tools/esp32-ncp-stack-gate.py "$ELF" @tools/cc26x2-router-stack-gate.args
+          done
+          NM="$NM" ./tools/check-role-symbols.sh parent "$P/cc26x2-router" "$DIR/p7/thumbv7em-none-eabihf/release/cc26x2-router" "$GP/cc26x2-router" "$P7GP/cc26x2-router"
           # The GP images carry the proxy and its Proxy Table journal.
           for ELF in "$GP/cc26x2-router" "$P7GP/cc26x2-router"; do
             if ! "$NM" --demangle "$ELF" | grep -q 'GpProxyJournal'; then
@@ -3088,7 +3095,7 @@ jobs:
             fi
           done
           # NWK/APS AES runs on the CRYPTO engine; no software AES may link.
-          for ELF in "$DIR/thumbv7em-none-eabihf/release/cc26x2-router" "$DIR/p7/thumbv7em-none-eabihf/release/cc26x2-router" "$GP/cc26x2-router" "$P7GP/cc26x2-router"; do
+          for ELF in "$P/cc26x2-router" "$DIR/p7/thumbv7em-none-eabihf/release/cc26x2-router" "$GP/cc26x2-router" "$P7GP/cc26x2-router"; do
             SYMS="$("$NM" --demangle "$ELF")"
             if grep -Eq 'aes::soft|SoftwareAes128' <<<"$SYMS"; then
               echo "$ELF still links software AES" >&2
@@ -3099,7 +3106,7 @@ jobs:
               exit 1
             fi
           done
-          for variant in "zbdongle-p:$DIR/thumbv7em-none-eabihf/release" "cc2652p7:$DIR/p7/thumbv7em-none-eabihf/release" "zbdongle-p-gp:$GP" "cc2652p7-gp:$P7GP"; do
+          for variant in "zbdongle-p:$P" "cc2652p7:$DIR/p7/thumbv7em-none-eabihf/release" "zbdongle-p-gp:$GP" "cc2652p7-gp:$P7GP"; do
             name=${variant%%:*}; path=${variant#*:}
             "$OBJCOPY" -O ihex "$path/cc26x2-router" "$DIR/cc26x2-router-$name.hex"
             ./tools/firmware-size-report.sh "cc26x2-router-$name" "$path/cc26x2-router" "$DIR/cc26x2-router-$name.size.json"
