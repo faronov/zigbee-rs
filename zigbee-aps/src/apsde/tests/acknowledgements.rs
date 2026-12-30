@@ -292,7 +292,10 @@ fn a_sleepy_child_gets_its_indirect_hold_added_to_the_ack_wait() {
             .iter()
             .any(|retry| retry.dst_addr == dst)
     };
-    advance_aps_clock(&mut aps, hold_us - 1);
+    advance_aps_clock(&mut aps, 10_000_000);
+    let poll = MacAddress::Short(TEST_PAN, CHILD);
+    block_on(aps.nwk_mut().service_child_data_request(poll)).unwrap();
+    advance_aps_clock(&mut aps, hold_us - 10_000_000 - 1);
     assert!(!due_for(&mut aps, CHILD));
     advance_aps_clock(&mut aps, 1);
     assert!(due_for(&mut aps, CHILD));
@@ -616,10 +619,46 @@ fn a_handoff_does_not_start_the_ack_wait() {
     let handoff = zigbee_nwk::ChildPoll::handoff(POLL);
     assert!(sleepy_polls(&mut aps, handoff));
     let hold_us = u32::from(zigbee_nwk::poll_estimate::MAX_HOLD_SECS) * 1_000_000;
-    advance_aps_clock(&mut aps, hold_us + crate::APS_ACK_WAIT_DURATION_US - 1);
+    advance_aps_clock(&mut aps, 10_000_000);
+    assert!(!sleepy_polls(&mut aps, POLL), "its MAC has the frame");
+    let rest_us = hold_us - 10_000_000 + crate::APS_ACK_WAIT_DURATION_US;
+    advance_aps_clock(&mut aps, rest_us - 1);
     assert!(repeat_due(&mut aps).is_empty());
     advance_aps_clock(&mut aps, 1);
     assert_eq!(repeat_due(&mut aps).as_slice(), &[counter]);
+}
+
+/// A frame that a child did not fetch in the longest hold is sent again only
+/// if the child may still come: one that polls every two minutes, but not one
+/// that was not heard since a restart, or not for longer than it ever took.
+#[test]
+#[cfg(feature = "adaptive-indirect")]
+fn only_a_child_that_still_polls_gets_a_frame_it_did_not_fetch_again() {
+    let hold_us = u32::from(zigbee_nwk::poll_estimate::MAX_HOLD_SECS) * 1_000_000;
+    let window_us = hold_us + crate::APS_ACK_WAIT_DURATION_US;
+
+    let mut aps = parent_of_a_sleepy_child();
+    send_to_sleepy(&mut aps);
+    advance_aps_clock(&mut aps, window_us);
+    assert!(repeat_due(&mut aps).is_empty(), "never heard");
+    assert_eq!(aps.consecutive_ack_failures(), 1, "the outcome is known");
+    assert!(!sleepy_polls(&mut aps, POLL), "nothing is left to take");
+
+    advance_aps_clock(&mut aps, 120_000_000);
+    assert!(!sleepy_polls(&mut aps, POLL));
+    let counter = send_to_sleepy(&mut aps);
+    advance_aps_clock(&mut aps, window_us);
+    assert_eq!(repeat_due(&mut aps).as_slice(), &[counter]);
+    advance_aps_clock(&mut aps, 120_000_000 - window_us);
+    assert!(sleepy_polls(&mut aps, POLL), "at its next poll");
+    advance_aps_clock(&mut aps, crate::APS_ACK_WAIT_DURATION_US);
+    assert_eq!(repeat_due(&mut aps).as_slice(), &[counter], "a lost ACK");
+
+    // Its battery is empty.
+    advance_aps_clock(&mut aps, window_us);
+    repeat_due(&mut aps);
+    advance_aps_clock(&mut aps, window_us);
+    assert!(repeat_due(&mut aps).is_empty(), "silent for over 151 s");
 }
 
 /// A child that took the frame and is then no child any more (it moved): the
