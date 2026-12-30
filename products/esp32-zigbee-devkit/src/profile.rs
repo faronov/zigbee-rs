@@ -106,6 +106,49 @@ mod with_ota {
         }
     }
 
+    /// The OTA client of an image of `image_type`.
+    fn ota_manager(
+        firmware_version: u32,
+        image_type: u16,
+        reset: fn() -> !,
+    ) -> Result<OtaManager<OtaWriter>, OtaInitError> {
+        let config = OtaConfig {
+            manufacturer_code: OTA_MANUFACTURER_CODE,
+            image_type,
+            current_version: firmware_version,
+            endpoint: ENDPOINT,
+            block_size: 48,
+            auto_accept: true,
+            hardware_version: Some(OTA_HARDWARE_VERSION),
+        };
+        let writer = ota_writer(firmware_version, reset)?;
+        log::info!(
+            "[ESP32] OTA ready: running slot {}, staging slot {}, version {}",
+            esp_writer(&writer).running_slot(),
+            esp_writer(&writer).target_slot(),
+            firmware_version
+        );
+        Ok(OtaManager::new(writer, config))
+    }
+
+    /// The always-on End Device's endpoint plus the OTA Upgrade client.
+    #[cfg(feature = "roles")]
+    pub type EndDeviceOtaProfile = WithOta<crate::end_device::EndDeviceProfile, OtaWriter>;
+
+    /// [`sensor_profile`] for the always-on End Device: the same writer and
+    /// keys, its own image type.
+    #[cfg(feature = "roles")]
+    pub fn end_device_ota_profile(
+        firmware_version: u32,
+        reset: fn() -> !,
+    ) -> Result<EndDeviceOtaProfile, SensorProfileError> {
+        let manager = ota_manager(firmware_version, crate::END_DEVICE_OTA_IMAGE_TYPE, reset)?;
+        Ok(WithOta::new(
+            crate::end_device::end_device_profile(),
+            manager,
+        )?)
+    }
+
     /// Build the selected ESP32 profile.
     ///
     /// `reset` performs the software reset that hands control to the
@@ -122,28 +165,12 @@ mod with_ota {
         firmware_version: u32,
         reset: fn() -> !,
     ) -> Result<SensorProfile, SensorProfileError> {
-        let config = OtaConfig {
-            manufacturer_code: OTA_MANUFACTURER_CODE,
-            image_type: OTA_IMAGE_TYPE,
-            current_version: firmware_version,
-            endpoint: ENDPOINT,
-            block_size: 48,
-            auto_accept: true,
-            hardware_version: Some(OTA_HARDWARE_VERSION),
-        };
-        let writer = ota_writer(firmware_version, reset)?;
-        log::info!(
-            "[ESP32] OTA ready: running slot {}, staging slot {}, version {}",
-            esp_writer(&writer).running_slot(),
-            esp_writer(&writer).target_slot(),
-            firmware_version
-        );
-        Ok(WithOta::new(
-            base_profile(),
-            OtaManager::new(writer, config),
-        )?)
+        let manager = ota_manager(firmware_version, OTA_IMAGE_TYPE, reset)?;
+        Ok(WithOta::new(base_profile(), manager)?)
     }
 }
 
+#[cfg(all(target_os = "none", feature = "roles"))]
+pub use with_ota::{EndDeviceOtaProfile, end_device_ota_profile};
 #[cfg(target_os = "none")]
 pub use with_ota::{OtaWriter, SensorProfile, SensorProfileError, ota_writer, sensor_profile};

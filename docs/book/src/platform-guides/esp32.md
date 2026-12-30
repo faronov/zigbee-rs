@@ -84,6 +84,7 @@ Each example crate has one bin per role, following the
 |---|---|---|---|---|
 | `esp32c6-sensor` / `esp32h2-sensor` | `sed` (default) | `sensor-sed-app` | `EspSoftMac` (`EndDevice`) | `ESP32-{C6,H2}-Sensor` |
 | `esp32c6-ed` / `esp32h2-ed` | `ed` | `AlwaysOnEndDeviceApp` | `EspSoftMac` (`EndDevice`) | `ESP32-{C6,H2}-ED` |
+| `esp32c6-ed` | `ed-ota` | the same with [signed updates](#always-on-end-device-with-updates) | the same | the same |
 | `esp32c6-router` / `esp32h2-router` | `router` | `ParentRouterApp` | `EspRouterMac` = `SoftMacCore<EspRadioPhy, Parent<8, 8, 0>>` | `ESP32-{C6,H2}-Router` |
 
 ```bash
@@ -95,9 +96,65 @@ cargo +nightly-2026-08-01 build --release --locked -Z build-std=core,alloc \
 
 The ED and router images expose only Basic and Identify (the DevKit has no
 fitted sensor besides the on-chip temperature, which stays with the SED
-image). They have no OTA client. The product enables their modules through
+image). They have no OTA client, except the ESP32-C6 End Device built with
+`ed-ota`. The product enables their modules through
 its `roles` feature; the SED-only modules (policy, wake, OTA) sit behind
 `sed`, so the existing SED images do not change.
+
+### Always-on End Device with updates
+
+`examples/esp32c6-sensor` built with `--no-default-features --features ed-ota`
+takes updates over Zigbee, and only signed ones. It is also the example for a
+product outside this repository: all of its OTA code is in `src/ed_ota.rs`.
+
+| when | what the image does |
+|---|---|
+| at the start, before the network state is opened | `check_boot`: an image that was started before and never confirmed goes back to the previous one |
+| first boot of a new image | on trial, until the OTA server answers a query or 15 minutes have passed ([rules](../advanced/ota.md#always-on-end-devices-and-routers)) |
+| panic, CPU exception or a start that cannot go on, during the trial | restarts the chip, and the boot check brings the previous image back. Outside the trial it stops, as without `ed-ota` |
+| main loop stands still for two minutes during the trial | the watchdog restarts the chip, with the same result. It is off after the confirmation |
+| a new image is downloaded and verified | saves the network state and restarts. A product decides here whether now is a good moment |
+| another partition table on the chip | stops at the start with the reason on the console |
+
+**What does not bring the previous image back:** an image that crashes or hangs
+before its own boot check, because the espflash bootloader starts it again. Try
+a new image on a board within reach first.
+
+```bash
+tools/create-esp32-ota.py 0x25000200 --chip esp32c6 --variant end-device \
+  --toolchain nightly-2026-08-01 --sign-key KEY.pem
+```
+
+The key must be one the running image trusts
+(`products/esp32-zigbee-devkit/boot/app-verify.conf`). To use your own, set
+`ESP32_DEVKIT_OTA_KEY_XY` to its public half for both builds. The first image
+goes onto the chip over USB, with the same variable:
+
+```bash
+cargo +nightly-2026-08-01 run --release --locked -Z build-std=core,alloc \
+  --no-default-features --features ed-ota --bin esp32c6-ed
+```
+
+A device that ZHA already knows from an image without OTA has to be paired
+again: ZHA reads the cluster list only then. The updates have their own image
+type, `0x00E1`, so a sensor is never offered this image or the other way
+round.
+
+Tried on an ESP32-C6 with 4 MB, with zigpy's OTA server (the one in ZHA) and a
+CC2652P coordinator:
+
+| tried | result |
+|---|---|
+| update of 481 KB | 11 minutes. The device answered reads and Identify all the time, was back 0.2 s after the restart with the same address, and confirmed the image 5 s later |
+| image that panics 3 s after its start | the previous image ran again 3 s later |
+| image that hangs 3 s after its start | restarted by the watchdog after two minutes, previous image back |
+| image whose product check stays `false` | previous image back after 15 minutes |
+| file signed with another key | downloaded and refused, `otadata` unchanged |
+| reset in the middle of a download | the running image stays, the next attempt starts from the beginning |
+| reset during the trial | previous image back |
+
+Not tried: Home Assistant itself, and a real power cut (a reset stood in for
+it).
 
 **Status LED (`status-led`, mains roles only).** All three boards (C6
 DevKitC-1, H2 DevKitM-1, Waveshare H2-Zero) fit a WS2812-class RGB LED with

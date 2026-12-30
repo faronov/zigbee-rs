@@ -10,6 +10,7 @@ autobins = false
 # end-device image:
 #   cargo build --release                                       # sed (default)
 #   cargo build --release --no-default-features --features ed
+#   cargo build --release --no-default-features --features ed-ota       # with updates
 #   cargo build --release --no-default-features --features router       # with Green Power
 #   cargo build --release --no-default-features --features router-core  # without it
 [[bin]]
@@ -63,6 +64,10 @@ default = ["sed", "identify-led"]
 sed = ["dep:sensor-sed-app", "esp32-zigbee-devkit-product/sed"]
 # Always-on End Device: router-app AlwaysOnEndDeviceApp, end-device MAC.
 ed = ["dep:router-app", "dep:zigbee-nwk", "esp32-zigbee-devkit-product/roles"]
+# The always-on End Device with signed updates over Zigbee (`src/ed_ota.rs`).
+# A new image runs on trial; a panic then restarts the chip instead of
+# stopping it, so that the previous image comes back.
+ed-ota = ["ed", "signed-ota", "router-app/ota", "esp-backtrace/custom-halt"]
 # Router: `router-core` plus the Green Power proxy (GP is on in every
 # router image; `--features router-core` builds the router without it).
 router = ["router-core", "green-power"]

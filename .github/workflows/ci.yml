@@ -1377,6 +1377,25 @@ jobs:
       - name: Build ESP32-C6 sensor (release)
         working-directory: examples/esp32c6-sensor
         run: cargo build --release --locked -Z build-std=core,alloc
+      # Before the images below, whose `esp32c6-ed` is the one without
+      # updates.
+      - name: Build and check the ESP32-C6 always-on ED with signed updates
+        working-directory: examples/esp32c6-sensor
+        run: |
+          cargo build --release --locked -Z build-std=core,alloc \
+            --no-default-features --features ed-ota
+          cargo clippy --release --locked -Z build-std=core,alloc \
+            --no-default-features --features ed-ota -- -D warnings
+          ELF=target/riscv32imac-unknown-none-elf/release/esp32c6-ed
+          CSV=../../products/esp32-zigbee-devkit/partitions/esp32-4mb-ota.csv
+          espflash save-image --skip-update-check --chip esp32c6 \
+            --partition-table "$CSV" --target-app-partition ota_0 "$ELF" "$ELF-ota.app.bin"
+          espflash save-image --skip-update-check --chip esp32c6 \
+            --merge --skip-padding --flash-size 4mb \
+            --partition-table "$CSV" --target-app-partition ota_0 "$ELF" "$ELF-ota.bin"
+          python3 ../../products/esp32-zigbee-devkit/partitions/check-app-image-size.py \
+            --chip esp32c6 --slot ota_0 --merged "$ELF-ota.bin" "$ELF-ota.app.bin"
+          ../../tools/check-role-symbols.sh leaf "$ELF"
       - name: Build and check ESP32-C6 always-on ED and router images
         working-directory: examples/esp32c6-sensor
         run: |
