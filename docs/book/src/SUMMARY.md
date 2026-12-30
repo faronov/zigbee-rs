@@ -60,6 +60,7 @@
 - [Security](./advanced/security.md)
 - [Hardware Crypto](./advanced/hardware-crypto.md)
 - [OTA Updates](./advanced/ota.md)
+- [OTA for Your Own ESP32 Product](./advanced/ota-own-product.md)
 - [Bootloader Core](./advanced/bootloader.md)
 - [Firmware Size](./advanced/firmware-size.md)
 - [Porting a Radio to SoftMacCore](./advanced/soft-mac-porting.md)

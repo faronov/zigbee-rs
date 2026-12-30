@@ -311,13 +311,14 @@ def envelope_image(payload: bytes) -> bytes | None:
 
 
 def sign_image(image_path: pathlib.Path, version: int, key: pathlib.Path,
-               imgtool: str, output: pathlib.Path, *, untrusted_key: bool) -> bytes:
+               imgtool: str, output: pathlib.Path, *, untrusted_key: bool,
+               slot_size: int = OTA_SLOT_SIZE) -> bytes:
     xy = imgtool_public_xy(imgtool, key)
     if not untrusted_key and xy not in firmware_trusted_keys():
         raise SystemExit(f"{key} is not a key the firmware trusts "
                          f"({APP_VERIFY_CONF.relative_to(REPO_ROOT)})")
     run([imgtool, "sign", "--header-size", hex(ENVELOPE_HEADER_SIZE), "--pad-header",
-         "--align", "4", "--slot-size", hex(OTA_SLOT_SIZE),
+         "--align", "4", "--slot-size", hex(slot_size),
          "--version", envelope_version(version), "--key", str(key),
          str(image_path), str(output)], cwd=REPO_ROOT)
     result = subprocess.run([imgtool, "verify", "--key", str(key), str(output)],
@@ -335,7 +336,8 @@ def sign_image(image_path: pathlib.Path, version: int, key: pathlib.Path,
 
 
 def build_container(image: bytes, version: int, config: ChipConfig,
-                    manufacturer: int = MANUFACTURER_CODE) -> bytes:
+                    manufacturer: int = MANUFACTURER_CODE,
+                    hardware_version: int = HARDWARE_VERSION) -> bytes:
     header_length = OTA_HEADER_BASE_LEN + 4  # + min/max hardware version
     total = header_length + SUB_ELEMENT_HEADER_LEN + len(image)
     header_string = config.header_string.encode("utf-8")[:32].ljust(32, b"\x00")
@@ -353,7 +355,7 @@ def build_container(image: bytes, version: int, config: ChipConfig,
         header_string,
         total,
     )
-    header += struct.pack("<HH", HARDWARE_VERSION, HARDWARE_VERSION)
+    header += struct.pack("<HH", hardware_version, hardware_version)
     assert len(header) == header_length, len(header)
 
     sub_element = struct.pack("<HI", TAG_UPGRADE_IMAGE, len(image)) + image

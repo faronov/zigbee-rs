@@ -88,7 +88,9 @@ NO_BUILD = (
     ".github/agents/**",
     # Their own workflows: ncp-release.yml (pull request `paths:`, its own
     # dry run), ncp-release-artifacts.yml and site-refresh.yml (no pull
-    # request trigger).
+    # request trigger). The ESP bootloader is rebuilt by its own, and the test
+    # of tools/package-esp-ota.py (`repo-checks`) reads the binary.
+    ".github/workflows/esp-bootloader.yml", "esp-ota/bootloader/**",
     ".github/workflows/ncp-release.yml", ".github/workflows/ncp-release-artifacts.yml",
     ".github/workflows/site-refresh.yml",
     # Python and JavaScript tools and tests that only the always-run
@@ -97,6 +99,7 @@ NO_BUILD = (
     "tools/test_*.py", "tools/test_*.mjs", "tools/docs_i18n_check.py", "tools/ci-main-report.sh",
     "tools/ncp-release/**", "tools/bl702_ota.py", "tools/bl702_soak_monitor.py",
     "tools/cc26xx-rom-bsl.py", "tools/create-esp32-ota.py", "tools/gp_vectors.py",
+    "tools/package-esp-ota.py",
     "tools/mac-footprint.py", "tools/mac-footprint-baseline.json", "tools/zrs_boot_ota.py",
     "tools/esp32h2-sleep-ram-check.py", "tools/zha-quirks/**", "tools/bl702-lab/**",
     "tools/bl702-image-tool/**", "tools/*-stack-gate.args", "tools/bl702-stack-gate.py",

@@ -14,6 +14,8 @@
 !/mcuboot-image/tests/vectors/*.bin
 # Synthetic Gecko application images behind the Commander GBL goldens.
 !/tools/efr32-gbl/tests/fixtures/*.bin
+# Rebuilt and compared by .github/workflows/esp-bootloader.yml.
+!/esp-ota/bootloader/*.bin
 
 # Local toolchain extractions (e.g. tc32 from modern-tc32/rust release)
 /.toolchains/
