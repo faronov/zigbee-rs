@@ -91,6 +91,10 @@ pub enum NwkStatus {
     BtTableFull = 0xD2,
     FrameNotBuffered = 0xD3,
     FrameTooLong = 0xD4,
+    /// The channel stayed busy and the MAC gave the frame up
+    /// (CHANNEL_ACCESS_FAILURE, IEEE 802.15.4). Mostly it never went on air;
+    /// an earlier attempt without a MAC ACK may have.
+    ChannelAccessFailure = 0xE1,
 }
 
 /// Device type in the Zigbee network

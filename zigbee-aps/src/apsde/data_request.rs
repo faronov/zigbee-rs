@@ -153,37 +153,36 @@ impl<M: MacDriver> ApsLayer<M> {
                 .nlde_data_request(nwk_dst, radius, &frame, req.tx_options.use_nwk_key, true)
                 .await;
 
-            return match nwk_result {
-                Ok(_) => {
-                    if req.tx_options.ack_request {
-                        // Track the *plaintext* frame: a retry must be secured
-                        // again with a fresh counter, never replayed as the
-                        // same nonce and ciphertext.
-                        let entry = self.register_secured_ack_pending(
-                            aps_counter,
-                            nwk_dst.0,
-                            &plaintext[..plaintext_len],
-                            PendingApsSecurity {
-                                origin: material.origin,
-                                src_ieee,
-                                header_len: aps_hdr_len as u8,
-                            },
-                        );
-                        if let Some(entry) = entry {
-                            self.ack_table[entry].radius = radius;
-                        }
-                    }
-                    Ok(ApsdeDataConfirm {
-                        status: ApsStatus::Success,
-                        dst_addr_mode: req.dst_addr_mode,
-                        dst_address: req.dst_address,
-                        dst_endpoint: req.dst_endpoint,
-                        src_endpoint: req.src_endpoint,
-                        aps_counter,
-                    })
+            let sent = sent_or_repeated(nwk_result, req.tx_options.ack_request)?;
+            if req.tx_options.ack_request {
+                // Track the *plaintext* frame: a retry must be secured again
+                // with a fresh counter, never replayed as the same nonce and
+                // ciphertext.
+                let entry = self.register_ack_pending_inner(
+                    aps_counter,
+                    nwk_dst.0,
+                    &plaintext[..plaintext_len],
+                    Some(PendingApsSecurity {
+                        origin: material.origin,
+                        src_ieee,
+                        header_len: aps_hdr_len as u8,
+                    }),
+                    sent,
+                );
+                match entry {
+                    Some(entry) => self.ack_table[entry].radius = radius,
+                    None if !sent => return Err(ApsStatus::RouteError),
+                    None => {}
                 }
-                Err(nwk_err) => Err(nwk_status_to_aps(nwk_err)),
-            };
+            }
+            return Ok(ApsdeDataConfirm {
+                status: ApsStatus::Success,
+                dst_addr_mode: req.dst_addr_mode,
+                dst_address: req.dst_address,
+                dst_endpoint: req.dst_endpoint,
+                src_endpoint: req.src_endpoint,
+                aps_counter,
+            });
         }
 
         // Normal (non-encrypted, non-fragmented) send
@@ -233,29 +232,24 @@ impl<M: MacDriver> ApsLayer<M> {
             )
             .await;
 
-        match nwk_result {
-            Ok(_) => {
-                if aps_header.frame_control.ack_request {
-                    let entry =
-                        self.register_ack_pending(aps_counter, nwk_dst.0, &aps_buf[..total_len]);
-                    if let Some(entry) = entry {
-                        self.ack_table[entry].radius = radius;
-                    }
-                }
-                Ok(ApsdeDataConfirm {
-                    status: ApsStatus::Success,
-                    dst_addr_mode: req.dst_addr_mode,
-                    dst_address: req.dst_address,
-                    dst_endpoint: req.dst_endpoint,
-                    src_endpoint: req.src_endpoint,
-                    aps_counter,
-                })
-            }
-            Err(nwk_err) => {
-                log::warn!("APSDE-DATA.request failed: NWK error {:?}", nwk_err);
-                Err(nwk_status_to_aps(nwk_err))
+        let ack_request = aps_header.frame_control.ack_request;
+        let sent = sent_or_repeated(nwk_result, ack_request)?;
+        if ack_request {
+            let frame = &aps_buf[..total_len];
+            match self.register_ack_pending_inner(aps_counter, nwk_dst.0, frame, None, sent) {
+                Some(entry) => self.ack_table[entry].radius = radius,
+                None if !sent => return Err(ApsStatus::RouteError),
+                None => {}
             }
         }
+        Ok(ApsdeDataConfirm {
+            status: ApsStatus::Success,
+            dst_addr_mode: req.dst_addr_mode,
+            dst_address: req.dst_address,
+            dst_endpoint: req.dst_endpoint,
+            src_endpoint: req.src_endpoint,
+            aps_counter,
+        })
     }
 
     /// Build a standard APS Data header.
@@ -323,6 +317,26 @@ impl<M: MacDriver> ApsLayer<M> {
         {
             let _ = (req, nwk_dst, delivery_mode, radius);
             Err(ApsStatus::AsduTooLong)
+        }
+    }
+}
+
+/// What became of an APS frame handed to the NWK layer: sent (`true`), or not
+/// sent because the channel stayed busy, while its repeats can still send it
+/// (`false`). Only an acknowledged unicast has repeats.
+fn sent_or_repeated(
+    result: Result<zigbee_nwk::nlde::NldeDataConfirm, NwkStatus>,
+    ack_request: bool,
+) -> Result<bool, ApsStatus> {
+    match result {
+        Ok(_) => Ok(true),
+        Err(NwkStatus::ChannelAccessFailure) if ack_request => {
+            log::debug!("[APS] channel busy: the frame goes out with its repeats");
+            Ok(false)
+        }
+        Err(error) => {
+            log::warn!("APSDE-DATA.request failed: NWK error {:?}", error);
+            Err(nwk_status_to_aps(error))
         }
     }
 }

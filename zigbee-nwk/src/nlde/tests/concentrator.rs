@@ -1377,7 +1377,7 @@ fn a_busy_channel_leaves_a_source_route_in_place() {
     concentrator.source_route_table.insert(FAR, &[PEER]);
     concentrator.mac.set_busy_channel(1);
     let result = block_on(concentrator.nlde_data_request(FAR, 5, &[1], false, false));
-    assert_eq!(result.err(), Some(NwkStatus::RouteError));
+    assert_eq!(result.err(), Some(NwkStatus::ChannelAccessFailure));
     assert!(concentrator.source_route_table.lookup(FAR).is_some());
     concentrator.mac.set_tx_failures(1);
     assert!(block_on(concentrator.nlde_data_request(FAR, 5, &[1], false, false)).is_err());

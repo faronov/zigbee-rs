@@ -198,6 +198,10 @@ where
     /// acknowledgement between two checks.
     prev_ack_pending: bool,
     prev_ack_failures: u8,
+    /// Unicasts a busy channel kept off the air, at the last sample.
+    prev_unsent: u8,
+    /// A report may be among them: report again once no ACK is awaited.
+    report_again: bool,
     /// The running image has been confirmed to the bootloader this boot
     /// (or there is nothing to confirm).
     image_confirmed: bool,
@@ -294,6 +298,8 @@ where
             report_proof_ms: 0,
             prev_ack_pending: false,
             prev_ack_failures: 0,
+            prev_unsent: 0,
+            report_again: false,
             image_confirmed: !O::ENABLED,
             anomalies: AnomalyRecord::EMPTY,
             anomaly_dirty: false,
@@ -993,8 +999,9 @@ where
     /// Missed-report detector.
     ///
     /// An APS ACK is end-to-end proof. One is recognised when the ACK table
-    /// stops waiting without a new exhausted-retry failure, or when the
-    /// failure count returns to zero. Without proof for the shortest
+    /// stops waiting without a new exhausted-retry failure and without a
+    /// unicast that never went on air, or when the failure count returns to
+    /// zero. Without proof for the shortest
     /// configured reporting maximum interval (of the reports that go to a
     /// device, not only to groups) plus `missed_report_grace_ms`
     /// a report was due but not acknowledged: that counts one parent-loss
@@ -1004,8 +1011,22 @@ where
         let aps = self.node.device().bdb().zdo().aps();
         let ack_pending = aps.has_pending_ack();
         let failures = aps.consecutive_ack_failures();
-        let acked = (self.prev_ack_pending && !ack_pending && failures <= self.prev_ack_failures)
+        let unsent = aps.unsent_unicasts();
+        let acked = (self.prev_ack_pending
+            && !ack_pending
+            && failures <= self.prev_ack_failures
+            && unsent == self.prev_unsent)
             || (failures == 0 && self.prev_ack_failures != 0);
+        // What a busy channel kept off the air stays to be reported, like a
+        // report the stack refused. Only after the last transaction has ended:
+        // on a channel that stays busy there is one attempt at a time, and the
+        // minimum interval after each.
+        self.report_again |= unsent != self.prev_unsent;
+        if self.report_again && !ack_pending {
+            self.report_again = false;
+            self.node.device_mut().reporting_mut().report_again();
+        }
+        self.prev_unsent = unsent;
         self.prev_ack_pending = ack_pending;
         self.prev_ack_failures = failures;
 

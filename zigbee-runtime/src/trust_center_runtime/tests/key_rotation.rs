@@ -92,6 +92,70 @@ fn broadcast_network_key_rotation_switches_only_after_distribution_is_durable() 
     assert!(persisted.secondary_network_key_is_previous);
 }
 
+/// No phase of a rotation goes on before its broadcast was sent: with the
+/// channel busy nobody has the new key, or nobody knows of the switch.
+#[test]
+fn a_busy_channel_stops_a_key_rotation_in_each_phase() {
+    let (mut device, mut security_store) = coordinator_with_security_store();
+    let mut runtime = TrustCenterRuntime::new(CountingStore::default());
+    block_on(runtime.initialize(&mut device)).unwrap();
+    // A router that would relay it: the NWK repeats its own broadcasts then.
+    let nwk = device.aps_mut().nwk_mut();
+    assert!(nwk.restore_child(CHILD_A, ShortAddress(0x3344), true, true, true, 8));
+    begin_rotation(
+        &mut runtime,
+        &mut device,
+        &mut security_store,
+        NetworkKeyUpdateMethod::Broadcast,
+    );
+    let active = |device: &ZigbeeDevice<MockMac>| {
+        let security = device.aps().nwk().security();
+        security.active_key().unwrap().seq_number
+    };
+    let old = active(&device);
+    let polls_with_a_busy_channel =
+        |runtime: &mut TrustCenterRuntime<CountingStore>, device: &mut ZigbeeDevice<MockMac>| {
+            let phase = runtime.network_key_rotation().unwrap().phase;
+            let stores = runtime.store().stores;
+            device.mac_mut().clear_tx_history();
+            device.mac_mut().set_busy_channel(u32::MAX);
+            for _ in 0..3 {
+                let _ = block_on(runtime.poll(device));
+                assert_eq!(runtime.network_key_rotation().unwrap().phase, phase);
+            }
+            assert!(device.mac().tx_history().is_empty());
+            assert_eq!(runtime.store().stores, stores, "nothing persisted");
+            assert_eq!(active(device), old);
+            device.mac_mut().set_busy_channel(0);
+        };
+
+    assert_eq!(
+        runtime.network_key_rotation().unwrap().phase,
+        NetworkKeyRotationPhase::Distributing
+    );
+    polls_with_a_busy_channel(&mut runtime, &mut device);
+    block_on(runtime.poll(&mut device)).unwrap();
+    assert_eq!(
+        runtime.network_key_rotation().unwrap().phase,
+        NetworkKeyRotationPhase::WaitingForPropagation
+    );
+
+    let grace_us = NETWORK_KEY_PROPAGATION_DELAY_US.max(device.network_key_forwarding_window_us());
+    block_on(device.mac_mut().delay_micros(grace_us));
+    device.mac_mut().set_busy_channel(u32::MAX);
+    let _ = block_on(runtime.poll(&mut device));
+    assert_eq!(
+        runtime.network_key_rotation().unwrap().phase,
+        NetworkKeyRotationPhase::Switching
+    );
+    polls_with_a_busy_channel(&mut runtime, &mut device);
+    block_on(runtime.poll(&mut device)).unwrap();
+    assert_eq!(
+        runtime.network_key_rotation().unwrap().phase,
+        NetworkKeyRotationPhase::Activating
+    );
+}
+
 #[test]
 fn populated_network_restarts_propagation_wait_after_reboot() {
     let (mut device, mut security_store) = coordinator_with_security_store();

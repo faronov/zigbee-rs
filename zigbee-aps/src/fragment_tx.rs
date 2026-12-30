@@ -288,7 +288,8 @@ impl<M: MacDriver> ApsLayer<M> {
         self.fragment_tx_confirm = None;
 
         // The first block must reach the NWK layer, otherwise the request
-        // fails synchronously like an unfragmented one.
+        // fails synchronously like an unfragmented one. On a busy channel the
+        // acknowledgement timer sends it again, like a lost block.
         let Some((dst, use_nwk_key, radius, frame)) = self.next_due_fragment() else {
             self.drop_fragment_tx();
             return Err(ApsStatus::SecurityFail);
@@ -297,6 +298,7 @@ impl<M: MacDriver> ApsLayer<M> {
             .nwk
             .nlde_data_request(dst, radius, &frame, use_nwk_key, true)
             .await
+            && error != zigbee_nwk::NwkStatus::ChannelAccessFailure
         {
             self.drop_fragment_tx();
             return Err(crate::apsde::nwk_status_to_aps(error));
@@ -766,6 +768,27 @@ mod tests {
             let done = aps.take_fragmented_tx_confirm().expect("it has ended");
             assert_eq!(done.status, ApsStatus::NoAck);
         }
+    }
+
+    /// A busy channel at the first block: the transaction stays, and the
+    /// timer sends the block again.
+    #[test]
+    fn a_first_block_on_a_busy_channel_is_sent_with_the_retries() {
+        let mut aps = node();
+        aps.nwk_mut().mac_mut().set_busy_channel(1);
+        block_on(aps.apsde_data_request(&request(
+            &payload(),
+            ApsAddress::Short(PEER),
+            ApsAddressMode::Short,
+            options(false, true),
+        )))
+        .unwrap();
+        assert!(aps.nwk().mac().tx_history().is_empty());
+        assert!(aps.fragmented_tx_active());
+        advance(&mut aps, APS_ACK_WAIT_DURATION_US);
+        let retries = aps.age_ack_table();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(&retries[0].frame[8..10], &[0x01, 4], "block 0");
     }
 
     // ── Sender and receiver, every frame and acknowledgement at risk ──

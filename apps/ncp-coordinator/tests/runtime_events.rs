@@ -1172,6 +1172,85 @@ fn a_long_polling_sleepy_child_is_reached_at_its_next_poll() {
     assert_eq!(done.confirm.flags, DataConfirm::FLAG_ACK_RECEIVED);
 }
 
+/// The channel is busy when the host's unicast to an always-on device goes
+/// out: the NCP repeats it, and the host waits for the APS outcome. Without an
+/// ACK request nobody would repeat it, and the host is told at once.
+#[test]
+fn a_unicast_on_a_busy_channel_is_repeated_for_the_host() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    formed_port!(port);
+    let key = network_key(&port);
+    let device = ShortAddress(0x3344);
+    let device_ieee = [0xB1; 8];
+    let nwk = port.app_mut().device_mut().aps_mut().nwk_mut();
+    assert!(nwk.restore_child(device_ieee, device, true, true, false, 8));
+    let mut request = DataRequest {
+        req_tid: 7,
+        dst: Destination::Nwk(device.0),
+        dst_ep: 1,
+        src_ep: 1,
+        profile: PROFILE_HOME_AUTOMATION,
+        cluster: 0x0006,
+        tx_options: 0x00,
+        radius: 0,
+        asdu: heapless::Vec::from_slice(&[0x01, 0x01, 0x02]).unwrap(),
+    };
+    let sent = sent_to(&mut port, device);
+    mac(&mut port).set_busy_channel(1);
+    assert_eq!(
+        pollster::block_on(port.send(&request)).unwrap_err(),
+        OpError::Zigbee(0xD1)
+    );
+
+    request.tx_options = 0x01;
+    mac(&mut port).set_busy_channel(1);
+    let confirm = pollster::block_on(port.send(&request)).unwrap();
+    assert!(confirm.deferred());
+    assert_eq!(sent_to(&mut port, device), sent, "nothing went on air");
+    run_seconds(&mut port, 2);
+    assert_eq!(sent_to(&mut port, device), sent + 1, "the repeat");
+    assert_eq!(port.take_data_confirm(), None);
+    receive(
+        &mut port,
+        device,
+        -60,
+        secured_nwk_frame(
+            &key,
+            NwkFrameType::Data,
+            (device, device_ieee),
+            ShortAddress(0),
+            0x30,
+            &aps_ack_frame(confirm.aps_counter),
+        ),
+    );
+    let done = port.take_data_confirm().expect("the outcome");
+    assert_eq!(done.confirm.flags, DataConfirm::FLAG_ACK_RECEIVED);
+
+    // Busy for good: no refusal, but no ACK.
+    mac(&mut port).set_busy_channel(u32::MAX);
+    assert!(pollster::block_on(port.send(&request)).unwrap().deferred());
+    run_seconds(&mut port, 9);
+    let done = port.take_data_confirm().expect("the outcome");
+    assert_eq!(done.confirm.zb_status, 0xA7, "NO_ACK");
+    let aps = port.app_mut().device_mut().aps_mut();
+    assert_eq!(
+        (aps.consecutive_ack_failures(), aps.unsent_unicasts()),
+        (0, 1)
+    );
+
+    // Only the last repeat went out: NO_ACK, and the device did not answer.
+    mac(&mut port).set_busy_channel(3);
+    assert!(pollster::block_on(port.send(&request)).unwrap().deferred());
+    run_seconds(&mut port, 9);
+    let done = port.take_data_confirm().expect("the outcome");
+    assert_eq!(done.confirm.zb_status, 0xA7, "NO_ACK");
+    let aps = port.app_mut().device_mut().aps_mut();
+    assert_eq!(
+        (aps.consecutive_ack_failures(), aps.unsent_unicasts()),
+        (1, 1)
+    );
+}
+
 /// Spec 7.3, sleepy children: once the child took the frame, the plain
 /// `apscAckWaitDuration` counts, also in the first minutes after a restart,
 /// when a frame that waits is held for up to 64 s. The host waited over four

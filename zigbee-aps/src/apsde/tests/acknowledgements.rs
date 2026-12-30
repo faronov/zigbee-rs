@@ -322,6 +322,155 @@ fn a_frame_for_a_child_that_moved_is_sent_again_at_once() {
     assert_eq!(aps.age_ack_table().len(), 1);
 }
 
+/// A router next to the always-on device `CHILD_SHORT`.
+#[cfg(feature = "router")]
+fn node_next_to_a_device() -> ApsLayer<MockMac> {
+    let mut aps = aps_node(DeviceType::Router, LOCAL_SHORT);
+    aps.nwk_mut()
+        .update_neighbor_address(CHILD_SHORT, CHILD_IEEE);
+    aps
+}
+
+/// A unicast to `CHILD_SHORT` without APS security.
+#[cfg(feature = "router")]
+fn unicast(aps: &mut ApsLayer<MockMac>, ack_request: bool) -> Result<u8, ApsStatus> {
+    let mut request = secured_request(
+        ApsAddressMode::Short,
+        ApsAddress::Short(CHILD_SHORT),
+        &SECURED_PAYLOAD,
+    );
+    request.tx_options.security_enabled = false;
+    request.tx_options.ack_request = ack_request;
+    block_on(aps.apsde_data_request(&request)).map(|confirm| confirm.aps_counter)
+}
+
+/// The runtime's APS maintenance after one more `apscAckWaitDuration`: the
+/// frames that were due.
+#[cfg(feature = "router")]
+fn repeats_after_a_wait(aps: &mut ApsLayer<MockMac>) -> usize {
+    advance_aps_clock(aps, crate::APS_ACK_WAIT_DURATION_US);
+    let due = aps.age_ack_table();
+    for retry in &due {
+        let sent =
+            block_on(
+                aps.nwk_mut()
+                    .nlde_data_request(retry.dst_addr, 5, &retry.frame, true, true),
+            );
+        if !matches!(sent, Err(zigbee_nwk::NwkStatus::ChannelAccessFailure)) {
+            aps.note_repeat_on_air(retry);
+        }
+    }
+    due.len()
+}
+
+/// The channel stayed busy and the MAC gave the frame up: the normal repeat
+/// sends it, with and without APS security, and its ACK completes it.
+#[test]
+#[cfg(feature = "router")]
+fn an_acknowledged_unicast_given_up_on_a_busy_channel_is_repeated() {
+    for secured in [false, true] {
+        let mut aps = if secured {
+            secured_unicast_node(0x1000).0
+        } else {
+            node_next_to_a_device()
+        };
+        aps.nwk_mut().mac_mut().clear_tx_history();
+        aps.nwk_mut().mac_mut().set_busy_channel(1);
+        let counter = if secured {
+            send_secured_unicast(&mut aps)
+        } else {
+            unicast(&mut aps, true).expect("APS repeats it")
+        };
+        assert!(aps.nwk().mac().tx_history().is_empty());
+        assert!(aps.has_pending_ack());
+
+        assert_eq!(repeats_after_a_wait(&mut aps), 1);
+        assert_eq!(aps.nwk().mac().tx_history().len(), 1);
+        assert!(aps.confirm_ack_with_security(CHILD_SHORT.0, counter, secured));
+        assert_eq!(repeats_after_a_wait(&mut aps), 0);
+    }
+}
+
+/// A channel that stays busy: the frame ends like any unacknowledged one,
+/// after its three repeats, and leaves its place in the table. It was never on
+/// air, so its missing ACK says nothing about the parent. One repeat on air is
+/// enough, and it does.
+#[test]
+#[cfg(feature = "router")]
+fn a_unicast_on_a_channel_that_stays_busy_ends_without_an_ack() {
+    for (busy, failures, unsent) in [(u32::MAX, 0, 1), (3, 1, 0)] {
+        let mut aps = node_next_to_a_device();
+        aps.nwk_mut().mac_mut().set_busy_channel(busy);
+        let slots = aps.ack_slots_free();
+        let counter = unicast(&mut aps, true).expect("APS repeats it");
+        let handle = aps.ack_handle(CHILD_SHORT.0, counter).expect("tracked");
+        assert_eq!(aps.ack_status(handle), Some(crate::ApsAckStatus::Pending));
+        for _ in 0..3 {
+            assert_eq!(repeats_after_a_wait(&mut aps), 1);
+        }
+        assert_eq!(repeats_after_a_wait(&mut aps), 0);
+        assert_eq!(aps.ack_status(handle), None, "no ACK");
+        assert_eq!(aps.consecutive_ack_failures(), failures);
+        assert_eq!(aps.unsent_unicasts(), unsent);
+        assert_eq!(aps.ack_slots_free(), slots);
+    }
+}
+
+/// With a full table a frame the channel had no room for is refused and takes
+/// no place from a frame that waits for its ACK; nor does a later frame take
+/// the place of one that still has to be sent.
+#[test]
+#[cfg(feature = "router")]
+fn a_unicast_that_was_never_on_air_evicts_nobody_and_is_not_evicted() {
+    let mut aps = node_next_to_a_device();
+    aps.nwk_mut().mac_mut().set_busy_channel(1);
+    let unsent = unicast(&mut aps, true).expect("APS repeats it");
+    let unsent = aps.ack_handle(CHILD_SHORT.0, unsent).expect("tracked");
+    let others: heapless::Vec<_, { crate::APS_ACK_TABLE_SIZE }> = (1..crate::APS_ACK_TABLE_SIZE)
+        .map(|number| {
+            aps.register_ack_pending(number as u8, 0x5555, &[0xAA])
+                .expect("a free ACK slot");
+            aps.ack_handle(0x5555, number as u8).expect("tracked")
+        })
+        .collect();
+
+    aps.nwk_mut().mac_mut().set_busy_channel(1);
+    assert_eq!(unicast(&mut aps, true), Err(ApsStatus::RouteError));
+    for handle in others.iter().chain([&unsent]) {
+        assert_eq!(aps.ack_status(*handle), Some(crate::ApsAckStatus::Pending));
+    }
+
+    // One that was sent takes the longest-waiting place, but not this one.
+    let sent = unicast(&mut aps, true).expect("sent");
+    assert!(aps.ack_handle(CHILD_SHORT.0, sent).is_some());
+    assert_eq!(aps.ack_status(unsent), Some(crate::ApsAckStatus::Pending));
+    assert_eq!(aps.ack_status(others[0]), None);
+}
+
+/// Without an APS ACK request nobody would repeat it, and a next hop that did
+/// not answer is no busy channel: the error comes at once, as ever.
+#[test]
+#[cfg(feature = "router")]
+fn a_send_that_nobody_repeats_fails_at_once() {
+    let mut aps = node_next_to_a_device();
+    aps.nwk_mut().mac_mut().set_busy_channel(1);
+    assert_eq!(unicast(&mut aps, false), Err(ApsStatus::RouteError));
+    aps.nwk_mut().mac_mut().set_tx_failures(2);
+    assert_eq!(unicast(&mut aps, true), Err(ApsStatus::RouteError));
+    assert!(!aps.has_pending_ack());
+
+    // No place left in the table: it cannot be repeated either.
+    aps.set_pin_next_ack(true);
+    for number in 0..crate::APS_ACK_TABLE_SIZE {
+        aps.register_ack_pending(number as u8, 0x5555, &[0xAA])
+            .expect("a free ACK slot");
+    }
+    aps.set_pin_next_ack(false);
+    aps.nwk_mut().mac_mut().set_tx_failures(0);
+    aps.nwk_mut().mac_mut().set_busy_channel(1);
+    assert_eq!(unicast(&mut aps, true), Err(ApsStatus::RouteError));
+}
+
 /// A router with the sleepy child `SLEEPY` as a restart leaves it: its frames
 /// are held for `MAX_HOLD_SECS`, however often it polls.
 #[cfg(feature = "adaptive-indirect")]

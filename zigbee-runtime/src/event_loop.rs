@@ -621,7 +621,7 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
             // Broadcasting it instead would flood the network with a frame
             // only one device expects, and the acknowledgement being waited
             // for would still never arrive.
-            let _ = aps
+            let sent = aps
                 .nwk_mut()
                 .nlde_data_request(
                     retransmission.dst_addr,
@@ -634,6 +634,9 @@ impl<M: MacDriver, R: crate::role::DeviceRole> crate::ZigbeeDevice<M, R> {
                     true,
                 )
                 .await;
+            if !matches!(sent, Err(zigbee_nwk::NwkStatus::ChannelAccessFailure)) {
+                aps.note_repeat_on_air(retransmission);
+            }
         }
         aps.age_dup_table();
         // `age_ack_table` above also drives an in-flight fragmented
