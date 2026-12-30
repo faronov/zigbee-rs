@@ -6,6 +6,7 @@ checks one linked ELF against a reviewed arguments file::
 
     tools/esp32-ncp-stack-gate.py ELF @tools/esp32-ncp-stack-gate.args
     tools/esp32-ncp-stack-gate.py ELF @tools/cc26x2-ncp-stack-gate.args
+    tools/esp32-ncp-stack-gate.py ELF @tools/cc26x2-router-stack-gate.args
 
 The main stack is the RAM between ``--stack-low`` and ``--stack-top``
 (symbols). esp-hal (the defaults): all RAM above ``.bss`` and ``.noinit``,

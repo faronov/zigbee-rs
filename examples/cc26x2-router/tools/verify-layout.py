@@ -9,7 +9,8 @@ Checks (all hard failures):
   bootloader and its backdoor enabled (the only recovery path of a dongle
   without a debug header), the image valid at 0 and no sector protected;
 * the vector table has 16 + 38 entries and starts at 0;
-* RAM use leaves at least 12 KiB of stack (16 KiB for the NCP).
+* RAM use leaves at least 12 KiB of stack (16 KiB for the NCP);
+* with `--min-headroom N`: N bytes of the application window stay free.
 
     verify-layout.py --chip cc2652p  target/.../cc26x2-router
     verify-layout.py --chip cc2652p7 target/p7/.../cc26x2-router
@@ -66,6 +67,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--chip", choices=sorted(CHIPS), required=True)
     ap.add_argument("--layout", choices=("router", "ncp"), default="router")
+    ap.add_argument("--min-headroom", type=int, default=0, metavar="BYTES",
+                    help="application window that must stay free (default 0)")
     ap.add_argument("elf")
     args = ap.parse_args()
     flash_size, app_end, ram_end = CHIPS[args.chip]
@@ -91,6 +94,9 @@ def main():
         if paddr + filesz > app_end:
             fail("flash segment 0x%05X+%d crosses the application end 0x%05X" % (paddr, filesz, app_end))
         flash_end = max(flash_end, paddr + filesz)
+    if app_end - flash_end < args.min_headroom:
+        fail("only %d bytes of the application window left, at least %d required"
+             % (app_end - flash_end, args.min_headroom))
     if ccfg is None:
         fail("no 88-byte CCFG at 0x%05X" % ccfg_addr)
     w = struct.unpack("<22I", ccfg)

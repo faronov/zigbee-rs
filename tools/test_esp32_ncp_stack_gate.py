@@ -260,6 +260,15 @@ class CortexMStackGateTests(unittest.TestCase):
         self.assertEqual(len(args.entry), 2)
         self.assertTrue(args.chain_budget)
 
+    def test_router_args_file_parses(self):
+        path = SCRIPT.parent / "cc26x2-router-stack-gate.args"
+        args = GATE.parser().parse_args(["dummy.elf", f"@{path}"])
+        self.assertEqual((args.stack_low, args.stack_top, args.data_end),
+                         ("_stack_end", "_stack_start", ["__euninit"]))
+        self.assertTrue(args.resolve_indirect)
+        self.assertGreaterEqual(args.resolved_min_gap, 16384)
+        self.assertEqual(len(args.entry), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
