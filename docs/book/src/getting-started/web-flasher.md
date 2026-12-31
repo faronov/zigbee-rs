@@ -498,9 +498,10 @@ hub the sources are `firmware/hub/Cargo.toml` and `CONFIG_APP_PROJECT_VER`.
 The workflow also reads the version back from every built image (the ESP
 app descriptor; the GBL's application record and ZRHP record) and fails on
 a mismatch. A tag with a suffix (`ncp-v0.2.0-rc.1`) makes a pre-release.
-A stable NCP release needs its notes in `docs/releases/ncp-v<version>.md`;
-the release text starts with them, followed by the generated list of
-merged pull requests.
+A stable NCP release needs `docs/releases/ncp-v<version>.md`. What stands
+there before the line `## Details` becomes the text of the release, with how
+to install it and a link to the document. It is for the people who install
+the release: one line per change, about 100 words. A longer text is refused.
 
 **Dry run.** `ncp-release.yml` also runs without a tag, from *Run
 workflow* and on pull requests that touch the workflow, `tools/ncp-release`,
@@ -509,8 +510,8 @@ every image under the version the tree carries. It uploads the release
 directory and the notes as the `ncp-release-dry-run` artifact. It
 publishes and deploys nothing, and only rehearses the signing on a copy
 with throwaway keys made in the job: the `FW_*` envelopes (imgtool, P-256),
-the release set again, the manifest and statements (Ed25519), their
-verification and the notes.
+the release set again, the manifest and statements (Ed25519) and their
+verification.
 
 **Signing** ([design: faronov/zigbee-rs-hub docs/release-signing.md](https://github.com/faronov/zigbee-rs-hub/blob/main/docs/release-signing.md)).
 A `-dev.N` tag is a development build: published unsigned, as a

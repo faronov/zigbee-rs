@@ -93,6 +93,8 @@ jobs:
         run: python3 -m unittest discover -s tools -p 'test_sign_manifest.py' -v
       - name: Test NCP release tooling (versions, Gecko images, manifest)
         run: python3 -m unittest discover -s tools -p 'test_ncp_release.py' -v
+      - name: Test the NCP release notes (docs/releases, short text)
+        run: python3 -m unittest discover -s tools -p 'test_ncp_release_notes.py' -v
       - name: Test nRF52840 NCP release packaging (HEX, UF2, DFU zip)
         run: python3 -m unittest discover -s tools -p 'test_nrf_release.py' -v
       # The tag `ncp-v<version>` must match every NCP image (ncp-release.yml).
