@@ -22,8 +22,9 @@ name: NCP release
 # DFU zip for the PCA10059 dongle and for the MDK dongle with the Open
 # Bootloader; listed under `nrf_images`, not in the web flasher
 # either), release-manifest.json (the web flasher's input) and SHA256SUMS.
-# The hand-written notes come from
-# docs/releases/<tag without pre-release suffix>.md. Builds are
+# The release notes are the short text at the beginning of
+# docs/releases/<tag without pre-release suffix>.md, how to install and a
+# link to that document (tools/ncp-release/release_notes.py). Builds are
 # reproducible from the tag: pinned toolchains and espflash, --locked, no
 # build cache, SOURCE_DATE_EPOCH and ZRHP_BUILD_ID from the commit (the
 # EFR32MG24 build ID is the image hash, filled in by tools/efr32-gbl).
@@ -393,8 +394,8 @@ jobs:
                   cat notes.md
             # What `sign` does, on copies, with throwaway keys made here: the FW_* envelopes (imgtool,
             # P-256; esp_release.py sign --rehearsal skips only the check that the key is the firmware's),
-            # the release set again, the manifest and statements (Ed25519), the verification and the
-            # notes. The committed keys must not verify it. Nothing of it is uploaded.
+            # the release set again, the manifest and statements (Ed25519) and the verification.
+            # The committed keys must not verify it. Nothing of it is uploaded.
             - name: Signing rehearsal (dry run, throwaway keys)
               if: needs.meta.outputs.dry_run == 'true'
               env:
@@ -420,8 +421,6 @@ jobs:
                   python3 tools/ncp-release/sign_manifest.py --key "$r/throwaway.pem" --manifest "$m" --images --sums "$r/dist/SHA256SUMS"
                   python3 tools/ncp-release/sign_manifest.py --verify --pubkey "$r/throwaway.pub.pem" --manifest "$m" --require-images
                   (cd "$r/dist" && sha256sum -c --quiet SHA256SUMS)
-                  python3 tools/ncp-release/release_notes.py "$m" >"$r/notes.md"
-                  grep -q '^\*\*Signed:\*\*' "$r/notes.md"
                   for pub in keys/release-manifest-ed25519.pub.pem keys/release-manifest-ed25519-2.pub.pem; do
                     [ -f "$pub" ] || continue
                     if python3 tools/ncp-release/sign_manifest.py --verify --pubkey "$pub" --manifest "$m" 2>/dev/null; then
@@ -593,15 +592,11 @@ jobs:
                   GH_TOKEN: ${{ github.token }}
                   PRERELEASE: ${{ needs.meta.outputs.prerelease }}
                   CHANNEL: ${{ needs.meta.outputs.channel }}
-                  TAG: ${{ needs.meta.outputs.tag }}
               run: |
                   set -euo pipefail
-                  prev=$(git tag --list 'ncp-v*' --sort=-v:refname | grep -vx "$TAG" | head -1 || true)
-                  echo "previous tag: ${prev:-none}"
                   title="ZRHP NCP ${{ needs.meta.outputs.version }}"
                   [ "$CHANNEL" = dev ] && title="$title (development build, unsigned)"
-                  args=(--verify-tag --title "$title" --notes-file notes.md --generate-notes)
-                  [ -n "$prev" ] && args+=(--notes-start-tag "$prev")
+                  args=(--verify-tag --title "$title" --notes-file notes.md)
                   [ "$PRERELEASE" = true ] && args+=(--prerelease)
                   gh release create "$GITHUB_REF_NAME" "${args[@]}" dist/*
             - name: Rebuild the web flasher
