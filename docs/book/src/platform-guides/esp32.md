@@ -112,7 +112,8 @@ and the OTA client in `products/esp32-zigbee-devkit/src/profile.rs`.
 |---|---|
 | at the start, before the network state is opened | `check_boot`: an image that was started before and never confirmed goes back to the previous one |
 | first boot of a new image | on trial, until the OTA server answers a query or 15 minutes have passed ([rules](../advanced/ota.md#always-on-end-devices-and-routers)) |
-| panic, CPU exception or a start that cannot go on, during the trial | restarts the chip, and the boot check brings the previous image back. Outside the trial it stops, as without `ed-ota` |
+| panic or CPU exception | restarts immediately during the trial to roll back, or after 30 seconds on a confirmed image |
+| a failed startup check | restarts during the trial; otherwise stops with the reason on the console |
 | main loop stands still for two minutes during the trial | the watchdog restarts the chip, with the same result. It is off after the confirmation |
 | a new image is downloaded and verified | saves the network state and restarts. A product decides here whether now is a good moment |
 | another partition table on the chip | stops at the start with the reason on the console |

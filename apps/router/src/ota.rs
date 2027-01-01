@@ -116,9 +116,9 @@ pub enum OtaStep {
     /// A query or a download is running, or a verified image waits for a
     /// quiet stack.
     Active,
-    /// A verified image is staged and the stack is quiet. The product
-    /// decides when to call `prepare_restart` and [`RouterOta::restart`]; it
-    /// is reported again after every step until then.
+    /// A verified image is staged and the stack is quiet or its wait expired.
+    /// Until then a busy step can return [`Self::Active`] again. The product
+    /// decides when to call `prepare_restart` and [`RouterOta::restart`].
     RestartReady,
 }
 

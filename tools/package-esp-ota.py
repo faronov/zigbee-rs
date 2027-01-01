@@ -51,6 +51,7 @@ import json
 import pathlib
 import struct
 import sys
+import tempfile
 
 TOOLS = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
@@ -243,10 +244,11 @@ def pack(args: argparse.Namespace) -> None:
     payload = image
     if args.sign_key:
         try:
-            payload = esp.sign_image(
-                image_path, version, pathlib.Path(args.sign_key).resolve(),
-                esp.find_imgtool(args.imgtool), output / f"{stem}.signed.bin",
-                untrusted_key=True, slot_size=slot_size)
+            with tempfile.TemporaryDirectory() as tmp:
+                payload = esp.sign_image(
+                    image_path, version, pathlib.Path(args.sign_key).resolve(),
+                    esp.find_imgtool(args.imgtool), pathlib.Path(tmp) / f"{stem}.signed.bin",
+                    untrusted_key=True, slot_size=slot_size)
         except esp.ToolError as error:
             raise SystemExit(str(error)) from error
 

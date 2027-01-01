@@ -118,6 +118,7 @@ pub struct ImageOtaClient {
     /// it trusts one of the application's keys). Otherwise offers are
     /// declined and no query is sent.
     accepts_images: bool,
+    last_percent: Option<u8>,
     /// Resets into the bootloader once the upgrade request is written.
     reset: fn() -> !,
 }
@@ -129,6 +130,7 @@ impl ImageOtaClient {
             schedule: QuerySchedule::new(&policy),
             policy,
             accepts_images,
+            last_percent: None,
             reset,
         }
     }
@@ -154,17 +156,27 @@ impl ImageOtaClient {
         self.schedule.delay(secs);
     }
 
-    fn log_status(status: Option<&StackEvent>) {
+    fn log_status(&mut self, status: Option<&StackEvent>) {
         match status {
             Some(StackEvent::OtaImageAvailable { version, size }) => {
+                self.last_percent = None;
                 log::info!("[ota] offer version=0x{version:08X} size={size}");
             }
-            Some(StackEvent::OtaProgress { percent }) => log::info!("[ota] {percent}%"),
+            Some(StackEvent::OtaProgress { percent }) if self.last_percent != Some(*percent) => {
+                self.last_percent = Some(*percent);
+                log::info!("[ota] {percent}%");
+            }
             Some(StackEvent::OtaDelayedActivation { delay_secs }) => {
                 log::info!("[ota] activation delayed {delay_secs}s");
             }
-            Some(StackEvent::OtaComplete) => log::info!("[ota] verified"),
-            Some(StackEvent::OtaFailed) => log::warn!("[ota] failed"),
+            Some(StackEvent::OtaComplete) => {
+                self.last_percent = None;
+                log::info!("[ota] verified");
+            }
+            Some(StackEvent::OtaFailed) => {
+                self.last_percent = None;
+                log::warn!("[ota] failed");
+            }
             _ => {}
         }
     }
@@ -206,12 +218,12 @@ impl ImageOtaClient {
             OtaEventOutcome::NotOta if !is_ota_event(event) => return None,
             // A status event the transport itself raised earlier.
             OtaEventOutcome::NotOta => {
-                Self::log_status(Some(event));
+                self.log_status(Some(event));
                 true
             }
             OtaEventOutcome::Ignored => false,
             OtaEventOutcome::Consumed(status) => {
-                Self::log_status(status.as_ref());
+                self.log_status(status.as_ref());
                 true
             }
         };
@@ -219,7 +231,7 @@ impl ImageOtaClient {
         if self.session.offer_pending(manager) {
             if self.accepts_images {
                 let status = self.session.accept_offer(device, manager).await;
-                Self::log_status(status.as_ref());
+                self.log_status(status.as_ref());
             } else {
                 log::warn!("[ota] offer declined: no loader trusts this build's keys");
                 self.session.decline_offer(manager);
@@ -259,7 +271,7 @@ impl ImageOtaClient {
             queried = OtaSession::is_active(manager);
         }
         let status = self.session.service(device, manager, elapsed_secs).await;
-        Self::log_status(status.as_ref());
+        self.log_status(status.as_ref());
 
         OtaClientOutcome {
             progressed: queried || status.is_some(),
@@ -331,6 +343,7 @@ impl ImageOtaClient {
     {
         node.profile_mut().ota_mut().end_session();
         self.session = OtaSession::new();
+        self.last_percent = None;
     }
 
     /// Confirm the running image to the bootloader. `false` (a flash

@@ -236,6 +236,11 @@ impl OtaSession {
                 let random = (u16::from(random[0]) * 100 / 256) as u8 + 1;
                 manager.cluster_mut().set_notify_random(random);
             }
+            if manager.state() == OtaState::QuerySent {
+                manager.retry_query_on_notify(payload.as_slice());
+                self.send_pending(device, manager).await;
+                return OtaEventOutcome::Consumed(None);
+            }
         }
         let status = manager.handle_incoming_with_sequence(
             *command_id,
@@ -599,6 +604,35 @@ pub(crate) mod tests {
             sent_before + 1,
             "the query request must have been sent over the air"
         );
+    }
+
+    #[test]
+    fn a_new_notify_retries_an_unanswered_query_once_without_extending_it() {
+        let mut session = OtaSession::new();
+        let mut device = joined_device();
+        let mut mgr = manager(ENDPOINT);
+        let event = image_notify(SERVER_A, ENDPOINT);
+        block_on(session.handle_event(&mut device, &mut mgr, ENDPOINT, &event));
+        let before = device.mac_mut().tx_history().len();
+        block_on(session.service(&mut device, &mut mgr, 100));
+        let invalid = command_event(
+            SERVER_A,
+            ENDPOINT,
+            ClusterId::OTA_UPGRADE.0,
+            CMD_IMAGE_NOTIFY.0,
+            &[0, 0],
+        );
+        block_on(session.handle_event(&mut device, &mut mgr, ENDPOINT, &invalid));
+        assert_eq!(device.mac_mut().tx_history().len(), before);
+        for _ in 0..2 {
+            block_on(session.handle_event(&mut device, &mut mgr, ENDPOINT, &event));
+        }
+        assert_eq!(device.mac_mut().tx_history().len(), before + 1);
+        assert!(matches!(
+            block_on(session.service(&mut device, &mut mgr, 20)),
+            Some(StackEvent::OtaFailed)
+        ));
+        assert_eq!(mgr.state(), OtaState::Idle);
     }
 
     /// A broadcast Image Notify with QueryJitter 1 is answered by about one

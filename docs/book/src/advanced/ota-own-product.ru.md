@@ -1,5 +1,5 @@
 [English](ota-own-product.md) | **Русский**
-<!-- source: ota-own-product.md sha256:37c3036086af -->
+<!-- source: ota-own-product.md sha256:1157ec0adb76 -->
 
 # Обновления по Zigbee для своего продукта на ESP32
 
@@ -15,8 +15,8 @@ OTA](./ota.ru.md#постоянно-включённые-конечные-уст
 
 **Состояние:** пример обновлялся на ESP32-C6 и возвращался с неудачных образов
 ([результаты](../platform-guides/esp32.ru.md#постоянно-включённый-end-device-с-обновлениями)).
-Не проверено: другой чип, продукт вне репозитория и роутер, который во время
-загрузки заботится о дочерних устройствах не больше, чем это и так делает стек.
+[Стороннее устройство на ESP32-C6](https://github.com/faronov/zigbee-rs/issues/251)
+также обновилось через ZHA. Другие чипы и роутеры не проверены.
 
 ## 1. Прежде чем начать
 
@@ -79,12 +79,20 @@ router-app = { path = "zigbee-rs/apps/router", default-features = false, feature
    `EspOtaFlash::new(driver, &LAYOUT)`. Драйвер — `MultiwriteNorFlash` для
    всего чипа, например `esp_storage::FlashStorage`. При `RolledBack` сразу
    перезагрузитесь. `PendingVerify` значит, что образ на пробе.
+   Если используете `esp32-zigbee-devkit-product` как `product`, то
+   `product::ota::ota_flash()` уже содержит драйвер и `product::layout::OTA_LAYOUT`.
 2. Создайте модуль записи через `signed_writer(flash, reset,
    KeySet::new(&KEYS), image_version(version))` и `OtaManager`, в `OtaConfig`
    которого указаны ваш код производителя, тип образа, версия железа и та же
-   `version`. Оберните профиль в `WithOta`.
-3. Создайте `RouterOta` с `RouterOtaPolicy::coordinator(endpoint)`. Если образ
-   на пробе, вызовите `begin_trial(ImageTrial::WINDOW_MS)`.
+   `version`. Оберните профиль в `WithOta`. Начните с `block_size: 48`
+   (сколько байт запрашивать за раз) и `auto_accept: true` (начать загрузку
+   сразу после предложения сервера).
+3. Вызовите `RouterOta::new(RouterOtaPolicy::coordinator(endpoint), true, reset)`.
+   Включайте `accepts_images` только при наличии рабочего установщика.
+   Этот флаг разрешает плановые запросы и принятие предложений. При
+   `auto_accept: false` клиент повторно запрашивает тот же образ перед
+   загрузкой. Чтобы отклонять все предложения, установите **оба** флага в
+   `false`. Для пробного образа вызовите `begin_trial(ImageTrial::WINDOW_MS)`.
 4. После каждого `app.step()` вызывайте `after_step`, затем спрашивайте
    `trial_verdict`:
    - `Confirm`: вызовите `confirm_image`. Если он вернул `false`, повторите
@@ -93,7 +101,9 @@ router-app = { path = "zigbee-rs/apps/router", default-features = false, feature
 5. Когда `after_step` вернёт `RestartReady`, вызовите `prepare_restart` и
    `restart` **тогда, когда это удобно устройству**. Раньше ничего не
    перезагрузится. Если один из них не удался, подождите минуту до следующей
-   попытки.
+   попытки. Если радио снова занято, после `RestartReady` может вернуться
+   `Active`. Продолжайте вызывать `after_step`: только `Idle` означает
+   конец сеанса.
 6. Во время пробы всё, что останавливает образ, должно перезагружать чип. Для
    паники в `esp-backtrace` есть feature `custom-halt`: он вызывает вашу функцию
    `custom_halt`. Для зависания нужен сторожевой таймер, который
@@ -119,6 +129,10 @@ router-app = { path = "zigbee-rs/apps/router", default-features = false, feature
 устройству, которое спрашивает с той же парой.
 
 ## 5. Первая установка, по USB
+
+**Не стирайте весь флеш уже сопряжённой платы.** Сохраните `zbnv` по
+прежнему адресу. Если устройство потеряет счётчики, координатор может
+отбрасывать его сообщения. Перед записью сверьте старую таблицу разделов.
 
 ```bash
 espflash save-image --chip esp32c6 target/riscv32imac-unknown-none-elf/release/bridge bridge.bin
@@ -161,9 +175,10 @@ zha:
           index_file: /config/zigpy_ota/index.json
 ```
 
-Перезапустите Home Assistant и откройте объект обновления устройства. Пример
-загружал 480 КБ за 11 минут. Устройство продолжает работать и
-перезагружается, когда это разрешит прошивка.
+Перезапустите Home Assistant и откройте объект обновления устройства. Если
+в старой прошивке не было клиента OTA, сначала попробуйте **Перенастроить**
+в ZHA, не удаляя устройство. Оно продолжает работать до разрешённого прошивкой
+перезапуска.
 
 ## 7. Что проверить сначала
 

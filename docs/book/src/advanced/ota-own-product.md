@@ -13,8 +13,8 @@ parts work is in [OTA Updates](./ota.md#always-on-end-devices-and-routers).
 
 **Status:** the example has done updates on an ESP32-C6, and came back from
 broken images ([results](../platform-guides/esp32.md#always-on-end-device-with-updates)).
-Not tried: another chip, a product from outside, and a router, which does not
-look after its children during the download beyond what the stack does anyway.
+[An external ESP32-C6 product](https://github.com/faronov/zigbee-rs/issues/251)
+also updated through ZHA. Other chips and routers are not verified.
 
 ## 1. Before you start
 
@@ -76,19 +76,28 @@ smallest product that builds. The steps:
    `EspOtaFlash::new(driver, &LAYOUT)`. The driver is a `MultiwriteNorFlash`
    over the whole chip, for example `esp_storage::FlashStorage`. On
    `RolledBack` reset at once. On `PendingVerify` the image is on trial.
+   Using `esp32-zigbee-devkit-product` as `product`? `product::ota::ota_flash()`
+   already supplies the driver and `product::layout::OTA_LAYOUT`.
 2. Build the writer with `signed_writer(flash, reset, KeySet::new(&KEYS),
    image_version(version))`, and an `OtaManager` whose `OtaConfig` has your
    manufacturer code, image type, hardware version and the same `version`. Wrap
-   your profile in `WithOta`.
-3. Create a `RouterOta` with `RouterOtaPolicy::coordinator(endpoint)`. If the
-   image is on trial, call `begin_trial(ImageTrial::WINDOW_MS)`.
+   your profile in `WithOta`. Start with `block_size: 48` (bytes requested
+   per block) and `auto_accept: true` (start downloading on an offer).
+3. Call `RouterOta::new(RouterOtaPolicy::coordinator(endpoint), true, reset)`.
+   Set `accepts_images` to `true` only with a working installer. It enables
+   scheduled queries and acceptance of offers. With `auto_accept: false`,
+   the client re-queries before accepting the same offer. To decline all
+   offers, set **both** flags to `false`. For an image on trial call
+   `begin_trial(ImageTrial::WINDOW_MS)`.
 4. After every `app.step()` call `after_step`, then ask `trial_verdict`:
    - `Confirm`: call `confirm_image`. If it returns `false`, try again after a
      later step;
    - `RollBack`: call `esp_ota::roll_back` and reset.
 5. When `after_step` returns `RestartReady`, call `prepare_restart` and
    `restart` **when it suits your device**. Nothing restarts before you do. If
-   one of them fails, wait a minute before the next try.
+   one of them fails, wait a minute before the next try. While waiting,
+   `Active` can follow `RestartReady` if the radio gets busy again. Keep
+   calling `after_step`; only `Idle` means the session ended.
 6. During the trial everything that stops the image has to restart the chip.
    For a panic, `esp-backtrace` has the feature `custom-halt`: it calls your
    function `custom_halt`. For a hang you need a watchdog that the main loop
@@ -113,6 +122,10 @@ an image type of your own for each kind of device. A server offers a file to
 every device that asks with the same pair.
 
 ## 5. The first installation, over USB
+
+**Do not erase the whole flash on a paired board.** Preserve `zbnv` at
+the same address. Otherwise the coordinator may reject frames after the
+device loses its counters. Check the old partition table before writing.
 
 ```bash
 espflash save-image --chip esp32c6 target/riscv32imac-unknown-none-elf/release/bridge bridge.bin
@@ -155,9 +168,9 @@ zha:
           index_file: /config/zigpy_ota/index.json
 ```
 
-Restart Home Assistant and open the update entity of the device. The example
-took 11 minutes for 480 KB. The device goes on working, and restarts when your
-firmware allows it.
+Restart Home Assistant and open the device's update entity. If the old
+firmware had no OTA client, try **Reconfigure** in ZHA before pairing again.
+The device keeps working until your firmware allows a restart.
 
 ## 7. What to try first
 
