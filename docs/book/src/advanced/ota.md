@@ -78,15 +78,15 @@ if ota.after_step(app.node_mut(), &events).await == OtaStep::RestartReady
 - **Queries.** `RouterOtaPolicy::coordinator`: the first query 5 minutes after
   joining plus up to 10 minutes, then daily. The extra delay is derived from
   the IEEE address, because mains-powered devices start together after a power
-  failure. An Image Notify always reaches an always-on device and is answered
-  at once.
+  failure. If the server misses the query, a matching Image Notify from
+  that server can trigger one retry within the original timeout.
 - **Download.** The same client as on the sensors. The application goes on
   with its work: every block is one application step.
 - **Restart.** A verified image waits until no joining is open and the stack
   has no transaction for a child or a peer, at most `max_quiet_wait_secs`
-  (one hour). Then `OtaStep::RestartReady` is reported after every step until
-  the product restarts: a product that must not restart now simply does not
-  call `restart`. A new Image Notify does not disturb the waiting image.
+  (one hour). Before that limit, a busy step can return `Active` again
+  after `RestartReady`. Keep calling `after_step` and call `restart` only
+  when ready. A new Image Notify does not disturb the waiting image.
 - **State.** `prepare_restart` saves the child table, the APS tables and the
   security state. `restart` takes its result, so an image cannot be activated
   without it. It refuses while a factory reset is pending.

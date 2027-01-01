@@ -752,6 +752,15 @@ impl OtaCluster {
         self.notify_random = Some(random);
     }
 
+    /// Retry only an unanswered query, applying the same image filters and
+    /// QueryJitter as for a fresh notify. The transport checks the sender.
+    pub fn retry_query_on_notify(&mut self, payload: &[u8]) -> OtaAction {
+        if self.state != OtaState::QuerySent {
+            return OtaAction::None;
+        }
+        self.query_if_selected(payload)
+    }
+
     // ── Private command handlers ─────────────────────────────
 
     fn handle_image_notify(&mut self, payload: &[u8]) -> OtaAction {
@@ -765,6 +774,10 @@ impl OtaCluster {
             return OtaAction::None;
         }
 
+        self.query_if_selected(payload)
+    }
+
+    fn query_if_selected(&mut self, payload: &[u8]) -> OtaAction {
         // ImageNotify (ZCL r8 §11.13.3): payload type, QueryJitter, then
         //   type 1 = +mfg, 2 = +image_type, 3 = +file version.
         // Fields that are present and don't match our device are ignored.

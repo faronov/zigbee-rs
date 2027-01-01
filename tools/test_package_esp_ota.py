@@ -202,6 +202,8 @@ class Pack(unittest.TestCase):
                         "-out", str(key)], check=True, capture_output=True)
         out = self.run_tool(signature=("--sign-key", str(key)))
         self.assertNotIn("NOT SIGNED", out)
+        self.assertEqual({p.name for p in (self.dir / "ota").iterdir()},
+                         {"1234-0007-01020003.zigbee", "index.json"})
         blob = (self.dir / "ota/1234-0007-01020003.zigbee").read_bytes()
         payload = tool.esp.parse_container(blob)["payload"]
         self.assertEqual(tool.esp.envelope_image(payload), self.image)

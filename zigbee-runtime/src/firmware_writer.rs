@@ -22,6 +22,14 @@ pub enum FirmwareError {
     HardwareError,
 }
 
+impl FirmwareError {
+    /// Log the local cause without changing the error seen by the OTA client.
+    pub fn verify_failed(reason: &str) -> Self {
+        log::warn!("[OTA] verification failed: {reason}");
+        Self::VerifyFailed
+    }
+}
+
 /// Download progress a writer can keep across a reset, so an interrupted OTA
 /// download continues where the staged data ends (see
 /// [`FirmwareWriter::checkpoint`]).

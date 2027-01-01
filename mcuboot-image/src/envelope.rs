@@ -212,7 +212,7 @@ mod writer {
     use zigbee_runtime::firmware_writer::{FirmwareError, FirmwareWriter};
 
     use super::{ENVELOPE_HEADER_LEN, ViewError, parse_envelope_header, validate_envelope};
-    use crate::image::{ImageHeader, ImageVersion, KeySet};
+    use crate::image::{ImageError, ImageHeader, ImageVersion, KeySet};
 
     /// A platform writer whose staged native image can be read back.
     pub trait StagedImage: FirmwareWriter {
@@ -405,9 +405,16 @@ mod writer {
                 0,
                 &self.policy.keys,
             )
-            .map_err(|_| FirmwareError::VerifyFailed)?;
+            .map_err(|e| {
+                FirmwareError::verify_failed(match e {
+                    ImageError::BadSignature => "no trusted signature",
+                    ImageError::HashMismatch => "envelope digest mismatch",
+                    ImageError::Flash => "staged image read failed",
+                    _ => "invalid envelope",
+                })
+            })?;
             if expected_hash.is_some_and(|hash| hash != image.digest) {
-                return Err(FirmwareError::VerifyFailed);
+                return Err(FirmwareError::verify_failed("unexpected envelope digest"));
             }
             if image
                 .header
@@ -415,7 +422,7 @@ mod writer {
                 .cmp_release(&self.policy.running)
                 .is_lt()
             {
-                return Err(FirmwareError::VerifyFailed);
+                return Err(FirmwareError::verify_failed("older than the running image"));
             }
             self.verified = true;
             Ok(())

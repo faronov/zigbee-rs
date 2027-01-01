@@ -200,6 +200,7 @@ pub struct OtaManager<F: FirmwareWriter> {
     end_request_retries: u8,
     /// Time spent waiting for the next OTA server response.
     response_wait_secs: u32,
+    query_retried: bool,
     /// Logical retry state for the currently outstanding block request.
     block_retry: Option<BlockRetry>,
     /// Whether the verified image is waiting for application-controlled activation.
@@ -297,6 +298,7 @@ impl<F: FirmwareWriter> OtaManager<F> {
             accepted_image: None,
             end_request_retries: 0,
             response_wait_secs: 0,
+            query_retried: false,
             block_retry: None,
             activation_pending: false,
             suspended,
@@ -406,6 +408,19 @@ impl<F: FirmwareWriter> OtaManager<F> {
         self.activation_pending = false;
         let action = self.cluster.start_query();
         self.process_action(action)
+    }
+
+    /// A server can miss the first query while interviewing the device.
+    /// Retry once on a fresh notification, without extending the deadline
+    /// or changing a pending offer or a suspended download.
+    pub(crate) fn retry_query_on_notify(&mut self, payload: &[u8]) {
+        if !self.query_retried
+            && self.pending_frame.is_none()
+            && let OtaAction::SendQuery(req) = self.cluster.retry_query_on_notify(payload)
+        {
+            self.query_retried = true;
+            self.build_and_queue_request(ota::CMD_QUERY_NEXT_IMAGE_REQUEST, &req);
+        }
     }
 
     /// Process an incoming OTA server→client command.
@@ -700,6 +715,7 @@ impl<F: FirmwareWriter> OtaManager<F> {
     fn process_action(&mut self, action: OtaAction) -> Option<StackEvent> {
         match action {
             OtaAction::SendQuery(req) => {
+                self.query_retried = false;
                 // Reset download context for new OTA session; a suspended
                 // download is kept until the server's offer is known.
                 if !self.suspended {

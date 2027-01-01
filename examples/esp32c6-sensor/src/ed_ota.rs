@@ -55,7 +55,12 @@ pub fn on_trial() -> bool {
 /// After a panic or a CPU exception, which `esp-backtrace` has printed.
 #[no_mangle]
 fn custom_halt() -> ! {
-    halt()
+    if !on_trial() {
+        // Do not loop through boots on a persistent fault. A trial must
+        // return to the previous image immediately.
+        esp_hal::delay::Delay::new().delay_millis(30_000);
+    }
+    reset()
 }
 
 /// The once-per-boot check. Call it before the network state is opened: an
